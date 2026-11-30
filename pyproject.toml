@@ -1,0 +1,60 @@
+[project]
+name = "jenga"
+version = "0.1.0"
+description = "horibot 팔로 사람과 번갈아 하는 젠가 (실행 쪽 워크스페이스 루트)"
+requires-python = ">=3.12,<3.15"
+dependencies = []
+
+[tool.uv]
+package = false
+# uv 캐시(C:)와 레포(D:)가 다른 드라이브면 하드링크가 안 돼서 경고가 난다. 처음부터 복사로 둔다.
+link-mode = "copy"
+
+[tool.uv.workspace]
+# 바탕(horilab_*)은 platform/, 젠가 모듈(jenga_*)은 modules/에 둔다 (horibot 0046의 6).
+# 폴더는 첫 코드를 넣을 때 만든다. 설계 쪽(design/)은 따로 된 uv 프로젝트라 여기에 넣지 않는다.
+members = ["platform/*", "modules/*"]
+
+[dependency-groups]
+dev = [
+    "pyright[nodejs]>=1.1.414",
+    "pytest>=8",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.4",
+]
+
+# 도구 설정은 horibot과 같다 (horibot의 0010)
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# 기본 규칙(E4, E7, E9, F)에 스타일, import 정렬, 흔한 버그, 최신 문법 규칙을 더한다.
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "TID251"]
+# E501: 코드 줄 길이는 포맷터가 맞춘다. 한국어 주석은 글자 폭이 2로 세어져 길이 검사에서 뺀다.
+# RUF001~003: 문서에서 쓰는 ×(곱하기) 같은 기호를 헷갈리는 문자로 잡는 규칙이라 뺀다.
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]
+
+# horibot에서 실행 쪽이 부르면 안 되는 것. 편집기에서 바로 보이게 하려는 것이고, 경계 규칙 전체는
+# tests/test_structure.py가 본다 (horibot 0046의 4).
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"horibot_design".msg = "실행 쪽은 horibot 설계 패키지를 부르지 않는다. 설계 코드는 design/에 둔다 (horibot 0046의 4)"
+"horibot_servo".msg = "서보에 직접 닿지 않는다. 로봇은 horibot 로봇 모듈을 거쳐 움직인다 (horibot 0046의 4)"
+"horibot_camera".msg = "영상은 horibot 카메라 모듈에서 버스로 받는다 (horibot 0046의 2)"
+"horibot_sim".msg = "시뮬레이션 입구는 jenga_sim과 평가 도구만 쓴다 (horibot 0046의 4)"
+"serial".msg = "서보 포트는 horibot 컨트롤러만 연다"
+"scservo_sdk".msg = "서보 SDK는 horibot만 쓴다"
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "platform", "modules"]
+python_files = ["test_*.py"]
+# 테스트를 CPU 수만큼의 프로세스로 나눠 돌린다. 파일 하나만 볼 때는 -n 0
+addopts = ["--import-mode=importlib", "-n", "auto", "--dist", "worksteal"]
+pythonpath = ["."]

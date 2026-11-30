@@ -1,0 +1,25 @@
+# 공개하지 않는 개인 자료
+docs-local/
+
+# Claude Code 개인 설정
+.claude/settings.local.json
+
+# 생성물
+build/
+
+# 대결 기록, 데이터셋, 모델. 비공개로 NAS에 둔다 (horibot 0046의 3)
+records/
+datasets/
+models/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# 화면 (TS)
+node_modules/
+
+# Rust
+target/
