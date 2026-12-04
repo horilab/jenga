@@ -1,0 +1,23 @@
+# 노말 규칙 묶음 (docs/decisions/0004-game-rules.md의 6): 한 차례에 블록을 다섯 개까지 건드려 보고, 다섯 번째로 건드린
+# 블록은 꼭 뺀다. 값으로 담지 못하는 규칙은 규칙 엔진(jenga_tower.rules)에 갈래를 더하고 version을 올린다.
+
+name = "normal"
+version = 1
+layers = 15 # 처음 탑의 층 수 (0004의 1)
+
+# 쪽마다 뺄 수 있는 층 [처음, 끝]: 처음 쌓은 층 가운데 맨 위층 아래에서 뺀다 (0004의 3)
+[remove]
+human = [1, 14]
+robot = [4, 14] # 로봇은 1~3층을 빼는 자세가 없다 (0001)
+
+[attempts]
+limit = 5 # 한 차례에 건드려 볼 수 있는 블록 수. 이만큼째로 건드린 블록은 꼭 뺀다 (0004의 2)
+abandoned = "leave" # 그만둔 블록은 밀린 채로 둔다
+
+[place]
+where = "anywhere" # 탑 위 아무 데나, 아무 방향으로 (세워도 된다, 0004의 4)
+
+[end]
+collapse = "any_block" # 블록 하나라도 탑에서 떨어지면 그때 차례인 쪽이 진다 (0004의 5)
+no_candidate = "lose" # 더 건드릴 블록이 없으면 진다
+time_limit_s = 0 # 차례의 시간 제한. 0은 없다 (0004의 1)

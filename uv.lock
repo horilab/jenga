@@ -5,12 +5,15 @@ requires-python = ">=3.12, <3.15"
 [manifest]
 members = [
     "horilab-msgs",
+    "horilab-policy",
     "horilab-record",
     "horilab-robot",
+    "horilab-runner",
     "horilab-runtime",
     "jenga",
     "jenga-game",
     "jenga-msgs",
+    "jenga-policy",
     "jenga-sim",
     "jenga-skills",
     "jenga-tower",
@@ -126,6 +129,23 @@ requires-dist = [
 ]
 
 [[package]]
+name = "horilab-policy"
+version = "0.1.0"
+source = { editable = "base/policy" }
+dependencies = [
+    { name = "horilab-msgs" },
+    { name = "numpy" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "pydantic", specifier = ">=2.14" },
+]
+
+[[package]]
 name = "horilab-record"
 version = "0.1.0"
 source = { editable = "base/record" }
@@ -156,6 +176,27 @@ dependencies = [
 requires-dist = [
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "numpy", specifier = ">=2.5" },
+    { name = "pydantic", specifier = ">=2.14" },
+]
+
+[[package]]
+name = "horilab-runner"
+version = "0.1.0"
+source = { editable = "base/runner" }
+dependencies = [
+    { name = "eclipse-zenoh" },
+    { name = "horilab-msgs" },
+    { name = "horilab-policy" },
+    { name = "horilab-runtime" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "eclipse-zenoh", specifier = "==1.10.2" },
+    { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-policy", editable = "base/policy" },
+    { name = "horilab-runtime", editable = "base/runtime" },
     { name = "pydantic", specifier = ">=2.14" },
 ]
 
@@ -191,11 +232,14 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "horilab-msgs" },
+    { name = "horilab-policy" },
     { name = "horilab-record" },
     { name = "horilab-robot" },
+    { name = "horilab-runner" },
     { name = "horilab-runtime" },
     { name = "jenga-game" },
     { name = "jenga-msgs" },
+    { name = "jenga-policy" },
     { name = "jenga-sim" },
     { name = "jenga-skills" },
     { name = "jenga-tower" },
@@ -212,11 +256,14 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-policy", editable = "base/policy" },
     { name = "horilab-record", editable = "base/record" },
     { name = "horilab-robot", editable = "base/robot" },
+    { name = "horilab-runner", editable = "base/runner" },
     { name = "horilab-runtime", editable = "base/runtime" },
     { name = "jenga-game", editable = "modules/game" },
     { name = "jenga-msgs", editable = "modules/msgs" },
+    { name = "jenga-policy", editable = "modules/policy" },
     { name = "jenga-sim", editable = "modules/sim" },
     { name = "jenga-skills", editable = "modules/skills" },
     { name = "jenga-tower", editable = "modules/tower" },
@@ -266,6 +313,25 @@ dependencies = [
 requires-dist = [
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "pydantic", specifier = ">=2.14" },
+]
+
+[[package]]
+name = "jenga-policy"
+version = "0.1.0"
+source = { editable = "modules/policy" }
+dependencies = [
+    { name = "horilab-msgs" },
+    { name = "horilab-policy" },
+    { name = "jenga-msgs" },
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-policy", editable = "base/policy" },
+    { name = "jenga-msgs", editable = "modules/msgs" },
+    { name = "numpy", specifier = ">=2.5" },
 ]
 
 [[package]]

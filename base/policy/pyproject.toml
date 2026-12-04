@@ -1,0 +1,20 @@
+[project]
+name = "horilab-policy"
+version = "0.1.0"
+description = "정책 약속: 층마다 받는 것과 내는 것, 판, 명세, 결정 기록 (jenga docs/decisions/0003-run-side-structure.md의 5). 계산만 한다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "numpy>=2.5",
+    "pydantic>=2.14",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

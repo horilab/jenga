@@ -278,6 +278,39 @@
       "title": "Pose",
       "type": "object"
     },
+    "Probe": {
+      "additionalProperties": false,
+      "description": "더듬기 한 번의 결과 (0003의 3의 밀기).",
+      "properties": {
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "load_change_percent": {
+          "description": "더듬는 동안 서보 부하가 가장 크게 바뀐 양 [%]",
+          "title": "Load Change Percent",
+          "type": "number"
+        },
+        "tripped": {
+          "description": "지킴이에 섰는지",
+          "title": "Tripped",
+          "type": "boolean"
+        },
+        "pushed_mm": {
+          "description": "민 거리 [mm]",
+          "minimum": 0.0,
+          "title": "Pushed Mm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "slot",
+        "load_change_percent",
+        "tripped",
+        "pushed_mm"
+      ],
+      "title": "Probe",
+      "type": "object"
+    },
     "RunInfo": {
       "additionalProperties": false,
       "description": "판 정보의 바탕 몫 (0003의 6의 game.json). 응용이 제 몫을 더한다.",
@@ -338,6 +371,24 @@
       "title": "RunInfo",
       "type": "object"
     },
+    "Scored": {
+      "additionalProperties": false,
+      "properties": {
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "score": {
+          "title": "Score",
+          "type": "number"
+        }
+      },
+      "required": [
+        "slot",
+        "score"
+      ],
+      "title": "Scored",
+      "type": "object"
+    },
     "Seen": {
       "additionalProperties": false,
       "description": "본 블록.",
@@ -364,6 +415,70 @@
       "title": "Seen",
       "type": "object"
     },
+    "SelectAnswer": {
+      "additionalProperties": false,
+      "description": "후보 전부를 고를 차례대로 (점수가 높은 것부터).",
+      "properties": {
+        "ranked": {
+          "items": {
+            "$ref": "#/$defs/Scored"
+          },
+          "minItems": 1,
+          "title": "Ranked",
+          "type": "array"
+        }
+      },
+      "required": [
+        "ranked"
+      ],
+      "title": "SelectAnswer",
+      "type": "object"
+    },
+    "SelectRequest": {
+      "additionalProperties": false,
+      "description": "1층 고르기에 묻는 것: 어느 블록을 건드릴지.",
+      "properties": {
+        "rules": {
+          "description": "규칙 묶음 (`normal@1`)",
+          "title": "Rules",
+          "type": "string"
+        },
+        "tower": {
+          "$ref": "#/$defs/TowerState"
+        },
+        "candidates": {
+          "description": "규칙 엔진이 준 후보 가운데 로봇이 밀고 잡는 자세가 있는 자리",
+          "items": {
+            "$ref": "#/$defs/Slot"
+          },
+          "minItems": 1,
+          "title": "Candidates",
+          "type": "array"
+        },
+        "attempts_left": {
+          "minimum": 1,
+          "title": "Attempts Left",
+          "type": "integer"
+        },
+        "probes": {
+          "description": "이 판에서 앞서 더듬은 기록 (차례대로)",
+          "items": {
+            "$ref": "#/$defs/Probe"
+          },
+          "title": "Probes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "rules",
+        "tower",
+        "candidates",
+        "attempts_left",
+        "probes"
+      ],
+      "title": "SelectRequest",
+      "type": "object"
+    },
     "Shutdown": {
       "additionalProperties": false,
       "description": "끄기 신호: 띄우개가 모듈 하나에 보낸다 (0003의 7). 모듈은 다음 물음 앞에서 흐름을 멈추고 정리한 뒤 끝난다.",
@@ -378,6 +493,91 @@
         "reason"
       ],
       "title": "Shutdown",
+      "type": "object"
+    },
+    "SkillAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "push",
+            "continue",
+            "stop",
+            "slower"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "speed_mm_s": {
+          "exclusiveMinimum": 0.0,
+          "title": "Speed Mm S",
+          "type": "number"
+        },
+        "probe_mm": {
+          "description": "더듬기 길이 [mm] (밀기 전에 쓴다)",
+          "exclusiveMinimum": 0.0,
+          "title": "Probe Mm",
+          "type": "number"
+        },
+        "guard_load_change_percent": {
+          "description": "지킴이의 부하 바뀜 기준 [%] (horibot 0050의 9). 게임이 안전 상한으로 자른다 (0003의 2)",
+          "exclusiveMinimum": 0.0,
+          "title": "Guard Load Change Percent",
+          "type": "number"
+        }
+      },
+      "required": [
+        "action",
+        "speed_mm_s",
+        "probe_mm",
+        "guard_load_change_percent"
+      ],
+      "title": "SkillAnswer",
+      "type": "object"
+    },
+    "SkillRequest": {
+      "additionalProperties": false,
+      "description": "2층 솜씨 값에 묻는 것: 밀기 전(probe 없음)이나 더듬은 뒤(probe 있음).",
+      "properties": {
+        "rules": {
+          "title": "Rules",
+          "type": "string"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "last_attempt": {
+          "description": "꼭 빼야 하는 블록이다 (그만둘 수 없다)",
+          "title": "Last Attempt",
+          "type": "boolean"
+        },
+        "probe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Probe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "retries": {
+          "default": 0,
+          "description": "꼭 빼야 하는 블록을 다시 민 횟수",
+          "minimum": 0,
+          "title": "Retries",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rules",
+        "slot",
+        "last_attempt",
+        "probe",
+        "retries"
+      ],
+      "title": "SkillRequest",
       "type": "object"
     },
     "Slot": {

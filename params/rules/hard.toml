@@ -1,0 +1,21 @@
+# 하드 규칙 묶음 (docs/decisions/0004-game-rules.md의 6): 처음 건드린 블록을 꼭 뺀다. 노말과 시도 상한만 다르다.
+
+name = "hard"
+version = 1
+layers = 15
+
+[remove]
+human = [1, 14]
+robot = [4, 14]
+
+[attempts]
+limit = 1
+abandoned = "leave"
+
+[place]
+where = "anywhere"
+
+[end]
+collapse = "any_block"
+no_candidate = "lose"
+time_limit_s = 0

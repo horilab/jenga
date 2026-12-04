@@ -1,0 +1,23 @@
+[project]
+name = "jenga-policy"
+version = "0.1.0"
+description = "젠가 정책: 정책 0판(손으로 짠 1층 고르기와 2층 솜씨 값). 계산만 한다 (docs/decisions/0003-run-side-structure.md의 5)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "horilab-policy",
+    "jenga-msgs",
+    "numpy>=2.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+horilab-policy = { workspace = true }
+jenga-msgs = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

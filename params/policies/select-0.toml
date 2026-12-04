@@ -1,0 +1,9 @@
+# 1층 고르기, 정책 0판 (docs/decisions/0003-run-side-structure.md의 5). 손으로 짠 것이라 판은 "0"이다.
+name = "select"
+tier = 1
+version = "0"
+entry = "jenga_policy.select:make"
+
+[values]
+centre_with_sides = 1.0 # 양옆 블록이 다 있는 가운데 블록에 더하는 점수
+tight_before = -2.0 # 이 판에서 앞서 더듬어 빡빡했던 블록에 더하는 점수 (뒤로 둔다)

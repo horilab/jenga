@@ -1,0 +1,11 @@
+# 2층 솜씨 값, 정책 0판 (docs/decisions/0003-run-side-structure.md의 5). 값은 가정이다: 블록 날 기록으로 바꾼다.
+name = "skill"
+tier = 2
+version = "0"
+entry = "jenga_policy.skill:make"
+
+[values]
+speed_mm_s = 5.0 # 미는 빠르기 (horibot 버스 예 메시지의 밀기와 같은 어림)
+probe_mm = 8.0 # 더듬기 길이: 그다음 계속·그만을 정한다
+guard_load_change_percent = 4.0 # 지킴이의 부하 바뀜 기준 [%]. 게임이 안전 상한으로 자른다
+slower = 0.5 # 꼭 빼야 하는 블록을 다시 밀 때마다 빠르기에 곱한다

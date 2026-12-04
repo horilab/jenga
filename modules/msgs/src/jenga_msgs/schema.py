@@ -12,6 +12,7 @@ from pydantic.json_schema import models_json_schema
 from horilab_msgs import Envelope, Health, RunInfo, Shutdown, StepRecord
 from jenga_msgs.look import Look, Seen
 from jenga_msgs.move import MoveSeen
+from jenga_msgs.policy import SelectAnswer, SelectRequest, SkillAnswer, SkillRequest
 from jenga_msgs.tower import TowerState
 
 MODELS: tuple[type[BaseModel], ...] = (
@@ -19,6 +20,10 @@ MODELS: tuple[type[BaseModel], ...] = (
     MoveSeen,
     Look,
     Seen,
+    SelectRequest,
+    SelectAnswer,
+    SkillRequest,
+    SkillAnswer,
     Envelope,
     Health,
     Shutdown,

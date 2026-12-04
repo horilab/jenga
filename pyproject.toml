@@ -6,11 +6,14 @@ requires-python = ">=3.12,<3.15"
 # 워크스페이스의 패키지를 다 건다: `uv sync` 하나로 모두 깔린다 (horibot의 루트와 같은 방식)
 dependencies = [
     "horilab-msgs",
+    "horilab-policy",
     "horilab-record",
     "horilab-robot",
+    "horilab-runner",
     "horilab-runtime",
     "jenga-game",
     "jenga-msgs",
+    "jenga-policy",
     "jenga-sim",
     "jenga-skills",
     "jenga-tower",
@@ -28,11 +31,14 @@ members = ["base/*", "modules/*"]
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
+horilab-policy = { workspace = true }
 horilab-record = { workspace = true }
 horilab-robot = { workspace = true }
+horilab-runner = { workspace = true }
 horilab-runtime = { workspace = true }
 jenga-game = { workspace = true }
 jenga-msgs = { workspace = true }
+jenga-policy = { workspace = true }
 jenga-sim = { workspace = true }
 jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }

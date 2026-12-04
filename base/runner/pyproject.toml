@@ -1,0 +1,24 @@
+[project]
+name = "horilab-runner"
+version = "0.1.0"
+description = "정책 실행기 모듈: 정책 판을 불러 버스로 결정을 내고, 결정마다 받은 것과 난수 상태를 남긴다 (jenga docs/decisions/0003-run-side-structure.md의 5)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "eclipse-zenoh==1.10.2",
+    "horilab-msgs",
+    "horilab-policy",
+    "horilab-runtime",
+    "pydantic>=2.14",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+horilab-policy = { workspace = true }
+horilab-runtime = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

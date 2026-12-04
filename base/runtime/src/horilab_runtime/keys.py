@@ -41,3 +41,13 @@ def steps(app: str, module: str) -> str:
 def run(app: str) -> str:
     """판 정보 (`RunInfo`): 판을 연 모듈이 낸다."""
     return f"{app}/run"
+
+
+def policy(app: str, name: str) -> str:
+    """정책에 묻기 (묻고 답): 정책 실행기가 받는다."""
+    return f"{app}/policy/{name}"
+
+
+def decisions(app: str, name: str) -> str:
+    """정책 결정의 기록 (`Decision`): 묻고 답은 기록기에 가지 않아 실행기가 다시 낸다."""
+    return f"{app}/decisions/{name}"

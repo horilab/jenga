@@ -4,7 +4,9 @@
 
 ## 지금 단계
 
-**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04, Fable 검토의 지적을 반영했다). 0003의 9의 단계 1(메시지, 탑 계산, 값 파일, 정의 파일, 구조 검사)과 단계 2(물음과 답의 단계, 로봇 포트와 가짜 로봇, 열 거르기, 집기·쌓기 솜씨, 처음 쌓기 흐름, 가짜 세상과 가짜 인식)를 만들었다: 가짜 셋으로 45개를 끝까지 쌓는다. horibot이 [0050](https://github.com/horilab/horibot/blob/main/docs/decisions/0050-application-path.md)으로 응용 길의 첫 묶음을 정해, 0002, 0003과 로봇 포트를 거기에 맞췄다 (2026-12-04). 단계 3(모듈 틀, 실행기, 띄우개, 기록기, 게임을 모듈로)도 만들었다: `uv run horilab-launch stacks/fake.toml`이 라우터(zenohd) → 기록기 → 게임(가짜 셋)을 띄워 45개를 쌓고, 판 폴더에 판 정보, 값 파일 복사, 수 기록, 버스 기록(MCAP)을 남긴 뒤 거꾸로 끈다. 단계 4(블록 MJCF 조각, 탑만 환경)도 만들었다: 15층 탑이 시뮬레이션에서 서 있고, 가운데 블록을 밀면 그 블록만 나온다. 조각 파일은 `uv run python -m jenga_sim --out <파일>`이다. horibot이 0050의 만드는 순서 2를 마쳤다: 대기 자세는 그대로이고, 사람 쪽 준비 자세는 따로 둔다 (0002의 2). 다음은 기대는 것이 없는 단계 7(규칙 엔진, 정책 0판)이다. 단계 5(시뮬레이션 쌓기)는 horibot의 1.0 태그 뒤다.**
+**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04). horibot은 [0050](https://github.com/horilab/horibot/blob/main/docs/decisions/0050-application-path.md)으로 응용 길의 첫 묶음을 정했고, 만드는 순서 2(대기 자세와 사람 쪽 준비 자세, 0002의 2)를 마쳤다.**
+
+**만든 것 (0003의 9): 단계 1~4와 7. 가짜 셋으로 45개를 쌓는 판을 `uv run horilab-launch stacks/fake.toml`로 모듈로 돌려 기록한다. 블록 MJCF 조각과 탑만 환경(15층이 서고, 민 블록만 나온다), 규칙 엔진과 규칙 묶음(`normal`, `hard`), 정책 약속·정책 실행기·정책 0판이 있다. 남은 단계: 5(시뮬레이션 쌓기)는 horibot의 1.0 태그 뒤, 6(실물 인식)은 카메라 모듈과 블록 날 뒤다. 8(밀기·빼기·놓기 솜씨와 차례 흐름)은 가짜 셋으로 먼저 만들 수 있다.**
 
 첫 작업은 젠가로 정했고([0001](decisions/0001-jenga.md)), horibot과 응용의 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](https://github.com/horilab/horibot/blob/main/docs/decisions/0046-software-foundation.md)에서 정했다. horibot은 컨트롤러 서비스와 펜던트 화면이 돌고, 응용 길(로봇 모듈의 버스)은 아직 없다.
 
