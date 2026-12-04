@@ -9,12 +9,23 @@ from typing import Any
 from pydantic import BaseModel
 from pydantic.json_schema import models_json_schema
 
+from horilab_msgs import Envelope, Health, RunInfo, Shutdown, StepRecord
 from jenga_msgs.look import Look, Seen
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.tower import TowerState
 
-MODELS: tuple[type[BaseModel], ...] = (TowerState, MoveSeen, Look, Seen)
-"""정의 파일의 뿌리가 되는 메시지. 안에서 쓰는 타입은 따라 들어간다."""
+MODELS: tuple[type[BaseModel], ...] = (
+    TowerState,
+    MoveSeen,
+    Look,
+    Seen,
+    Envelope,
+    Health,
+    Shutdown,
+    RunInfo,
+    StepRecord,
+)
+"""정의 파일의 뿌리가 되는 메시지. 안에서 쓰는 타입은 따라 들어간다. 바탕 메시지는 버스로 오가는 것만 넣는다."""
 
 
 def schema() -> dict[str, Any]:

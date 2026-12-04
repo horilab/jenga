@@ -1,0 +1,21 @@
+[project]
+name = "horilab-record"
+version = "0.1.0"
+description = "기록기: 대결 중 버스 메시지를 판 폴더의 MCAP으로 (jenga docs/decisions/0003-run-side-structure.md의 6). NAS 올리기는 horilab_archive다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "eclipse-zenoh==1.10.2",
+    "horilab-runtime",
+    # 컨트롤러 기록(horibot 0044)과 같은 형식이라 읽는 도구가 하나다 (horibot 0046의 7)
+    "mcap==1.6.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-runtime = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

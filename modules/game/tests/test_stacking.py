@@ -1,6 +1,6 @@
 """처음 쌓기 흐름을 가짜 셋으로 끝까지 돌린다 (0003의 8의 시험할 경우: 쌓기, 어디서든).
 
-사람(`Human`)은 잠금의 까닭대로 가짜 세상에 한다: 집는 자리 채우기, 흩어진 블록 치우기, 탑 반듯하게 하기.
+사람(`FakeHuman`)은 잠금의 까닭대로 가짜 세상에 한다: 집는 자리 채우기, 흩어진 블록 치우기, 탑 반듯하게 하기.
 """
 
 from pathlib import Path
@@ -21,6 +21,7 @@ from jenga_game import (
     StackReport,
     build_tower,
 )
+from jenga_game.fake import PICK_AREA_FULL, FakeHuman
 from jenga_msgs import Block
 from jenga_skills import WAIT
 from jenga_skills.fake import Fakes
@@ -29,50 +30,17 @@ from jenga_tower import TowerGeometry, fit_block, load_params, place_target
 ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
 GEOM = TowerGeometry(P)
-FULL = 5
-"""가짜 집는 자리에 한 번에 들어가는 블록 수."""
 
 
-class Human:
-    """잠금이 걸리면 사람이 하는 일."""
-
-    def __init__(self, f: Fakes, supply: int) -> None:
-        self.f = f
-        self.supply = supply
-        """아직 집는 자리에 두지 않은 블록 수"""
-        self.refills = 0
-        self.topple_on_refill: dict[int, int] = {}
-        """몇 번째 채우기에서 몇 층부터 탑을 쳐서 무너뜨리는지"""
-
-    def __call__(self, reason: str) -> None:
-        world = self.f.world
-        if reason == REFILL:
-            self.refills += 1
-            n = min(FULL - len(world.pick_area()), self.supply)
-            world.fill_pick_area(n)
-            self.supply -= n
-            if self.refills in self.topple_on_refill:
-                world.topple(self.topple_on_refill[self.refills])
-        elif reason == TIDY:
-            slots = set(world.tower_slots().values())
-            loose = [i for i in world.tower_view() if i not in slots]
-            world.remove(loose)
-            self.supply += len(loose)
-        elif reason in {STRAIGHTEN.format(layer=k) for k in range(1, 16)}:
-            world.straighten()
-        elif reason == SIDE_FIRST.format(layer=15):
-            centre = world.tower_slots()[(15, 0)]
-            world.remove([centre])
-            self.supply += 1
-
-
-def setup(prefill: int = FULL, built: int = 0, **robot: object) -> tuple[Fakes, Human]:
+def setup(
+    prefill: int = PICK_AREA_FULL, built: int = 0, **robot: object
+) -> tuple[Fakes, FakeHuman]:
     f = Fakes(P, **robot)
     for layer in range(1, built + 1):
         for index in (-1, 0, 1):
             f.world.add(place_target(GEOM, P, layer, index))
     f.world.fill_pick_area(prefill)
-    human = Human(f, supply=45 - 3 * built - prefill)
+    human = FakeHuman(f, supply=45 - 3 * built - prefill)
     f.robot.human = human
     return f, human
 

@@ -51,6 +51,91 @@
       "title": "Block",
       "type": "object"
     },
+    "Envelope": {
+      "additionalProperties": false,
+      "description": "버스로 오가는 메시지 하나.",
+      "properties": {
+        "sender": {
+          "description": "보낸 모듈 이름",
+          "title": "Sender",
+          "type": "string"
+        },
+        "type": {
+          "description": "`body`의 종류 이름 (`type_name`)",
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "명령 번호: 묻고 답의 짝. 보내는 모듈이 매긴다",
+          "title": "Id"
+        },
+        "seq": {
+          "description": "보낸 모듈의 메시지 차례: 빠진 메시지를 센다",
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "t": {
+          "description": "버스 시각 [ms]",
+          "minimum": 0,
+          "title": "T",
+          "type": "integer"
+        },
+        "body": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null
+        }
+      },
+      "required": [
+        "sender",
+        "type",
+        "id",
+        "seq",
+        "t",
+        "body"
+      ],
+      "title": "Envelope",
+      "type": "object"
+    },
+    "Health": {
+      "additionalProperties": false,
+      "description": "모듈의 건강: 띄우개가 모으고 화면에 보인다 (horibot 0046의 9).",
+      "properties": {
+        "state": {
+          "enum": [
+            "starting",
+            "ok",
+            "warning",
+            "error",
+            "stopping"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "detail": {
+          "default": "",
+          "description": "사람이 읽는 글: 무엇을 하는지, 무엇을 기다리는지, 무엇이 틀렸는지",
+          "title": "Detail",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "detail"
+      ],
+      "title": "Health",
+      "type": "object"
+    },
+    "JsonValue": {},
     "Look": {
       "additionalProperties": false,
       "description": "보라: 팔이 보는 자세에 선 뒤 한 장으로 본다. 답은 `Seen`이다.",
@@ -193,6 +278,66 @@
       "title": "Pose",
       "type": "object"
     },
+    "RunInfo": {
+      "additionalProperties": false,
+      "description": "판 정보의 바탕 몫 (0003의 6의 game.json). 응용이 제 몫을 더한다.",
+      "properties": {
+        "app": {
+          "title": "App",
+          "type": "string"
+        },
+        "name": {
+          "description": "판 폴더 이름",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "real",
+            "sim",
+            "fake"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "started": {
+          "description": "시작한 벽시계 시각 (ISO 8601)",
+          "title": "Started",
+          "type": "string"
+        },
+        "commits": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "레포 → 커밋. 커밋하지 않은 고침이 있으면 끝에 `+`",
+          "title": "Commits",
+          "type": "object"
+        },
+        "ended": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "끝난 방식. 도는 중이면 없다",
+          "title": "Ended"
+        }
+      },
+      "required": [
+        "app",
+        "name",
+        "kind",
+        "started",
+        "commits",
+        "ended"
+      ],
+      "title": "RunInfo",
+      "type": "object"
+    },
     "Seen": {
       "additionalProperties": false,
       "description": "본 블록.",
@@ -217,6 +362,22 @@
         "blocks"
       ],
       "title": "Seen",
+      "type": "object"
+    },
+    "Shutdown": {
+      "additionalProperties": false,
+      "description": "끄기 신호: 띄우개가 모듈 하나에 보낸다 (0003의 7). 모듈은 다음 물음 앞에서 흐름을 멈추고 정리한 뒤 끝난다.",
+      "properties": {
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "Shutdown",
       "type": "object"
     },
     "Slot": {
@@ -245,6 +406,52 @@
         "index"
       ],
       "title": "Slot",
+      "type": "object"
+    },
+    "StepRecord": {
+      "additionalProperties": false,
+      "description": "실행기가 물음마다 앞뒤로 남기는 기록 (0003의 3, 6의 수 기록). 나가는 직선은 물음에 실려 있다.",
+      "properties": {
+        "n": {
+          "description": "물음 차례",
+          "minimum": 1,
+          "title": "N",
+          "type": "integer"
+        },
+        "phase": {
+          "description": "ask: 보내기 전, reply: 답을 받은 뒤, error: 답 대신 예외(멈춤, 끄기)가 왔을 때",
+          "enum": [
+            "ask",
+            "reply",
+            "error"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "type": {
+          "description": "물음이나 답의 클래스 이름, 또는 예외 이름",
+          "title": "Type",
+          "type": "string"
+        },
+        "body": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null
+        },
+        "t": {
+          "description": "버스 시각 [ms]",
+          "minimum": 0,
+          "title": "T",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "n",
+        "phase",
+        "type",
+        "body",
+        "t"
+      ],
+      "title": "StepRecord",
       "type": "object"
     },
     "TowerState": {

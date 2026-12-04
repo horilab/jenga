@@ -34,6 +34,7 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - `uv run pytest` (CPU 수만큼의 프로세스로 나눠 돈다. 파일 하나만 볼 때는 `-n 0`)
 - 메시지 정의 파일 다시 뽑기: `uv run tools/schemas.py` (`jenga_msgs`나 `horilab_msgs`의 타입을 고치면 `schema/jenga-msgs.json`을 다시 뽑아 같이 커밋한다. 다르면 pytest가 알린다)
 - 새 패키지는 `base/<이름>`(바탕, `horilab_<이름>`)이나 `modules/<이름>`(젠가, `jenga_<이름>`)에 두고, 루트 `pyproject.toml`의 의존성과 `tests/test_structure.py`의 허용 목록(`ALLOWED`)에 먼저 넣는다 ([0003](docs/decisions/0003-run-side-structure.md)의 1)
+- 모듈 묶음 띄우기 ([0003](docs/decisions/0003-run-side-structure.md)의 7): `uv run horilab-launch stacks/<이름>.toml`. 하나가 끝나거나 Ctrl+C면 거꾸로 끄고, 판 폴더는 `records/games/`에 생긴다. 가짜 셋으로 처음 쌓기를 모듈로 도는 것은 `stacks/fake.toml`이다. 라우터 zenohd는 처음 한 번 `uv run tools/install.py zenohd`로 `.tools/`에 깐다 (몇 분 걸린다)
 
 ## 문서 쓰는 법
 

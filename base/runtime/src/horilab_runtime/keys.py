@@ -1,0 +1,43 @@
+"""버스 키 (jenga 0003의 7). 응용 모듈의 키는 응용 이름 아래에 둔다: `<응용>/<무엇>/<모듈>`.
+
+horibot의 키(`robot/<로봇>/…`, `cell/…`)는 horibot 0050의 2다.
+"""
+
+import re
+
+CELL_CLOCK = "cell/clock"
+"""버스 시각: 로봇 모듈이 10 ms마다 낸다 (horibot 0050의 11)"""
+
+_NAME = re.compile(r"[a-z][a-z0-9-]*")
+
+
+def check_name(name: str) -> str:
+    """응용과 모듈 이름: 소문자로 시작하고 소문자, 숫자, `-`만 쓴다 (키의 한 마디가 된다)."""
+    if not _NAME.fullmatch(name):
+        raise ValueError(f"이름은 소문자로 시작하고 소문자, 숫자, -만 쓴다: {name!r}")
+    return name
+
+
+def alive(app: str, module: str = "*") -> str:
+    """살아 있음 토큰: 모듈이 준비를 마치면 내고, 끝나거나 죽으면 사라진다."""
+    return f"{app}/alive/{module}"
+
+
+def health(app: str, module: str = "*") -> str:
+    """건강 (`Health`)."""
+    return f"{app}/health/{module}"
+
+
+def shutdown(app: str, module: str) -> str:
+    """끄기 신호 (`Shutdown`): 띄우개가 보낸다."""
+    return f"{app}/shutdown/{module}"
+
+
+def steps(app: str, module: str) -> str:
+    """실행기의 물음 기록 (`StepRecord`)."""
+    return f"{app}/steps/{module}"
+
+
+def run(app: str) -> str:
+    """판 정보 (`RunInfo`): 판을 연 모듈이 낸다."""
+    return f"{app}/run"
