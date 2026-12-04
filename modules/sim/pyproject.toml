@@ -1,0 +1,21 @@
+[project]
+name = "jenga-sim"
+version = "0.1.0"
+description = "블록 MJCF 조각과 탑만 환경 (docs/decisions/0003-run-side-structure.md의 1, 9의 단계 4). 참값 인식과 사람 흉내는 단계 5에서 더한다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "jenga-tower",
+    # horibot 시뮬레이션과 같은 판 (horibot의 uv.lock은 3.17.0)
+    "mujoco>=3.17,<4",
+    "numpy>=2.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+jenga-tower = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

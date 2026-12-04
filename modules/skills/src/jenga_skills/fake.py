@@ -17,7 +17,15 @@ from horilab_msgs import Ask, Pose
 from horilab_robot import GripAction
 from horilab_robot.fake import FakeRobot
 from jenga_msgs import Block, Look, Seen
-from jenga_tower import JengaParams, T_block_tool, TowerGeometry, fit_block, place_target
+from jenga_tower import (
+    PICK_PITCH,
+    JengaParams,
+    T_block_tool,
+    TowerGeometry,
+    fit_block,
+    pick_spots,
+    place_target,
+)
 
 GRASP_REACH = 2.0e-3
 """끝점이 홈 잡기 자세에서 이만큼 안이면 잡힌다 (0001의 블록: 닫은 손가락 끝이 2.1~2.3 mm 어긋나도 들어간다)."""
@@ -27,8 +35,6 @@ SHRINK = 0.5e-3
 """블록 바닥이 겹치는지 볼 때 블록을 이만큼 줄인다: 맞닿은 이웃 블록은 겹친 것이 아니다."""
 TOWER_VIEW = 0.15
 """탑을 보면 탑 가운데에서 이 거리 [m] 안의 블록을 본다."""
-PICK_PITCH = 27e-3
-"""블록을 채울 때 집는 자리에 나란히 놓는 간격 [m]."""
 HIGH = 6e-3
 """`high_contacts` 동안 내려놓을 때 닿는 곳이 이만큼 높다 [m]."""
 
@@ -81,15 +87,16 @@ class FakeWorld:
         return [i for i, T in self.blocks.items() if i != self.held and self.in_pick_area(T)]
 
     def fill_pick_area(self, count: int) -> list[int]:
-        """사람이 집는 자리에 블록을 홈이 위로 오게 채운다: 길이를 셀 y로 두고 x로 나란히, 빈 곳에만 (다섯까지)."""
-        (x0, x1), (y0, y1) = self.params.pick.x, self.params.pick.y
-        y = (y0 + y1) / 2
-        spots = np.arange(x0 + self.params.block.width / 2 + 2e-3, x1, PICK_PITCH)
+        """사람이 집는 자리에 블록을 홈이 위로 오게 채운다: 정한 자리(`pick_spots`) 가운데 빈 곳에만 (다섯까지)."""
         taken = [T[:2, 3] for T in (self.blocks[i] for i in self.pick_area())]
-        free = [x for x in spots if all(np.linalg.norm(p - [x, y]) > PICK_PITCH / 2 for p in taken)]
+        free = [
+            T
+            for T in pick_spots(self.params)
+            if all(np.linalg.norm(p - T[:2, 3]) > PICK_PITCH / 2 for p in taken)
+        ]
         if count > len(free):
             raise ValueError(f"집는 자리에 {count}개를 놓을 빈 곳이 없다 ({len(free)}곳)")
-        return [self.add(self._flat(float(x), y, math.pi / 2)) for x in free[:count]]
+        return [self.add(T) for T in free[:count]]
 
     def tower_view(self) -> list[int]:
         """탑을 보면 보이는 블록."""

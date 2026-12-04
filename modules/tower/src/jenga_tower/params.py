@@ -25,6 +25,38 @@ class BlockSize:
 
 
 @dataclass(frozen=True)
+class GrooveShape:
+    """윗면 가운데의 홈 [m] (0001의 블록). 블록 길이 쪽으로 긴 둥근 홈이고, 입구 밑에서 양 끝벽이 45°로 넓어진다:
+    벌려 잡는 손가락 끝의 턱이 거기에 걸린다."""
+
+    half_length: float
+    """입구의 반길이 (블록 길이 쪽)"""
+    half_width: float
+    """입구의 반폭. 양 끝은 반지름이 이것인 반원이다"""
+    lip: float
+    """입구의 곧은 깊이"""
+    undercut: float
+    """입구 밑에서 끝벽이 넓어지는 양 (45°라 깊이도 같다)"""
+    depth: float
+    chamfer: float
+    """블록의 열두 모서리를 깎은 길이"""
+
+
+@dataclass(frozen=True)
+class SimValues:
+    """시뮬레이션의 과제 값 (0003의 9의 단계 4). 블록 날 기록으로 맞춘다."""
+
+    friction: float
+    """블록끼리 미끄럼 마찰 계수"""
+    desk_friction: float
+    """블록과 책상의 미끄럼 마찰 계수"""
+    timestep: float
+    """탑만 환경의 한 걸음 [s]"""
+    contact_time: float
+    """탑만 환경에서 블록 닿음의 시간 상수 [s]: 작을수록 덜 파고든다"""
+
+
+@dataclass(frozen=True)
 class TowerPlace:
     """처음 쌓는 탑의 자리."""
 
@@ -69,6 +101,12 @@ class GripValues:
     """벌려 잡을 때 향하는 폭"""
     insert_width: float
     """홈에 넣고 뺄 때의 열림 폭"""
+    tip_half_width: float
+    """손가락 끝의 반폭: 턱의 양 모서리가 홈 끝의 원뿔에 닿는다"""
+    barb: float
+    """손가락 끝 턱의 가장 두꺼운 곳"""
+    barb_below_top: float
+    """블록 윗면에서 턱의 가장 두꺼운 곳까지"""
 
 
 @dataclass(frozen=True)
@@ -129,6 +167,8 @@ class HeatValues:
 @dataclass(frozen=True)
 class JengaParams:
     block: BlockSize
+    groove: GrooveShape
+    sim: SimValues
     tower: TowerPlace
     build: BuildPlan
     diff: DiffLimits
@@ -163,7 +203,45 @@ def _range(table: str, key: str, value: Any) -> tuple[float, float]:
     return (lo, hi)
 
 
-TABLES = {"block", "tower", "build", "diff", "grip", "pick", "stack", "scene", "heat"}
+TABLES = {
+    "block",
+    "groove",
+    "sim",
+    "tower",
+    "build",
+    "diff",
+    "grip",
+    "pick",
+    "stack",
+    "scene",
+    "heat",
+}
+
+
+def _groove(table: dict[str, Any], block: BlockSize) -> GrooveShape:
+    groove = GrooveShape(
+        half_length=float(table["half_length_mm"]) * MM,
+        half_width=float(table["half_width_mm"]) * MM,
+        lip=float(table["lip_mm"]) * MM,
+        undercut=float(table["undercut_mm"]) * MM,
+        depth=float(table["depth_mm"]) * MM,
+        chamfer=float(table["chamfer_mm"]) * MM,
+    )
+    if not 0.0 < groove.half_width <= groove.half_length:
+        raise ValueError(
+            "[groove]은 0 < half_width_mm ≤ half_length_mm이어야 한다 (끝이 반원인 홈)"
+        )
+    if not (0.0 < groove.lip and groove.lip + groove.undercut <= groove.depth < block.thickness):
+        raise ValueError(
+            "[groove]은 0 < lip_mm, lip_mm + undercut_mm ≤ depth_mm < 블록 두께여야 한다"
+        )
+    if groove.undercut < 0.0 or groove.chamfer < 0.0:
+        raise ValueError("[groove]의 undercut_mm와 chamfer_mm는 0 이상이다")
+    if groove.half_width >= block.width / 2:
+        raise ValueError("[groove]의 half_width_mm는 블록 반폭보다 작아야 한다")
+    if groove.half_length + groove.undercut >= block.length / 2:
+        raise ValueError("[groove]의 넓어진 끝이 블록 끝을 넘는다")
+    return groove
 
 
 def parse(data: dict[str, Any]) -> JengaParams:
@@ -171,6 +249,12 @@ def parse(data: dict[str, Any]) -> JengaParams:
     if extra := set(data) - TABLES:
         raise ValueError(f"모르는 표가 있다: {sorted(extra)}")
     b = _table(data, "block", {"length_mm", "width_mm", "thickness_mm", "mass_g"})
+    v = _table(
+        data,
+        "groove",
+        {"half_length_mm", "half_width_mm", "lip_mm", "undercut_mm", "depth_mm", "chamfer_mm"},
+    )
+    m = _table(data, "sim", {"friction", "desk_friction", "timestep_ms", "contact_time_ms"})
     t = _table(data, "tower", {"center_mm", "yaw_deg", "layers"})
     u = _table(data, "build", {"layer_order", "side_approach"})
     d = _table(data, "diff", {"shift_mm", "match_mm"})
@@ -183,6 +267,9 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "grasp_tolerance_mm",
             "expand_to_mm",
             "insert_width_mm",
+            "tip_half_width_mm",
+            "barb_mm",
+            "barb_below_top_mm",
         },
     )
     k = _table(data, "pick", {"x_mm", "y_mm", "approach_mm", "lift_mm", "speed_mm_s", "retries"})
@@ -215,6 +302,24 @@ def parse(data: dict[str, Any]) -> JengaParams:
     )
     if min(block.length, block.width, block.thickness, block.mass) <= 0.0:
         raise ValueError("블록의 크기와 무게는 0보다 커야 한다")
+    groove = _groove(v, block)
+    sim = SimValues(
+        friction=float(m["friction"]),
+        desk_friction=float(m["desk_friction"]),
+        timestep=float(m["timestep_ms"]) * 1e-3,
+        contact_time=float(m["contact_time_ms"]) * 1e-3,
+    )
+    _positive(
+        "sim",
+        {
+            "friction": sim.friction,
+            "desk_friction": sim.desk_friction,
+            "timestep_ms": sim.timestep,
+            "contact_time_ms": sim.contact_time,
+        },
+    )
+    if sim.contact_time < 2 * sim.timestep:
+        raise ValueError("[sim]의 contact_time_ms는 timestep_ms의 두 배 이상이어야 한다 (MuJoCo)")
 
     cx, cy = (float(v) * MM for v in t["center_mm"])
     layers = int(t["layers"])
@@ -245,7 +350,20 @@ def parse(data: dict[str, Any]) -> JengaParams:
         grasp_tolerance=float(g["grasp_tolerance_mm"]) * MM,
         expand_to=float(g["expand_to_mm"]) * MM,
         insert_width=float(g["insert_width_mm"]) * MM,
+        tip_half_width=float(g["tip_half_width_mm"]) * MM,
+        barb=float(g["barb_mm"]) * MM,
+        barb_below_top=float(g["barb_below_top_mm"]) * MM,
     )
+    _positive(
+        "grip",
+        {
+            "tip_half_width_mm": grip.tip_half_width,
+            "barb_mm": grip.barb,
+            "barb_below_top_mm": grip.barb_below_top,
+        },
+    )
+    if grip.tip_half_width >= groove.half_width:
+        raise ValueError("[grip]의 tip_half_width_mm는 홈의 반폭보다 작아야 한다")
     if not 0.0 <= grip.insert_width < grip.grasp_width < grip.expand_to:
         raise ValueError("[grip]은 0 ≤ insert_width_mm < grasp_width_mm < expand_to_mm이어야 한다")
     if grip.tcp_below_top <= 0.0 or grip.grasp_tolerance <= 0.0:
@@ -315,6 +433,8 @@ def parse(data: dict[str, Any]) -> JengaParams:
 
     return JengaParams(
         block=block,
+        groove=groove,
+        sim=sim,
         tower=tower,
         build=build,
         diff=diff,

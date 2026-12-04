@@ -7,6 +7,23 @@ width_mm = 25.0
 thickness_mm = 18.0
 mass_g = 12.6 # 슬라이서 어림 (0001의 블록). 잰 값이 오면 바꾼다
 
+# 윗면 가운데의 홈 (0001의 블록). horibot 커밋 40d1d9e의 packages/design/.../parts/jenga.py(SLOT_HL, SLOT_HW, EDGE)와
+# parts/gripper.py(BOX_LIP_T, BOX_CAVITY_R - BOX_LIP_R, BOX_HOLE_DEPTH)에서 옮겨 적었다
+[groove]
+half_length_mm = 9.0 # 입구의 반길이 (블록 길이 쪽)
+half_width_mm = 7.0 # 입구의 반폭. 양 끝은 반지름이 이것인 반원이다
+lip_mm = 3.0 # 입구의 곧은 깊이
+undercut_mm = 3.2 # 입구 밑에서 끝벽이 45°로 넓어지는 양: 벌려 잡는 손가락 끝의 턱이 거기에 걸린다
+depth_mm = 12.0
+chamfer_mm = 0.8 # 열두 모서리를 깎은 길이. 시뮬레이션의 블록 모양에는 넣지 않는다
+
+# 시뮬레이션의 과제 값 (0003의 9의 단계 4, horibot 0046의 시뮬레이션 맞추기). 블록 날 기록으로 맞춘다
+[sim]
+friction = 0.2 # 블록끼리 미끄럼 마찰 계수: 겹친 두 블록이 약 10°에 미끄러졌다 (0001의 손 시험)
+desk_friction = 0.3 # 블록과 책상. 가정이다
+timestep_ms = 1.0 # 탑만 환경의 한 걸음. 가정이다 (horibot 시뮬레이션은 제 값을 쓴다)
+contact_time_ms = 5.0 # 탑만 환경에서 블록 닿음의 시간 상수 (MuJoCo solref). 가정이다
+
 # 처음 쌓는 탑 (0001의 자리와 자세). 홀수 층 블록의 길이 방향은 셀 x에서 yaw_deg만큼 z 둘레로 돈 쪽이고, 짝수 층은 그와
 # 직각이다. horibot의 studies/jenga.py(Tower)와 같은 약속이다
 [tower]
@@ -35,6 +52,9 @@ grasp_width_mm = 10.0 # 홈을 잡은 열림 폭 (parts/jenga.py의 grasp_x의 �
 grasp_tolerance_mm = 1.0 # 잡은 폭이 이만큼 넘게 다르면 잘못 잡은 것으로 본다. 가정이다
 expand_to_mm = 14.0 # 벌려 잡을 때 향하는 폭: 이 폭까지 막힘 없이 가면 못 잡은 것이다. 가정이다 (홈 길이는 18 mm)
 insert_width_mm = 0.0 # 홈에 넣고 뺄 때의 열림 폭: 닫은 손가락 끝이 들어간다
+tip_half_width_mm = 4.0 # 손가락 끝의 반폭: 턱의 양 모서리가 홈 끝의 원뿔에 닿는다 (gripper.py의 TIP_HW, 커밋 40d1d9e)
+barb_mm = 5.4 # 손가락 끝 턱의 가장 두꺼운 곳 (gripper.py의 BARB_U)
+barb_below_top_mm = 5.3 # 블록 윗면에서 턱의 가장 두꺼운 곳까지 (gripper.py의 BARB_DEPTH: 어깨가 윗면에 얹힌다)
 
 # 집는 자리와 집기 (0001의 자리와 자세)
 [pick]

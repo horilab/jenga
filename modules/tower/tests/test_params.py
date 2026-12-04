@@ -23,6 +23,11 @@ def test_repo_params_load_in_si() -> None:
         (0.075, 0.025, 0.018)
     )
     assert p.block.mass == pytest.approx(0.0126)
+    assert (p.groove.half_length, p.groove.lip, p.groove.undercut) == pytest.approx(
+        (0.009, 0.003, 0.0032)
+    )
+    assert p.sim.friction == pytest.approx(0.2)
+    assert p.sim.timestep == pytest.approx(0.001)
     assert p.tower.center == pytest.approx((0.170, 0.180))
     assert p.tower.layers == 15
     assert p.build.side_approach == {(15, 1)}
@@ -60,6 +65,11 @@ def test_unknown_or_missing_keys_fail(change: Any, message: str) -> None:
         ("build", "side_approach", [[16, 1]]),
         ("tower", "layers", 0),
         ("block", "thickness_mm", 0.0),
+        ("groove", "half_width_mm", 10.0),
+        ("groove", "depth_mm", 18.0),
+        ("groove", "undercut_mm", 30.0),
+        ("sim", "friction", 0.0),
+        ("sim", "contact_time_ms", 1.0),
         ("diff", "shift_mm", -1.0),
         ("grip", "expand_to_mm", 9.0),
         ("pick", "x_mm", [240.0, 100.0]),

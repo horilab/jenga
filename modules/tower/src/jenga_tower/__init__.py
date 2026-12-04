@@ -9,6 +9,7 @@ from jenga_tower.diff import compare
 from jenga_tower.geometry import INDICES, TowerGeometry, Z
 from jenga_tower.grasp import T_block_tool, groove_grasp, moved
 from jenga_tower.params import JengaParams, load_params
+from jenga_tower.pick import PICK_PITCH, pick_spots
 from jenga_tower.place import (
     SlotFit,
     TopLayer,
@@ -24,6 +25,7 @@ from jenga_tower.place import (
 
 __all__ = [
     "INDICES",
+    "PICK_PITCH",
     "JengaParams",
     "SlotFit",
     "T_block_tool",
@@ -40,6 +42,7 @@ __all__ = [
     "misplaced",
     "moved",
     "next_slots",
+    "pick_spots",
     "place_target",
     "side_blocked",
     "top_layer",

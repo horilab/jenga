@@ -11,6 +11,7 @@ dependencies = [
     "horilab-runtime",
     "jenga-game",
     "jenga-msgs",
+    "jenga-sim",
     "jenga-skills",
     "jenga-tower",
 ]
@@ -32,6 +33,7 @@ horilab-robot = { workspace = true }
 horilab-runtime = { workspace = true }
 jenga-game = { workspace = true }
 jenga-msgs = { workspace = true }
+jenga-sim = { workspace = true }
 jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }
 
