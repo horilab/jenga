@@ -3,7 +3,12 @@ name = "jenga"
 version = "0.1.0"
 description = "horibot 팔로 사람과 번갈아 하는 젠가 (실행 쪽 워크스페이스 루트)"
 requires-python = ">=3.12,<3.15"
-dependencies = []
+# 워크스페이스의 패키지를 다 건다: `uv sync` 하나로 모두 깔린다 (horibot의 루트와 같은 방식)
+dependencies = [
+    "horilab-msgs",
+    "jenga-msgs",
+    "jenga-tower",
+]
 
 [tool.uv]
 package = false
@@ -11,9 +16,14 @@ package = false
 link-mode = "copy"
 
 [tool.uv.workspace]
-# 바탕(horilab_*)은 platform/, 젠가 모듈(jenga_*)은 modules/에 둔다 (horibot 0046의 6).
+# 바탕(horilab_*)은 platform/, 젠가 모듈(jenga_*)은 modules/에 둔다 (horibot 0046의 6, jenga 0003의 1).
 # 폴더는 첫 코드를 넣을 때 만든다. 설계 쪽(design/)은 따로 된 uv 프로젝트라 여기에 넣지 않는다.
 members = ["platform/*", "modules/*"]
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+jenga-msgs = { workspace = true }
+jenga-tower = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -45,6 +55,16 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 "horibot_sim".msg = "시뮬레이션 입구는 jenga_sim과 평가 도구만 쓴다 (horibot 0046의 4)"
 "serial".msg = "서보 포트는 horibot 컨트롤러만 연다"
 "scservo_sdk".msg = "서보 SDK는 horibot만 쓴다"
+
+[tool.ruff.lint.isort]
+# 워크스페이스의 패키지는 platform/*/src, modules/*/src에 있어 ruff가 스스로 찾지 못한다
+known-first-party = ["horilab_*", "jenga_*"]
+
+[tool.ruff.lint.per-file-ignores]
+# 시뮬레이션 입구는 jenga_sim과 평가 도구(horilab_learn)만 부른다. 금지 목록은 레포 전체에 걸려서 두 폴더에서만 풀고,
+# 정확한 경계는 구조 검사가 본다 (0003의 1)
+"modules/sim/**" = ["TID251"]
+"platform/learn/**" = ["TID251"]
 
 [tool.pyright]
 pythonVersion = "3.12"

@@ -16,7 +16,7 @@ horibot 팔이 사람과 번갈아 하는 젠가. GitHub 조직 horilab의 첫 �
 
 ## 폴더
 
-자리는 horibot 0046의 6을 따른다. 폴더는 첫 코드를 넣을 때 만든다. 지금은 문서, 구조 검사(`tests/test_structure.py`), 실행 쪽 uv 워크스페이스만 있다.
+자리는 horibot 0046의 6과 [0003](docs/decisions/0003-run-side-structure.md)의 1을 따른다. 폴더는 첫 코드를 넣을 때 만든다.
 
 ```
 jenga/
@@ -26,9 +26,10 @@ jenga/
 ├── design/        설계 쪽. 따로 된 uv 프로젝트 (horibot 설계 라이브러리 허용 목록만 쓴다)
 ├── experiments/   학습과 평가의 실행 설정
 ├── stacks/        모듈 묶음 (실물, 시뮬레이션, 빠른 시뮬레이션, 재생)
-├── params/        블록, 탑, 자리, 과제의 시뮬레이션 값
+├── params/        블록, 탑, 자리, 과제의 값 (jenga.toml)
 ├── data/prints/   판 계획
-├── schema/        생성한 JSON Schema
+├── schema/        생성한 JSON Schema (tools/schemas.py)
+├── tools/         레포 도구 (정의 파일 뽑기)
 ├── docs/          status.md, decisions/, 주제 문서
 ├── tests/         구조 검사, 시뮬레이션에서 한 판 끝까지
 └── records/, datasets/, models/, build/    git 제외 (비공개로 NAS에 둔다)

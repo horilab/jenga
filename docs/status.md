@@ -4,9 +4,9 @@
 
 ## 지금 단계
 
-**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04, Fable 검토의 지적을 반영했다). 다음은 0003의 9의 단계 1이다.** 0001과 goals.md도 12월 3~4일의 사실(새 D405 받침, 손목 캘리브레이션)에 맞췄다.
+**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04, Fable 검토의 지적을 반영했다). 0003의 9의 단계 1(메시지, 탑 계산, 값 파일, 정의 파일, 구조 검사)을 만들었다. 다음은 단계 2(로봇 포트와 가짜, 집기·쌓기 솜씨, 처음 쌓기 흐름)다.**
 
-첫 작업은 젠가로 정했고([0001](decisions/0001-jenga.md)), horibot과 응용의 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](https://github.com/horilab/horibot/blob/main/docs/decisions/0046-software-foundation.md)에서 정했다. horibot은 컨트롤러 서비스와 펜던트 화면이 돌고, 응용 길(로봇 모듈의 버스)은 아직 없다. 코드는 아직 없다.
+첫 작업은 젠가로 정했고([0001](decisions/0001-jenga.md)), horibot과 응용의 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](https://github.com/horilab/horibot/blob/main/docs/decisions/0046-software-foundation.md)에서 정했다. horibot은 컨트롤러 서비스와 펜던트 화면이 돌고, 응용 길(로봇 모듈의 버스)은 아직 없다.
 
 여기에는 남은 일만 둔다. 정한 것은 [결정 기록](decisions/)과 horibot 0046에, 바뀐 이력은 git 기록에 있다.
 

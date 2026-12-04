@@ -34,28 +34,29 @@
 
 | 패키지 | 맡는 일 | 부르는 것 |
 |---|---|---|
-| `jenga_msgs` | 젠가 메시지 (Pydantic): 탑 상태, 블록, 게임 상태, 수 기록, 인식 결과, 정책이 받는 것과 내는 것 | pydantic |
+| `jenga_msgs` | 젠가 메시지 (Pydantic): 탑 상태, 블록, 게임 상태, 수 기록, 인식 결과, 정책이 받는 것과 내는 것 | pydantic, `horilab_msgs` |
 | `jenga_tower` | 탑과 블록의 모양·자리(층, 자리 −1·0·1), 쌓는 차례, 규칙 엔진(0004의 규칙 묶음을 읽어 판정), 두 탑 상태의 차이(사람이 둔 수), 솜씨의 끝점 자세 셈. 계산만 한다 | numpy, `jenga_msgs` |
 | `jenga_policy` | 정책 0판 (1층 고르기, 2층 솜씨 값). 계산만 한다 | `jenga_tower`, `jenga_msgs`, `horilab_policy` |
 | `jenga_skills` | 솜씨: 보기, 밀기, 빼기, 놓기, 집기, 쌓기, 대기 자세로. 단계마다 나가는 직선. 보기 포트를 정한다 | `jenga_tower`, `jenga_msgs`, `horilab_robot` |
 | `jenga_perception` | 실물 인식 (블록 날 뒤) | `jenga_tower`, `jenga_msgs`, `horilab_runtime`, `horibot_bus`(카메라) |
-| `jenga_game` | 게임 모듈: 규칙, 차례, 수 진행, 조종권, 열 거르기, 수 기록. 포트에 버스 어댑터를 꽂는다 | 위 모두 (`jenga_sim` 빼고), `horilab_runtime` |
+| `jenga_game` | 게임 모듈: 규칙, 차례, 수 진행, 조종권, 열 거르기, 수 기록. 포트에 버스 어댑터를 꽂는다. 정책과 인식은 버스로 묻는다 | `jenga_msgs`, `jenga_tower`, `jenga_skills`, `horilab_runtime`, `horilab_robot`, `horilab_policy`, `horibot_bus` |
 | `jenga_sim` | 블록 MJCF 조각, 탑만 환경, 참값 인식, 사람 흉내 | mujoco, `jenga_tower`, `jenga_msgs`, `horilab_runtime`, 시뮬레이션 입구 |
-| `jenga_backend` | 젠가 화면의 백엔드. 지난 판 보기(NAS를 부른다)는 화면을 만들 때 따로 된 패키지로 둔다 | `horilab_gateway` |
-| `horilab_msgs` | 바탕 메시지: 건강, 시각, 판 정보, 구간 표시 | pydantic |
+| `jenga_backend` | 젠가 화면의 백엔드. 지난 판 보기(NAS를 부른다)는 화면을 만들 때 따로 된 패키지로 둔다 | `horilab_gateway`, `horilab_runtime`, `jenga_msgs` |
+| `horilab_msgs` | 바탕 메시지: 메시지의 틀, 자세(행렬 바꾸기 포함), 건강, 시각, 판 정보, 구간 표시 | pydantic, numpy |
 | `horilab_runtime` | 모듈 틀(Zenoh 세션, 살아 있다는 표시, 시각, 끄기)과 띄우개 | zenoh, `horilab_msgs` |
 | `horilab_record` | 기록기: 대결 중 버스 메시지를 판 폴더의 MCAP으로 | zenoh, mcap, `horilab_runtime` |
 | `horilab_archive` | 판이 끝난 뒤 NAS로 올리기와 색인 (0046의 3) | rclone, Postgres 라이브러리 |
 | `horilab_robot` | 로봇 포트, `horibot_bus` 어댑터, 시험용 가짜 로봇, 열 거르기 | `horibot_bus` |
 | `horilab_policy` | 정책 약속: 층, 판, 명세, 받는 것과 내는 것의 틀. 계산만 한다 | pydantic |
 | `horilab_runner` | 정책 실행기 모듈: 판을 불러 결정을 내고, 결정마다 받은 것과 정책 판을 남긴다. 대결 중 돈다 | `horilab_runtime`, `horilab_policy` |
-| `horilab_learn` | 데이터셋, 학습, 평가, 시뮬레이션 맞추기, 정책 보관. 대결 밖에서 돈다 | PyTorch, MLflow, 시뮬레이션 입구 |
-| `horilab_gateway` | FastAPI 틀, 사람 확인 함수 | fastapi |
+| `horilab_learn` | 데이터셋, 학습, 평가, 시뮬레이션 맞추기, 정책 보관. 대결 밖에서 돈다 | PyTorch, MLflow, `horilab_policy`, `horilab_record`, 시뮬레이션 입구 |
+| `horilab_gateway` | FastAPI 틀, 사람 확인 함수 | fastapi, `horilab_runtime` |
 
 - 0046의 6에서 바뀐 것: `jenga_tower`, `horilab_robot`을 더했다. `horilab_policy`와 `horilab_runner`는 `horilab_learn`에서, `horilab_archive`는 `horilab_record`에서 뗐다.
 - 구조 검사(`tests/test_structure.py`)에 더할 것:
-  - 패키지마다 위 표의 "부르는 것"을 허용 목록으로 본다.
-  - 대결 중 도는 패키지(NAS 금지): `horilab_runtime`, `horilab_record`, `horilab_robot`, `horilab_policy`, `horilab_runner`, `jenga_msgs`, `jenga_tower`, `jenga_policy`, `jenga_skills`, `jenga_perception`, `jenga_game`, `jenga_backend`.
+  - 패키지마다 위 표의 "부르는 것"을 허용 목록으로 본다. `horilab_msgs`(메시지의 틀)는 어느 패키지나 부른다. 새 패키지는 허용 목록에 먼저 넣는다.
+  - 계산만 하는 패키지(통신 금지): `horilab_msgs`, `horilab_policy`, `jenga_msgs`, `jenga_tower`, `jenga_policy`.
+  - 대결 중 도는 패키지(NAS 금지): `horilab_msgs`, `horilab_runtime`, `horilab_record`, `horilab_robot`, `horilab_policy`, `horilab_runner`, `jenga_msgs`, `jenga_tower`, `jenga_policy`, `jenga_skills`, `jenga_perception`, `jenga_game`, `jenga_backend`.
   - 시뮬레이션 입구는 `jenga_sim`과 `horilab_learn`만 부른다 (지금 검사 그대로).
   - ruff 금지 목록은 레포 전체에 걸려 `jenga_sim`과 `horilab_learn`에서도 `horibot_sim`을 막는다. 두 폴더에서만 그 규칙을 풀고, 정확한 경계는 구조 검사가 본다.
 - 메시지는 JSON이다 (0046의 7). 버스로 오가는 값은 horibot API처럼 이름에 단위를 붙이고(`_mm`, `_deg`), 코드 안은 SI와 4×4 자세다 (horibot [conventions.md](https://github.com/horilab/horibot/blob/main/docs/conventions.md#코드)). 정의 파일은 `schema/`에 뽑아 커밋한다.
@@ -188,9 +189,9 @@
 
 | 단계 | 만드는 것 | 무엇을 위해 | 기대는 것 |
 |---|---|---|---|
-| 1 | `jenga_msgs`, `jenga_tower`(탑 상태, 자리, 쌓는 차례, 차이), `params/jenga.toml`, 구조 검사 손질 | 모든 모듈이 같은 탑 말로 말한다 | 없음 |
+| 1 | `horilab_msgs`(메시지의 틀, 자세), `jenga_msgs`(탑 상태, 본 수), `jenga_tower`(자리, 쌓는 차례, 차이), `params/jenga.toml`, 정의 파일 뽑기, 구조 검사 손질 | 모든 모듈이 같은 탑 말로 말한다 | 없음 |
 | 2 | `horilab_robot`(로봇 포트, 가짜 로봇, 열 거르기), 보기 포트, 집기·쌓기 솜씨, 처음 쌓기 흐름, 가짜 세상과 가짜 인식 | 탑 쌓기를 버스 없이 끝까지 돌려 본다 | 없음 |
-| 3 | `horilab_msgs`, `horilab_runtime`(모듈 틀, 시각, 띄우개), `horilab_record`, 게임을 모듈로 | 모듈이 버스로 말하고, 첫 쌓기부터 기록한다 (0046의 10) | 7의 아직 정하지 않은 것 |
+| 3 | `horilab_msgs`의 건강·시각·판 정보, `horilab_runtime`(모듈 틀, 시각, 띄우개), `horilab_record`, 게임을 모듈로 | 모듈이 버스로 말하고, 첫 쌓기부터 기록한다 (0046의 10) | 7의 아직 정하지 않은 것 |
 | 4 | 블록 MJCF 조각(탑과 집는 자리), 탑만 환경 (`jenga_sim`), 15층이 서는지 | 시뮬레이션 입구에 넘길 조각. 속도 재기(0046의 11의 재기 3)는 허락받아 따로 한다 | 없음 |
 | 5 | 버스 어댑터, 참값 인식, 사람 흉내(블록 채우기), 백엔드의 확인 버튼 | 시뮬레이션에서 탑 쌓기 | horibot의 먼저 묶음(0002의 1)과 시뮬레이션 입구, 자세 표 |
 | 6 | 집는 자리의 블록과 쌓은 층의 실물 인식 | 실물에서 탑 쌓기 (실물 계단의 둘째, [status.md](../status.md)의 순서) | horibot의 카메라 모듈, 블록 날의 장, 손목 캘리브레이션과 책상 면 |

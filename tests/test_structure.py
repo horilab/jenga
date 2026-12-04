@@ -1,4 +1,4 @@
-"""레포 구조 검사: 바탕(horilab_*)과 젠가(jenga_*), horibot과의 경계 (horibot 0046의 4).
+"""레포 구조 검사: 바탕(horilab_*)과 젠가(jenga_*), horibot과의 경계 (horibot 0046의 4, jenga 0003의 1).
 
 uv 워크스페이스에서는 모든 패키지가 한 가상환경에 깔려서, 경계를 어기는 import도 PC에서는 그냥 돈다.
 그래서 소스를 읽어 import를 확인한다. 경계 규칙의 원본은 이 파일이다. 아직 없는 패키지의 규칙도 미리 둔다.
@@ -27,19 +27,77 @@ SIM_ENTRY_USERS = {"jenga_sim", "horilab_learn"}
 # 실행 쪽은 설계 쪽을 부르지 않는다 (설계는 따로 된 프로젝트다, 0046의 6).
 DESIGN = {"jenga_design"}
 
+# 패키지마다 부를 수 있는 레포 안 패키지(horibot_*, horilab_*, jenga_*)의 허용 목록 (0003의 1의 표).
+# 새 패키지는 여기에 먼저 넣는다. 바탕이 젠가를 부르지 않는 것(경계 6)도 이 목록이 막는다.
+ALLOWED = {
+    "horilab_msgs": set(),
+    "horilab_runtime": {"horilab_msgs"},
+    "horilab_record": {"horilab_msgs", "horilab_runtime"},
+    "horilab_archive": {"horilab_msgs"},
+    "horilab_robot": {"horilab_msgs", "horibot_bus"},
+    "horilab_policy": {"horilab_msgs"},
+    "horilab_runner": {"horilab_msgs", "horilab_policy", "horilab_runtime"},
+    "horilab_learn": {"horilab_msgs", "horilab_policy", "horilab_record", "horibot_sim"},
+    "horilab_gateway": {"horilab_msgs", "horilab_runtime"},
+    "jenga_msgs": {"horilab_msgs"},
+    "jenga_tower": {"horilab_msgs", "jenga_msgs"},
+    "jenga_policy": {"horilab_msgs", "horilab_policy", "jenga_msgs", "jenga_tower"},
+    "jenga_skills": {"horilab_msgs", "horilab_robot", "jenga_msgs", "jenga_tower"},
+    "jenga_perception": {
+        "horibot_bus",
+        "horilab_msgs",
+        "horilab_runtime",
+        "jenga_msgs",
+        "jenga_tower",
+    },
+    "jenga_game": {
+        "horibot_bus",
+        "horilab_msgs",
+        "horilab_policy",
+        "horilab_robot",
+        "horilab_runtime",
+        "jenga_msgs",
+        "jenga_skills",
+        "jenga_tower",
+    },
+    "jenga_sim": {"horibot_sim", "horilab_msgs", "horilab_runtime", "jenga_msgs", "jenga_tower"},
+    "jenga_backend": {"horilab_gateway", "horilab_msgs", "horilab_runtime", "jenga_msgs"},
+}
+
+# 계산만 하는 패키지: 통신(Zenoh, 버스, 모듈 틀, 로봇, 실행기, 출입구)을 부르지 않는다 (0003의 1).
+PURE_PACKAGES = {"horilab_msgs", "horilab_policy", "jenga_msgs", "jenga_tower", "jenga_policy"}
+COMMUNICATION = {
+    "zenoh",
+    "horibot_bus",
+    "horilab_gateway",
+    "horilab_robot",
+    "horilab_runner",
+    "horilab_runtime",
+}
+
 # 정책은 통신하지 않는다: 받은 값에서 낼 값만 계산하고, 통신과 기록은 정책 실행기가 한다 (경계 7).
 POLICY_PACKAGES = {"jenga_policy"}
-POLICY_BANNED = {"zenoh", "horibot_bus", "horilab_runtime", "horilab_gateway", "jenga_skills"}
+POLICY_BANNED = COMMUNICATION | {"horilab_learn", "jenga_skills"}
 
-# 대결 중 도는 모듈은 NAS의 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다 (경계 10).
+# 대결 중 도는 패키지는 NAS의 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다 (경계 10, 0003의 1).
 LIVE_PACKAGES = {
+    "horilab_msgs",
+    "horilab_policy",
+    "horilab_record",
+    "horilab_robot",
+    "horilab_runner",
     "horilab_runtime",
+    "jenga_backend",
     "jenga_game",
-    "jenga_skills",
+    "jenga_msgs",
     "jenga_perception",
     "jenga_policy",
+    "jenga_skills",
+    "jenga_tower",
 }
 NAS_LIBRARIES = {"psycopg", "sqlalchemy", "mlflow"}
+
+INTERNAL_PREFIXES = ("horibot_", "horilab_", "jenga_")
 
 
 def _projects() -> dict[str, Path]:
@@ -91,6 +149,22 @@ def test_packages_live_under_their_import_name() -> None:
         assert (path / "src" / name).is_dir(), f"{path.relative_to(ROOT)}: src/{name}/가 없다"
 
 
+@pytest.mark.parametrize("name", sorted(PROJECTS))
+def test_packages_have_an_allow_list(name: str) -> None:
+    assert name in ALLOWED, f"{name}: 새 패키지는 ALLOWED에 먼저 넣는다 (0003의 1의 표)"
+
+
+@pytest.mark.parametrize("name", sorted(set(PROJECTS) & set(ALLOWED)))
+def test_packages_import_only_what_they_may(name: str) -> None:
+    for path, imports in _imports(name).items():
+        internal = {n for n in imports if n.startswith(INTERNAL_PREFIXES)} - {name}
+        found = internal - ALLOWED[name]
+        assert not found, (
+            f"{path.relative_to(ROOT)}: {sorted(found)}. {name}이 부를 수 있는 것은 "
+            f"{sorted(ALLOWED[name])}다 (0003의 1)"
+        )
+
+
 @pytest.mark.parametrize("name", BASE)
 def test_base_does_not_know_jenga(name: str) -> None:
     for path, imports in _imports(name).items():
@@ -110,6 +184,13 @@ def test_run_side_uses_only_the_bus_from_horibot(name: str) -> None:
         assert not design, (
             f"{path.relative_to(ROOT)}: {sorted(design)}. 실행 쪽은 설계 쪽을 부르지 않는다"
         )
+
+
+@pytest.mark.parametrize("name", sorted(PURE_PACKAGES & set(PROJECTS)))
+def test_pure_packages_do_not_communicate(name: str) -> None:
+    for path, imports in _imports(name).items():
+        found = imports & COMMUNICATION
+        assert not found, f"{path.relative_to(ROOT)}: {sorted(found)}. 이 패키지는 계산만 한다"
 
 
 @pytest.mark.parametrize("name", sorted(POLICY_PACKAGES & set(PROJECTS)))
@@ -140,7 +221,7 @@ def test_packages_declare_their_imports(name: str) -> None:
         declared.add(_normalize(match.group(0)))
     for path, imports in _imports(name).items():
         for module in imports - set(sys.stdlib_module_names) - {name}:
-            if module.startswith(("horibot_", "horilab_", "jenga_")):
+            if module.startswith(INTERNAL_PREFIXES):
                 distributions = {_normalize(module)}
             else:
                 distributions = {_normalize(d) for d in _DISTRIBUTIONS.get(module, [])}

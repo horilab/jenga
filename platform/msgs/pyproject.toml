@@ -1,0 +1,16 @@
+[project]
+name = "horilab-msgs"
+version = "0.1.0"
+description = "바탕 메시지: 여러 응용이 같이 쓰는 메시지의 틀과 자세 (jenga docs/decisions/0003-run-side-structure.md)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "numpy>=2.5",
+    "pydantic>=2.14",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"

@@ -1,0 +1,21 @@
+[project]
+name = "jenga-tower"
+version = "0.1.0"
+description = "탑 계산: 블록과 탑의 모양·자리, 쌓는 차례, 두 탑 상태의 차이. 계산만 한다 (docs/decisions/0003-run-side-structure.md)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "jenga-msgs",
+    "numpy>=2.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+jenga-msgs = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

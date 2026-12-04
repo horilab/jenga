@@ -1,0 +1,26 @@
+"""정의 파일 (JSON Schema): 젠가 메시지와 그 안의 바탕 타입 (horibot 0046의 7).
+
+화면의 TypeScript 타입은 이 정의 파일에서 뽑는다 (화면을 만들 때). 메시지는 보내는 쪽이 만든 꼴로 읽히므로
+직렬화 모양으로 낸다. 파일은 `uv run tools/schemas.py`가 쓰고, 지금 타입과 같은지는 `tests/test_schemas.py`가 본다.
+"""
+
+from typing import Any
+
+from pydantic import BaseModel
+from pydantic.json_schema import models_json_schema
+
+from jenga_msgs.move import MoveSeen
+from jenga_msgs.tower import TowerState
+
+MODELS: tuple[type[BaseModel], ...] = (TowerState, MoveSeen)
+"""정의 파일의 뿌리가 되는 메시지. 안에서 쓰는 타입은 따라 들어간다."""
+
+
+def schema() -> dict[str, Any]:
+    """정의 파일의 내용."""
+    _, out = models_json_schema(
+        [(model, "serialization") for model in MODELS],
+        ref_template="#/$defs/{model}",
+        title="jenga 메시지",
+    )
+    return out
