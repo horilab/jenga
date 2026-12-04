@@ -21,7 +21,7 @@ horibot 팔이 사람과 번갈아 하는 젠가. GitHub 조직 horilab의 첫 �
 ```
 jenga/
 ├── platform/      여러 응용이 같이 쓸 바탕 (horilab_*). 젠가를 모르고, 팔레타이징을 시작할 때 떼어 낸다
-├── modules/       젠가 실행 모듈 (jenga_*): 메시지, 게임, 솜씨, 인식, 정책, 백엔드, 탑만 시뮬레이션
+├── modules/       젠가 실행 모듈 (jenga_*): 메시지, 탑 계산과 규칙, 게임, 솜씨, 인식, 정책, 백엔드, 시뮬레이션
 ├── web/           젠가 화면 (React, R3F)
 ├── design/        설계 쪽. 따로 된 uv 프로젝트 (horibot 설계 라이브러리 허용 목록만 쓴다)
 ├── experiments/   학습과 평가의 실행 설정
