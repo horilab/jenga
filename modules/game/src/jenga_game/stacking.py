@@ -63,7 +63,7 @@ from jenga_tower import (
     top_layer,
 )
 
-REFILL = "집는 자리에 블록을 채워 주세요"
+REFILL = "집는 자리에 블록을 홈이 위로 오게 눕혀 채워 주세요"
 CANNOT_PICK = "블록을 집지 못했습니다. 집는 자리의 블록을 홈이 위로 오게 놓아 주세요"
 TIDY = "탑 둘레에 흩어진 블록을 치워 주세요"
 STRAIGHTEN = "{layer}층의 블록을 반듯하게 놓아 주세요"
