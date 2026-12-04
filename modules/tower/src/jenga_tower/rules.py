@@ -14,17 +14,11 @@ import tomllib
 from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from jenga_msgs import TowerState
+from jenga_msgs import LossReason, Side, TowerState
 
-Side = Literal["human", "robot"]
 SIDES: tuple[Side, ...] = ("human", "robot")
-
-LossReason = Literal["collapse", "no_candidate", "no_reach", "stuck", "no_place", "lost_block"]
-"""진 까닭: collapse 무너짐(블록이 탑에서 떨어짐), no_candidate 더 건드릴 블록이 없음, no_reach 로봇이 빼는 자세가 있는
-블록이 없음, stuck 꼭 빼야 할 블록을 끝내 못 뺌, no_place 로봇이 놓을 평평한 곳을 못 찾음, lost_block 로봇이 놓친 블록을
-다시 집지 못함."""
 
 KNOWN = {
     "abandoned": {"leave"},
@@ -65,8 +59,8 @@ class RuleSet:
         return f"{self.name}@{self.version}"
 
     def values(self) -> dict[str, Any]:
-        """값 전부 (판 정보에 남긴다)."""
-        return asdict(self)
+        """값 전부를 JSON 값으로 (판 정보에 남긴다: 층 범위는 목록이 된다)."""
+        return json.loads(json.dumps(asdict(self)))
 
     def fingerprint(self) -> str:
         """값 전부의 지문 (SHA-256 앞 8자리)."""

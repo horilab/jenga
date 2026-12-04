@@ -4,6 +4,7 @@
 - 결정마다 받은 것 전부, 낸 것, 결정 전의 난수 상태, 정책 판(`Decision`)을 `<응용>/decisions/<이름>`으로 낸다. 묻고 답은
   기록기에 가지 않아서다 (0003의 6). 그래서 나중에 같은 결정을 다시 낸다 (`horilab_policy.replay`).
 - 난수는 판의 씨앗과 정책 이름으로 정한다: 같은 씨앗이면 같은 결정이다.
+- 내는 정책의 명세를 `<응용>/policies`에서 답한다: 게임이 판 정보에 정책 판을 남긴다.
 - 그림자 칸(실행하지 않고 기록만 하는 정책)은 학습한 판이 생길 때 붙인다.
 """
 
@@ -15,12 +16,19 @@ import zenoh
 from pydantic import BaseModel, ValidationError
 
 from horilab_msgs import Message
-from horilab_policy import Policy, decide, seeded
+from horilab_policy import Policy, PolicySpec, decide, seeded
 from horilab_runtime import Module, keys
 
 
 class PolicyError(RuntimeError):
     """정책이 답하지 못했다."""
+
+
+class Served(Message):
+    """정책 실행기가 내는 정책."""
+
+    specs: list[PolicySpec]
+    seed: int
 
 
 class _Served:
@@ -41,6 +49,7 @@ class Runner:
         for name in names:
             keys.check_name(name)
         self.module = module
+        self.seed = seed
         self.served = [_Served(p, seed) for p in policies]
         self._queryables: list[zenoh.Queryable[None]] = []
 
@@ -51,6 +60,13 @@ class Runner:
             self._queryables.append(
                 session.declare_queryable(key, lambda q, s=served: self._answer(s, q))
             )
+        listing = Served(specs=[s.policy.spec for s in self.served], seed=self.seed)
+        self._queryables.append(
+            session.declare_queryable(
+                keys.policies(self.module.app),
+                lambda q: q.reply(q.key_expr, listing.model_dump_json()),
+            )
+        )
         return self
 
     def __exit__(
@@ -98,3 +114,11 @@ def ask[A: BaseModel](
             return answer.model_validate_json(reply.ok.payload.to_bytes())
         raise PolicyError(reply.err.payload.to_string() if reply.err is not None else "답이 틀렸다")
     raise PolicyError(f"{name} 정책이 {timeout_s:g}초 안에 답하지 않았다")
+
+
+def served(session: zenoh.Session, app: str, *, timeout_s: float = 5.0) -> Served:
+    """정책 실행기가 내는 정책의 명세와 씨앗을 묻는다. 답이 없으면 `PolicyError`다."""
+    for reply in session.get(keys.policies(app), timeout=timeout_s):
+        if reply.ok is not None:
+            return Served.model_validate_json(reply.ok.payload.to_bytes())
+    raise PolicyError(f"정책 실행기가 {timeout_s:g}초 안에 답하지 않았다")

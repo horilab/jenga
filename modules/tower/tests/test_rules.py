@@ -35,6 +35,7 @@ def test_the_two_sets_differ_only_in_the_attempt_limit() -> None:
     assert (NORMAL.attempt_limit, HARD.attempt_limit) == (5, 1)
     normal, hard = NORMAL.values(), HARD.values()
     assert {k for k in normal if normal[k] != hard[k]} == {"name", "attempt_limit"}
+    assert normal["remove"] == {"human": [1, 14], "robot": [4, 14]}, "판 정보에 JSON 값으로 남는다"
     assert NORMAL.fingerprint() != HARD.fingerprint()
     assert (
         NORMAL.fingerprint() == load_rules(ROOT / "params" / "rules" / "normal.toml").fingerprint()

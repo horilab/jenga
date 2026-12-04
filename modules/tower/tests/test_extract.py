@@ -1,0 +1,68 @@
+"""밀기와 옆에서 물기의 끝점 (0003의 3): horibot studies/jenga.py(push_poses, side_grab_poses)와 같은 셈이다."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from jenga_tower import (
+    INDICES,
+    T_block_push,
+    T_block_side,
+    TowerGeometry,
+    default_side,
+    eta_toward,
+    load_params,
+    push_frame,
+    side_toward,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+P = load_params(ROOT / "params" / "jenga.toml")
+GEOM = TowerGeometry(P)
+FINGER = P.push.open / 2 + P.grip.shank / 2
+"""도구 끝점에서 손가락 가운데까지 (다 벌렸을 때)"""
+
+
+def tip(T: np.ndarray, finger: float) -> np.ndarray:
+    """도구 x로 finger만큼 옆, 도구 축으로 손가락 끝까지 간 점."""
+    return (T @ np.array([finger, 0.0, P.grip.tip_beyond_tcp, 1.0]))[:3]
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_the_pushing_fingertip_starts_on_the_middle_of_the_end_face(side: int) -> None:
+    for s in (0.0, 0.010):
+        T = T_block_push(P, s, side)
+        assert tip(T, FINGER) == pytest.approx([-P.block.length / 2 + s, 0.0, 0.0])
+        assert T[:3, 2] == pytest.approx([1.0, 0.0, 0.0])  # 도구 축이 미는 방향
+        assert abs(T[2, 0]) < 1e-12  # 손가락이 수평으로 벌어진다
+
+
+@pytest.mark.parametrize("index", INDICES)
+@pytest.mark.parametrize("sign", [1, -1])
+def test_the_other_finger_stays_outside_the_tower(index: int, sign: int) -> None:
+    layer = 6
+    frame = push_frame(GEOM, layer, sign, GEOM.T_cell_slot(layer, index))
+    T = frame @ T_block_push(P, 0.0, default_side(index, sign))
+    other = tip(T, -FINGER) - GEOM.center
+    edge = 1.5 * P.block.width + P.grip.shank / 2
+    assert abs(float(other @ GEOM.across(layer))) > edge
+
+
+def test_the_side_grab_holds_the_end_from_above_and_below() -> None:
+    for eta in (1, -1):
+        T = T_block_side(P, eta)
+        end = P.block.length / 2 - P.extract.grip_from_end
+        assert tip(T, 0.0) == pytest.approx([end, eta * P.extract.reach_past, 0.0])
+        assert T[:3, 0] == pytest.approx([0.0, 0.0, 1.0])  # 손가락이 위아래로 벌어진다
+        assert T[:3, 2] == pytest.approx([0.0, eta, 0.0])
+
+
+def test_side_and_eta_follow_the_start_pose() -> None:
+    frame = push_frame(GEOM, 5, 1, GEOM.T_cell_slot(5, 0))
+    for side in (1, -1):
+        T = frame @ T_block_push(P, 0.0, side)
+        assert side_toward(frame, T[:3, 0]) == side
+    for eta in (1, -1):
+        T = frame @ T_block_side(P, eta)
+        assert eta_toward(frame, T[:3, 2]) == eta

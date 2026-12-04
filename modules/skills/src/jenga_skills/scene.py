@@ -1,6 +1,8 @@
 """장면에 넣는 탑과 집는 자리 (0003의 3).
 
-- 탑 맨 위를 본 뒤에는 탑 묶음을 통째로 바꾼다: 맨 위층 아래는 놓은 자리 그대로, 맨 위층과 흩어진 블록은 본 자세로.
+- 쌓는 동안 탑 맨 위를 본 뒤에는 탑 묶음을 통째로 바꾼다: 맨 위층 아래는 놓은 자리 그대로, 맨 위층과 흩어진 블록은 본
+  자세로.
+- 판 중에는 다시 보기의 탑 상태로 바꾼다: 자리의 블록(민 블록은 민 자리), 탑 위 블록, 탑에서 떨어진 블록이 다 본 자세다.
 - 사람이 손댄 뒤(잠금이 풀린 뒤, 멈춤 뒤) 다시 보기 전까지는 탑 묶음을 넉넉한 덩어리로 덮는다: 탑 둘레에 여유를 두고
   맨 위에 블록을 세운 높이를 더한 상자다. 사람이 세워 놓은 블록이 옛 장면에 없어서다.
 """
@@ -12,8 +14,15 @@ from numpy.typing import NDArray
 
 from horilab_msgs import Pose
 from horilab_robot import Box, SceneSet
-from jenga_msgs import Block
-from jenga_skills.names import PICK_AREA, TOWER, pick_name, slot_name
+from jenga_msgs import Block, TowerState
+from jenga_skills.names import (
+    PICK_AREA,
+    TOWER,
+    fallen_name,
+    pick_name,
+    slot_name,
+    top_name,
+)
 from jenga_tower import INDICES, JengaParams, TopLayer, TowerGeometry, place_target
 
 MM = 1e-3
@@ -39,6 +48,19 @@ def tower_scene(geom: TowerGeometry, params: JengaParams, top: TopLayer) -> Scen
         boxes[slot_name(top.layer, index)] = block_box(fit.block.pose.to_matrix(), params)
     for i, block in enumerate(top.loose):
         boxes[f"{TOWER}/흩어진/{i}"] = block_box(block.pose.to_matrix(), params)
+    return SceneSet(group=TOWER, boxes=boxes)
+
+
+def game_scene(state: TowerState, params: JengaParams) -> SceneSet:
+    """판 중의 탑 묶음: 다시 보기의 탑 상태 그대로."""
+    boxes: dict[str, Box] = {}
+    for block in state.slots:
+        assert block.slot is not None
+        boxes[slot_name(*block.slot.key())] = block_box(block.pose.to_matrix(), params)
+    for n, block in enumerate(state.top):
+        boxes[top_name(n)] = block_box(block.pose.to_matrix(), params)
+    for n, block in enumerate(state.off_tower):
+        boxes[fallen_name(n)] = block_box(block.pose.to_matrix(), params)
     return SceneSet(group=TOWER, boxes=boxes)
 
 

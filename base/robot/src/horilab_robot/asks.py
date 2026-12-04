@@ -152,13 +152,13 @@ class Detach(Ask):
 
 
 class Lock(Ask):
-    """사람 확인 잠금을 건다 (jenga 0002의 1). 걸고 바로 답한다. 화면에 까닭을 보인다. 답은 `Done`이다."""
+    """사람 확인 잠금을 건다 (jenga 0002의 1). 걸고 바로 답한다. 화면에 까닭을 보인다. 답은 `Locked`다."""
 
     reason: str
 
 
 class WaitUnlock(Ask):
-    """잠금이 풀릴 때까지 기다린다. 푸는 것은 사람 쪽 신호뿐이다. 답은 `Unlocked`다."""
+    """잠금이 풀릴 때까지 기다린다. 푸는 것은 사람 쪽 신호뿐이다. 이미 풀렸으면 바로 답한다. 답은 `Unlocked`다."""
 
 
 StopCause = Literal["stop", "protective", "heat", "takeover"]
@@ -207,6 +207,8 @@ class Guarded(Message):
     """선 자세 (끝점)"""
     tripped: bool
     """지킴이에 서면 참, 끝까지 가면 거짓"""
+    load_change_percent: float | None = None
+    """가는 동안 팔 관절의 서보 부하가 출발 때보다 가장 크게 바뀐 양 [%]. 모르면 없다"""
 
 
 class Gripped(Message):
@@ -218,8 +220,18 @@ class Gripped(Message):
     """열림 폭 [mm]"""
 
 
+class Locked(Message):
+    """잠금이 걸렸다."""
+
+    t_ms: Annotated[int, Field(ge=0)]
+    """건 버스 시각 [ms]: 응용은 이 때를 차례의 경계로 쓸 수 있다 (jenga 0004의 1)"""
+
+
 class Unlocked(Message):
     """잠금이 풀렸다."""
+
+    t_ms: Annotated[int, Field(ge=0)]
+    """푼 버스 시각 [ms]"""
 
 
 class Done(Message):

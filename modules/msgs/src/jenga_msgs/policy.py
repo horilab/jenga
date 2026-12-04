@@ -1,31 +1,32 @@
 """정책이 받는 것과 내는 것 (0003의 5): 1층 고르기와 2층 솜씨 값. 정책 실행기(horilab_runner)가 버스로 나른다.
 
 정책은 받은 것만으로 정한다: 탑 상태, 규칙 엔진이 준 후보, 남은 시도, 이 판에서 앞서 더듬은 기록. 그래서 기록한 결정을
-같은 판의 정책으로 다시 낼 수 있다.
+같은 판의 정책으로 다시 낼 수 있다. 받는 것은 게임 흐름이 내는 물음(`Ask`)이기도 하다: 실행기가 타입으로 정책을 골라
+묻는다.
 """
 
 from typing import Annotated, Literal
 
 from pydantic import Field
 
-from horilab_msgs import Message
+from horilab_msgs import Ask, Message
 from jenga_msgs.tower import Slot, TowerState
 
 
 class Probe(Message):
-    """더듬기 한 번의 결과 (0003의 3의 밀기)."""
+    """더듬기 한 번의 결과 (0003의 3의 밀기). 지킴이에 서서 다시 민 것도 하나로 남는다."""
 
     slot: Slot
-    load_change_percent: float
-    """더듬는 동안 서보 부하가 가장 크게 바뀐 양 [%]"""
+    load_change_percent: float | None = None
+    """미는 동안 서보 부하가 가장 크게 바뀐 양 [%]. 모르면 없다"""
     tripped: bool
     """지킴이에 섰는지"""
     pushed_mm: Annotated[float, Field(ge=0.0)]
-    """민 거리 [mm]"""
+    """끝면에 닿은 뒤 민 거리 [mm]"""
 
 
-class SelectRequest(Message):
-    """1층 고르기에 묻는 것: 어느 블록을 건드릴지."""
+class SelectRequest(Ask):
+    """1층 고르기에 묻는 것: 어느 블록을 건드릴지. 답은 `SelectAnswer`다."""
 
     rules: str
     """규칙 묶음 (`normal@1`)"""
@@ -53,8 +54,8 @@ SkillAction = Literal["push", "continue", "stop", "slower"]
 slower: 꼭 빼야 하는 블록이 빡빡해서 더 천천히 다시 민다."""
 
 
-class SkillRequest(Message):
-    """2층 솜씨 값에 묻는 것: 밀기 전(probe 없음)이나 더듬은 뒤(probe 있음)."""
+class SkillRequest(Ask):
+    """2층 솜씨 값에 묻는 것: 밀기 전(probe 없음)이나 민 뒤(probe 있음). 답은 `SkillAnswer`다."""
 
     rules: str
     slot: Slot

@@ -55,6 +55,7 @@ ALLOWED = {
         "horilab_msgs",
         "horilab_policy",
         "horilab_robot",
+        "horilab_runner",
         "horilab_runtime",
         "jenga_msgs",
         "jenga_skills",

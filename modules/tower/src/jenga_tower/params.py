@@ -107,6 +107,69 @@ class GripValues:
     """손가락 끝 턱의 가장 두꺼운 곳"""
     barb_below_top: float
     """블록 윗면에서 턱의 가장 두꺼운 곳까지"""
+    shank: float
+    """손가락 줄기의 두께 (손가락이 벌어지는 쪽)"""
+    tip_beyond_tcp: float
+    """손가락 끝이 도구 끝점보다 도구 축으로 더 나간 길이"""
+
+
+@dataclass(frozen=True)
+class PushValues:
+    """밀기 (0003의 3). 길이는 m, 빠르기는 m/s다."""
+
+    open: float
+    """밀 때 다 벌린 열림 폭: 미는 손가락만 블록 자리로 들어가고 다른 손가락은 탑 옆 밖에 있다"""
+    depth: float
+    """끝면에서 미는 깊이"""
+    standoff: float
+    """밀기 전에 끝면에서 띄워 서는 거리"""
+    max_speed: float
+    """정책이 낸 빠르기의 상한"""
+    guard_cap_percent: float
+    """정책이 낸 지킴이 기준의 상한 [%]: 로봇 안전 기준 (0003의 2)"""
+    max_retries: int
+    """꼭 빼야 하는 블록을 더 천천히 다시 미는 횟수의 상한 (0003의 2)"""
+    back_off: float
+    """지킴이에 선 뒤 다시 밀기 전에 물러나는 길이"""
+
+
+@dataclass(frozen=True)
+class ExtractValues:
+    """빼기: 반대편으로 나온 끝을 옆에서 물어 뺀다 (0001, 0003의 3). 길이는 m, 빠르기는 m/s다."""
+
+    open: float
+    """물러 갈 때의 열림 폭"""
+    grip_from_end: float
+    """블록 끝에서 무는 가운데까지"""
+    reach_past: float
+    """손가락 끝이 블록 가운데 선을 지나가는 길이"""
+    approach: float
+    """물기 전에 도구 축으로 띄워 서는 거리"""
+    pull: float
+    """문 뒤 빼는 거리"""
+    speed: float
+    guard_load_change_percent: float
+    """뺄 때의 지킴이 기준 [%]"""
+    retries: int
+    """나온 끝을 못 물면 다시 보고 무는 횟수"""
+
+
+@dataclass(frozen=True)
+class TopValues:
+    """탑 위에 놓기 (0001, 0004의 4): 옆에서 문 그대로 눕혀, 문 끝이 탑 밖으로 나오게 놓는다. 길이는 m다."""
+
+    overhang: float
+    """문 끝이 받치는 블록 밖으로 나오는 길이"""
+    lift: float
+    """놓기 전에 띄워 서는 높이"""
+    margin: float
+    """무게 중심이 받치는 곳의 가장자리에서 이만큼 안이어야 놓는다"""
+    support: float
+    """받치는 면의 높이가 놓을 높이와 이만큼 안이면 받친다고 본다"""
+    max_layer: int
+    """탑 위에 놓는 자세가 있는 가장 높은 층"""
+    retreat: float
+    """쥔 것을 푼 뒤 도구 축 뒤로 물러나는 거리"""
 
 
 @dataclass(frozen=True)
@@ -160,6 +223,9 @@ class HeatValues:
     """열 거르기 [°C, s] (0002의 3)."""
 
     delta_c: float
+    """처음 쌓기의 블록 하나"""
+    turn_delta_c: float
+    """로봇 차례 하나"""
     cool_margin_c: float
     check_s: float
 
@@ -175,6 +241,9 @@ class JengaParams:
     grip: GripValues
     pick: PickValues
     stack: StackValues
+    push: PushValues
+    extract: ExtractValues
+    top: TopValues
     scene: SceneValues
     heat: HeatValues
 
@@ -213,6 +282,9 @@ TABLES = {
     "grip",
     "pick",
     "stack",
+    "push",
+    "extract",
+    "top",
     "scene",
     "heat",
 }
@@ -270,9 +342,43 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "tip_half_width_mm",
             "barb_mm",
             "barb_below_top_mm",
+            "shank_mm",
+            "tip_beyond_tcp_mm",
         },
     )
     k = _table(data, "pick", {"x_mm", "y_mm", "approach_mm", "lift_mm", "speed_mm_s", "retries"})
+    pu = _table(
+        data,
+        "push",
+        {
+            "open_mm",
+            "depth_mm",
+            "standoff_mm",
+            "max_speed_mm_s",
+            "guard_cap_percent",
+            "max_retries",
+            "back_off_mm",
+        },
+    )
+    ex = _table(
+        data,
+        "extract",
+        {
+            "open_mm",
+            "grip_from_end_mm",
+            "reach_past_mm",
+            "approach_mm",
+            "pull_mm",
+            "speed_mm_s",
+            "guard_load_change_percent",
+            "retries",
+        },
+    )
+    tp = _table(
+        data,
+        "top",
+        {"overhang_mm", "lift_mm", "margin_mm", "support_mm", "max_layer", "retreat_mm"},
+    )
     s = _table(
         data,
         "stack",
@@ -292,7 +398,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
         },
     )
     c = _table(data, "scene", {"stale_margin_mm", "stale_above_mm"})
-    h = _table(data, "heat", {"delta_c", "cool_margin_c", "check_s"})
+    h = _table(data, "heat", {"delta_c", "turn_delta_c", "cool_margin_c", "check_s"})
 
     block = BlockSize(
         length=float(b["length_mm"]) * MM,
@@ -353,6 +459,8 @@ def parse(data: dict[str, Any]) -> JengaParams:
         tip_half_width=float(g["tip_half_width_mm"]) * MM,
         barb=float(g["barb_mm"]) * MM,
         barb_below_top=float(g["barb_below_top_mm"]) * MM,
+        shank=float(g["shank_mm"]) * MM,
+        tip_beyond_tcp=float(g["tip_beyond_tcp_mm"]) * MM,
     )
     _positive(
         "grip",
@@ -360,8 +468,11 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "tip_half_width_mm": grip.tip_half_width,
             "barb_mm": grip.barb,
             "barb_below_top_mm": grip.barb_below_top,
+            "shank_mm": grip.shank,
         },
     )
+    if grip.tip_beyond_tcp < 0.0:
+        raise ValueError("[grip]의 tip_beyond_tcp_mm는 0 이상이다")
     if grip.tip_half_width >= groove.half_width:
         raise ValueError("[grip]의 tip_half_width_mm는 홈의 반폭보다 작아야 한다")
     if not 0.0 <= grip.insert_width < grip.grasp_width < grip.expand_to:
@@ -415,6 +526,78 @@ def parse(data: dict[str, Any]) -> JengaParams:
     if stack.retreat <= grip.tcp_below_top:
         raise ValueError("[stack]의 retreat_mm는 손가락이 홈에서 나올 만큼 커야 한다")
 
+    push = PushValues(
+        open=float(pu["open_mm"]) * MM,
+        depth=float(pu["depth_mm"]) * MM,
+        standoff=float(pu["standoff_mm"]) * MM,
+        max_speed=float(pu["max_speed_mm_s"]) * MM,
+        guard_cap_percent=float(pu["guard_cap_percent"]),
+        max_retries=int(pu["max_retries"]),
+        back_off=float(pu["back_off_mm"]) * MM,
+    )
+    _positive(
+        "push",
+        {
+            "open_mm": push.open,
+            "depth_mm": push.depth,
+            "standoff_mm": push.standoff,
+            "max_speed_mm_s": push.max_speed,
+            "guard_cap_percent": push.guard_cap_percent,
+            "back_off_mm": push.back_off,
+        },
+    )
+    if push.depth >= block.length:
+        raise ValueError("[push]의 depth_mm는 블록 길이보다 짧아야 한다")
+    if push.back_off >= push.standoff:
+        raise ValueError("[push]의 back_off_mm는 standoff_mm보다 짧아야 한다")
+
+    extract = ExtractValues(
+        open=float(ex["open_mm"]) * MM,
+        grip_from_end=float(ex["grip_from_end_mm"]) * MM,
+        reach_past=float(ex["reach_past_mm"]) * MM,
+        approach=float(ex["approach_mm"]) * MM,
+        pull=float(ex["pull_mm"]) * MM,
+        speed=float(ex["speed_mm_s"]) * MM,
+        guard_load_change_percent=float(ex["guard_load_change_percent"]),
+        retries=int(ex["retries"]),
+    )
+    _positive(
+        "extract",
+        {
+            "open_mm": extract.open,
+            "grip_from_end_mm": extract.grip_from_end,
+            "approach_mm": extract.approach,
+            "pull_mm": extract.pull,
+            "speed_mm_s": extract.speed,
+            "guard_load_change_percent": extract.guard_load_change_percent,
+        },
+    )
+    if extract.open <= block.thickness:
+        raise ValueError("[extract]의 open_mm는 블록 두께보다 커야 한다")
+    if extract.grip_from_end >= push.depth:
+        raise ValueError("[extract]의 grip_from_end_mm는 민 깊이보다 짧아야 한다 (탑 밖에서 문다)")
+    if extract.pull < block.length - push.depth:
+        raise ValueError("[extract]의 pull_mm는 탑 안에 남은 길이보다 길어야 한다")
+
+    top = TopValues(
+        overhang=float(tp["overhang_mm"]) * MM,
+        lift=float(tp["lift_mm"]) * MM,
+        margin=float(tp["margin_mm"]) * MM,
+        support=float(tp["support_mm"]) * MM,
+        max_layer=int(tp["max_layer"]),
+        retreat=float(tp["retreat_mm"]) * MM,
+    )
+    _positive(
+        "top",
+        {"lift_mm": top.lift, "support_mm": top.support, "retreat_mm": top.retreat},
+    )
+    if not 0.0 <= top.overhang < block.length / 2:
+        raise ValueError("[top]의 overhang_mm는 0 이상, 블록 반길이보다 짧아야 한다")
+    if top.overhang <= extract.grip_from_end:
+        raise ValueError("[top]의 overhang_mm는 grip_from_end_mm보다 길어야 한다 (손가락이 탑 밖)")
+    if top.max_layer <= layers:
+        raise ValueError("[top]의 max_layer는 처음 탑의 층 수보다 커야 한다")
+
     scene = SceneValues(
         stale_margin=float(c["stale_margin_mm"]) * MM, stale_above=float(c["stale_above_mm"]) * MM
     )
@@ -422,13 +605,17 @@ def parse(data: dict[str, Any]) -> JengaParams:
 
     heat = HeatValues(
         delta_c=float(h["delta_c"]),
+        turn_delta_c=float(h["turn_delta_c"]),
         cool_margin_c=float(h["cool_margin_c"]),
         check_s=float(h["check_s"]),
     )
-    _positive("heat", {"delta_c": heat.delta_c, "check_s": heat.check_s})
+    _positive(
+        "heat",
+        {"delta_c": heat.delta_c, "turn_delta_c": heat.turn_delta_c, "check_s": heat.check_s},
+    )
     if heat.cool_margin_c < 0.0:
         raise ValueError("[heat]의 cool_margin_c는 0 이상이다")
-    if min(pick.retries, stack.retries) < 0:
+    if min(pick.retries, stack.retries, push.max_retries, extract.retries) < 0:
         raise ValueError("retries는 0 이상이다")
 
     return JengaParams(
@@ -441,6 +628,9 @@ def parse(data: dict[str, Any]) -> JengaParams:
         grip=grip,
         pick=pick,
         stack=stack,
+        push=push,
+        extract=extract,
+        top=top,
         scene=scene,
         heat=heat,
     )

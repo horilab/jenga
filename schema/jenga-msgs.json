@@ -51,6 +51,71 @@
       "title": "Block",
       "type": "object"
     },
+    "CheckCollapse": {
+      "additionalProperties": false,
+      "description": "판 시작 뒤 \"무너졌다\" 알림이 있었는지 묻는다. 게임이 모아 둔 알림으로 바로 답한다. 답은 `Collapse`다.",
+      "properties": {},
+      "title": "CheckCollapse",
+      "type": "object"
+    },
+    "Collapse": {
+      "additionalProperties": false,
+      "properties": {
+        "t_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "가장 이른 알림의 버스 시각 [ms]. 알림이 없으면 없다",
+          "title": "T Ms"
+        }
+      },
+      "required": [
+        "t_ms"
+      ],
+      "title": "Collapse",
+      "type": "object"
+    },
+    "ConfirmFallen": {
+      "additionalProperties": false,
+      "description": "다시 보기에서 탑에서 떨어진 블록이 보이면 묻는다: 무너졌는지, 언제인지 (0004의 5). 답은 `FallenConfirmed`다.",
+      "properties": {
+        "blocks": {
+          "description": "떨어진 것으로 보이는 블록",
+          "items": {
+            "$ref": "#/$defs/Block"
+          },
+          "minItems": 1,
+          "title": "Blocks",
+          "type": "array"
+        }
+      },
+      "required": [
+        "blocks"
+      ],
+      "title": "ConfirmFallen",
+      "type": "object"
+    },
+    "ConfirmMove": {
+      "additionalProperties": false,
+      "description": "사람 차례 뒤 다시 보기에서 옮긴 블록이 없거나 애매하면 묻는다: \"블록을 빼서 위에 놓았나요?\" (0004의 1). 답은\n`MoveConfirmed`다.",
+      "properties": {
+        "seen": {
+          "$ref": "#/$defs/MoveSeen"
+        }
+      },
+      "required": [
+        "seen"
+      ],
+      "title": "ConfirmMove",
+      "type": "object"
+    },
     "Envelope": {
       "additionalProperties": false,
       "description": "버스로 오가는 메시지 하나.",
@@ -106,6 +171,229 @@
       "title": "Envelope",
       "type": "object"
     },
+    "FallenConfirmed": {
+      "additionalProperties": false,
+      "properties": {
+        "during": {
+          "anyOf": [
+            {
+              "enum": [
+                "human",
+                "robot"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "무너진 때 차례였던 쪽. 무너지지 않았으면(잘못 본 것) 없다",
+          "title": "During"
+        }
+      },
+      "required": [
+        "during"
+      ],
+      "title": "FallenConfirmed",
+      "type": "object"
+    },
+    "GameInfo": {
+      "additionalProperties": false,
+      "description": "판 정보 (0003의 6의 game.json): 바탕 몫에 젠가 몫을 더했다.",
+      "properties": {
+        "app": {
+          "title": "App",
+          "type": "string"
+        },
+        "name": {
+          "description": "판 폴더 이름",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "real",
+            "sim",
+            "fake"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "started": {
+          "description": "시작한 벽시계 시각 (ISO 8601)",
+          "title": "Started",
+          "type": "string"
+        },
+        "commits": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "레포 → 커밋. 커밋하지 않은 고침이 있으면 끝에 `+`",
+          "title": "Commits",
+          "type": "object"
+        },
+        "ended": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "끝난 방식. 도는 중이면 없다",
+          "title": "Ended"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "판의 씨앗: 정책 실행기와 가짜 사람이 쓴다",
+          "title": "Seed"
+        },
+        "policies": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "정책 이름 → 판",
+          "title": "Policies",
+          "type": "object"
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RulesUsed"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "first": {
+          "anyOf": [
+            {
+              "enum": [
+                "human",
+                "robot"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GameResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "판이 판정으로 끝났으면 진 쪽과 까닭"
+        }
+      },
+      "required": [
+        "app",
+        "name",
+        "kind",
+        "started",
+        "commits",
+        "ended",
+        "seed",
+        "policies",
+        "rules",
+        "first",
+        "result"
+      ],
+      "title": "GameInfo",
+      "type": "object"
+    },
+    "GameResult": {
+      "additionalProperties": false,
+      "description": "판의 끝.",
+      "properties": {
+        "loser": {
+          "enum": [
+            "human",
+            "robot"
+          ],
+          "title": "Loser",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "collapse",
+            "no_candidate",
+            "no_reach",
+            "stuck",
+            "no_place",
+            "lost_block"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "t_ms": {
+          "description": "판정한 버스 시각 [ms] (무너짐은 알린 시각)",
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "loser",
+        "reason",
+        "t_ms"
+      ],
+      "title": "GameResult",
+      "type": "object"
+    },
+    "GameStart": {
+      "additionalProperties": false,
+      "description": "판을 시작했다.",
+      "properties": {
+        "rules": {
+          "description": "고른 규칙 묶음",
+          "title": "Rules",
+          "type": "string"
+        },
+        "first": {
+          "description": "먼저 두는 쪽",
+          "enum": [
+            "human",
+            "robot"
+          ],
+          "title": "First",
+          "type": "string"
+        },
+        "t_ms": {
+          "description": "\"판 시작\"을 누른 버스 시각 [ms]: 이때부터 무너짐을 센다",
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "rules",
+        "first",
+        "t_ms"
+      ],
+      "title": "GameStart",
+      "type": "object"
+    },
     "Health": {
       "additionalProperties": false,
       "description": "모듈의 건강: 띄우개가 모으고 화면에 보인다 (horibot 0046의 9).",
@@ -148,17 +436,48 @@
         "what": {
           "enum": [
             "pick_area",
-            "tower"
+            "tower",
+            "whole",
+            "end_face",
+            "out_end"
           ],
           "title": "What",
           "type": "string"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "end_face와 out_end에서 볼 블록의 자리"
         }
       },
       "required": [
         "view",
-        "what"
+        "what",
+        "slot"
       ],
       "title": "Look",
+      "type": "object"
+    },
+    "MoveConfirmed": {
+      "additionalProperties": false,
+      "properties": {
+        "moved": {
+          "description": "참이면 옮겼다 (로봇 차례로 간다). 거짓이면 \"내 차례 끝\"을 실수로 누른 것이라 사람 차례가 이어진다",
+          "title": "Moved",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "moved"
+      ],
+      "title": "MoveConfirmed",
       "type": "object"
     },
     "MoveSeen": {
@@ -278,17 +597,58 @@
       "title": "Pose",
       "type": "object"
     },
+    "PoseTable": {
+      "additionalProperties": false,
+      "description": "자세 표.",
+      "properties": {
+        "made": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "만든 것: horibot 커밋(`commit`)과 명령(`command`)",
+          "title": "Made",
+          "type": "object"
+        },
+        "poses_deg": {
+          "additionalProperties": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 6,
+            "minItems": 6,
+            "type": "array"
+          },
+          "description": "응용 자세 이름(`jenga/…`) → 관절 각 [°]",
+          "title": "Poses Deg",
+          "type": "object"
+        }
+      },
+      "required": [
+        "made",
+        "poses_deg"
+      ],
+      "title": "PoseTable",
+      "type": "object"
+    },
     "Probe": {
       "additionalProperties": false,
-      "description": "더듬기 한 번의 결과 (0003의 3의 밀기).",
+      "description": "더듬기 한 번의 결과 (0003의 3의 밀기). 지킴이에 서서 다시 민 것도 하나로 남는다.",
       "properties": {
         "slot": {
           "$ref": "#/$defs/Slot"
         },
         "load_change_percent": {
-          "description": "더듬는 동안 서보 부하가 가장 크게 바뀐 양 [%]",
-          "title": "Load Change Percent",
-          "type": "number"
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "미는 동안 서보 부하가 가장 크게 바뀐 양 [%]. 모르면 없다",
+          "title": "Load Change Percent"
         },
         "tripped": {
           "description": "지킴이에 섰는지",
@@ -296,7 +656,7 @@
           "type": "boolean"
         },
         "pushed_mm": {
-          "description": "민 거리 [mm]",
+          "description": "끝면에 닿은 뒤 민 거리 [mm]",
           "minimum": 0.0,
           "title": "Pushed Mm",
           "type": "number"
@@ -309,6 +669,36 @@
         "pushed_mm"
       ],
       "title": "Probe",
+      "type": "object"
+    },
+    "RulesUsed": {
+      "additionalProperties": false,
+      "description": "판에 쓴 규칙 묶음 (0004의 6).",
+      "properties": {
+        "label": {
+          "description": "이름과 판 (`normal@1`)",
+          "title": "Label",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "값 전부의 지문",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Values",
+          "type": "object"
+        }
+      },
+      "required": [
+        "label",
+        "fingerprint",
+        "values"
+      ],
+      "title": "RulesUsed",
       "type": "object"
     },
     "RunInfo": {
@@ -436,7 +826,7 @@
     },
     "SelectRequest": {
       "additionalProperties": false,
-      "description": "1층 고르기에 묻는 것: 어느 블록을 건드릴지.",
+      "description": "1층 고르기에 묻는 것: 어느 블록을 건드릴지. 답은 `SelectAnswer`다.",
       "properties": {
         "rules": {
           "description": "규칙 묶음 (`normal@1`)",
@@ -537,7 +927,7 @@
     },
     "SkillRequest": {
       "additionalProperties": false,
-      "description": "2층 솜씨 값에 묻는 것: 밀기 전(probe 없음)이나 더듬은 뒤(probe 있음).",
+      "description": "2층 솜씨 값에 묻는 것: 밀기 전(probe 없음)이나 민 뒤(probe 있음). 답은 `SkillAnswer`다.",
       "properties": {
         "rules": {
           "title": "Rules",
@@ -606,6 +996,26 @@
         "index"
       ],
       "title": "Slot",
+      "type": "object"
+    },
+    "StartGame": {
+      "additionalProperties": false,
+      "description": "판 시작: 사람이 규칙 묶음과 먼저 두는 쪽을 고르고 \"판 시작\"을 누를 때까지 기다린다. 로봇이 먼저면 같은 누름이\n잠금을 푼다 (0003의 2). 답은 `GameStart`다.",
+      "properties": {
+        "rules": {
+          "description": "고를 수 있는 규칙 묶음 (`normal@1`): 엔진이 읽을 수 있는 것만",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Rules",
+          "type": "array"
+        }
+      },
+      "required": [
+        "rules"
+      ],
+      "title": "StartGame",
       "type": "object"
     },
     "StepRecord": {

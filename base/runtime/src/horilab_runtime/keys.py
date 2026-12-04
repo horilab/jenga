@@ -48,6 +48,11 @@ def policy(app: str, name: str) -> str:
     return f"{app}/policy/{name}"
 
 
+def policies(app: str) -> str:
+    """정책 실행기가 내는 정책의 명세 (묻고 답): 판 정보에 정책 판을 남길 때 묻는다."""
+    return f"{app}/policies"
+
+
 def decisions(app: str, name: str) -> str:
     """정책 결정의 기록 (`Decision`): 묻고 답은 기록기에 가지 않아 실행기가 다시 낸다."""
     return f"{app}/decisions/{name}"

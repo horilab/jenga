@@ -283,21 +283,29 @@ version = "0.1.0"
 source = { editable = "modules/game" }
 dependencies = [
     { name = "horilab-msgs" },
+    { name = "horilab-policy" },
     { name = "horilab-robot" },
+    { name = "horilab-runner" },
     { name = "horilab-runtime" },
     { name = "jenga-msgs" },
     { name = "jenga-skills" },
     { name = "jenga-tower" },
+    { name = "numpy" },
+    { name = "pydantic" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-policy", editable = "base/policy" },
     { name = "horilab-robot", editable = "base/robot" },
+    { name = "horilab-runner", editable = "base/runner" },
     { name = "horilab-runtime", editable = "base/runtime" },
     { name = "jenga-msgs", editable = "modules/msgs" },
     { name = "jenga-skills", editable = "modules/skills" },
     { name = "jenga-tower", editable = "modules/tower" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "pydantic", specifier = ">=2.14" },
 ]
 
 [[package]]

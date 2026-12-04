@@ -2,8 +2,13 @@
 
 - 가짜 세상은 블록마다 참 자세를 갖고, 가짜 로봇(`horilab_robot.fake`)의 잡기, 풀기, 지킴이 있는 직선에 따라 블록을
   옮긴다. 물리는 흉내 내지 않는다: 놓은 블록은 놓은 자세 그대로 있고, 무너짐과 놓기 오차는 시험이 일으킨다.
-- 가짜 인식은 가짜 세상의 블록을 답한다. 집는 자리를 보면 그 범위의 블록, 탑을 보면 탑 가운데에서 정한 거리 안에서
-  위에서 보이는(위에 겹친 블록이 없는) 블록이다.
+  - 홈으로 잡기(벌려 잡기)와 나온 끝을 옆에서 물기(닫아 잡기)는 끝점이 그 잡는 자세 가까이에 있으면 잡힌다.
+  - 지킴이 있는 직선: 쥔 블록이 내려가다 받치는 블록에 닿으면 선다. 쥔 것이 없으면 손가락 끝이 블록 끝면을 길이
+    방향으로 밀어 블록을 옮긴다. 미는 부하는 블록마다 시험이 정하고(`loads`), 기준을 넘으면 끝면에 닿은 곳에서 선다.
+- 가짜 인식은 가짜 세상의 블록을 답한다. 집는 자리를 보면 그 범위의 블록, 쌓는 동안 탑을 보면 탑 가운데에서 정한 거리
+  안에서 위에서 보이는(위에 겹친 블록이 없는) 블록, 판 중에 탑을 보면(다시 보기, 끝면) 그 거리 안의 블록 전부다.
+- 가짜 자세 표(`fake_table`)는 4~14층 모든 자리의 밀기·물기와 탑 위에 놓기를 담는다. 출발 자세의 끝점은 설계 코드와
+  같은 셈으로 둔다.
 """
 
 import math
@@ -17,26 +22,57 @@ from horilab_msgs import Ask, Pose
 from horilab_robot import GripAction
 from horilab_robot.fake import FakeRobot
 from jenga_msgs import Block, Look, Seen
+from jenga_skills.names import (
+    PICK_VIEW,
+    WAIT,
+    Reach,
+    end_view,
+    grab_start,
+    place_start,
+    push_start,
+    stack_start,
+    top_view,
+    tour_view,
+)
 from jenga_tower import (
+    INDICES,
     PICK_PITCH,
     JengaParams,
+    T_block_push,
+    T_block_side,
     T_block_tool,
     TowerGeometry,
+    Z,
+    default_side,
     fit_block,
+    moved,
     pick_spots,
     place_target,
+    push_frame,
+    slot_fit,
+    spot_block,
 )
 
 GRASP_REACH = 2.0e-3
 """끝점이 홈 잡기 자세에서 이만큼 안이면 잡힌다 (0001의 블록: 닫은 손가락 끝이 2.1~2.3 mm 어긋나도 들어간다)."""
 GRASP_ALIGN = math.cos(math.radians(3.0))
 """도구 축과 손가락 방향이 홈 잡기 자세에서 이 각 안이면 잡힌다."""
+SIDE_REACH = 3.0e-3
+"""끝점이 나온 끝을 옆에서 무는 자세에서 이만큼 안이면 물린다."""
+PUSH_ALIGN = math.cos(math.radians(5.0))
+"""손가락 끝이 블록 길이 방향과 이 각 안으로 움직이면 끝면을 민다."""
+FACE_SLACK = 1.0e-3
+"""손가락 끝이 끝면에서 이만큼 앞에서 출발해도 닿은 채로 본다."""
+LOOSE = 1.0
+"""시험이 정하지 않은 블록을 밀 때의 부하 [%]: 헐겁다."""
 SHRINK = 0.5e-3
 """블록 바닥이 겹치는지 볼 때 블록을 이만큼 줄인다: 맞닿은 이웃 블록은 겹친 것이 아니다."""
 TOWER_VIEW = 0.15
 """탑을 보면 탑 가운데에서 이 거리 [m] 안의 블록을 본다."""
 HIGH = 6e-3
 """`high_contacts` 동안 내려놓을 때 닿는 곳이 이만큼 높다 [m]."""
+TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
+"""블록 틀을 z 둘레로 180° 돌린다 (블록은 같은 모양이다)."""
 
 
 def _rot_z(a: float) -> NDArray[np.float64]:
@@ -61,6 +97,12 @@ class FakeWorld:
         """다음 잡기를 이만큼 놓친다"""
         self.high_contacts = 0
         """다음 내려놓기를 이만큼 HIGH만큼 위에서 닿는다 (책상이나 아래층이 높을 때)"""
+        self.loads: dict[int, list[float]] = {}
+        """블록 번호 → 밀 때마다 차례로 읽히는 부하 [%]. 마지막 값이 이어진다. 없으면 헐겁다"""
+        self.falls = 0
+        """다음 풀기부터 이만큼 놓은 블록이 탑에서 떨어진다 (탑 앞 책상으로)"""
+        self.fallen: list[int] = []
+        """떨어진 블록 번호 (차례대로)"""
         self._next = 0
 
     def add(self, T: NDArray[np.float64]) -> int:
@@ -98,15 +140,41 @@ class FakeWorld:
             raise ValueError(f"집는 자리에 {count}개를 놓을 빈 곳이 없다 ({len(free)}곳)")
         return [self.add(T) for T in free[:count]]
 
-    def tower_view(self) -> list[int]:
-        """탑을 보면 보이는 블록."""
+    def around_tower(self) -> list[int]:
+        """탑 가운데에서 정한 거리 안의 블록 (든 블록은 빼고)."""
         center = self.geom.center[:2]
-        near = [
+        return [
             i
             for i, T in self.blocks.items()
             if i != self.held and np.linalg.norm(T[:2, 3] - center) <= TOWER_VIEW
         ]
+
+    def tower_view(self) -> list[int]:
+        """쌓는 동안 탑을 보면 보이는 블록: 위에서 보이는 것."""
+        near = self.around_tower()
         return [i for i in near if self._visible(i, near)]
+
+    def block_at(self, layer: int, index: int) -> int | None:
+        """자리 (층, 자리)에 맞는 블록 (민 것 포함)."""
+        for i in self.around_tower():
+            fit = slot_fit(self.geom, self.params, Block(pose=Pose.from_matrix(self.blocks[i])))
+            if fit is not None and fit[:2] == (layer, index):
+                return i
+        return None
+
+    def drop(self, ids: list[int]) -> None:
+        """블록이 탑 앞 책상으로 떨어진다 (탑을 보면 보이는 곳)."""
+        cx, cy = self.geom.center[:2]
+        for k, i in enumerate(ids):
+            self.blocks[i] = self._flat(cx + 0.11, cy - 0.06 + 0.03 * ((len(self.fallen) + k) % 5))
+        self.fallen.extend(ids)
+
+    def load(self, i: int) -> float:
+        """블록 i를 밀 때 읽히는 부하 [%]."""
+        loads = self.loads.get(i)
+        if not loads:
+            return LOOSE
+        return loads.pop(0) if len(loads) > 1 else loads[0]
 
     def tower_slots(self) -> dict[tuple[int, int], int]:
         """자리에 맞는 탑의 블록: (층, 자리) → 블록 번호."""
@@ -132,30 +200,34 @@ class FakeWorld:
             for i, T in self.blocks.items()
             if i != self.held and not self.in_pick_area(T) and T[2, 3] > t * (from_layer - 1)
         ]
-        cx, cy = self.geom.center[:2]
-        for k, i in enumerate(fallen):
-            self.blocks[i] = self._flat(cx + 0.11, cy - 0.06 + 0.03 * (k % 5), 0.0)
+        self.drop(fallen)
         return fallen
 
     # ---- horilab_robot.fake.World ----
 
     def grasp(self, tcp: NDArray[np.float64], action: GripAction, width: float) -> float | None:
-        if action != "expand" or self.held is not None:
+        if action not in ("expand", "close") or self.held is not None:
             return None
         if self.slips:
             self.slips -= 1
             return None
         grip, t = self.params.grip, self.params.block.thickness
         for i, T in self.blocks.items():
-            for flip in (False, True):
-                G = T @ T_block_tool(grip, t, flip=flip)
-                if (
-                    np.linalg.norm(G[:3, 3] - tcp[:3, 3]) <= GRASP_REACH
-                    and G[:3, 2] @ tcp[:3, 2] >= GRASP_ALIGN
-                    and G[:3, 0] @ tcp[:3, 0] >= GRASP_ALIGN
-                ):
-                    self.held, self._tool_block = i, np.linalg.inv(tcp) @ T
-                    return grip.grasp_width
+            for k in range(2):
+                for x in (1, -1):
+                    if action == "expand":
+                        G = T @ T_block_tool(grip, t, flip=bool(k))
+                        reach, gripped = GRASP_REACH, grip.grasp_width
+                    else:
+                        G = (T @ TURN if k else T) @ T_block_side(self.params, x)
+                        reach, gripped = SIDE_REACH, t
+                    if (
+                        np.linalg.norm(G[:3, 3] - tcp[:3, 3]) <= reach
+                        and G[:3, 2] @ tcp[:3, 2] >= GRASP_ALIGN
+                        and G[:3, 0] @ tcp[:3, 0] >= GRASP_ALIGN
+                    ):
+                        self.held, self._tool_block = i, np.linalg.inv(tcp) @ T
+                        return gripped
         return None
 
     def release(self, tcp: NDArray[np.float64]) -> None:
@@ -168,10 +240,69 @@ class FakeWorld:
             E = _rot_z(turn)
             E[:2, 3] = [dx, dy]
             T = T @ E
-        self.blocks[self.held] = T
+        held = self.held
+        self.blocks[held] = T
         self.held, self._tool_block = None, None
+        if self.falls:
+            self.falls -= 1
+            self.drop([held])
+
+    def guard(
+        self,
+        start: NDArray[np.float64],
+        end: NDArray[np.float64],
+        width: float,
+        limit_percent: float,
+    ) -> tuple[float | None, float | None]:
+        if self.held is not None:
+            return self.contact(start, end), None
+        return self._push(start, end, width, limit_percent)
+
+    def _push(
+        self,
+        start: NDArray[np.float64],
+        end: NDArray[np.float64],
+        width: float,
+        limit_percent: float,
+    ) -> tuple[float | None, float | None]:
+        """손가락 끝이 블록 끝면을 길이 방향으로 민다."""
+        grip, size = self.params.grip, self.params.block
+        finger = width / 2 + grip.shank / 2
+        for side in (1, -1):
+            p0 = start[:3, 3] + start[:3, 0] * finger * side + start[:3, 2] * grip.tip_beyond_tcp
+            p1 = end[:3, 3] + end[:3, 0] * finger * side + end[:3, 2] * grip.tip_beyond_tcp
+            run = float(np.linalg.norm(p1 - p0))
+            if run < 1e-9:
+                continue
+            u = (p1 - p0) / run
+            for i in self.around_tower():
+                T = self.blocks[i]
+                along = float(u @ T[:3, 0])
+                if abs(along) < PUSH_ALIGN:
+                    continue
+                d = T[:3, 0] * math.copysign(1.0, along)
+                r0 = p0 - T[:3, 3]
+                lateral = r0 - (r0 @ d) * d
+                if (
+                    abs(float(lateral @ T[:3, 1])) > size.width / 2
+                    or abs(float(lateral @ T[:3, 2])) > size.thickness / 2
+                ):
+                    continue
+                face = -size.length / 2
+                s0, s1 = float(r0 @ d), float((p1 - T[:3, 3]) @ d)
+                if not (face - FACE_SLACK <= s0 <= face + FACE_SLACK or s0 < face < s1):
+                    continue
+                if s1 <= face:
+                    continue
+                load = self.load(i)
+                if load > limit_percent:
+                    return min(1.0, max(0.0, (face - s0) / (s1 - s0))), load
+                self.blocks[i] = moved(T, d * (s1 - face))
+                return None, load
+        return None, None
 
     def contact(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
+        """쥔 블록이 start에서 end로 내려가다 처음 닿는 곳 (0~1의 비율). 닿지 않으면 None이다."""
         if self.held is None or self._tool_block is None:
             return None
         half = self.params.block.thickness / 2
@@ -228,11 +359,51 @@ class FakePerception:
 
     def answer(self, q: Look) -> Seen:
         self.looks.append(q)
-        ids = self.world.pick_area() if q.what == "pick_area" else self.world.tower_view()
+        if q.what == "pick_area":
+            ids = self.world.pick_area()
+        elif q.what == "tower":
+            ids = self.world.tower_view()
+        else:
+            ids = self.world.around_tower()
         return Seen(
             t_ms=round(self.clock() * 1000),
             blocks=[Block(pose=Pose.from_matrix(self.world.blocks[i])) for i in ids],
         )
+
+
+def fake_table(params: JengaParams) -> tuple[Reach, dict[str, Pose]]:
+    """가짜 자세 표: 이름 전부(`Reach`)와, 밀기·물기·놓기 출발 자세의 끝점 (가짜 로봇의 `poses`). 4~14층 모든 자리를
+    두 쪽에서 밀고 두 도구 축으로 물며, 탑 위의 모든 층과 자리에 놓는다. 보는 자세와 쌓기 출발 자세는 끝점을 두지
+    않는다 (가짜 로봇은 끝점을 모르는 이름 자세로도 간다)."""
+    geom = TowerGeometry(params)
+    names: set[str] = {WAIT, PICK_VIEW, tour_view(1)}
+    names |= {top_view(k) for k in range(1, params.top.max_layer + 1)}
+    names |= {stack_start(layer, index) for layer, index in geom.slots()}
+    poses: dict[str, Pose] = {}
+    for layer in range(4, geom.layers):
+        for index in INDICES:
+            for sign in (1, -1):
+                frame = push_frame(geom, layer, sign, geom.T_cell_slot(layer, index))
+                names |= {end_view(layer, index, sign), end_view(layer, index, -sign)}
+                start = push_start(layer, index, sign)
+                T = frame @ T_block_push(params, -params.push.standoff, default_side(index, sign))
+                poses[start] = Pose.from_matrix(T)
+                out = moved(frame, frame[:3, 0] * params.push.depth)
+                for eta in (1, -1):
+                    G = out @ T_block_side(params, eta)
+                    poses[grab_start(layer, index, sign, eta)] = Pose.from_matrix(
+                        moved(G, -G[:3, 2] * params.extract.approach)
+                    )
+    for layer in range(geom.layers + 1, params.top.max_layer + 1):
+        for index in INDICES:
+            for sign in (1, -1):
+                B = spot_block(geom, layer, index, sign, params.top.overhang)
+                for eta in (1, -1):
+                    P = B @ T_block_side(params, eta)
+                    poses[place_start(layer, index, sign, eta)] = Pose.from_matrix(
+                        moved(P, Z * params.top.lift)
+                    )
+    return Reach.from_names(names | set(poses)), poses
 
 
 class Fakes:

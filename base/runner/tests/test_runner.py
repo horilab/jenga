@@ -8,7 +8,7 @@ import pytest
 from horilab_msgs import Envelope, unwrap
 from horilab_policy import Decision, PolicySpec, make_policy, replay
 from horilab_policy.fake import Noisy, Number
-from horilab_runner import PolicyError, Runner, ask
+from horilab_runner import PolicyError, Runner, ask, served
 from horilab_runtime import Module, free_endpoint, keys, open_router, open_session
 
 SPEC = PolicySpec(name="noise", tier=1, version="0", entry="horilab_policy.fake:make")
@@ -57,6 +57,19 @@ def test_the_same_seed_gives_the_same_decisions(router: str) -> None:
         ):
             answers.append(ask(game, "jenga", "noise", Number(value=0.0), Noisy))
     assert answers[0] == answers[1]
+
+
+def test_the_served_policies_and_seed_can_be_asked(router: str) -> None:
+    """게임이 판 정보에 정책 판과 씨앗을 남기려고 묻는다 (0003의 6)."""
+    with (
+        Module("jenga", "runner", router=router) as m,
+        Runner(m, [make_policy(SPEC)], seed=7),
+        open_session(router) as game,
+    ):
+        listing = served(game, "jenga")
+    assert listing.specs == [SPEC] and listing.seed == 7
+    with open_session(router) as game, pytest.raises(PolicyError, match="실행기"):
+        served(game, "jenga", timeout_s=0.3)
 
 
 def test_a_bad_request_is_refused(router: str) -> None:

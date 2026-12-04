@@ -1,14 +1,15 @@
 """시험용 가짜 로봇 (jenga 0003의 8): 로봇 포트의 물음에 정한 대로 답한다. 기구학은 흉내 내지 않는다.
 
 - 이름 자세의 끝점은 표(`poses`)로 받는다. 표에 없는 이름이나 관절 각으로 가면 끝점을 모른다.
-- 직선은 끝점을 그 자세로 옮긴다. 지킴이 있는 직선은 세상(`World`)에 처음 닿는 곳을 묻는다.
+- 직선은 끝점을 그 자세로 옮긴다. 지킴이 있는 직선은 세상(`World`)이 그 움직임대로 바뀌며 서는 곳과 부하를 낸다.
 - 그리퍼의 잡기와 풀기는 세상에 알린다. 세상이 없으면 잡히는 것이 없다.
 - 서보 온도는 움직임 물음마다 정한 만큼 오르고, 쉬는 동안 기다리면 정한 빠르기로 내린다. 쉬는 기준에 닿으면 과열
   보호 정지로 선다.
+- 시각(`time_s`)은 기다림만큼, 움직임 물음마다 `motion_s`만큼, 잠금이 풀리기를 기다리면 `human_s`만큼 간다.
 - 시험이 정한 차례의 움직임 물음에서 선다 (`stops`). 갈 곳을 준 일어나기도 움직임 물음이다. 잠금 동안, 조종권이 없을
   때, 쉬는 동안 움직이라고 하거나 쥔 것 없이 풀라고 하면 흐름이 틀린 것이라 AssertionError를 낸다.
-- 잠금이 풀리기를 기다리면 `human`을, 멈춤 뒤 이어 가기를 기다리면 `on_resume`을 부른다. 시험은 거기서 사람이 하는
-  일(블록 채우기, 탑 고치기)을 세상에 한다.
+- 잠금이 풀리기를 기다리면 `human`을(그 기다림의 한가운데 시각에), 멈춤 뒤 이어 가기를 기다리면 `on_resume`을 부른다.
+  시험은 거기서 사람이 하는 일(블록 채우기, 탑 고치기, 사람 차례의 수)을 세상에 한다.
 """
 
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from horilab_robot.asks import (
     Joints,
     Line,
     Lock,
+    Locked,
     Moved,
     Named,
     PathTo,
@@ -64,8 +66,16 @@ class World(Protocol):
         """쥔 것을 tcp에서 놓는다."""
         ...
 
-    def contact(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
-        """끝점이 start에서 end로 곧게 갈 때 처음 닿는 곳 (0~1의 비율). 닿지 않으면 None."""
+    def guard(
+        self,
+        start: NDArray[np.float64],
+        end: NDArray[np.float64],
+        width: float,
+        limit_percent: float,
+    ) -> tuple[float | None, float | None]:
+        """끝점이 start에서 end로 곧게 가는 지킴이 있는 직선 (손가락 열림 폭 width [m], 서는 기준 limit_percent [%]).
+        세상을 그 움직임대로 바꾸고 (선 곳의 0~1 비율, 가장 크게 바뀐 부하 [%])를 낸다. 끝까지 가면 비율이 None,
+        부하를 흉내 내지 않으면 부하가 None이다."""
         ...
 
 
@@ -90,6 +100,8 @@ class FakeRobot:
         ambient_c: float = 25.0,
         heat_per_motion_c: float = 0.0,
         cool_per_s_c: float = 0.0,
+        motion_s: float = 0.0,
+        human_s: float = 0.0,
         stops: dict[int, StopCause] | None = None,
         human: Callable[[str], None] | None = None,
         on_resume: Callable[[StopCause], None] | None = None,
@@ -103,6 +115,10 @@ class FakeRobot:
         self.ambient_c = ambient_c
         self.heat_per_motion_c = heat_per_motion_c
         self.cool_per_s_c = cool_per_s_c
+        self.motion_s = motion_s
+        """움직임 물음 하나에 가는 시각 [s]"""
+        self.human_s = human_s
+        """잠금이 풀리기를 기다리면 가는 시각 [s]: 사람이 하는 동안"""
         self.stops: dict[int, StopCause] = dict(stops or {})
         """움직임 물음의 차례(1부터) → 그때 서는 까닭"""
         self.human = human
@@ -149,13 +165,15 @@ class FakeRobot:
         if isinstance(q, Lock):
             self.locked = q.reason
             self.locks.append((q.reason, self.at))
-            return Done()
+            return Locked(t_ms=self.now_ms())
         if isinstance(q, WaitUnlock):
             if self.locked is not None:
+                self.time_s += self.human_s / 2
                 if self.human is not None:
                     self.human(self.locked)
+                self.time_s += self.human_s / 2
                 self.locked = None
-            return Unlocked()
+            return Unlocked(t_ms=self.now_ms())
         if isinstance(q, Resume):
             if self.on_resume is not None:
                 self.on_resume(q.cause)
@@ -196,6 +214,10 @@ class FakeRobot:
             return Waited()
         raise TypeError(f"가짜 로봇이 모르는 물음이다: {type(q).__name__}")
 
+    def now_ms(self) -> int:
+        """가짜 시각 [ms]."""
+        return round(self.time_s * 1000)
+
     def _may_move(self, q: Ask) -> None:
         assert self.locked is None, f"잠금 중에 움직이라고 했다: {type(q).__name__}"
         assert self.control, f"조종권 없이 움직이라고 했다: {type(q).__name__}"
@@ -211,8 +233,9 @@ class FakeRobot:
         raise Stopped(cause, q)
 
     def _motion(self, q: Ask) -> None:
-        """움직임 물음 하나: 서보를 데우고, 시험이 정한 차례이거나 쉬는 기준에 닿으면 선다."""
+        """움직임 물음 하나: 서보를 데우고 시각을 보내며, 시험이 정한 차례이거나 쉬는 기준에 닿으면 선다."""
         self.motions += 1
+        self.time_s += self.motion_s
         self.temp_c = [t + self.heat_per_motion_c for t in self.temp_c]
         cause = self.stops.pop(self.motions, None)
         if cause is not None:
@@ -242,9 +265,13 @@ class FakeRobot:
             self.tcp = end
             return Moved(tcp=q.to)
         start = self.tcp
-        f = None if self.world is None or start is None else self.world.contact(start, end)
+        f, load = None, None
+        if self.world is not None and start is not None:
+            f, load = self.world.guard(start, end, self.width_mm * MM, q.load_change_percent)
         self.tcp = end if f is None or start is None else between(start, end, f)
-        return Guarded(tcp=Pose.from_matrix(self.tcp), tripped=f is not None)
+        return Guarded(
+            tcp=Pose.from_matrix(self.tcp), tripped=f is not None, load_change_percent=load
+        )
 
     def _grip(self, q: Grip) -> Gripped:
         self._may_move(q)

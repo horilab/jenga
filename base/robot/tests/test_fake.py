@@ -19,6 +19,7 @@ from horilab_robot import (
     GuardedLine,
     Line,
     Lock,
+    Locked,
     Moved,
     Named,
     PathTo,
@@ -52,11 +53,17 @@ class Floor:
     def release(self, tcp: NDArray[np.float64]) -> None:
         self.released.append(tcp)
 
-    def contact(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
+    def guard(
+        self,
+        start: NDArray[np.float64],
+        end: NDArray[np.float64],
+        width: float,
+        limit_percent: float,
+    ) -> tuple[float | None, float | None]:
         z0, z1 = start[2, 3], end[2, 3]
         if z1 > 0.010:
-            return None
-        return (z0 - 0.010) / (z0 - z1)
+            return None, 1.0
+        return (z0 - 0.010) / (z0 - z1), limit_percent + 1.0
 
 
 def test_moves_follow_the_pose_table_and_lines() -> None:
@@ -77,6 +84,7 @@ def test_guarded_line_stops_where_the_world_is_touched() -> None:
     reply = robot.answer(GuardedLine(to=pose(0, 0, -30), speed_mm_s=10.0, load_change_percent=5.0))
     assert isinstance(reply, Guarded) and reply.tripped
     assert reply.tcp.xyz_mm == pytest.approx([0.0, 0.0, 10.0])
+    assert reply.load_change_percent == pytest.approx(6.0)
     reply = robot.answer(GuardedLine(to=pose(0, 0, 40), speed_mm_s=10.0, load_change_percent=5.0))
     assert isinstance(reply, Guarded) and not reply.tripped
 
@@ -103,15 +111,18 @@ def test_grip_asks_the_world() -> None:
 
 
 def test_no_motion_while_locked_and_the_human_unlocks() -> None:
-    done: list[str] = []
-    robot = FakeRobot(human=done.append)
-    robot.answer(Lock(reason="블록을 채워 주세요"))
+    done: list[tuple[str, float]] = []
+    robot = FakeRobot(human_s=20.0, motion_s=1.0)
+    robot.human = lambda reason: done.append((reason, robot.time_s))
+    assert robot.answer(Lock(reason="블록을 채워 주세요")) == Locked(t_ms=0)
     with pytest.raises(AssertionError, match="잠금"):
         robot.answer(Line(to=pose(0, 0, 50)))
-    assert robot.answer(WaitUnlock()) == Unlocked()
-    assert done == ["블록을 채워 주세요"]
+    assert robot.answer(WaitUnlock()) == Unlocked(t_ms=20_000)
+    assert done == [("블록을 채워 주세요", 10.0)], "사람은 기다림의 한가운데에 한다"
     assert robot.locks == [("블록을 채워 주세요", None)]
+    assert robot.answer(WaitUnlock()) == Unlocked(t_ms=20_000), "풀린 잠금은 바로 답한다"
     robot.answer(Line(to=pose(0, 0, 50)))
+    assert robot.time_s == pytest.approx(21.0)
 
 
 def test_a_stop_needs_resume_and_control_before_moving_again() -> None:

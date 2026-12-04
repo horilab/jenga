@@ -22,6 +22,7 @@ from horilab_robot import (
     HeatGate,
     Line,
     Lock,
+    Locked,
     Moved,
     Named,
     ReadState,
@@ -137,7 +138,7 @@ class _Stacking:
             yield from self.fill(todo)
             return False
         yield from go_wait()
-        yield from ask(Lock(reason=BUILT), Done)
+        yield from ask(Lock(reason=BUILT), Locked)
         self.report.locks.append(BUILT)
         return True
 
@@ -222,7 +223,7 @@ class _Stacking:
     def hand_over(self, reason: str) -> Steps[None]:
         """사람에게 맡긴다: 대기 자세에서 잠금을 걸고, 풀리면 탑 묶음을 덩어리로 덮는다."""
         yield from go_wait()
-        yield from ask(Lock(reason=reason), Done)
+        yield from ask(Lock(reason=reason), Locked)
         self.report.locks.append(reason)
         yield from ask(WaitUnlock(), Unlocked)
         yield from ask(stale_tower(self.geom, self.p, self.layer), Done)

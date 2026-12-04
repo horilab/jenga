@@ -1,11 +1,12 @@
-# 가짜 셋으로 처음 쌓기를 모듈로 돈다 (docs/decisions/0003-run-side-structure.md의 9의 단계 3):
-# 라우터 → 기록기 → 게임. 게임이 탑을 다 쌓고 끝나면 띄우개가 거꾸로 끈다. 판 폴더는 records/games/ 아래에 생긴다.
+# 가짜 셋으로 한 판을 모듈로 돈다 (docs/decisions/0003-run-side-structure.md의 9의 단계 8):
+# 라우터 → 기록기 → 정책 실행기 → 게임. 게임이 탑을 다 쌓고 판 하나를 끝까지 두면 띄우개가 거꾸로 끈다.
+# 판 폴더는 records/games/ 아래에 생긴다. 규칙 묶음과 먼저 두는 쪽은 게임의 --rules, --first로 고른다.
 #
 #   uv run tools/install.py zenohd          (처음 한 번)
 #   uv run horilab-launch stacks/fake.toml
 
 app = "jenga"
-name = "build"
+name = "game"
 kind = "fake"
 router = "tcp/127.0.0.1:7447"
 
@@ -18,6 +19,14 @@ env = { RUST_LOG = "warn" }
 [[process]]
 name = "recorder"
 cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "runner"
+cmd = [
+    "python", "-m", "horilab_runner",
+    "--policy", "params/policies/select-0.toml",
+    "--policy", "params/policies/skill-0.toml",
+]
 
 [[process]]
 name = "game"

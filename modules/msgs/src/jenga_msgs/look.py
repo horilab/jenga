@@ -1,8 +1,8 @@
 """인식의 약속 (0003의 4): 게임이 팔을 보는 자세에 세운 뒤 묻는 "보라"와 그 답.
 
 인식은 팔이 보는 자세에 선 뒤의 한 장, 그때의 팔 자세, 보정된 카메라 자리로 본 블록을 답한다. 블록을 탑의 자리에
-맞추는 것(층, 자리, 어긋난 정도)은 탑 계산(`jenga_tower`)이 한다: 실물 인식, 참값 인식, 가짜 인식이 같은 셈을 쓰게
-하려는 것이다. 밀기 전 끝면까지 거리와 높이는 밀기 솜씨를 만들 때 더한다 (0003의 9의 단계 8).
+맞추는 것(층, 자리, 어긋난 정도, 나온 길이)은 탑 계산(`jenga_tower`)이 한다: 실물 인식, 참값 인식, 가짜 인식이 같은 셈을
+쓰게 하려는 것이다.
 """
 
 from typing import Annotated, Literal
@@ -10,10 +10,12 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from horilab_msgs import Ask, Message
-from jenga_msgs.tower import Block
+from jenga_msgs.tower import Block, Slot
 
-LookWhat = Literal["pick_area", "tower"]
-"""pick_area: 집는 자리의 블록. tower: 탑 맨 위와 탑 둘레의 블록."""
+LookWhat = Literal["pick_area", "tower", "whole", "end_face", "out_end"]
+"""pick_area: 집는 자리의 블록. tower: 쌓는 동안 탑 맨 위와 탑 둘레의 블록 (위에서 보이는 것). whole: 다시 보기에서 그
+자세로 보이는 탑의 블록 전부와 탑 위, 탑 둘레 책상의 블록. end_face: 밀기 전에 slot 블록의 끝면 (끝면까지 거리와 높이를
+고친다). out_end: 민 뒤 반대편으로 나온 slot 블록의 끝."""
 
 
 class Look(Ask):
@@ -22,6 +24,8 @@ class Look(Ask):
     view: str
     """팔이 선 보는 자세의 이름 (응용 자세)"""
     what: LookWhat
+    slot: Slot | None = None
+    """end_face와 out_end에서 볼 블록의 자리"""
 
 
 class Seen(Message):
