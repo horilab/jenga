@@ -7,7 +7,6 @@
 
 from jenga_skills.moves import go_wait, look
 from jenga_skills.names import (
-    DESK,
     PICK_AREA,
     PICK_VIEW,
     TOWER,
@@ -22,7 +21,6 @@ from jenga_skills.scene import block_box, pick_area_scene, stale_tower, tower_sc
 from jenga_skills.stack import Stacked, stack
 
 __all__ = [
-    "DESK",
     "PICK_AREA",
     "PICK_VIEW",
     "TOWER",

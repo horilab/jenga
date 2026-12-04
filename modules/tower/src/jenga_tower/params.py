@@ -100,7 +100,7 @@ class StackValues:
     overshoot: float
     high: float
     descend_speed: float
-    guard_load_rise_percent: float
+    guard_load_change_percent: float
     retreat: float
     tolerance: float
     tolerance_yaw: float
@@ -197,7 +197,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "overshoot_mm",
             "high_mm",
             "descend_mm_s",
-            "guard_load_rise_percent",
+            "guard_load_change_percent",
             "retreat_mm",
             "tolerance_mm",
             "tolerance_deg",
@@ -271,7 +271,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
         overshoot=float(s["overshoot_mm"]) * MM,
         high=float(s["high_mm"]) * MM,
         descend_speed=float(s["descend_mm_s"]) * MM,
-        guard_load_rise_percent=float(s["guard_load_rise_percent"]),
+        guard_load_change_percent=float(s["guard_load_change_percent"]),
         retreat=float(s["retreat_mm"]) * MM,
         tolerance=float(s["tolerance_mm"]) * MM,
         tolerance_yaw=math.radians(float(s["tolerance_deg"])),
@@ -286,7 +286,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "overshoot_mm": stack.overshoot,
             "high_mm": stack.high,
             "descend_mm_s": stack.descend_speed,
-            "guard_load_rise_percent": stack.guard_load_rise_percent,
+            "guard_load_change_percent": stack.guard_load_change_percent,
             "retreat_mm": stack.retreat,
             "tolerance_mm": stack.tolerance,
             "tolerance_deg": stack.tolerance_yaw,

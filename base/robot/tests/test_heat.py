@@ -3,7 +3,7 @@
 import pytest
 
 from horilab_msgs import run
-from horilab_robot import HeatGate, Named, PathTo, Rest, Wake, heat_gate
+from horilab_robot import HeatGate, Named, Rest, Wake, heat_gate
 from horilab_robot.fake import FakeRobot
 
 GATE = HeatGate(delta_c=2.0, cool_margin_c=3.0, check_s=60.0)
@@ -20,7 +20,8 @@ def test_rests_until_cool_then_wakes_and_goes_to_ready() -> None:
     robot = FakeRobot(temp_c=43.1, cool_per_s_c=0.005)  # 0.3 °C/분 (0002의 배경)
     assert run(heat_gate(GATE, READY), robot.answer) is True
     kinds = [type(q) for q in robot.log]
-    assert kinds.index(Rest) < kinds.index(Wake) < kinds.index(PathTo)
+    assert kinds.index(Rest) < kinds.index(Wake)
+    assert robot.log[-1] == Wake(to=READY)  # 갈 곳을 늘 준다: 없으면 홈 자세로 갈 수 있다
     assert max(robot.temp_c) + GATE.delta_c + GATE.cool_margin_c < robot.temp_warn_c
     assert robot.at == "jenga/대기"
     assert robot.time_s == pytest.approx(60.0 * 11)  # 43.1 → 39.8 °C: 1분에 0.3 °C씩 11번

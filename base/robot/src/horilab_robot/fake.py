@@ -5,8 +5,8 @@
 - 그리퍼의 잡기와 풀기는 세상에 알린다. 세상이 없으면 잡히는 것이 없다.
 - 서보 온도는 움직임 물음마다 정한 만큼 오르고, 쉬는 동안 기다리면 정한 빠르기로 내린다. 쉬는 기준에 닿으면 과열
   보호 정지로 선다.
-- 시험이 정한 차례의 움직임 물음에서 선다 (`stops`). 잠금 동안, 조종권이 없을 때, 쉬는 동안 움직이라고 하면 흐름이
-  틀린 것이라 AssertionError를 낸다.
+- 시험이 정한 차례의 움직임 물음에서 선다 (`stops`). 갈 곳을 준 일어나기도 움직임 물음이다. 잠금 동안, 조종권이 없을
+  때, 쉬는 동안 움직이라고 하거나 쥔 것 없이 풀라고 하면 흐름이 틀린 것이라 AssertionError를 낸다.
 - 잠금이 풀리기를 기다리면 `human`을, 멈춤 뒤 이어 가기를 기다리면 `on_resume`을 부른다. 시험은 거기서 사람이 하는
   일(블록 채우기, 탑 고치기)을 세상에 한다.
 """
@@ -23,6 +23,7 @@ from horilab_robot.asks import (
     Box,
     Detach,
     Done,
+    Goal,
     Grip,
     GripAction,
     Gripped,
@@ -181,7 +182,11 @@ class FakeRobot:
             return Done()
         if isinstance(q, Wake):
             assert self.resting, "쉬지 않는데 일어나라고 했다"
-            self.resting, self.at = False, None
+            self.resting = False
+            self._may_move(q)
+            if q.to is not None:
+                self._motion(q)
+                self._go(q.to)
             return Done()
         if isinstance(q, Wait):
             self.time_s += q.seconds
@@ -205,8 +210,8 @@ class FakeRobot:
             self.locked = "사람 끼어들기"
         raise Stopped(cause, q)
 
-    def _move(self, q: PathTo | Line | GuardedLine) -> Moved | Guarded:
-        self._may_move(q)
+    def _motion(self, q: Ask) -> None:
+        """움직임 물음 하나: 서보를 데우고, 시험이 정한 차례이거나 쉬는 기준에 닿으면 선다."""
         self.motions += 1
         self.temp_c = [t + self.heat_per_motion_c for t in self.temp_c]
         cause = self.stops.pop(self.motions, None)
@@ -214,15 +219,22 @@ class FakeRobot:
             self._stop(cause, q)
         if max(self.temp_c) >= self.temp_rest_c:
             self._stop("heat", q)
+
+    def _go(self, goal: Goal) -> None:
+        """길 찾아 goal에 간다."""
+        if isinstance(goal, Named):
+            pose = self.poses.get(goal.name)
+            self.tcp, self.at = (None if pose is None else pose.to_matrix()), goal.name
+        elif isinstance(goal, Joints):
+            self.tcp, self.at = None, None
+        else:
+            self.tcp, self.at = goal.pose.to_matrix(), None
+
+    def _move(self, q: PathTo | Line | GuardedLine) -> Moved | Guarded:
+        self._may_move(q)
+        self._motion(q)
         if isinstance(q, PathTo):
-            goal = q.to
-            if isinstance(goal, Named):
-                pose = self.poses.get(goal.name)
-                self.tcp, self.at = (None if pose is None else pose.to_matrix()), goal.name
-            elif isinstance(goal, Joints):
-                self.tcp, self.at = None, None
-            else:
-                self.tcp, self.at = goal.pose.to_matrix(), None
+            self._go(q.to)
             return Moved(tcp=None if self.tcp is None else Pose.from_matrix(self.tcp))
         end = q.to.to_matrix()
         self.at = None
@@ -247,7 +259,8 @@ class FakeRobot:
             self.holding = blocked is not None
             self.width_mm = q.width_mm if blocked is None else blocked / MM
         else:
-            if self.holding and self.world is not None and self.tcp is not None:
+            assert self.holding, "쥔 것이 없는데 풀라고 했다 (폭을 옮기는 것은 move다)"
+            if self.world is not None and self.tcp is not None:
                 self.world.release(self.tcp)
             self.holding = False
             self.width_mm = q.width_mm

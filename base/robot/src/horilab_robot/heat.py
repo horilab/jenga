@@ -8,7 +8,7 @@
 from dataclasses import dataclass
 
 from horilab_msgs import Steps, Wait, Waited, ask
-from horilab_robot.asks import Done, Goal, Moved, PathTo, ReadState, Rest, RobotState, Wake
+from horilab_robot.asks import Done, Goal, ReadState, Rest, RobotState, Wake
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,8 @@ def hottest(state: RobotState) -> float:
 
 
 def heat_gate(gate: HeatGate, ready: Goal) -> Steps[bool]:
-    """열을 거른다. 쉬고 왔으면 참이다: 그때 팔은 일어나서 ready로 길 찾아 가 있다."""
+    """열을 거른다. 쉬고 왔으면 참이다: 그때 팔은 일어나서 ready에 가 있다. 일어날 때 갈 곳을 늘 준다: 주지 않으면
+    로봇의 준비 자세나 홈 자세로 가는데, 응용이 둔 물체가 홈 자세 둘레에 있을 수 있다 (젠가 탑)."""
     state = yield from ask(ReadState(), RobotState)
     if state.holding:
         raise RuntimeError("쥔 것이 있을 때는 열을 거르지 않는다")
@@ -50,6 +51,5 @@ def heat_gate(gate: HeatGate, ready: Goal) -> Steps[bool]:
     while not gate.cooled(state):
         yield from ask(Wait(seconds=gate.check_s), Waited)
         state = yield from ask(ReadState(), RobotState)
-    yield from ask(Wake(), Done)
-    yield from ask(PathTo(to=ready), Moved)
+    yield from ask(Wake(to=ready), Done)
     return True

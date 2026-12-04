@@ -10,6 +10,7 @@ from typing import Literal
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
+    DESK,
     Contact,
     Detach,
     Done,
@@ -22,7 +23,7 @@ from horilab_robot import (
     Named,
     PathTo,
 )
-from jenga_skills.names import DESK, TOWER, stack_start
+from jenga_skills.names import TOWER, stack_start
 from jenga_tower import (
     JengaParams,
     T_block_tool,
@@ -65,7 +66,7 @@ def stack(
         GuardedLine(
             to=end,
             speed_mm_s=s.descend_speed / MM,
-            load_rise_percent=s.guard_load_rise_percent,
+            load_change_percent=s.guard_load_change_percent,
             allowed=support,
             exit_to=above,
         ),

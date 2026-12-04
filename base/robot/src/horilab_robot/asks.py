@@ -1,25 +1,31 @@
-"""로봇 포트 (jenga 0003의 1, 3): 솜씨와 흐름이 로봇에 보내는 물음과 그 답. jenga 0002의 1의 버스 묶음 가운데 쓰는 것만
-적는다.
+"""로봇 포트 (jenga 0003의 1, 3): 솜씨와 흐름이 로봇에 보내는 물음과 그 답. horibot 버스(horibot 0050)의 묶음 가운데
+쓰는 것만 적는다.
 
 - 물음은 단계 생성기가 낸다 (`horilab_msgs.steps`). 버스 어댑터(0003의 9의 단계 5)가 horibot 로봇 모듈의 메시지로
-  바꾸고, 시험은 가짜 로봇(`horilab_robot.fake`)이 답한다. 버스가 0002와 달라지면 어댑터만 고친다.
+  바꾸고, 시험은 가짜 로봇(`horilab_robot.fake`)이 답한다. 버스가 바뀌면 어댑터만 고치고, 포트는 버스가 포트에 없는
+  값을 바랄 때만 고친다 (붙일 때의 무게).
+- 버스가 받지 않을 물음은 포트에서 막는다: 손가락과 책상의 짝(`Contact`), 쥔 것 없이 풀기(가짜 로봇).
 - 자세는 셀 좌표계에서 본 도구 끝점(TCP)이고 길이는 mm다. 도구 좌표계는 컨트롤러와 같다: z가 도구 축(플랜지 밖으로),
   x가 손가락이 벌어지는 쪽이다 (horibot의 data/installation.toml의 [tool]).
 - 로봇이 서서 물음이 끝나지 못하면 실행기가 `Stopped`를 그 물음 자리에서 던진다.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from horilab_msgs import Ask, Message, Pose, Vec3
 
 Joint6 = Annotated[list[float], Field(min_length=6, max_length=6)]
 """관절 J1~J6의 값."""
 
+DESK = "책상"
+"""책상: 닿아도 되는 짝에서 로봇 설정의 책상 면을 가리키는 이름 (horibot 0050의 5)."""
+
 
 class Named(Message):
-    """이름 붙은 자세: 로봇 설정의 공통 자세나 응용 자세 (`jenga/…`, jenga 0002의 1)."""
+    """이름 붙은 자세: 공통 자세(`rest`, `rest_above`, `home`, 설치 설정에 있으면 `ready`)나 응용 자세
+    (`<응용>/<자세>`, horibot 0050의 4, 6)."""
 
     kind: Literal["named"] = "named"
     name: str
@@ -45,12 +51,21 @@ Goal = Annotated[Named | Joints | ToPose, Field(discriminator="kind")]
 
 
 class Contact(Message):
-    """이 이동에서 닿아도 되는 짝 (jenga 0002의 1의 "뜻을 맞출 것")."""
+    """이 이동에서 닿아도 되는 짝 (horibot 0050의 5). 손가락과 책상은 짝이 되지 않는다: 컨트롤러가 늘 제 여유로 막는
+    마지막 안전이다."""
 
     part: Literal["fingers", "held"]
-    """fingers: 손가락 쪽 부품. held: 쥔 물체 (`Attach`로 붙인 것)"""
+    """fingers: 그리퍼의 두 손가락. held: 쥔 물체 (`Attach`로 붙인 것)"""
     other: str
-    """장면의 물체 이름이나 묶음 이름, 또는 안전 평면 이름 ("책상")"""
+    """장면의 물체 이름이나 묶음 이름, 또는 책상(`DESK`)"""
+
+    @model_validator(mode="after")
+    def _fingers_never_touch_the_desk(self) -> Self:
+        if self.part == "fingers" and self.other == DESK:
+            raise ValueError(
+                "손가락과 책상은 짝이 되지 않는다: 컨트롤러가 늘 막는다 (horibot 0050의 5)"
+            )
+        return self
 
 
 class PathTo(Ask):
@@ -68,20 +83,20 @@ class Line(Ask):
     to: Pose
     speed_mm_s: float | None = None
     """끝점의 빠르기 [mm/s]. 없으면 로봇 설정의 값"""
-    precise: bool = False
     allowed: list[Contact] = Field(default_factory=list)
     exit_to: Pose | None = None
     """나가는 직선: 이 물음 도중에 서면, 이어 갈 때 이 자세로 곧게 나온다. 없으면 나가는 직선이 없다"""
 
 
 class GuardedLine(Ask):
-    """지킴이 있는 직선: 서보 부하가 기준만큼 오르면 서서 버틴다 (놓을 때 닿을 때까지 내려가기, 밀기). 답은 `Guarded`다."""
+    """지킴이 있는 직선: 서보 부하가 기준 넘게 바뀌면 서서 버틴다 (놓을 때 닿을 때까지 내려가기, 밀기). 답은
+    `Guarded`다."""
 
     to: Pose
     speed_mm_s: float
     """끝점의 빠르기 [mm/s]"""
-    load_rise_percent: float
-    """서는 기준: 출발 때보다 서보 부하가 이만큼 오르면 선다 [%]"""
+    load_change_percent: float
+    """서는 기준: 팔 관절 하나라도 서보 부하가 출발 때보다 이만큼 넘게 바뀌면(어느 쪽이든) 선다 [%] (horibot 0050의 9)"""
     allowed: list[Contact] = Field(default_factory=list)
     exit_to: Pose | None = None
     """나가는 직선 (`Line`과 같다)"""
@@ -89,11 +104,11 @@ class GuardedLine(Ask):
 
 GripAction = Literal["move", "expand", "close", "release"]
 """move: 그 폭으로 간다. expand: 홈에 넣은 손가락을 벌려 잡는다. close: 닫아 잡는다. release: 쥔 것을 푼다(잡은 쪽의
-반대로 그 폭까지 간다)."""
+반대로 그 폭까지 간다). release는 쥔 것이 있을 때만 쓴다: 잡은 쪽이 있어야 갈 쪽이 정해진다 (horibot 0050의 8)."""
 
 
 class Grip(Ask):
-    """그리퍼 (jenga 0002의 1). expand와 close는 그 폭 전에 막혀 서면 잡은 것이다. 답은 `Gripped`다."""
+    """그리퍼 (horibot 0050의 8). expand와 close는 그 폭 전에 막혀 서면 잡은 것이다. 답은 `Gripped`다."""
 
     action: GripAction
     width_mm: float
@@ -118,14 +133,19 @@ class SceneSet(Ask):
 
 
 class Attach(Ask):
-    """쥔 물체를 도구에 붙인다: 지금 자리의 상자를 준다. 같은 이름이 장면의 묶음에 있으면 거기서 뺀다. 답은 `Done`이다."""
+    """쥔 물체를 도구에 붙인다: 지금 자리의 상자와 무게를 준다. 같은 이름이 장면의 묶음에 있으면 거기서 뺀다 (버스에서는
+    붙인 물체가 제 묶음에 남아 묶음을 바꾸면 같이 빠지므로, 어댑터가 묶음 없이 다시 넣고 붙인다). 답은 `Done`이다."""
 
     name: str
     box: Box
+    mass_g: Annotated[float, Field(gt=0)]
+    """무게 [g]: 컨트롤러의 관절 각 보정에 든 짐으로 들어간다. 블록 하나에도 J5가 물러서 손끝이 밀린다 (horibot 0050의
+    8). 무게 중심은 상자 가운데로 본다"""
 
 
 class Detach(Ask):
-    """붙인 물체를 지금 자리에 두고 묶음에 넣는다. 답은 `Done`이다."""
+    """붙인 물체를 지금 자리에 두고 묶음에 넣는다 (버스의 떼기는 묶음을 받지 않아, 어댑터가 뗀 자리에 같은 이름으로 그
+    묶음에 다시 넣는다). 답은 `Done`이다."""
 
     name: str
     group: str
@@ -162,12 +182,15 @@ class ReadState(Ask):
 
 
 class Rest(Ask):
-    """쉬러 보낸다 (jenga 0002의 2): 로봇 모듈이 장면을 피해 쉬는 자세 위로 간 뒤 쉬는 자세에서 토크를 끈다. 답은
-    `Done`이다."""
+    """쉬러 보낸다 (horibot 0050의 10): 로봇 모듈이 장면을 피해 쉬는 자세 위로 간 뒤 쉬는 자세에서 토크를 끈다. 쥔
+    것이 있으면 받지 않는다. 답은 `Done`이다."""
 
 
 class Wake(Ask):
-    """일어난다 (jenga 0002의 2): 쉬는 자세 위에서 선다. 그 뒤에는 길 찾기로 갈 곳에 간다. 답은 `Done`이다."""
+    """일어난다 (horibot 0050의 10): 쉬는 자세 위에서 선 뒤, 로봇 모듈이 장면을 피해 갈 곳에 간다. 답은 `Done`이다."""
+
+    to: Goal | None = None
+    """갈 곳. 없으면 설치 설정의 준비 자세, 그것도 없으면 홈 자세다"""
 
 
 class Moved(Message):

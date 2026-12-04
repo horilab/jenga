@@ -6,6 +6,7 @@
 """
 
 from horilab_robot.asks import (
+    DESK,
     Attach,
     Box,
     Contact,
@@ -39,6 +40,7 @@ from horilab_robot.asks import (
 from horilab_robot.heat import HeatGate, heat_gate, hottest
 
 __all__ = [
+    "DESK",
     "Attach",
     "Box",
     "Contact",

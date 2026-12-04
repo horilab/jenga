@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from horilab_msgs import Pose, run
-from horilab_robot import Contact, Grip, GuardedLine, Line, Named, PathTo
+from horilab_robot import DESK, Attach, Contact, Grip, GuardedLine, Line, Named, PathTo
 from jenga_msgs import Block, Look
 from jenga_skills import PICK_AREA, PICK_VIEW, TOWER, look, pick, pick_name, stack
 from jenga_skills.fake import Fakes
@@ -47,6 +47,8 @@ def test_pick_puts_closed_fingers_into_the_groove_and_lifts() -> None:
     name = held_block(f)
     assert f.world.held is not None and f.robot.holding
     assert name in f.robot.attached
+    attach = next(q for q in f.robot.log if isinstance(q, Attach))
+    assert attach.mass_g == pytest.approx(12.6)  # 든 짐 (horibot 0050의 8)
     grips = [q.action for q in f.robot.log if isinstance(q, Grip)]
     assert grips == ["move", "expand"]
     into, up = [q for q in f.robot.log if isinstance(q, Line)]
@@ -63,6 +65,8 @@ def test_pick_lets_go_and_comes_out_when_it_slips() -> None:
     block = Block(pose=Pose.from_matrix(f.world.blocks[i]))
     assert not run(pick(block, pick_name(0), PICK_AREA, P), f.answer)
     assert f.world.held is None and not f.robot.holding
+    grips = [q.action for q in f.robot.log if isinstance(q, Grip)]
+    assert grips == ["move", "expand", "move"]  # 쥔 것이 없으면 풀지 않고 폭만 모은다
     last = f.robot.log[-1]
     assert isinstance(last, Line) and last.to.xyz_mm[2] == pytest.approx(13.5 + 30.0)
 
@@ -77,7 +81,7 @@ def test_stack_puts_the_block_on_its_target_with_the_gap() -> None:
     assert f.world.blocks[block][:3, 3] == pytest.approx([0.170, 0.206, 0.009])
     assert name in f.robot.scene[TOWER]
     down = next(q for q in f.robot.log if isinstance(q, GuardedLine))
-    assert Contact(part="held", other="책상") in down.allowed
+    assert Contact(part="held", other=DESK) in down.allowed
     assert f.robot.tcp is not None and f.robot.tcp[2, 3] == pytest.approx(0.0135 + 0.012)
 
 
