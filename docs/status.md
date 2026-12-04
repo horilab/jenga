@@ -4,7 +4,7 @@
 
 ## 지금 단계
 
-**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04, Fable 검토의 지적을 반영했다). 0003의 9의 단계 1(메시지, 탑 계산, 값 파일, 정의 파일, 구조 검사)과 단계 2(물음과 답의 단계, 로봇 포트와 가짜 로봇, 열 거르기, 집기·쌓기 솜씨, 처음 쌓기 흐름, 가짜 세상과 가짜 인식)를 만들었다: 가짜 셋으로 45개를 끝까지 쌓는다. horibot이 [0050](https://github.com/horilab/horibot/blob/main/docs/decisions/0050-application-path.md)으로 응용 길의 첫 묶음을 정해, 0002, 0003과 로봇 포트를 거기에 맞췄다 (2026-12-04). 다음은 단계 3(모듈 틀, 기록기, 게임을 모듈로)이고, 그 전에 0003의 7의 "아직 정하지 않은 것"을 견주어 허락받는다. 기대는 것이 없는 단계 4(블록 MJCF)와 7(규칙 엔진, 정책 0판)은 그사이에 앞당길 수 있다. 단계 5(시뮬레이션 쌓기)는 horibot의 1.0 태그 뒤다.**
+**젠가가 horibot에 바라는 것([0002](decisions/0002-robot-contract.md)), 젠가 실행 쪽의 구조와 만드는 순서([0003](decisions/0003-run-side-structure.md)), 게임 규칙([0004](decisions/0004-game-rules.md))을 정했다 (2026-12-04, Fable 검토의 지적을 반영했다). 0003의 9의 단계 1(메시지, 탑 계산, 값 파일, 정의 파일, 구조 검사)과 단계 2(물음과 답의 단계, 로봇 포트와 가짜 로봇, 열 거르기, 집기·쌓기 솜씨, 처음 쌓기 흐름, 가짜 세상과 가짜 인식)를 만들었다: 가짜 셋으로 45개를 끝까지 쌓는다. horibot이 [0050](https://github.com/horilab/horibot/blob/main/docs/decisions/0050-application-path.md)으로 응용 길의 첫 묶음을 정해, 0002, 0003과 로봇 포트를 거기에 맞췄다 (2026-12-04). 다음은 단계 3(모듈 틀, 기록기, 게임을 모듈로)이다. 그 앞에 고를 셋(모듈 안의 흐름은 스레드, 띄우개는 직접 짜기, horibot 실행 파일은 고정한 태그에서 레포 안에 깔기)은 0003의 7에서 정했다. 기대는 것이 없는 단계 4(블록 MJCF)와 7(규칙 엔진, 정책 0판)은 그사이에 앞당길 수 있다. 단계 5(시뮬레이션 쌓기)는 horibot의 1.0 태그 뒤다.**
 
 첫 작업은 젠가로 정했고([0001](decisions/0001-jenga.md)), horibot과 응용의 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](https://github.com/horilab/horibot/blob/main/docs/decisions/0046-software-foundation.md)에서 정했다. horibot은 컨트롤러 서비스와 펜던트 화면이 돌고, 응용 길(로봇 모듈의 버스)은 아직 없다.
 
@@ -21,12 +21,13 @@
 - NAS: 폴더, Postgres, MLflow, 올리기와 백업.
 - 실물은 계단으로 간다: 탑 없이 이동·잠금·정지 → 탑 쌓기 → 밀고 빼기 한 번씩 → 한 판.
 
-0003의 7의 "아직 정하지 않은 것"(띄우개, horibot 실행 파일을 띄우는 법, 모듈 안의 흐름, 실물 인식의 라이브러리)은 그 단계 전에 후보를 견주어 고르고 허락받는다. horibot의 순서는 horibot의 [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)에 있다.
+실물 인식의 라이브러리는 그 단계 전에 후보를 견주어 고르고 허락받는다 (0003의 7). horibot의 순서는 horibot의 [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)에 있다.
 
 ### horibot 세션에 넘길 것
 
 [0002](decisions/0002-robot-contract.md)의 영향에 적은 것은 horibot이 0050의 만드는 순서에 넣었다 (2026-12-04). 새로 넘길 것:
 - 자세 표에 쌓기 자리마다 놓은 뒤 물러나는 법을 실어 달라: 곧게 12 mm, 15층 +1은 끝점을 14 mm 올리며 도구를 블록 가로축 둘레로 12° 돌리는 직선 (0003의 3). 탑은 당기지 않는다.
+- 0046의 13의 "띄우개를 직접 짤지 있는 도구를 쓸지"는 jenga 0003의 7에서 정했다: 직접 짠다 (honcho, supervisor, process-compose를 견줬다).
 
 사용자가 horibot 세션에 넘긴다. 이 세션은 horibot 파일을 고치지 않는다.
 
