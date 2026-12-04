@@ -1,0 +1,147 @@
+"""가짜 로봇: 정한 대로 답하고, 흐름이 틀린 물음(잠금 중 움직임 등)은 바로 드러낸다."""
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+from horilab_msgs import Pose
+from horilab_robot import (
+    Attach,
+    Box,
+    Detach,
+    Grip,
+    GripAction,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Lock,
+    Moved,
+    Named,
+    PathTo,
+    ReadState,
+    Resume,
+    RobotState,
+    SceneSet,
+    Stopped,
+    TakeControl,
+    Unlocked,
+    WaitUnlock,
+)
+from horilab_robot.fake import FakeRobot
+
+DOWN = [1.0, 0.0, 0.0, 0.0]  # 도구 z가 아래
+
+
+def pose(x: float, y: float, z: float) -> Pose:
+    return Pose(xyz_mm=[x, y, z], quat_xyzw=DOWN)
+
+
+class Floor:
+    """z = 10 mm에 닿는 세상. 잡으면 폭 10 mm에서 막힌다."""
+
+    def __init__(self) -> None:
+        self.released: list[NDArray[np.float64]] = []
+
+    def grasp(self, tcp: NDArray[np.float64], action: GripAction, width: float) -> float | None:
+        return 0.010 if action == "expand" else None
+
+    def release(self, tcp: NDArray[np.float64]) -> None:
+        self.released.append(tcp)
+
+    def contact(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
+        z0, z1 = start[2, 3], end[2, 3]
+        if z1 > 0.010:
+            return None
+        return (z0 - 0.010) / (z0 - z1)
+
+
+def test_moves_follow_the_pose_table_and_lines() -> None:
+    robot = FakeRobot(poses={"jenga/대기": pose(0, -200, 300)})
+    reply = robot.answer(PathTo(to=Named(name="jenga/대기")))
+    assert isinstance(reply, Moved) and reply.tcp == pose(0, -200, 300)
+    assert robot.at == "jenga/대기"
+    reply = robot.answer(PathTo(to=Named(name="모르는 자세")))
+    assert isinstance(reply, Moved) and reply.tcp is None
+    robot.answer(Line(to=pose(100, 0, 50)))
+    assert robot.at is None
+    assert robot.tcp is not None and robot.tcp[:3, 3] == pytest.approx([0.1, 0.0, 0.05])
+
+
+def test_guarded_line_stops_where_the_world_is_touched() -> None:
+    robot = FakeRobot(world=Floor())
+    robot.answer(Line(to=pose(0, 0, 50)))
+    reply = robot.answer(GuardedLine(to=pose(0, 0, -30), speed_mm_s=10.0, load_rise_percent=5.0))
+    assert isinstance(reply, Guarded) and reply.tripped
+    assert reply.tcp.xyz_mm == pytest.approx([0.0, 0.0, 10.0])
+    reply = robot.answer(GuardedLine(to=pose(0, 0, 40), speed_mm_s=10.0, load_rise_percent=5.0))
+    assert isinstance(reply, Guarded) and not reply.tripped
+
+
+def test_grip_asks_the_world() -> None:
+    world = Floor()
+    robot = FakeRobot(world=world)
+    robot.answer(Line(to=pose(0, 0, 13.5)))
+    reply = robot.answer(Grip(action="expand", width_mm=14.0))
+    assert isinstance(reply, Gripped) and reply.holding
+    assert reply.width_mm == pytest.approx(10.0)
+    reply = robot.answer(Grip(action="release", width_mm=0.0))
+    assert reply == Gripped(holding=False, width_mm=0.0)
+    assert len(world.released) == 1
+
+
+def test_no_motion_while_locked_and_the_human_unlocks() -> None:
+    done: list[str] = []
+    robot = FakeRobot(human=done.append)
+    robot.answer(Lock(reason="블록을 채워 주세요"))
+    with pytest.raises(AssertionError, match="잠금"):
+        robot.answer(Line(to=pose(0, 0, 50)))
+    assert robot.answer(WaitUnlock()) == Unlocked()
+    assert done == ["블록을 채워 주세요"]
+    assert robot.locks == [("블록을 채워 주세요", None)]
+    robot.answer(Line(to=pose(0, 0, 50)))
+
+
+def test_a_stop_needs_resume_and_control_before_moving_again() -> None:
+    robot = FakeRobot(stops={2: "stop"})
+    robot.answer(Line(to=pose(0, 0, 100)))
+    with pytest.raises(Stopped) as stopped:
+        robot.answer(Line(to=pose(0, 0, 0)))
+    assert stopped.value.cause == "stop"
+    assert robot.tcp is not None and robot.tcp[2, 3] == pytest.approx(0.05)  # 가운데서 섰다
+    with pytest.raises(AssertionError, match="조종권"):
+        robot.answer(Line(to=pose(0, 0, 100)))
+    robot.answer(Resume(cause="stop"))
+    robot.answer(TakeControl())
+    robot.answer(Line(to=pose(0, 0, 100)))
+
+
+def test_a_takeover_locks_until_the_human_resumes() -> None:
+    robot = FakeRobot(stops={1: "takeover"})
+    with pytest.raises(Stopped):
+        robot.answer(PathTo(to=Named(name="jenga/대기")))
+    assert robot.locked is not None
+    robot.answer(Resume(cause="takeover"))
+    robot.answer(TakeControl())
+    assert robot.locked is None
+
+
+def test_reaching_the_rest_temperature_is_a_heat_stop() -> None:
+    robot = FakeRobot(temp_c=49.5, heat_per_motion_c=1.0)
+    with pytest.raises(Stopped) as stopped:
+        robot.answer(Line(to=pose(0, 0, 100)))
+    assert stopped.value.cause == "heat"
+    state = robot.answer(ReadState())
+    assert isinstance(state, RobotState) and max(t for t in state.temp_c if t) >= 50.0
+
+
+def test_attach_takes_the_object_out_of_its_group_and_detach_puts_it_back() -> None:
+    robot = FakeRobot()
+    box = Box(pose=pose(0, 0, 9), size_mm=[75.0, 25.0, 18.0])
+    robot.answer(SceneSet(group="집는 자리", boxes={"블록": box}))
+    robot.answer(Attach(name="블록", box=box))
+    assert robot.scene["집는 자리"] == {}
+    robot.answer(Detach(name="블록", group="탑"))
+    assert robot.scene["탑"] == {"블록": box}
+    with pytest.raises(AssertionError, match="붙이지 않은"):
+        robot.answer(Detach(name="블록", group="탑"))

@@ -1,0 +1,25 @@
+[project]
+name = "jenga-skills"
+version = "0.1.0"
+description = "솜씨: 보기, 집기, 쌓기, 대기 자세로. 로봇과 인식에 보낼 물음을 내는 단계 생성기다. 시험용 가짜 세상과 가짜 인식을 같이 둔다 (docs/decisions/0003-run-side-structure.md)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "horilab-robot",
+    "jenga-msgs",
+    "jenga-tower",
+    "numpy>=2.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+horilab-robot = { workspace = true }
+jenga-msgs = { workspace = true }
+jenga-tower = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

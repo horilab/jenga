@@ -1,0 +1,20 @@
+[project]
+name = "horilab-robot"
+version = "0.1.0"
+description = "로봇 포트: 솜씨가 로봇에 보내는 물음과 답, 시험용 가짜 로봇, 열 거르기. 버스 어댑터는 horibot의 응용 길이 생긴 뒤 더한다 (jenga docs/decisions/0003-run-side-structure.md)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "numpy>=2.5",
+    "pydantic>=2.14",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

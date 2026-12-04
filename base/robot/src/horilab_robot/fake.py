@@ -1,0 +1,254 @@
+"""시험용 가짜 로봇 (jenga 0003의 8): 로봇 포트의 물음에 정한 대로 답한다. 기구학은 흉내 내지 않는다.
+
+- 이름 자세의 끝점은 표(`poses`)로 받는다. 표에 없는 이름이나 관절 각으로 가면 끝점을 모른다.
+- 직선은 끝점을 그 자세로 옮긴다. 지킴이 있는 직선은 세상(`World`)에 처음 닿는 곳을 묻는다.
+- 그리퍼의 잡기와 풀기는 세상에 알린다. 세상이 없으면 잡히는 것이 없다.
+- 서보 온도는 움직임 물음마다 정한 만큼 오르고, 쉬는 동안 기다리면 정한 빠르기로 내린다. 쉬는 기준에 닿으면 과열
+  보호 정지로 선다.
+- 시험이 정한 차례의 움직임 물음에서 선다 (`stops`). 잠금 동안, 조종권이 없을 때, 쉬는 동안 움직이라고 하면 흐름이
+  틀린 것이라 AssertionError를 낸다.
+- 잠금이 풀리기를 기다리면 `human`을, 멈춤 뒤 이어 가기를 기다리면 `on_resume`을 부른다. 시험은 거기서 사람이 하는
+  일(블록 채우기, 탑 고치기)을 세상에 한다.
+"""
+
+from collections.abc import Callable
+from typing import Protocol
+
+import numpy as np
+from numpy.typing import NDArray
+
+from horilab_msgs import Ask, Pose, Wait, Waited
+from horilab_robot.asks import (
+    Attach,
+    Box,
+    Detach,
+    Done,
+    Grip,
+    GripAction,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Joints,
+    Line,
+    Lock,
+    Moved,
+    Named,
+    PathTo,
+    ReadState,
+    Rest,
+    Resume,
+    RobotState,
+    SceneSet,
+    StopCause,
+    Stopped,
+    TakeControl,
+    Unlocked,
+    WaitUnlock,
+    Wake,
+)
+
+MM = 1e-3
+SERVOS = 7
+"""관절 J1~J6과 그리퍼."""
+
+
+class World(Protocol):
+    """가짜 로봇이 움직이는 세상. 자세는 셀 좌표계의 4×4 행렬, 길이는 m다."""
+
+    def grasp(self, tcp: NDArray[np.float64], action: GripAction, width: float) -> float | None:
+        """손가락이 tcp에서 action으로 width를 향해 갈 때 막혀 서는 폭. 잡히는 것이 없으면 None."""
+        ...
+
+    def release(self, tcp: NDArray[np.float64]) -> None:
+        """쥔 것을 tcp에서 놓는다."""
+        ...
+
+    def contact(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
+        """끝점이 start에서 end로 곧게 갈 때 처음 닿는 곳 (0~1의 비율). 닿지 않으면 None."""
+        ...
+
+
+def between(start: NDArray[np.float64], end: NDArray[np.float64], f: float) -> NDArray[np.float64]:
+    """start에서 end로 f만큼 간 자세 (방향은 end)."""
+    T = end.copy()
+    T[:3, 3] = start[:3, 3] + f * (end[:3, 3] - start[:3, 3])
+    return T
+
+
+class FakeRobot:
+    """가짜 로봇. `answer`가 물음 하나에 답한다."""
+
+    def __init__(
+        self,
+        *,
+        world: World | None = None,
+        poses: dict[str, Pose] | None = None,
+        temp_c: float = 35.0,
+        temp_warn_c: float = 45.0,
+        temp_rest_c: float = 50.0,
+        ambient_c: float = 25.0,
+        heat_per_motion_c: float = 0.0,
+        cool_per_s_c: float = 0.0,
+        stops: dict[int, StopCause] | None = None,
+        human: Callable[[str], None] | None = None,
+        on_resume: Callable[[StopCause], None] | None = None,
+        max_asks: int = 100_000,
+    ) -> None:
+        self.world = world
+        self.poses = dict(poses or {})
+        self.temp_c = [temp_c] * SERVOS
+        self.temp_warn_c = temp_warn_c
+        self.temp_rest_c = temp_rest_c
+        self.ambient_c = ambient_c
+        self.heat_per_motion_c = heat_per_motion_c
+        self.cool_per_s_c = cool_per_s_c
+        self.stops: dict[int, StopCause] = dict(stops or {})
+        """움직임 물음의 차례(1부터) → 그때 서는 까닭"""
+        self.human = human
+        self.on_resume = on_resume
+        self.max_asks = max_asks
+
+        self.tcp: NDArray[np.float64] | None = None
+        self.at: str | None = None
+        """마지막으로 길 찾아 간 이름 자세. 그 뒤 움직였으면 없다"""
+        self.holding = False
+        self.width_mm = 0.0
+        self.locked: str | None = None
+        """걸린 잠금의 까닭"""
+        self.control = True
+        self.resting = False
+        self.time_s = 0.0
+        self.motions = 0
+        self.log: list[Ask] = []
+        self.locks: list[tuple[str, str | None]] = []
+        """걸린 잠금마다 (까닭, 그때의 이름 자세)"""
+        self.scene: dict[str, dict[str, Box]] = {}
+        self.attached: dict[str, Box] = {}
+
+    def answer(self, q: Ask) -> object:
+        """물음 하나에 답한다."""
+        self.log.append(q)
+        assert len(self.log) <= self.max_asks, "흐름이 끝나지 않는다 (물음이 너무 많다)"
+        if isinstance(q, PathTo | Line | GuardedLine):
+            return self._move(q)
+        if isinstance(q, Grip):
+            return self._grip(q)
+        if isinstance(q, SceneSet):
+            self.scene[q.group] = dict(q.boxes)
+            return Done()
+        if isinstance(q, Attach):
+            for boxes in self.scene.values():
+                boxes.pop(q.name, None)
+            self.attached[q.name] = q.box
+            return Done()
+        if isinstance(q, Detach):
+            assert q.name in self.attached, f"붙이지 않은 것을 떼라고 했다: {q.name}"
+            self.scene.setdefault(q.group, {})[q.name] = self.attached.pop(q.name)
+            return Done()
+        if isinstance(q, Lock):
+            self.locked = q.reason
+            self.locks.append((q.reason, self.at))
+            return Done()
+        if isinstance(q, WaitUnlock):
+            if self.locked is not None:
+                if self.human is not None:
+                    self.human(self.locked)
+                self.locked = None
+            return Unlocked()
+        if isinstance(q, Resume):
+            if self.on_resume is not None:
+                self.on_resume(q.cause)
+            if q.cause == "takeover":
+                self.locked = None
+            if q.cause == "heat":
+                self.temp_c = [min(t, self.temp_warn_c - 5.0) for t in self.temp_c]
+            return Done()
+        if isinstance(q, TakeControl):
+            self.control = True
+            return Done()
+        if isinstance(q, ReadState):
+            return RobotState(
+                tcp=None if self.tcp is None else Pose.from_matrix(self.tcp),
+                holding=self.holding,
+                temp_c=list(self.temp_c),
+                temp_warn_c=self.temp_warn_c,
+                temp_rest_c=self.temp_rest_c,
+            )
+        if isinstance(q, Rest):
+            self._may_move(q)
+            assert not self.holding, "쥔 채 쉬러 가라고 했다"
+            self.resting, self.tcp, self.at = True, None, None
+            return Done()
+        if isinstance(q, Wake):
+            assert self.resting, "쉬지 않는데 일어나라고 했다"
+            self.resting, self.at = False, None
+            return Done()
+        if isinstance(q, Wait):
+            self.time_s += q.seconds
+            if self.resting:
+                drop = self.cool_per_s_c * q.seconds
+                self.temp_c = [max(self.ambient_c, t - drop) for t in self.temp_c]
+            return Waited()
+        raise TypeError(f"가짜 로봇이 모르는 물음이다: {type(q).__name__}")
+
+    def _may_move(self, q: Ask) -> None:
+        assert self.locked is None, f"잠금 중에 움직이라고 했다: {type(q).__name__}"
+        assert self.control, f"조종권 없이 움직이라고 했다: {type(q).__name__}"
+        assert not self.resting, f"쉬는 동안 움직이라고 했다: {type(q).__name__}"
+
+    def _stop(self, cause: StopCause, q: Ask) -> None:
+        if isinstance(q, Line | GuardedLine) and self.tcp is not None:
+            self.tcp = between(self.tcp, q.to.to_matrix(), 0.5)
+        self.at = None
+        self.control = False
+        if cause == "takeover":
+            self.locked = "사람 끼어들기"
+        raise Stopped(cause, q)
+
+    def _move(self, q: PathTo | Line | GuardedLine) -> Moved | Guarded:
+        self._may_move(q)
+        self.motions += 1
+        self.temp_c = [t + self.heat_per_motion_c for t in self.temp_c]
+        cause = self.stops.pop(self.motions, None)
+        if cause is not None:
+            self._stop(cause, q)
+        if max(self.temp_c) >= self.temp_rest_c:
+            self._stop("heat", q)
+        if isinstance(q, PathTo):
+            goal = q.to
+            if isinstance(goal, Named):
+                pose = self.poses.get(goal.name)
+                self.tcp, self.at = (None if pose is None else pose.to_matrix()), goal.name
+            elif isinstance(goal, Joints):
+                self.tcp, self.at = None, None
+            else:
+                self.tcp, self.at = goal.pose.to_matrix(), None
+            return Moved(tcp=None if self.tcp is None else Pose.from_matrix(self.tcp))
+        end = q.to.to_matrix()
+        self.at = None
+        if isinstance(q, Line):
+            self.tcp = end
+            return Moved(tcp=q.to)
+        start = self.tcp
+        f = None if self.world is None or start is None else self.world.contact(start, end)
+        self.tcp = end if f is None or start is None else between(start, end, f)
+        return Guarded(tcp=Pose.from_matrix(self.tcp), tripped=f is not None)
+
+    def _grip(self, q: Grip) -> Gripped:
+        self._may_move(q)
+        if q.action == "move":
+            assert not self.holding, "쥔 채 그리퍼 폭을 옮기라고 했다 (풀기는 release다)"
+            self.width_mm = q.width_mm
+        elif q.action in ("expand", "close"):
+            assert not self.holding, "쥔 채 다시 잡으라고 했다"
+            blocked = None
+            if self.world is not None and self.tcp is not None:
+                blocked = self.world.grasp(self.tcp, q.action, q.width_mm * MM)
+            self.holding = blocked is not None
+            self.width_mm = q.width_mm if blocked is None else blocked / MM
+        else:
+            if self.holding and self.world is not None and self.tcp is not None:
+                self.world.release(self.tcp)
+            self.holding = False
+            self.width_mm = q.width_mm
+        return Gripped(holding=self.holding, width_mm=self.width_mm)

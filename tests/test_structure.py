@@ -16,8 +16,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# 폴더마다 패키지 import 이름의 앞머리: platform/은 여러 응용이 같이 쓸 바탕, modules/는 젠가 실행 모듈이다.
-PREFIXES = {"platform": "horilab_", "modules": "jenga_"}
+# 폴더마다 패키지 import 이름의 앞머리: base/는 여러 응용이 같이 쓸 바탕, modules/는 젠가 실행 모듈이다.
+PREFIXES = {"base": "horilab_", "modules": "jenga_"}
 
 # 실행 쪽이 horibot에서 부를 수 있는 것은 버스 패키지뿐이다. 모듈과는 Zenoh 메시지로만 말한다 (경계 1).
 HORIBOT_ALLOWED = {"horibot_bus"}
@@ -101,7 +101,7 @@ INTERNAL_PREFIXES = ("horibot_", "horilab_", "jenga_")
 
 
 def _projects() -> dict[str, Path]:
-    """platform/과 modules/ 아래 pyproject.toml이 있는 폴더를 import 이름으로 찾는다."""
+    """base/와 modules/ 아래 pyproject.toml이 있는 폴더를 import 이름으로 찾는다."""
     found: dict[str, Path] = {}
     for folder, prefix in PREFIXES.items():
         base = ROOT / folder
@@ -144,7 +144,7 @@ _DISTRIBUTIONS = importlib.metadata.packages_distributions()
 
 
 def test_packages_live_under_their_import_name() -> None:
-    """platform/<이름>은 horilab_<이름>, modules/<이름>은 jenga_<이름>을 src/ 아래에 둔다."""
+    """base/<이름>은 horilab_<이름>, modules/<이름>은 jenga_<이름>을 src/ 아래에 둔다."""
     for name, path in PROJECTS.items():
         assert (path / "src" / name).is_dir(), f"{path.relative_to(ROOT)}: src/{name}/가 없다"
 

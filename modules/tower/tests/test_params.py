@@ -1,5 +1,6 @@
 """값 파일 읽기: 레포의 파일이 SI로 읽히고, 어긋난 파일은 읽을 때 실패한다."""
 
+import math
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,13 @@ def test_repo_params_load_in_si() -> None:
     assert p.tower.layers == 15
     assert p.build.side_approach == {(15, 1)}
     assert p.diff.shift == pytest.approx(0.003)
+    assert p.grip.tcp_below_top == pytest.approx(0.0045)
+    assert p.pick.x == pytest.approx((0.100, 0.240))
+    assert p.pick.y == pytest.approx((-0.235, -0.095))
+    assert p.stack.gap == pytest.approx(0.001)
+    assert p.stack.tolerance_yaw == pytest.approx(math.radians(5.0))
+    assert p.scene.stale_above == pytest.approx(0.075)
+    assert p.heat.check_s == pytest.approx(60.0)
 
 
 @pytest.mark.parametrize(
@@ -53,6 +61,13 @@ def test_unknown_or_missing_keys_fail(change: Any, message: str) -> None:
         ("tower", "layers", 0),
         ("block", "thickness_mm", 0.0),
         ("diff", "shift_mm", -1.0),
+        ("grip", "expand_to_mm", 9.0),
+        ("pick", "x_mm", [240.0, 100.0]),
+        ("stack", "gap_mm", -1.0),
+        ("stack", "retreat_mm", 4.0),
+        ("stack", "retries", -1),
+        ("scene", "stale_margin_mm", 0.0),
+        ("heat", "check_s", 0.0),
     ],
 )
 def test_bad_values_fail(table: str, key: str, value: Any) -> None:

@@ -51,6 +51,31 @@
       "title": "Block",
       "type": "object"
     },
+    "Look": {
+      "additionalProperties": false,
+      "description": "보라: 팔이 보는 자세에 선 뒤 한 장으로 본다. 답은 `Seen`이다.",
+      "properties": {
+        "view": {
+          "description": "팔이 선 보는 자세의 이름 (응용 자세)",
+          "title": "View",
+          "type": "string"
+        },
+        "what": {
+          "enum": [
+            "pick_area",
+            "tower"
+          ],
+          "title": "What",
+          "type": "string"
+        }
+      },
+      "required": [
+        "view",
+        "what"
+      ],
+      "title": "Look",
+      "type": "object"
+    },
     "MoveSeen": {
       "additionalProperties": false,
       "description": "차이로 본 수.",
@@ -166,6 +191,32 @@
         "quat_xyzw"
       ],
       "title": "Pose",
+      "type": "object"
+    },
+    "Seen": {
+      "additionalProperties": false,
+      "description": "본 블록.",
+      "properties": {
+        "t_ms": {
+          "description": "버스 시각 [ms]: 본 장의 때",
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        },
+        "blocks": {
+          "description": "본 블록의 자세와 믿음. 자리는 비워 둔다 (탑 계산이 맞춘다)",
+          "items": {
+            "$ref": "#/$defs/Block"
+          },
+          "title": "Blocks",
+          "type": "array"
+        }
+      },
+      "required": [
+        "t_ms",
+        "blocks"
+      ],
+      "title": "Seen",
       "type": "object"
     },
     "Slot": {

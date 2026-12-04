@@ -12,8 +12,8 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
 ## 이 레포만의 규칙
 
 - 경계 (0046의 4). 문서에만 두지 않고 `tests/test_structure.py`와 ruff 금지 목록(`pyproject.toml`)으로 막는다. 새 규칙을 정하면 거기에 먼저 넣는다.
-  - 실행 쪽(`platform/`, `modules/`)은 horibot에서 버스 패키지(`horibot_bus`)만 부르고, horibot 모듈과는 Zenoh 메시지로만 말한다. 로봇은 horibot의 로봇 모듈을 거쳐서만 움직이고, 컨트롤러에 직접 붙지 않는다.
-  - 바탕(`platform/`, `horilab_*`)은 젠가(`jenga_*`)를 부르지 않는다. 팔레타이징을 시작할 때 떼어 낸다.
+  - 실행 쪽(`base/`, `modules/`)은 horibot에서 버스 패키지(`horibot_bus`)만 부르고, horibot 모듈과는 Zenoh 메시지로만 말한다. 로봇은 horibot의 로봇 모듈을 거쳐서만 움직이고, 컨트롤러에 직접 붙지 않는다.
+  - 바탕(`base/`, `horilab_*`)은 젠가(`jenga_*`)를 부르지 않는다. 팔레타이징을 시작할 때 떼어 낸다.
   - 정책(`jenga_policy`)은 통신하지 않는다: Zenoh, 버스, 로봇을 부르지 않고 받은 값에서 낼 값만 계산한다. 통신과 기록은 정책 실행기가 한다.
   - 대결 중 도는 모듈은 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다.
   - 시뮬레이션 입구는 `jenga_sim`과 평가 도구만 쓴다.
@@ -33,7 +33,7 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - `uv run pyright`
   - `uv run pytest` (CPU 수만큼의 프로세스로 나눠 돈다. 파일 하나만 볼 때는 `-n 0`)
 - 메시지 정의 파일 다시 뽑기: `uv run tools/schemas.py` (`jenga_msgs`나 `horilab_msgs`의 타입을 고치면 `schema/jenga-msgs.json`을 다시 뽑아 같이 커밋한다. 다르면 pytest가 알린다)
-- 새 패키지는 `platform/<이름>`(바탕, `horilab_<이름>`)이나 `modules/<이름>`(젠가, `jenga_<이름>`)에 두고, 루트 `pyproject.toml`의 의존성과 `tests/test_structure.py`의 허용 목록(`ALLOWED`)에 먼저 넣는다 ([0003](docs/decisions/0003-run-side-structure.md)의 1)
+- 새 패키지는 `base/<이름>`(바탕, `horilab_<이름>`)이나 `modules/<이름>`(젠가, `jenga_<이름>`)에 두고, 루트 `pyproject.toml`의 의존성과 `tests/test_structure.py`의 허용 목록(`ALLOWED`)에 먼저 넣는다 ([0003](docs/decisions/0003-run-side-structure.md)의 1)
 
 ## 문서 쓰는 법
 

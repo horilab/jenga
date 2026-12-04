@@ -6,7 +6,10 @@ requires-python = ">=3.12,<3.15"
 # 워크스페이스의 패키지를 다 건다: `uv sync` 하나로 모두 깔린다 (horibot의 루트와 같은 방식)
 dependencies = [
     "horilab-msgs",
+    "horilab-robot",
+    "jenga-game",
     "jenga-msgs",
+    "jenga-skills",
     "jenga-tower",
 ]
 
@@ -16,13 +19,16 @@ package = false
 link-mode = "copy"
 
 [tool.uv.workspace]
-# 바탕(horilab_*)은 platform/, 젠가 모듈(jenga_*)은 modules/에 둔다 (horibot 0046의 6, jenga 0003의 1).
+# 바탕(horilab_*)은 base/, 젠가 모듈(jenga_*)은 modules/에 둔다 (horibot 0046의 6, jenga 0003의 1).
 # 폴더는 첫 코드를 넣을 때 만든다. 설계 쪽(design/)은 따로 된 uv 프로젝트라 여기에 넣지 않는다.
-members = ["platform/*", "modules/*"]
+members = ["base/*", "modules/*"]
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
+horilab-robot = { workspace = true }
+jenga-game = { workspace = true }
 jenga-msgs = { workspace = true }
+jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }
 
 [dependency-groups]
@@ -57,14 +63,14 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003"]
 "scservo_sdk".msg = "서보 SDK는 horibot만 쓴다"
 
 [tool.ruff.lint.isort]
-# 워크스페이스의 패키지는 platform/*/src, modules/*/src에 있어 ruff가 스스로 찾지 못한다
+# 워크스페이스의 패키지는 base/*/src, modules/*/src에 있어 ruff가 스스로 찾지 못한다
 known-first-party = ["horilab_*", "jenga_*"]
 
 [tool.ruff.lint.per-file-ignores]
 # 시뮬레이션 입구는 jenga_sim과 평가 도구(horilab_learn)만 부른다. 금지 목록은 레포 전체에 걸려서 두 폴더에서만 풀고,
 # 정확한 경계는 구조 검사가 본다 (0003의 1)
 "modules/sim/**" = ["TID251"]
-"platform/learn/**" = ["TID251"]
+"base/learn/**" = ["TID251"]
 
 [tool.pyright]
 pythonVersion = "3.12"
@@ -73,8 +79,11 @@ venvPath = "."
 venv = ".venv"
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "platform", "modules"]
+testpaths = ["tests", "base", "modules"]
 python_files = ["test_*.py"]
+# 시험 파일은 폴더 경로에서 딴 이름(base.msgs.tests.test_pose 같은)으로 올라간다. 그래서 맨 위 폴더 이름은 표준
+# 라이브러리 모듈과 겹치면 안 된다: 겹치면 pytest가 표준 모듈(예: platform)을 그 폴더로 바꿔 올려, 그 모듈을 부르는
+# 라이브러리가 시험 중에 깨진다 (0003의 1)
 # 테스트를 CPU 수만큼의 프로세스로 나눠 돌린다. 파일 하나만 볼 때는 -n 0
 addopts = ["--import-mode=importlib", "-n", "auto", "--dist", "worksteal"]
 pythonpath = ["."]
