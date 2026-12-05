@@ -89,6 +89,8 @@ pythonVersion = "3.12"
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
+# 기본 제외 셋에 git에서 뺀 산출물 폴더(build/)를 더한다. 에이전트의 시험 스크립트가 거기 남는다
+exclude = ["**/node_modules", "**/__pycache__", "**/.*", "build"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "base", "modules"]
