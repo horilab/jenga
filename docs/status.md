@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-04
+마지막 갱신: 2026-12-06
 
 ## 지금 단계
 
@@ -25,19 +25,17 @@
 
 실물 인식의 라이브러리는 그 단계 전에 후보를 견주어 고르고 허락받는다 (0003의 7). horibot의 순서는 horibot의 [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)에 있다.
 
-### horibot 세션에 넘길 것
+### horibot에서 할 것
 
-[0002](decisions/0002-robot-contract.md)의 영향에 적은 것은 horibot이 0050의 만드는 순서에 넣었다 (2026-12-04). 새로 넘길 것:
+이 세션이 horibot에서 한다 (CLAUDE.md의 "두 레포를 한 세션에서"). [0002](decisions/0002-robot-contract.md)의 영향에 적은 것은 horibot이 0050의 만드는 순서에 넣었다 (2026-12-04). 더 할 것:
 - 자세 표에 쌓기 자리마다 놓은 뒤 물러나는 법을 실어 달라: 곧게 12 mm, 15층 +1은 끝점을 14 mm 올리며 도구를 블록 가로축 둘레로 12° 돌리는 직선 (0003의 3). 탑은 당기지 않는다.
 - 0046의 13의 "띄우개를 직접 짤지 있는 도구를 쓸지"는 jenga 0003의 7에서 정했다: 직접 짠다 (honcho, supervisor, process-compose를 견줬다).
 - 블록 MJCF 조각이 나왔다 (0050의 13, 만드는 순서 6에서 쓴다). 약속은 jenga 0002의 1의 시뮬레이션 입구에 있다: 이름 `block00` ~ `block44`, 손가락·그리퍼 모양은 contype 0, conaffinity 2(책상에도 닿으려면 6), 책상은 contype 4. 파일은 jenga 폴더에서 `uv run python -m jenga_sim --out <파일>`로 쓴다.
 - 자세 표의 꼴과 이름을 정했다 (0003의 3): `params/poses.json`은 `jenga_msgs.PoseTable`(만든 커밋과 명령, 이름 → 관절 각 여섯 [°])이고, 이름은 `jenga_skills.names`의 표다 (대기, 보기의 집는 자리·맨 위 층마다·둘레 차례·끝면, 쌓기, 밀기, 옆에서 잡기, 탑 위에 놓기). 밀기와 잡기의 끝점은 `studies/jenga.py`(커밋 4ce4602)와 같은 셈이고, 탑 위에 놓기는 32층까지다. 표에 없는 동작은 로봇이 못 하는 것으로 본다.
 
-사용자가 horibot 세션에 넘긴다. 이 세션은 horibot 파일을 고치지 않는다.
-
 ### 블록 날
 
-블록 날과 그 준비는 horibot [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)의 사용자 순서 5에 있다. 얇은 블록은 미리 표시하지 않고, 밀어 본 블록을 뺀 뒤 두께를 잰다. 로봇을 움직이는 날이라 horibot 세션이 이끈다. 블록으로 볼 것은 [0001](decisions/0001-jenga.md)의 "처음 뽑는 블록"이고, 젠가가 그날 받아 둘 기록은 [0002](decisions/0002-robot-contract.md)의 4다. 그 기록으로 실물 인식과 시뮬레이션 맞추기를 실물 없이 시작한다 (0046의 10).
+블록 날과 그 준비는 horibot [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)의 사용자 순서 5에 있다. 얇은 블록은 미리 표시하지 않고, 밀어 본 블록을 뺀 뒤 두께를 잰다. 로봇을 움직이는 날도 이 세션이 이끈다. 블록으로 볼 것은 [0001](decisions/0001-jenga.md)의 "처음 뽑는 블록"이고, 젠가가 그날 받아 둘 기록은 [0002](decisions/0002-robot-contract.md)의 4다. 그 기록으로 실물 인식과 시뮬레이션 맞추기를 실물 없이 시작한다 (0046의 10).
 
 ### 젠가 프로그램을 짤 때 정할 것
 
@@ -55,4 +53,3 @@
 ## 남은 질문
 
 - 젠가 안내를 horibot의 작업 안내 사이트 하나에 넣는 법: 설계 코드를 옮길 때 정한다 (0046의 13. 기우는 쪽: horibot의 안내 만들기가 옆 레포의 안내 묶음을 같이 읽는다).
-- 실물에서 젠가를 돌리는 날(쌓기, 한 판)을 어느 세션이 이끌지: CLAUDE.md는 실물 날을 horibot 세션에 두는데, 그날 돌리는 프로그램은 jenga다. 실물 쌓기 전에 정한다.

@@ -6,7 +6,7 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
 
 1. [docs/intent.md](docs/intent.md)를 읽는다. 사용자의 의도와 연구 방향이다. 설계, 검토, 실물 판의 계획은 먼저 이 문서와 맞는지 본다.
 2. [docs/status.md](docs/status.md)를 읽고 지금 단계와 다음 할 일을 확인한다.
-3. horibot의 [CLAUDE.md](../horibot/CLAUDE.md)에서 "작업 방식"과 "문서 쓰는 법"을 읽는다. 이 레포도 그대로 따르고, 다른 것만 아래에 적는다. horibot의 세션 시작 절차(부품표, 작업 안내 메모)와 명령은 horibot 세션의 일이다.
+3. horibot의 [CLAUDE.md](../horibot/CLAUDE.md)를 읽는다. 이 세션이 horibot까지 맡는다 (아래 "두 레포를 한 세션에서"). 이 레포도 그 "작업 방식"과 "문서 쓰는 법"을 따르고, 다른 것만 아래에 적는다. horibot 일을 하는 날은 horibot의 세션 시작 절차(status.md, 부품표, 작업 안내 메모, 용량 정리)도 한다.
 4. 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](../horibot/docs/decisions/0046-software-foundation.md)이다. 작업에 필요한 절만 읽는다.
 5. `docs-local/`이 있으면 개인 참고 자료다. 작업에 꼭 필요한 정보는 여기에 두지 않는다.
 
@@ -20,9 +20,9 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - 시뮬레이션 입구는 `jenga_sim`과 평가 도구만 쓴다.
   - 화면(`web/`)은 백엔드만 안다. Zenoh와 horibot 코드를 쓰지 않는다.
   - 설계 쪽(`design/`)은 따로 된 uv 프로젝트이고, horibot 설계 패키지는 허용 목록(`parts/shapes`, `printcheck`, `slicing`, `guide`, 팔 모델 입구)만 부른다 ([0040](../horibot/docs/decisions/0040-github-organization.md)).
-- horibot 레포의 파일은 이 세션에서 고치지 않는다. horibot 세션이 같은 폴더에서 일하고 있을 수 있다. horibot 쪽에 필요한 것(로봇 모듈, 컨트롤러 기능, 시뮬레이션 입구, 팔 모델 입구, horibot에 남은 젠가 설계 코드)은 사용자에게 알려 horibot 세션에 맡긴다. horibot의 파일은 읽고 명령은 돌리기만 한다.
+- 두 레포를 한 세션에서. 이 세션이 horibot 파일도 고치고(로봇 모듈, 컨트롤러 기능, 시뮬레이션 입구, 팔 모델 입구, 팔 부품), horibot 세션은 따로 띄우지 않는다. 두 세션 사이에 말을 옮기는 일과 그때 생기는 실수를 없애고, 같은 폴더를 두 세션이 동시에 고치지 않게 하려는 것이다. horibot 일은 horibot CLAUDE.md의 규칙(작업 방식, 자주 쓰는 명령, 커밋 전 검사)을 따르고, 커밋은 레포마다 따로 한다. 위의 코드 경계는 그대로다.
 - 젠가 설계 코드(블록, 젠가 검토, 3D 페이지 "젠가 탑과 자세", 블록 출력 묶음)는 horibot에 팔 모델 입구가 생길 때까지 horibot의 `packages/design/`에 있다. 그 명령은 horibot 폴더에서 돈다 (horibot CLAUDE.md의 자주 쓰는 명령).
-- 실물 로봇을 움직이는 날은 horibot 세션이 이끈다 (블록 날은 horibot status.md의 사용자 순서 5).
+- 실물 로봇을 움직이는 날도 이 세션이 이끈다. 실물을 움직이는 명령은 horibot CLAUDE.md대로 확인을 받은 뒤에 보낸다.
 - 대결 기록, 데이터셋, 모델(`records/`, `datasets/`, `models/`)은 git에서 빼고 비공개로 NAS에 둔다 (0046의 3).
 
 ## 자주 쓰는 명령
