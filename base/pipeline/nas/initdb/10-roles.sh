@@ -7,4 +7,6 @@ CREATE ROLE mlflow LOGIN PASSWORD '${MLFLOW_DB_PASSWORD}';
 CREATE DATABASE mlflow OWNER mlflow;
 CREATE ROLE horilab LOGIN PASSWORD '${HORILAB_DB_PASSWORD}';
 CREATE DATABASE horilab OWNER horilab;
+-- horilab_pipeline의 시험이 시험마다 칸(스키마)을 만들었다 지운다
+CREATE DATABASE horilab_test OWNER horilab;
 SQL
