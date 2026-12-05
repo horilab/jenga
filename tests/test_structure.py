@@ -98,6 +98,8 @@ LIVE_PACKAGES = {
     "jenga_tower",
 }
 NAS_LIBRARIES = {"psycopg", "sqlalchemy", "mlflow"}
+# 대결 중 도는 패키지는 학습과 파이프라인을 부르지 않는다. 모델은 `models/`의 파일로만 읽는다 (jenga 0008의 8).
+LEARNING_SIDE = {"horilab_learn", "horilab_pipeline"}
 
 INTERNAL_PREFIXES = ("horibot_", "horilab_", "jenga_")
 
@@ -218,6 +220,10 @@ def test_live_modules_stay_off_the_nas(name: str) -> None:
         found = imports & NAS_LIBRARIES
         assert not found, (
             f"{path.relative_to(ROOT)}: {sorted(found)}. 대결 중에는 NAS를 부르지 않는다"
+        )
+        found = imports & LEARNING_SIDE
+        assert not found, (
+            f"{path.relative_to(ROOT)}: {sorted(found)}. 대결 중에는 학습과 파이프라인을 부르지 않는다"
         )
 
 

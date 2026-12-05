@@ -16,7 +16,7 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - 실행 쪽(`base/`, `modules/`)은 horibot에서 버스 패키지(`horibot_bus`)만 부르고, horibot 모듈과는 Zenoh 메시지로만 말한다. 로봇은 horibot의 로봇 모듈을 거쳐서만 움직이고, 컨트롤러에 직접 붙지 않는다.
   - 바탕(`base/`, `horilab_*`)은 젠가(`jenga_*`)를 부르지 않는다. 팔레타이징을 시작할 때 떼어 낸다.
   - 정책(`jenga_policy`)은 통신하지 않는다: Zenoh, 버스, 로봇을 부르지 않고 받은 값에서 낼 값만 계산한다. 통신과 기록은 정책 실행기가 한다.
-  - 대결 중 도는 모듈은 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다.
+  - 대결 중 도는 모듈은 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다. 학습과 파이프라인(`horilab_learn`, `horilab_pipeline`)도 부르지 않고, 모델은 `models/`의 파일로만 읽는다 ([0008](docs/decisions/0008-learning-pipeline.md)의 8).
   - 시뮬레이션 입구는 `jenga_sim`과 평가 도구만 쓴다.
   - 화면(`web/`, `base/web`)은 백엔드만 안다. Zenoh와 horibot 코드를 쓰지 않는다. 바탕 화면 조각(`base/web`의 `@horilab/web`)은 젠가 화면을 모른다 (eslint 설정과 구조 검사).
   - 사람 확인 키는 `horilab_gateway`의 잠금 풀기 한 곳에서만 보낸다 (구조 검사, [0005](docs/decisions/0005-game-screen.md)).
