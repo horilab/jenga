@@ -4,10 +4,11 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
 
 ## 세션을 시작하면
 
-1. [docs/status.md](docs/status.md)를 읽고 지금 단계와 다음 할 일을 확인한다.
-2. horibot의 [CLAUDE.md](../horibot/CLAUDE.md)에서 "작업 방식"과 "문서 쓰는 법"을 읽는다. 이 레포도 그대로 따르고, 다른 것만 아래에 적는다. horibot의 세션 시작 절차(부품표, 작업 안내 메모)와 명령은 horibot 세션의 일이다.
-3. 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](../horibot/docs/decisions/0046-software-foundation.md)이다. 작업에 필요한 절만 읽는다.
-4. `docs-local/`이 있으면 개인 참고 자료다. 작업에 꼭 필요한 정보는 여기에 두지 않는다.
+1. [docs/intent.md](docs/intent.md)를 읽는다. 사용자의 의도와 연구 방향이다. 설계, 검토, 실물 판의 계획은 먼저 이 문서와 맞는지 본다.
+2. [docs/status.md](docs/status.md)를 읽고 지금 단계와 다음 할 일을 확인한다.
+3. horibot의 [CLAUDE.md](../horibot/CLAUDE.md)에서 "작업 방식"과 "문서 쓰는 법"을 읽는다. 이 레포도 그대로 따르고, 다른 것만 아래에 적는다. horibot의 세션 시작 절차(부품표, 작업 안내 메모)와 명령은 horibot 세션의 일이다.
+4. 구조, 데이터 흐름, 경계, 바탕 라이브러리는 horibot의 [0046](../horibot/docs/decisions/0046-software-foundation.md)이다. 작업에 필요한 절만 읽는다.
+5. `docs-local/`이 있으면 개인 참고 자료다. 작업에 꼭 필요한 정보는 여기에 두지 않는다.
 
 ## 이 레포만의 규칙
 
