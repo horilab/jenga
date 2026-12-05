@@ -29,7 +29,7 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
 ## 자주 쓰는 명령
 
 - 환경 맞추기: `uv sync`
-- 커밋 전 검사. Python(`.py`, `pyproject.toml`, `uv.lock`, `params/`, `schema/`)을 바꿨으면 넷 다 돌리고, 문서만 바꿨으면 돌리지 않는다:
+- 커밋 전 검사. Python(`.py`, `pyproject.toml`, `uv.lock`, `params/`, `schema/`, `base/`·`modules/` 아래의 새 폴더: 워크스페이스 멤버라 `pyproject.toml`이 없으면 uv가 멈춘다)을 바꿨으면 넷 다 돌리고, 문서만 바꿨으면 돌리지 않는다:
   - `uv run ruff format --check .`
   - `uv run ruff check .`
   - `uv run pyright`

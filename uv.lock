@@ -6,6 +6,7 @@ requires-python = ">=3.12, <3.15"
 members = [
     "horilab-gateway",
     "horilab-msgs",
+    "horilab-pipeline",
     "horilab-policy",
     "horilab-record",
     "horilab-robot",
@@ -208,6 +209,11 @@ requires-dist = [
 ]
 
 [[package]]
+name = "horilab-pipeline"
+version = "0.1.0"
+source = { editable = "base/pipeline" }
+
+[[package]]
 name = "horilab-policy"
 version = "0.1.0"
 source = { editable = "base/policy" }
@@ -360,6 +366,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "horilab-gateway" },
     { name = "horilab-msgs" },
+    { name = "horilab-pipeline" },
     { name = "horilab-policy" },
     { name = "horilab-record" },
     { name = "horilab-robot" },
@@ -387,6 +394,7 @@ dev = [
 requires-dist = [
     { name = "horilab-gateway", editable = "base/gateway" },
     { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-pipeline", editable = "base/pipeline" },
     { name = "horilab-policy", editable = "base/policy" },
     { name = "horilab-record", editable = "base/record" },
     { name = "horilab-robot", editable = "base/robot" },

@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "horilab-gateway",
     "horilab-msgs",
+    "horilab-pipeline",
     "horilab-policy",
     "horilab-record",
     "horilab-robot",
@@ -36,6 +37,7 @@ exclude = ["base/web"]
 [tool.uv.sources]
 horilab-gateway = { workspace = true }
 horilab-msgs = { workspace = true }
+horilab-pipeline = { workspace = true }
 horilab-policy = { workspace = true }
 horilab-record = { workspace = true }
 horilab-robot = { workspace = true }

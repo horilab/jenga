@@ -39,6 +39,7 @@ ALLOWED = {
     "horilab_policy": {"horilab_msgs"},
     "horilab_runner": {"horilab_msgs", "horilab_policy", "horilab_runtime"},
     "horilab_learn": {"horilab_msgs", "horilab_policy", "horilab_record", "horibot_sim"},
+    "horilab_pipeline": {"horilab_archive", "horilab_learn"},
     "horilab_gateway": {"horilab_msgs", "horilab_runtime"},
     "jenga_msgs": {"horilab_msgs"},
     "jenga_tower": {"horilab_msgs", "jenga_msgs"},
