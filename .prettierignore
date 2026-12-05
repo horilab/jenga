@@ -1,0 +1,5 @@
+node_modules/
+dist/
+pnpm-lock.yaml
+# 뽑은 파일: 모양은 json-schema-to-typescript가 정한다 (uv run tools/schemas.py)
+base/web/src/api.ts

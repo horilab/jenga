@@ -1,0 +1,72 @@
+@import "tailwindcss";
+/* 바탕 화면 조각도 같은 낱말을 쓴다 */
+@source "../../base/web/src";
+
+/*
+ * 색 변수 (0005의 2): 밝게와 어둡게 두 벌이고 기기 설정을 따른다. 정지, 무너졌다, 잠김의 색은 두 모드에서 뜻이 같다.
+ */
+:root {
+  --ground: #f2f3f0;
+  --surface: #ffffff;
+  --sunken: #f6f7f4;
+  --ink: #1b1f23;
+  --muted: #56606a;
+  --line: #d8dcd5;
+  --accent: #1d5c8c;
+  --on-accent: #ffffff;
+  --accent-soft: #e2ecf5;
+  --danger: #b3261e;
+  --on-danger: #ffffff;
+  --warn: #7a4f00;
+  --warn-line: #d9a53a;
+  --warn-soft: #fbf0d9;
+  --ok: #2e7d32;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #111315;
+    --surface: #1a1d21;
+    --sunken: #15181b;
+    --ink: #e6e9ec;
+    --muted: #a2abb4;
+    --line: #2d3339;
+    --accent: #7fb2dd;
+    --on-accent: #0c1824;
+    --accent-soft: #1b2b39;
+    --danger: #c2362e;
+    --on-danger: #ffffff;
+    --warn: #f1b74f;
+    --warn-line: #a87a22;
+    --warn-soft: #33270f;
+    --ok: #6cc072;
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-sunken: var(--sunken);
+  --color-ink: var(--ink);
+  --color-mute: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-danger: var(--danger);
+  --color-on-danger: var(--on-danger);
+  --color-warn: var(--warn);
+  --color-warn-line: var(--warn-line);
+  --color-warn-soft: var(--warn-soft);
+  --color-ok: var(--ok);
+  --font-sans: "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-sans);
+}

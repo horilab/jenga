@@ -56,3 +56,8 @@ def policies(app: str) -> str:
 def decisions(app: str, name: str) -> str:
     """정책 결정의 기록 (`Decision`): 묻고 답은 기록기에 가지 않아 실행기가 다시 낸다."""
     return f"{app}/decisions/{name}"
+
+
+def press(app: str) -> str:
+    """화면의 누름 기록 (`horilab_gateway.Press`): 백엔드가 받은 누름마다 낸다 (jenga 0005의 3)."""
+    return f"{app}/screen/press"

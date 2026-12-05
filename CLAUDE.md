@@ -18,7 +18,8 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - 정책(`jenga_policy`)은 통신하지 않는다: Zenoh, 버스, 로봇을 부르지 않고 받은 값에서 낼 값만 계산한다. 통신과 기록은 정책 실행기가 한다.
   - 대결 중 도는 모듈은 DB와 MLflow를 부르지 않는다. 게임이 도는 길에 NAS가 없다.
   - 시뮬레이션 입구는 `jenga_sim`과 평가 도구만 쓴다.
-  - 화면(`web/`)은 백엔드만 안다. Zenoh와 horibot 코드를 쓰지 않는다.
+  - 화면(`web/`, `base/web`)은 백엔드만 안다. Zenoh와 horibot 코드를 쓰지 않는다. 바탕 화면 조각(`base/web`의 `@horilab/web`)은 젠가 화면을 모른다 (eslint 설정과 구조 검사).
+  - 사람 확인 키는 `horilab_gateway`의 잠금 풀기 한 곳에서만 보낸다 (구조 검사, [0005](docs/decisions/0005-game-screen.md)).
   - 설계 쪽(`design/`)은 따로 된 uv 프로젝트이고, horibot 설계 패키지는 허용 목록(`parts/shapes`, `printcheck`, `slicing`, `guide`, 팔 모델 입구)만 부른다 ([0040](../horibot/docs/decisions/0040-github-organization.md)).
 - 두 레포를 한 세션에서. 이 세션이 horibot 파일도 고치고(로봇 모듈, 컨트롤러 기능, 시뮬레이션 입구, 팔 모델 입구, 팔 부품), horibot 세션은 따로 띄우지 않는다. 두 세션 사이에 말을 옮기는 일과 그때 생기는 실수를 없애고, 같은 폴더를 두 세션이 동시에 고치지 않게 하려는 것이다. horibot 일은 horibot CLAUDE.md의 규칙(작업 방식, 자주 쓰는 명령, 커밋 전 검사)을 따르고, 커밋은 레포마다 따로 한다. 위의 코드 경계는 그대로다.
 - 젠가 설계 코드(블록, 젠가 검토, 3D 페이지 "젠가 탑과 자세", 블록 출력 묶음)는 horibot에 팔 모델 입구가 생길 때까지 horibot의 `packages/design/`에 있다. 그 명령은 horibot 폴더에서 돈다 (horibot CLAUDE.md의 자주 쓰는 명령).
@@ -33,10 +34,12 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
   - `uv run ruff check .`
   - `uv run pyright`
   - `uv run pytest` (CPU 수만큼의 프로세스로 나눠 돈다. 파일 하나만 볼 때는 `-n 0`)
-- 메시지 정의 파일 다시 뽑기: `uv run tools/schemas.py` (`jenga_msgs`나 `horilab_msgs`의 타입을 고치면 `schema/jenga-msgs.json`을 다시 뽑아 같이 커밋한다. 다르면 pytest가 알린다)
+- 화면(`base/web/`, `web/`, 뿌리의 `package.json`·`pnpm-workspace.yaml`·`eslint.config.js` 등)을 바꿨으면 커밋 전에 넷을 더 돌린다: `corepack pnpm format:check`, `corepack pnpm lint`, `corepack pnpm typecheck`, `corepack pnpm test`. 꾸러미는 처음과 package.json을 고친 뒤 `corepack pnpm install`로 받는다 (올린 지 일주일이 안 된 판은 받지 않는다, `pnpm-workspace.yaml`). Python 꾸러미도 같은 규칙이라, 새로 받은 판의 올린 때를 `uv.lock`의 `upload-time`으로 보고 일주일이 안 됐으면 앞 판으로 묶는다 (`uv lock -P "<이름>==<판>"`)
+- 정의 파일 다시 뽑기: `uv run tools/schemas.py` (`jenga_msgs`나 `horilab_msgs`의 타입을 고치면 `schema/jenga-msgs.json`을, `horilab_gateway`의 타입을 고치면 `schema/horilab-gateway.json`과 화면 타입 `base/web/src/api.ts`를 다시 뽑아 같이 커밋한다. 다르면 pytest와 화면 시험이 알린다)
+- 화면 만들기: `corepack pnpm build` (`web/dist`에 쓰고 백엔드가 낸다). 화면을 고치며 볼 때는 `corepack pnpm dev`(http://localhost:5173, `/api`는 백엔드로 넘긴다)
 - 블록 MJCF 조각 쓰기 (horibot 시뮬레이션 서버에 넘긴다, [0002](docs/decisions/0002-robot-contract.md)의 1의 시뮬레이션 입구): `uv run python -m jenga_sim --out build/jenga-blocks.xml` (`--layout pick`은 처음 쌓기의 시작)
 - 새 패키지는 `base/<이름>`(바탕, `horilab_<이름>`)이나 `modules/<이름>`(젠가, `jenga_<이름>`)에 두고, 루트 `pyproject.toml`의 의존성과 `tests/test_structure.py`의 허용 목록(`ALLOWED`)에 먼저 넣는다 ([0003](docs/decisions/0003-run-side-structure.md)의 1)
-- 모듈 묶음 띄우기 ([0003](docs/decisions/0003-run-side-structure.md)의 7): `uv run horilab-launch stacks/<이름>.toml`. 하나가 끝나거나 Ctrl+C면 거꾸로 끄고, 판 폴더는 `records/games/`에 생긴다. 가짜 셋으로 한 판(처음 쌓기와 판)을 모듈로 도는 것은 `stacks/fake.toml`이다. 라우터 zenohd는 처음 한 번 `uv run tools/install.py zenohd`로 `.tools/`에 깐다 (몇 분 걸린다)
+- 모듈 묶음 띄우기 ([0003](docs/decisions/0003-run-side-structure.md)의 7): `uv run horilab-launch stacks/<이름>.toml`. 하나가 끝나거나 Ctrl+C면 거꾸로 끄고, 판 폴더는 `records/games/`에 생긴다. 가짜 셋으로 한 판(처음 쌓기와 판)을 모듈로 도는 것은 `stacks/fake.toml`이고, 화면의 틀을 흉내 로봇으로 보는 것은 `stacks/fake-screen.toml`이다 (화면은 http://127.0.0.1:8700). 라우터 zenohd는 처음 한 번 `uv run tools/install.py zenohd`로 `.tools/`에 깐다 (몇 분 걸린다)
 
 ## 문서 쓰는 법
 

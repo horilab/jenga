@@ -1,0 +1,7 @@
+# 화면 꾸러미 (docs/decisions/0005-game-screen.md의 4): 바탕 화면 조각 @horilab/web과 젠가 화면 @jenga/web.
+packages:
+  - base/web
+  - web
+
+# 올린 지 일주일이 안 된 판은 받지 않는다 [분] (horibot 0046의 7, 펜던트와 같은 규칙)
+minimumReleaseAge: 10080

@@ -7,6 +7,7 @@ uv 워크스페이스에서는 모든 패키지가 한 가상환경에 깔려서
 
 import ast
 import importlib.metadata
+import json
 import re
 import sys
 import tomllib
@@ -99,6 +100,16 @@ LIVE_PACKAGES = {
 NAS_LIBRARIES = {"psycopg", "sqlalchemy", "mlflow"}
 
 INTERNAL_PREFIXES = ("horibot_", "horilab_", "jenga_")
+
+# 사람 확인을 보내는 곳은 horilab_gateway의 잠금 풀기 하나다 (경계 9, jenga 0005의 4). 로봇 쪽 포트의 `confirm`을
+# 부르는 호출을 센다. 라우터의 접근 규칙으로도 막는 것은 horibot에 붙일 때 더한다 (0005의 7의 차례 5).
+CONFIRM_SENDER = "horilab_gateway"
+
+# 화면 꾸러미 (경계 8, 6): 화면은 백엔드의 REST와 WSS만 안다. 바탕 화면 조각은 젠가 화면을 모른다.
+WEB_PACKAGES = (".", "base/web", "web")
+WEB_BANNED = ("zenoh", "@eclipse-zenoh/", "@horibot/", "horibot")
+WEB_BASE = "base/web"
+WEB_JENGA = "@jenga/"
 
 
 def _projects() -> dict[str, Path]:
@@ -229,3 +240,52 @@ def test_packages_declare_their_imports(name: str) -> None:
             where = f"{path.relative_to(ROOT)}: {module}"
             assert distributions, f"{where}을 내는 배포판을 찾지 못했다"
             assert distributions & declared, f"{where}이 {project.name}/pyproject.toml에 없다"
+
+
+def _confirm_calls(path: Path) -> int:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return sum(
+        1
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "confirm"
+    )
+
+
+def test_only_the_gateway_sends_the_human_confirm() -> None:
+    """사람 확인 키에 쓰는 함수는 horilab_gateway에만 두고, 부르는 곳은 누름 받는 곳 하나다 (horibot 0046의 8)."""
+    for name in sorted(set(PROJECTS) - {CONFIRM_SENDER}):
+        for path in _source_files(name):
+            assert _confirm_calls(path) == 0, (
+                f"{path.relative_to(ROOT)}: 사람 확인은 horilab_gateway의 잠금 풀기만 보낸다 (경계 9)"
+            )
+    if CONFIRM_SENDER in PROJECTS:
+        calls = sum(_confirm_calls(path) for path in _source_files(CONFIRM_SENDER))
+        assert calls == 1, (
+            f"horilab_gateway에서 사람 확인을 보내는 곳은 잠금 풀기 하나다 ({calls}곳)"
+        )
+
+
+def _web_dependencies(folder: str) -> set[str]:
+    data = json.loads((ROOT / folder / "package.json").read_text(encoding="utf-8"))
+    return {
+        name
+        for field in ("dependencies", "devDependencies", "peerDependencies")
+        for name in data.get(field, {})
+    }
+
+
+@pytest.mark.parametrize("folder", WEB_PACKAGES)
+def test_screens_know_only_the_backend(folder: str) -> None:
+    found = {d for d in _web_dependencies(folder) if d.startswith(WEB_BANNED)}
+    assert not found, (
+        f"{folder}/package.json: {sorted(found)}. 화면은 백엔드의 REST와 WSS만 안다 (경계 8)"
+    )
+
+
+def test_the_base_screen_parts_do_not_know_jenga() -> None:
+    found = {d for d in _web_dependencies(WEB_BASE) if d.startswith(WEB_JENGA)}
+    assert not found, (
+        f"{WEB_BASE}/package.json: {sorted(found)}. 바탕 화면 조각은 젠가 화면을 모른다 (경계 6)"
+    )

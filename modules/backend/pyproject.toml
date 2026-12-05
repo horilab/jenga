@@ -1,0 +1,20 @@
+[project]
+name = "jenga-backend"
+version = "0.1.0"
+description = "젠가 화면의 백엔드 모듈: 화면 파일과 상태 밀기, 누름 받기, 로봇 쪽 포트 (jenga docs/decisions/0005-game-screen.md)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-gateway",
+    "horilab-runtime",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-gateway = { workspace = true }
+horilab-runtime = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

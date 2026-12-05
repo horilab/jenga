@@ -26,3 +26,6 @@ target/
 
 # 띄우개가 쓰는 실행 파일 (zenohd, horibot 실행 파일). tools/install.py가 깐다 (0003의 7)
 .tools/
+
+# 화면 만들기 결과 (corepack pnpm build)
+web/dist/

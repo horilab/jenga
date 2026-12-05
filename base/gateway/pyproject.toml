@@ -1,0 +1,21 @@
+[project]
+name = "horilab-gateway"
+version = "0.1.0"
+description = "화면의 백엔드 틀: FastAPI 앱, 출처 검사, 상태 밀기, 누름 받기와 기록, 로봇 쪽 포트와 사람 확인 함수 (jenga docs/decisions/0005-game-screen.md의 4)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "fastapi>=0.165",
+    "horilab-msgs",
+    "pydantic>=2.14",
+    "uvicorn>=0.54",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

@@ -1,0 +1,27 @@
+# 젠가 화면의 틀을 본다 (docs/decisions/0005-game-screen.md의 7의 차례 1): 라우터 → 기록기 → 백엔드(흉내 로봇).
+# 흉내 로봇은 처음에 잠겨 있고, 잠금 풀기는 건 지 1초가 지나야 되며, 풀린 뒤 3초면 다음 까닭으로 다시 잠긴다.
+# 누름은 판 폴더의 버스 기록에 남는다. 게임과 이으면(차례 2) 가짜 셋을 더하고 로봇 쪽을 가짜 셋의 가짜 로봇으로 바꾼다.
+#
+#   corepack pnpm build                     (화면 파일을 web/dist에 만든다)
+#   uv run horilab-launch stacks/fake-screen.toml
+#
+# 화면은 http://127.0.0.1:8700 이다. 화면 코드를 고치며 볼 때는 `corepack pnpm dev`를 같이 띄우고 http://localhost:5173을 연다.
+
+app = "jenga"
+name = "screen"
+kind = "fake"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "backend"
+cmd = ["python", "-m", "jenga_backend"]

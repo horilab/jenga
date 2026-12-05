@@ -1,0 +1,334 @@
+{
+  "$defs": {
+    "Full": {
+      "additionalProperties": false,
+      "description": "붙자마자 보내는 지금 상태 전부.",
+      "properties": {
+        "kind": {
+          "const": "full",
+          "default": "full",
+          "title": "Kind",
+          "type": "string"
+        },
+        "parts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "description": "몫 이름 → 값 (`robot`은 `RobotView`). 응용이 제 몫을 더한다",
+          "title": "Parts",
+          "type": "object"
+        },
+        "t": {
+          "description": "버스 시각 [ms]",
+          "minimum": 0,
+          "title": "T",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "parts",
+        "t"
+      ],
+      "title": "Full",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "LockRef": {
+      "additionalProperties": false,
+      "description": "화면이 보고 누른 잠금: 같은 잠금인지는 까닭과 건 시각으로 가른다 (0005의 근거).",
+      "properties": {
+        "reason": {
+          "title": "Reason",
+          "type": "string"
+        },
+        "since_ms": {
+          "minimum": 0,
+          "title": "Since Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reason",
+        "since_ms"
+      ],
+      "title": "LockRef",
+      "type": "object"
+    },
+    "LockView": {
+      "additionalProperties": false,
+      "description": "사람 확인 잠금 (horibot 0050의 7): 걸려 있을 때만 있다. 사람 쪽 신호로만 풀린다.",
+      "properties": {
+        "reason": {
+          "description": "건 까닭 (사람이 읽는 글: 사람 차례, 블록 채우기)",
+          "title": "Reason",
+          "type": "string"
+        },
+        "by": {
+          "description": "건 쪽 (사람이 읽는 이름)",
+          "title": "By",
+          "type": "string"
+        },
+        "since_ms": {
+          "description": "건 때 [ms]: 버스 시각",
+          "minimum": 0,
+          "title": "Since Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reason",
+        "by",
+        "since_ms"
+      ],
+      "title": "LockView",
+      "type": "object"
+    },
+    "Part": {
+      "additionalProperties": false,
+      "description": "바뀐 몫 하나: 가장 새 값이다 (느린 화면은 사이 값을 건너뛴다).",
+      "properties": {
+        "kind": {
+          "const": "part",
+          "default": "part",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/JsonValue"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "value"
+      ],
+      "title": "Part",
+      "type": "object"
+    },
+    "Press": {
+      "additionalProperties": false,
+      "description": "누름 기록 (`<응용>/screen/press`): 백엔드가 받은 누름마다 버스에 내고, 기록기가 판 기록에 남긴다 (0005의 3).\n누른 때는 봉투의 버스 시각이다.",
+      "properties": {
+        "what": {
+          "description": "누른 것 (stop, unlock …)",
+          "title": "What",
+          "type": "string"
+        },
+        "screen": {
+          "enum": [
+            "phone",
+            "pc"
+          ],
+          "title": "Screen",
+          "type": "string"
+        },
+        "forwarded": {
+          "title": "Forwarded",
+          "type": "boolean"
+        },
+        "why": {
+          "default": "",
+          "description": "넘기지 않은 까닭",
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "what",
+        "screen",
+        "forwarded",
+        "why"
+      ],
+      "title": "Press",
+      "type": "object"
+    },
+    "PressBody": {
+      "additionalProperties": false,
+      "description": "누름 하나의 몸.",
+      "properties": {
+        "screen": {
+          "enum": [
+            "phone",
+            "pc"
+          ],
+          "title": "Screen",
+          "type": "string"
+        }
+      },
+      "required": [
+        "screen"
+      ],
+      "title": "PressBody",
+      "type": "object"
+    },
+    "PressReply": {
+      "additionalProperties": false,
+      "description": "누름의 답.",
+      "properties": {
+        "forwarded": {
+          "description": "로봇 쪽이나 게임에 넘겼다",
+          "title": "Forwarded",
+          "type": "boolean"
+        },
+        "why": {
+          "default": "",
+          "description": "넘기지 않은 까닭 (사람이 읽는 글)",
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "forwarded",
+        "why"
+      ],
+      "title": "PressReply",
+      "type": "object"
+    },
+    "RobotView": {
+      "additionalProperties": false,
+      "description": "화면이 보는 로봇 쪽 (0005의 2의 맨 위 띠). 컨트롤러 상태이지 게임의 생각이 아니다 (horibot 0046의 8).",
+      "properties": {
+        "name": {
+          "description": "로봇 이름",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "demo",
+            "fake",
+            "robot"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "alive": {
+          "description": "정지 길: 백엔드가 로봇 쪽과 이어져 있다. 거짓이면 화면의 정지가 로봇에 닿지 않는다",
+          "title": "Alive",
+          "type": "boolean"
+        },
+        "connected": {
+          "description": "로봇 쪽이 컨트롤러에 붙어 있다",
+          "title": "Connected",
+          "type": "boolean"
+        },
+        "lock": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LockView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "사람 확인 잠금. 풀려 있으면 없다"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "컨트롤러 모드 (auto, manual …). 모르면 없다",
+          "title": "Mode"
+        },
+        "control": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "조종권을 쥔 쪽. 아무도 쥐지 않았으면 없다",
+          "title": "Control"
+        },
+        "stopped": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "섰으면 그 까닭 (사람이 읽는 글). 서 있지 않으면 없다",
+          "title": "Stopped"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "alive",
+        "connected",
+        "lock",
+        "mode",
+        "control",
+        "stopped"
+      ],
+      "title": "RobotView",
+      "type": "object"
+    },
+    "Tick": {
+      "additionalProperties": false,
+      "description": "살아 있다는 표시: 보낼 몫이 없을 때 0.5초마다. 화면은 1초 넘게 아무것도 받지 못하면 흐리게 하고 단추를 막는다.",
+      "properties": {
+        "kind": {
+          "const": "tick",
+          "default": "tick",
+          "title": "Kind",
+          "type": "string"
+        },
+        "t": {
+          "description": "버스 시각 [ms]",
+          "minimum": 0,
+          "title": "T",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "t"
+      ],
+      "title": "Tick",
+      "type": "object"
+    },
+    "UnlockBody": {
+      "additionalProperties": false,
+      "description": "잠금 풀기: 화면이 본 잠금을 싣는다. 백엔드는 지금 잠금과 같을 때만 사람 확인 키를 보낸다.",
+      "properties": {
+        "screen": {
+          "enum": [
+            "phone",
+            "pc"
+          ],
+          "title": "Screen",
+          "type": "string"
+        },
+        "lock": {
+          "$ref": "#/$defs/LockRef"
+        }
+      },
+      "required": [
+        "screen",
+        "lock"
+      ],
+      "title": "UnlockBody",
+      "type": "object"
+    }
+  },
+  "title": "horilab 화면"
+}
