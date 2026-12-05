@@ -59,7 +59,7 @@
 | `horilab_policy` | 정책 약속: 층, 판, 명세, 받는 것과 내는 것의 틀. 계산만 한다 | pydantic |
 | `horilab_runner` | 정책 실행기 모듈: 판을 불러 결정을 내고, 결정마다 받은 것과 정책 판을 남긴다. 대결 중 돈다 | `horilab_runtime`, `horilab_policy` |
 | `horilab_learn` | 데이터셋 목록, 학습기(인식, 강화학습, VLA), 평가, 시뮬레이션 맞추기 ([0007](0007-skills-learning.md), [0008](0008-learning-pipeline.md)). 대결 밖에서 돈다 | PyTorch, MLflow, `horilab_policy`, `horilab_record`, 시뮬레이션 입구 |
-| `horilab_pipeline` | 단계 돌리기, 할 일 표와 일꾼, 밤 일, 관문, 아침 보고 ([0008](0008-learning-pipeline.md)). 대결 밖에서 돈다 | `horilab_learn`, `horilab_archive`, MLflow, Postgres 라이브러리 |
+| `horilab_pipeline` | 단계 돌리기, 할 일 표와 일꾼, 단계 잇기, 관문, 보고 ([0008](0008-learning-pipeline.md)). 대결 밖에서 돈다 | `horilab_learn`, `horilab_archive`, MLflow, Postgres 라이브러리 |
 | `horilab_gateway` | 화면의 백엔드 틀: FastAPI 앱, 출처 검사, 상태 밀기, 누름 받기와 그 기록, 로봇 쪽 포트와 사람 확인 함수 ([0005](0005-game-screen.md)의 4) | fastapi, uvicorn, `horilab_msgs`, `horilab_runtime` |
 
 - 0046의 6에서 바뀐 것:

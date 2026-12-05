@@ -20,7 +20,7 @@
 
 만드는 순서는 [0008](decisions/0008-learning-pipeline.md)의 9다. 1 ~ 4는 실물과 horibot을 기다리지 않는다:
 
-1. NAS의 Postgres와 MLflow(새로 받은 판으로 따로), 들이기와 목록, 할 일 표와 집 PC 일꾼, 밤 일의 틀. Postgres 18.7과 MLflow 3.18.0은 띄웠다 (2026-12-06, [base/pipeline/nas](../base/pipeline/nas/README.md). 이 PC에서 로그인과 기록 쓰기·읽기를 확인했다).
+1. NAS의 Postgres와 MLflow(새로 받은 판으로 따로), 들이기와 목록, 할 일 표와 집 PC 일꾼, 단계 잇기의 틀. Postgres 18.7과 MLflow 3.18.0은 띄웠다 (2026-12-06, [base/pipeline/nas](../base/pipeline/nas/README.md). 이 PC에서 로그인과 기록 쓰기·읽기를 확인했다). 할 일 표와 일꾼(`horilab_pipeline`: 맞는 일 잡기, 살아 있음, 넘어간 일 버리기, 승인 시간 지키기)도 만들어 이 PC 일꾼 `home-pc`로 돌려 봤다 (2026-12-06). 남은 것: 들이기와 목록, PC가 켜질 때 일꾼 띄우기와 단계 잇기 (PC 동작이 바뀌니 켜기 전에 사용자에게 보인다).
 2. 정답 저절로 그리기를 파이프라인 단계로, 먼 보기 모델 첫 판 (YOLO26s와 RF-DETR을 같은 빼 둔 탑 상태로 견줌, 0006의 6).
 3. `horilab_vision`, `jenga_perception`: 기록한 장을 다시 틀어 `Look`에 답한다. 가까운 맞춤은 줄 읽기가 실행 칸이다.
 4. 손끝 환경, 가짜 사진, 가정 폭으로 강화학습 틀과 집기·쌓기의 기준선 숫자 (0007).
