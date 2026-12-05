@@ -1,0 +1,57 @@
+# horilab 학습 파이프라인의 NAS 서비스 (docs/decisions/0008-learning-pipeline.md의 1, 7).
+# PostgreSQL은 할 일 표, 데이터 목록, MLflow의 기록을 두고, MLflow 서버는 학습 기록과 모델 파일을 받는다.
+# NAS의 /volume1/docker/horilab-pipeline/에 이 폴더의 파일을 두고 돌린다.
+# 비밀번호는 같은 폴더의 .env에만 둔다 (git에 넣지 않는다. 이름은 .env.example).
+# 집 안에서만 연다: 공유기 포트포워딩에 넣지 않는다. 집 밖 PC는 테일스케일로 붙는다.
+name: horilab-pipeline
+
+services:
+  postgres:
+    # 19.0은 2026-11-19에 막 나와서 18을 쓴다 (18은 2030-11까지 고침이 나온다, 2026-12-06)
+    image: postgres:18.7
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set in .env}
+      HORILAB_DB_PASSWORD: ${HORILAB_DB_PASSWORD:?set in .env}
+    volumes:
+      # 18부터 데이터는 /var/lib/postgresql/18/docker에 생긴다. PostgreSQL은 데이터 폴더의 권한을 엄격히 보므로
+      # 시놀로지 공유 폴더(ACL) 대신 Docker 볼륨에 둔다
+      - pgdata:/var/lib/postgresql
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      # 5432는 NAS의 시놀로지 기본 PostgreSQL(사진 앱, 색인)이 NAS 안에서 쓴다
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  mlflow:
+    build:
+      context: .
+      dockerfile: mlflow.Dockerfile
+    image: horilab-pipeline/mlflow:3.18.0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?set in .env}
+    # 비밀번호는 컨테이너 안의 셸이 환경 변수에서 넣는다 ($$는 compose가 바꾸지 않는 $다).
+    # 드라이버를 적는다: 이 이미지의 SQLAlchemy는 postgresql://만 주면 psycopg(3)을 찾는데, 넣은 것은 psycopg2다
+    command:
+      - sh
+      - -c
+      - >-
+        exec mlflow server --host 0.0.0.0 --port 5000 --workers 2
+        --backend-store-uri "postgresql+psycopg2://mlflow:$${MLFLOW_DB_PASSWORD}@postgres:5432/mlflow"
+        --artifacts-destination /mlartifacts
+    volumes:
+      - ./mlartifacts:/mlartifacts
+    ports:
+      - "5555:5000"
+
+volumes:
+  pgdata:
