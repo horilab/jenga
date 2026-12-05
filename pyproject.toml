@@ -5,6 +5,7 @@ description = "horibot 팔로 사람과 번갈아 하는 젠가 (실행 쪽 워�
 requires-python = ">=3.12,<3.15"
 # 워크스페이스의 패키지를 다 건다: `uv sync` 하나로 모두 깔린다 (horibot의 루트와 같은 방식)
 dependencies = [
+    "horilab-archive",
     "horilab-gateway",
     "horilab-msgs",
     "horilab-pipeline",
@@ -35,6 +36,7 @@ members = ["base/*", "modules/*"]
 exclude = ["base/web"]
 
 [tool.uv.sources]
+horilab-archive = { workspace = true }
 horilab-gateway = { workspace = true }
 horilab-msgs = { workspace = true }
 horilab-pipeline = { workspace = true }

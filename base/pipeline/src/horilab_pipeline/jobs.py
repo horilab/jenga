@@ -13,7 +13,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from horilab_pipeline.db import Conn
+from horilab_archive.db import Conn
 from horilab_pipeline.matching import allowed, fits
 
 # 한 번 잡을 때 살펴보는 줄 수. 밤마다 일이 수십 개라 넉넉하다

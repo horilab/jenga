@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from horilab_pipeline.settings import Settings
+from horilab_archive.settings import Settings
 
 
 def test_settings_come_from_the_file_and_passwords_stay_out_of_repr(tmp_path: Path) -> None:

@@ -13,8 +13,9 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from horilab_pipeline.db import Conn, connect, migrate
-from horilab_pipeline.settings import Settings, settings_file
+from horilab_archive.db import Conn, connect, migrate
+from horilab_archive.settings import Settings, settings_file
+from horilab_pipeline.schema import SQL_DIRS
 
 TEST_DB = "horilab_test"
 
@@ -42,7 +43,7 @@ def db() -> Iterator[Database]:
         return connect(settings, dbname=TEST_DB, schema=schema)
 
     conn = make()
-    migrate(conn)
+    migrate(conn, SQL_DIRS)
     try:
         yield Database(conn, make)
     finally:

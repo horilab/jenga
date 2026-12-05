@@ -53,7 +53,7 @@
 | `horilab_msgs` | 바탕 메시지: 메시지의 틀, 자세(행렬 바꾸기 포함), 물음과 답의 단계(3), 건강, 시각, 판 정보, 구간 표시 | pydantic, numpy |
 | `horilab_runtime` | 모듈 틀(Zenoh 세션, 살아 있다는 표시, 시각, 끄기)과 띄우개 | zenoh, `horilab_msgs` |
 | `horilab_record` | 기록기: 대결 중 버스 메시지를 판 폴더의 MCAP으로 | zenoh, mcap, `horilab_runtime` |
-| `horilab_archive` | 판이 끝난 뒤 NAS로 올리기와 색인 (0046의 3) | rclone, Postgres 라이브러리 |
+| `horilab_archive` | 판이 끝난 뒤 NAS로 올리기와 색인 (0046의 3). NAS 설정과 PostgreSQL 연결도 맡아 `horilab_pipeline`이 가져다 쓴다 | rclone, Postgres 라이브러리 |
 | `horilab_vision` | 모델 포트(모델 파일을 읽어 조각이나 숫자를 낸다), 화소와 깊이, 상자 맞추기 ([0006](0006-block-recognition.md)의 10). 모델 꾸러미를 부르는 곳은 파일 하나다 | numpy, 분할 모델 꾸러미, `horilab_msgs` |
 | `horilab_robot` | 로봇 포트(로봇에 보내는 물음과 답), `horibot_bus` 어댑터, 시험용 가짜 로봇, 열 거르기 | `horibot_bus` |
 | `horilab_policy` | 정책 약속: 층, 판, 명세, 받는 것과 내는 것의 틀. 계산만 한다 | pydantic |

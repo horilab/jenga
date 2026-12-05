@@ -7,9 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-from horilab_pipeline.db import connect, migrate
+from horilab_archive.db import connect, migrate
+from horilab_archive.settings import Settings
 from horilab_pipeline.jobs import enqueue
-from horilab_pipeline.settings import Settings
+from horilab_pipeline.schema import SQL_DIRS
 from horilab_pipeline.steps import run_step
 from horilab_pipeline.worker import config_from_settings, repo_commit, run_worker
 
@@ -20,7 +21,9 @@ def main(argv: list[str] | None = None) -> int:
         description="학습 파이프라인 (jenga docs/decisions/0008-learning-pipeline.md)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("migrate", help="NAS의 horilab 데이터베이스에 표를 만들거나 고친다")
+    commands.add_parser(
+        "migrate", help="NAS의 horilab 데이터베이스에 표(판 폴더 목록, 할 일)를 만들거나 고친다"
+    )
     worker = commands.add_parser("worker", help="이 PC의 일꾼을 돌린다 (Ctrl+C로 멈춘다)")
     worker.add_argument("--once", action="store_true", help="일 하나만 하고(없으면 바로) 끝낸다")
     add = commands.add_parser("enqueue", help="할 일을 넣는다")
@@ -45,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with connect(settings) as conn:
         if args.command == "migrate":
-            applied = migrate(conn)
+            applied = migrate(conn, SQL_DIRS)
             print("한 것:", ", ".join(applied) if applied else "없음")
         elif args.command == "enqueue":
             wanted = {"gpu_mem_gb": args.gpu_mem_gb, "ram_gb": args.ram_gb, "cpus": args.cpus}

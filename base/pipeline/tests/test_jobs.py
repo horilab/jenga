@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any, Protocol
 
-from horilab_pipeline.db import Conn
+from horilab_archive.db import Conn
 from horilab_pipeline.jobs import (
     Job,
     claim,

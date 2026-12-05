@@ -1,4 +1,5 @@
-"""파이프라인 설정: NAS 주소, 포트, 비밀번호, 이 PC의 일꾼 설정을 레포 밖 파일에서 읽는다 (꼴은 nas/.env.example).
+"""NAS 설정: 주소, 포트, 비밀번호, rclone, 이 PC의 일꾼 설정을 레포 밖 파일에서 읽는다
+(꼴은 base/pipeline/nas/.env.example).
 
 파일 자리는 환경 변수 HORILAB_PIPELINE_ENV, 없으면 홈 폴더의 horilab-pipeline.env다. 비밀번호는 기록이나 화면에
 내지 않는다 (repr에도 없다).
@@ -41,6 +42,10 @@ class Settings:
     passwords: dict[str, str] = field(repr=False)
     # WORKER_* 값 (앞머리를 떼고 소문자로): 이 PC의 일꾼 이름, 사양 덮어쓰기, 승인 규칙
     worker: dict[str, str] = field(default_factory=dict)
+    # NAS 파일: rclone 실행 파일과 설정(SFTP 열쇠가 든 것), NAS 공유 폴더의 rclone 경로
+    rclone: Path | None = None
+    rclone_config: Path | None = None
+    nas_root: str = "nas:horilab"
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:
@@ -62,6 +67,9 @@ class Settings:
                 for key, value in values.items()
                 if key.startswith("WORKER_")
             },
+            rclone=Path(values["RCLONE"]) if values.get("RCLONE") else None,
+            rclone_config=Path(values["RCLONE_CONFIG"]) if values.get("RCLONE_CONFIG") else None,
+            nas_root=values.get("NAS_ROOT", "nas:horilab"),
         )
 
     def conninfo(self, role: str = "horilab", dbname: str | None = None) -> dict[str, Any]:

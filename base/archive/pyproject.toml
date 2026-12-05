@@ -1,0 +1,16 @@
+[project]
+name = "horilab-archive"
+version = "0.1.0"
+description = "판이 끝난 뒤 NAS로 올리기와 판 폴더 목록 (jenga docs/decisions/0003-run-side-structure.md의 1, 0008의 2의 1). NAS 설정과 PostgreSQL 연결도 여기 있다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    # NAS PostgreSQL의 목록과 할 일 표 (2026-11-12 판, 2026-12-06 허락)
+    "psycopg[binary]==3.3.9",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"

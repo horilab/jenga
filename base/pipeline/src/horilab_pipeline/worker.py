@@ -27,7 +27,8 @@ from typing import Any
 
 import psycopg
 
-from horilab_pipeline.db import Conn
+from horilab_archive.db import Conn
+from horilab_archive.settings import Settings
 from horilab_pipeline.jobs import (
     Job,
     claim,
@@ -40,7 +41,6 @@ from horilab_pipeline.jobs import (
     seen,
 )
 from horilab_pipeline.matching import approval_over
-from horilab_pipeline.settings import Settings
 
 TRUE = {"1", "true", "yes"}
 
