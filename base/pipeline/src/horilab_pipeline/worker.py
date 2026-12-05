@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -245,6 +246,8 @@ def run_job(link: Link, config: WorkerConfig, job: Job) -> str:
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 env=os.environ | {"PYTHONUTF8": "1"},
+                # 맥·리눅스: 자기 프로세스 묶음으로 띄워, 멈출 때 단계가 띄운 자식까지 같이 멈춘다
+                start_new_session=sys.platform != "win32",
             )
             try:
                 stopped = _watch(link, config, job, process)
@@ -288,13 +291,23 @@ def _watch(
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    """단계 프로세스를 그 자식까지 멈춘다. 윈도의 가상환경 python.exe는 진짜 파이썬을 자식으로 한 번 더 띄우므로,
+    띄운 프로세스만 멈추면 일이 남아 돈다 (2026-12-06 시험에서 찾음)."""
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False
+        )
+    else:
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        if sys.platform != "win32":
+            os.killpg(process.pid, signal.SIGKILL)
+        process.kill()
+        process.wait()
 
 
 def _quietly(link: Link, fn: Callable[..., Any], *args: Any) -> None:
