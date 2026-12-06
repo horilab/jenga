@@ -1,19 +1,24 @@
 """단계 이름(할 일의 kind) → 돌릴 함수. 함수는 (설정, 상황)을 받아 결과 dict를 낸다 (jenga 0008의 2).
 
 새 단계는 STEPS에 "모듈:함수"로 더하고, 그 뒤에 올 단계는 flow.NEXT에 더한다. 부를 때 import해서, 이 모듈은
-학습 쪽 꾸러미를 미리 부르지 않는다.
-끊겨도 이어 돌 수 있게 단계는 저장 지점을 job_id로 찾는다. 일꾼은 단계를 따로 된 프로세스로 돌린다.
+학습 쪽 꾸러미를 미리 부르지 않는다. 다른 패키지(젠가 등)의 단계는 그 패키지 pyproject의
+[project.entry-points."horilab_pipeline.steps"]에 "이름 = 모듈:함수"로 건다: 바탕은 젠가 코드를 import하지 않고,
+깔린 꾸러미의 이름표만 읽는다.
+끊겨도 이어 돌 수 있게 단계는 저장 지점을 NAS에 두고 job_id로 찾는다. 일꾼은 단계를 따로 된 프로세스로 돌린다.
 """
 
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+STEP_GROUP = "horilab_pipeline.steps"
 
 
 @dataclass(frozen=True)
@@ -27,15 +32,29 @@ type Step = Callable[[dict[str, Any], StepContext], dict[str, Any]]
 
 STEPS: dict[str, str] = {
     "sleep": "horilab_pipeline.steps:sleep_step",
+    # 분할 모델: 정답 목록 → 데이터셋 판 → 학습 → 견주기 (0006의 6, 0008의 2)
+    "dataset": "horilab_pipeline.learn_steps:dataset_step",
+    "train-seg": "horilab_pipeline.learn_steps:train_step",
+    "compare-seg": "horilab_pipeline.learn_steps:compare_step",
 }
 
 
-def resolve(kind: str) -> Step:
-    target = STEPS.get(kind)
-    if target is None:
-        raise KeyError(f"모르는 단계: {kind}")
+def registered(group: str) -> dict[str, str]:
+    """깔린 꾸러미가 group에 건 이름 → "모듈:함수"."""
+    return {entry.name: entry.value for entry in importlib.metadata.entry_points(group=group)}
+
+
+def load(target: str) -> Any:
+    """ "모듈:함수"를 불러온다."""
     module, _, name = target.partition(":")
     return getattr(importlib.import_module(module), name)
+
+
+def resolve(kind: str) -> Step:
+    target = STEPS.get(kind) or registered(STEP_GROUP).get(kind)
+    if target is None:
+        raise KeyError(f"모르는 단계: {kind}")
+    return load(target)
 
 
 def run_step(job_file: Path, result_file: Path) -> int:

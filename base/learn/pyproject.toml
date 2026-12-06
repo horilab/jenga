@@ -1,0 +1,22 @@
+[project]
+name = "horilab-learn"
+version = "0.1.0"
+description = "데이터셋 목록, 학습기, 평가, 실험 기록 (jenga docs/decisions/0003-run-side-structure.md의 1, 0008). 대결 밖에서 돈다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-vision",
+    # 학습 기록을 NAS의 MLflow에 남긴다. 서버와 같은 판 (2026-11-03 판, 2026-12-06 허락)
+    "mlflow-skinny==3.18.0",
+    "numpy>=2.5",
+    "opencv-python==5.1.0.95",
+]
+
+[tool.uv.sources]
+horilab-vision = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"

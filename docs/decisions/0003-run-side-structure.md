@@ -50,15 +50,16 @@
 | `jenga_game` | 게임 모듈: 규칙, 차례, 수 진행, 조종권, 열 거르기, 수 기록. 포트에 버스 어댑터를 꽂는다. 정책과 인식은 버스로 묻는다 | `jenga_msgs`, `jenga_tower`, `jenga_skills`, `horilab_runtime`, `horilab_robot`, `horilab_policy`, `horilab_runner`(묻는 함수), `horibot_bus` |
 | `jenga_sim` | 블록 MJCF 조각, 탑만 환경, 참값 인식, 사람 흉내 | mujoco, `jenga_tower`, `jenga_msgs`, `horilab_runtime`, 시뮬레이션 입구 |
 | `jenga_backend` | 젠가 화면의 백엔드. 지난 판 보기(NAS를 부른다)는 화면을 만들 때 따로 된 패키지로 둔다 | `horilab_gateway`, `horilab_runtime`, `jenga_msgs` |
+| `jenga_learn` | 젠가의 학습 단계: 탑 모양으로 사진에 정답 그리기 ([0006](0006-block-recognition.md)의 6). 파이프라인에는 entry points로 단계 이름만 걸어, 바탕이 젠가를 부르지 않는다. 대결 밖에서 돈다 | numpy, OpenCV, `horilab_pipeline`, `horilab_learn`, `horilab_archive` |
 | `horilab_msgs` | 바탕 메시지: 메시지의 틀, 자세(행렬 바꾸기 포함), 물음과 답의 단계(3), 건강, 시각, 판 정보, 구간 표시 | pydantic, numpy |
 | `horilab_runtime` | 모듈 틀(Zenoh 세션, 살아 있다는 표시, 시각, 끄기)과 띄우개 | zenoh, `horilab_msgs` |
 | `horilab_record` | 기록기: 대결 중 버스 메시지를 판 폴더의 MCAP으로 | zenoh, mcap, `horilab_runtime` |
 | `horilab_archive` | 판이 끝난 뒤 NAS로 올리기와 색인 (0046의 3). NAS 설정과 PostgreSQL 연결도 맡아 `horilab_pipeline`이 가져다 쓴다 | rclone, Postgres 라이브러리 |
-| `horilab_vision` | 모델 포트(모델 파일을 읽어 조각이나 숫자를 낸다), 화소와 깊이, 상자 맞추기 ([0006](0006-block-recognition.md)의 10). 모델 꾸러미를 부르는 곳은 파일 하나다 | numpy, 분할 모델 꾸러미, `horilab_msgs` |
+| `horilab_vision` | 모델 포트(분할 모델을 가르치고, 모델 파일을 읽어 조각이나 숫자를 낸다), 화소와 깊이, 상자 맞추기 ([0006](0006-block-recognition.md)의 10). 모델 꾸러미를 부르는 곳은 파일 하나다(`models.py`). AGPL인 ultralytics는 따로 까는 묶음(`yolo`)이다 | numpy, 분할 모델 꾸러미, PyTorch, `horilab_msgs` |
 | `horilab_robot` | 로봇 포트(로봇에 보내는 물음과 답), `horibot_bus` 어댑터, 시험용 가짜 로봇, 열 거르기 | `horibot_bus` |
 | `horilab_policy` | 정책 약속: 층, 판, 명세, 받는 것과 내는 것의 틀. 계산만 한다 | pydantic |
 | `horilab_runner` | 정책 실행기 모듈: 판을 불러 결정을 내고, 결정마다 받은 것과 정책 판을 남긴다. 대결 중 돈다 | `horilab_runtime`, `horilab_policy` |
-| `horilab_learn` | 데이터셋 목록, 학습기(인식, 강화학습, VLA), 평가, 시뮬레이션 맞추기 ([0007](0007-skills-learning.md), [0008](0008-learning-pipeline.md)). 대결 밖에서 돈다 | PyTorch, MLflow, `horilab_policy`, `horilab_record`, 시뮬레이션 입구 |
+| `horilab_learn` | 데이터셋 목록, 학습기(인식, 강화학습, VLA), 평가, 시뮬레이션 맞추기 ([0007](0007-skills-learning.md), [0008](0008-learning-pipeline.md)). 파일은 PC 폴더로 받고 넘긴다: NAS를 오가는 것은 파이프라인의 단계가 한다. 대결 밖에서 돈다 | PyTorch, MLflow, `horilab_vision`, `horilab_policy`, `horilab_record`, 시뮬레이션 입구 |
 | `horilab_pipeline` | 단계 돌리기, 할 일 표와 일꾼, 단계 잇기, 관문, 보고 ([0008](0008-learning-pipeline.md)). 대결 밖에서 돈다 | `horilab_learn`, `horilab_archive`, MLflow, Postgres 라이브러리 |
 | `horilab_gateway` | 화면의 백엔드 틀: FastAPI 앱, 출처 검사, 상태 밀기, 누름 받기와 그 기록, 로봇 쪽 포트와 사람 확인 함수 ([0005](0005-game-screen.md)의 4) | fastapi, uvicorn, `horilab_msgs`, `horilab_runtime` |
 

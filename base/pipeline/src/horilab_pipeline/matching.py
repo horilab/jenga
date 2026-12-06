@@ -1,4 +1,4 @@
-"""일과 일꾼 맞추기 (jenga 0008의 3): 드는 것(그래픽카드 메모리, RAM, CPU 수), 고르는 차례, 승인.
+"""일과 일꾼 맞추기 (jenga 0008의 3): 드는 것(그래픽카드 메모리, RAM, CPU 수, NAS 파일), 고르는 차례, 승인.
 
 승인을 받아야 하는 일꾼(집 밖 PC)은 승인이 붙은 일만, 그 시간 안에서만 가져간다. 그 규칙은 그 PC의 설정
 파일(WORKER_NEEDS_APPROVAL)에 있어 표에서 바꿀 수 없다: 깜빡해도 저절로 쓰이지 않게 한다. 시각은 NAS의 now()다.
@@ -9,7 +9,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-RESOURCES = ("gpu_mem_gb", "ram_gb", "cpus")
+# nas_files: NAS 파일에 닿는 PC면 1 (설정 파일에 rclone과 그 설정이 있다). 사진과 데이터셋을 오가는 일이 쓴다
+RESOURCES = ("gpu_mem_gb", "ram_gb", "cpus", "nas_files")
 
 
 def fits(needs: dict[str, Any], specs: dict[str, Any]) -> bool:

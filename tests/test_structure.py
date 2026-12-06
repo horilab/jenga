@@ -38,7 +38,14 @@ ALLOWED = {
     "horilab_robot": {"horilab_msgs", "horibot_bus"},
     "horilab_policy": {"horilab_msgs"},
     "horilab_runner": {"horilab_msgs", "horilab_policy", "horilab_runtime"},
-    "horilab_learn": {"horilab_msgs", "horilab_policy", "horilab_record", "horibot_sim"},
+    "horilab_vision": {"horilab_msgs"},
+    "horilab_learn": {
+        "horilab_msgs",
+        "horilab_policy",
+        "horilab_record",
+        "horilab_vision",
+        "horibot_sim",
+    },
     "horilab_pipeline": {"horilab_archive", "horilab_learn"},
     "horilab_gateway": {"horilab_msgs", "horilab_runtime"},
     "jenga_msgs": {"horilab_msgs"},
@@ -64,6 +71,8 @@ ALLOWED = {
         "jenga_tower",
     },
     "jenga_sim": {"horibot_sim", "horilab_msgs", "horilab_runtime", "jenga_msgs", "jenga_tower"},
+    # 탑 모양으로 정답 그리기. 파이프라인에는 entry points로 이름만 걸린다 (바탕은 젠가를 부르지 않는다)
+    "jenga_learn": {"horilab_archive", "horilab_learn", "horilab_pipeline"},
     "jenga_backend": {"horilab_gateway", "horilab_msgs", "horilab_runtime", "jenga_msgs"},
 }
 
@@ -234,7 +243,11 @@ def test_packages_declare_their_imports(name: str) -> None:
     project = PROJECTS[name]
     data = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
     declared: set[str] = set()
-    for requirement in data["project"].get("dependencies", []):
+    # 따로 까는 묶음(optional-dependencies)도 적은 것이다: 그 꾸러미는 쓰는 함수 안에서 부른다 (예: ultralytics, 0006의 6)
+    extras = [
+        r for group in data["project"].get("optional-dependencies", {}).values() for r in group
+    ]
+    for requirement in [*data["project"].get("dependencies", []), *extras]:
         match = re.match(r"[A-Za-z0-9._-]+", requirement)
         assert match, f"{project.name}/pyproject.toml: {requirement}"
         declared.add(_normalize(match.group(0)))

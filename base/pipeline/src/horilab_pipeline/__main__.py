@@ -98,6 +98,11 @@ def main(argv: list[str] | None = None) -> int:
     add.add_argument("--gpu-mem-gb", type=float, default=0.0)
     add.add_argument("--ram-gb", type=float, default=0.0)
     add.add_argument("--cpus", type=int, default=0)
+    add.add_argument(
+        "--nas-files",
+        action="store_true",
+        help="NAS 파일(사진, 데이터셋)을 오가는 일 (rclone이 있는 PC로만)",
+    )
     add.add_argument("--max-attempts", type=int, default=3)
     commands.add_parser("status", help="최근 할 일 20개와 일꾼을 보인다")
     step = commands.add_parser("run-step", help="일꾼이 부른다: 일 하나를 돌린다")
@@ -118,7 +123,12 @@ def main(argv: list[str] | None = None) -> int:
             applied = migrate(conn, SQL_DIRS)
             print("한 것:", ", ".join(applied) if applied else "없음")
         elif args.command == "enqueue":
-            wanted = {"gpu_mem_gb": args.gpu_mem_gb, "ram_gb": args.ram_gb, "cpus": args.cpus}
+            wanted = {
+                "gpu_mem_gb": args.gpu_mem_gb,
+                "ram_gb": args.ram_gb,
+                "cpus": args.cpus,
+                "nas_files": 1 if args.nas_files else 0,
+            }
             job_id = enqueue(
                 conn,
                 args.kind,

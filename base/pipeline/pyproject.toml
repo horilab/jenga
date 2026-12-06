@@ -5,12 +5,15 @@ description = "학습 파이프라인: 단계 돌리기, 할 일 표와 일꾼, 
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "horilab-archive",
+    # 분할 모델 단계가 부른다 (무거운 꾸러미는 단계 안에서만 불러 스케줄러를 가볍게 둔다)
+    "horilab-learn",
     # NAS PostgreSQL의 할 일 표와 목록 (2026-11-12 판, 2026-12-06 허락)
     "psycopg[binary]==3.3.9",
 ]
 
 [tool.uv.sources]
 horilab-archive = { workspace = true }
+horilab-learn = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

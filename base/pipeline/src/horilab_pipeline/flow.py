@@ -1,7 +1,8 @@
 """단계 잇기 (jenga 0008의 2와 3): 끝난 일의 다음 단계를 할 일 표에 넣는다.
 
 - 다음 단계는 단계마다 NEXT에 적은 함수가 끝난 일과 그 결과로 정한다. 큰 일을 쪼개는 것(솜씨마다, 설정
-  여러 벌마다)도 일을 여러 개 돌려주는 것이다. 새 단계를 만들면 그 뒤에 올 단계도 여기에 더한다.
+  여러 벌마다)도 일을 여러 개 돌려주는 것이다. 새 단계를 만들면 그 뒤에 올 단계도 여기에 더한다. 다른
+  패키지(젠가 등)의 단계는 그 pyproject의 entry points("horilab_pipeline.next")로 건다.
 - 집 PC의 스케줄러 하나만 넣는다: 일꾼마다 코드 판이 달라도 다음 단계는 한 곳에서 정해진다. 끝난 일을
   하나씩 데이터베이스 잠금 아래에서 처리해, 앞 일 여럿을 기다려 하나를 넣는 단계도 두 번 넣지 않는다.
 - 다음 단계를 넣었다는 표시(followed_at)를 넣은 일과 한 트랜잭션에 적는다. 스케줄러가 중간에 꺼져도 두 번
@@ -20,6 +21,7 @@ import psycopg
 
 from horilab_archive.db import Conn
 from horilab_pipeline.jobs import Job, enqueue
+from horilab_pipeline.steps import load, registered
 from horilab_pipeline.worker import Halt, Link, repo_commit
 
 # 단계 잇기를 한 번에 하나만 하게 하는 잠금 번호 (이 데이터베이스 안에서만 쓴다)
@@ -50,9 +52,20 @@ def sleep_next(conn: Conn, job: Job, result: dict[str, Any]) -> list[NextJob]:
     ]
 
 
-NEXT: dict[str, Follow] = {
-    "sleep": sleep_next,
+# 단계 이름 → 다음 단계를 정하는 함수("모듈:함수"). 부를 때 import한다 (학습 쪽 꾸러미를 미리 부르지 않게).
+# 다른 패키지(젠가 등)의 것은 그 pyproject의 [project.entry-points."horilab_pipeline.next"]에 건다
+NEXT: dict[str, str] = {
+    "sleep": "horilab_pipeline.flow:sleep_next",
+    "dataset": "horilab_pipeline.learn_steps:after_dataset",
+    "train-seg": "horilab_pipeline.learn_steps:after_train",
 }
+NEXT_GROUP = "horilab_pipeline.next"
+
+
+def all_rules() -> dict[str, Follow]:
+    """바탕의 NEXT와 깔린 꾸러미가 entry points로 건 것."""
+    targets = NEXT | registered(NEXT_GROUP)
+    return {kind: load(target) for kind, target in targets.items()}
 
 
 def follow_one(
@@ -107,11 +120,12 @@ def follow_one(
 
 
 def follow_up(
-    conn: Conn, *, rules: dict[str, Follow] = NEXT, commit: str | None = None
+    conn: Conn, *, rules: dict[str, Follow] | None = None, commit: str | None = None
 ) -> list[tuple[int, list[int]]]:
     """끝났는데 다음 단계를 아직 안 넣은 일마다 다음 단계를 넣는다. (끝난 일, 넣은 일들)의 목록."""
+    known = all_rules() if rules is None else rules
     handled: list[tuple[int, list[int]]] = []
-    while (one := follow_one(conn, rules, commit)) is not None:
+    while (one := follow_one(conn, known, commit)) is not None:
         handled.append(one)
     return handled
 
@@ -121,12 +135,13 @@ def run_scheduler(
     *,
     idle_s: float = 30.0,
     log: Callable[[str], None] = print,
-    rules: dict[str, Follow] = NEXT,
+    rules: dict[str, Follow] | None = None,
     stop: Path | None = None,
 ) -> None:
     """다음 단계 넣기를 되풀이한다 (집 PC에서 하나만 돈다). Ctrl+C나 stop 파일로 멈춘다."""
     link = Link(connect)
     halt = Halt(stop)
+    rules = all_rules() if rules is None else rules
     commit = repo_commit()
     log(f"스케줄러: 다음 단계를 아는 단계 {sorted(rules)}, 코드 {commit}")
     offline = False

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +82,17 @@ class Nas:
     def copy_up(self, local: Path, rel: str) -> None:
         """PC 폴더를 NAS로 올린다. NAS에만 있는 파일은 그대로 둔다 (지우지 않는다)."""
         self._run("copy", str(local), self.remote(rel))
+
+    def copy_down(self, rel: str, local: Path, files: list[str] | None = None) -> None:
+        """NAS 폴더를 PC 폴더로 받는다. files를 주면 그 파일들만 받는다 (rel 안의 '/' 경로)."""
+        local.mkdir(parents=True, exist_ok=True)
+        if files is None:
+            self._run("copy", self.remote(rel), str(local))
+            return
+        with tempfile.TemporaryDirectory(prefix="horilab-files-") as folder:
+            listing = Path(folder) / "files.txt"
+            listing.write_text("\n".join(files) + "\n", encoding="utf-8")
+            self._run("copy", self.remote(rel), str(local), "--files-from-raw", str(listing))
 
     def missing_up(self, local: Path, rel: str) -> list[str]:
         """PC 폴더의 파일 가운데 NAS에 없거나 크기가 다른 것."""

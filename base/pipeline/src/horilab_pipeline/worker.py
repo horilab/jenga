@@ -228,6 +228,10 @@ def config_from_settings(settings: Settings) -> WorkerConfig:
         "gpu_mem_gb": float(own["gpu_mem_gb"]) if "gpu_mem_gb" in own else gpu_memory_gb(),
         "ram_gb": float(own["ram_gb"]) if "ram_gb" in own else ram_gb(),
         "cpus": int(own["cpus"]) if "cpus" in own else (os.cpu_count() or 1),
+        # NAS 파일(사진, 데이터셋)에 닿는가: 설정 파일에 rclone과 그 설정(SFTP 열쇠가 든 것)이 있어야 한다
+        "nas_files": float(own["nas_files"])
+        if "nas_files" in own
+        else (1.0 if settings.rclone and settings.rclone_config else 0.0),
         "os": platform.system(),
     }
     rules = {"needs_approval": own.get("needs_approval", "").lower() in TRUE}

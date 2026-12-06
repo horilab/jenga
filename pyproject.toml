@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "horilab-archive",
     "horilab-gateway",
+    "horilab-learn",
     "horilab-msgs",
     "horilab-pipeline",
     "horilab-policy",
@@ -14,14 +15,20 @@ dependencies = [
     "horilab-robot",
     "horilab-runner",
     "horilab-runtime",
+    "horilab-vision",
     "jenga-backend",
     "jenga-game",
+    "jenga-learn",
     "jenga-msgs",
     "jenga-policy",
     "jenga-sim",
     "jenga-skills",
     "jenga-tower",
 ]
+
+[project.optional-dependencies]
+# 집 PC만: YOLO26 견주기 (AGPL-3.0이라 기본 환경에 넣지 않는다, 0006의 6). uv sync --extra yolo
+yolo = ["horilab-vision[yolo]"]
 
 [tool.uv]
 package = false
@@ -38,6 +45,7 @@ exclude = ["base/web"]
 [tool.uv.sources]
 horilab-archive = { workspace = true }
 horilab-gateway = { workspace = true }
+horilab-learn = { workspace = true }
 horilab-msgs = { workspace = true }
 horilab-pipeline = { workspace = true }
 horilab-policy = { workspace = true }
@@ -45,13 +53,23 @@ horilab-record = { workspace = true }
 horilab-robot = { workspace = true }
 horilab-runner = { workspace = true }
 horilab-runtime = { workspace = true }
+horilab-vision = { workspace = true }
 jenga-backend = { workspace = true }
 jenga-game = { workspace = true }
+jenga-learn = { workspace = true }
 jenga-msgs = { workspace = true }
 jenga-policy = { workspace = true }
 jenga-sim = { workspace = true }
 jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }
+# 윈도·리눅스의 torch는 PyTorch의 CUDA 13.2 색인에서 받는다 (집 PC 드라이버는 CUDA 13.3까지). 맥은 PyPI의 CPU판
+torch = [{ index = "pytorch-cu132", marker = "sys_platform != 'darwin'" }]
+torchvision = [{ index = "pytorch-cu132", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [dependency-groups]
 dev = [

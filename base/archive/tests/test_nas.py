@@ -20,3 +20,25 @@ def test_lsjson_output_becomes_files() -> None:
 def test_remote_paths_sit_under_the_share() -> None:
     nas = Nas(Path("rclone.exe"), Path("rclone.conf"), "nas:horilab/")
     assert nas.remote("/horibot/records/run/X/") == "nas:horilab/horibot/records/run/X"
+
+
+def test_copy_down_takes_only_the_listed_files(tmp_path: Path) -> None:
+    calls: list[tuple[tuple[str, ...], list[str]]] = []
+
+    class Fake(Nas):
+        def _run(self, *args: str) -> str:
+            listed = (
+                Path(args[-1]).read_text(encoding="utf-8").split()
+                if "--files-from-raw" in args
+                else []
+            )
+            calls.append((args, listed))
+            return ""
+
+    nas = Fake(Path("rclone.exe"), Path("rclone.conf"), "nas:horilab")
+    nas.copy_down("horibot/records/camera/X", tmp_path / "in", ["a_depth.png", "b_infrared.png"])
+    args, listed = calls[0]
+    assert args[:3] == ("copy", "nas:horilab/horibot/records/camera/X", str(tmp_path / "in"))
+    assert listed == ["a_depth.png", "b_infrared.png"]
+    nas.copy_down("jenga/datasets/x", tmp_path / "all")
+    assert calls[1][0] == ("copy", "nas:horilab/jenga/datasets/x", str(tmp_path / "all"))
