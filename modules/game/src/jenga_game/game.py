@@ -558,6 +558,11 @@ class _Game:
         yield from go_wait()
         if (yield from self.collapsed()):
             return True
+        if not self.engine.candidates(Turn("human"), self.state):
+            # 사람이 뺄 수 있는 층에 블록이 남지 않았다: 사람 차례를 열지 않고 사람이 진다 (0004의 2).
+            # 실물에서는 탑이 먼저 무너지지만, 물리가 없는 가짜 셋에서는 생긴다
+            self.lose("human", "no_candidate")
+            return True
         yield from self.hand_over()
         return True
 

@@ -1,6 +1,7 @@
 """놓을 자리, 다가가기, 본 블록 맞추기, 다음에 놓을 자리."""
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
 GEOM = TowerGeometry(P)
 ORDER = build_order(P)
+# 옆으로 들어와 놓는 자리가 있는 탑 (15층 탑의 15층 왼쪽 끝처럼). 13층 탑에는 없다
+SIDE = replace(P, build=replace(P.build, side_approach=frozenset({(13, 1)})))
 
 
 def block(T: np.ndarray) -> Block:
@@ -52,7 +55,8 @@ def test_approach_from_above_or_from_the_centre_side() -> None:
     above, start = approach_offsets(GEOM, P, 5, 0)
     assert above == pytest.approx([0.0, 0.0, 0.012])
     assert start == pytest.approx(above)
-    above, start = approach_offsets(GEOM, P, 15, 1)  # 15층 왼쪽 끝: 가운데 쪽 30 mm, 위 3 mm
+    assert approach_offsets(GEOM, P, 13, 1)[1] == pytest.approx(above), "13층 탑은 모두 위에서"
+    above, start = approach_offsets(GEOM, SIDE, 13, 1)  # 옆 자리: 가운데 쪽 30 mm, 위 3 mm
     assert above == pytest.approx([0.0, 0.0, 0.003])
     assert start == pytest.approx([0.0, -0.030, 0.003])
 
@@ -106,16 +110,18 @@ def test_top_layer_uses_the_highest_fitted_layer() -> None:
 
 def test_next_slots_fill_the_top_layer_then_go_up() -> None:
     empty = top_layer(GEOM, P, [])
-    assert next_slots(ORDER, empty, 15) == [(1, 0), (1, -1), (1, 1)]
+    assert next_slots(ORDER, empty, 13) == [(1, 0), (1, -1), (1, 1)]
     part = top_layer(GEOM, P, [target(3, 0)])
-    assert next_slots(ORDER, part, 15) == [(3, -1), (3, 1)]
-    full14 = top_layer(GEOM, P, [target(14, i) for i in (-1, 0, 1)])
-    assert next_slots(ORDER, full14, 15) == [(15, 1), (15, 0), (15, -1)]
-    full15 = top_layer(GEOM, P, [target(15, i) for i in (-1, 0, 1)])
-    assert next_slots(ORDER, full15, 15) == []
+    assert next_slots(ORDER, part, 13) == [(3, -1), (3, 1)]
+    full12 = top_layer(GEOM, P, [target(12, i) for i in (-1, 0, 1)])
+    assert next_slots(ORDER, full12, 13) == [(13, 0), (13, -1), (13, 1)]
+    assert next_slots(build_order(SIDE), full12, 13) == [(13, 1), (13, 0), (13, -1)]
+    full13 = top_layer(GEOM, P, [target(13, i) for i in (-1, 0, 1)])
+    assert next_slots(ORDER, full13, 13) == []
 
 
 def test_a_side_slot_is_blocked_once_the_centre_is_down() -> None:
-    assert side_blocked(P, top_layer(GEOM, P, [target(15, 0)])) == [(15, 1)]
-    assert side_blocked(P, top_layer(GEOM, P, [target(15, 1), target(15, 0)])) == []
-    assert side_blocked(P, top_layer(GEOM, P, [target(5, 0)])) == []
+    assert side_blocked(SIDE, top_layer(GEOM, SIDE, [target(13, 0)])) == [(13, 1)]
+    assert side_blocked(SIDE, top_layer(GEOM, SIDE, [target(13, 1), target(13, 0)])) == []
+    assert side_blocked(SIDE, top_layer(GEOM, SIDE, [target(5, 0)])) == []
+    assert side_blocked(P, top_layer(GEOM, P, [target(13, 0)])) == [], "13층 탑에는 옆 자리가 없다"

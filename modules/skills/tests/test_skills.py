@@ -1,5 +1,6 @@
 """솜씨를 가짜 셋으로 돌린다: 보기, 홈으로 집기, 틈을 두고 쌓기, 옆으로 들어와 쌓기, 놓지 않고 나오기."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,8 @@ from jenga_tower import TowerGeometry, load_params, place_target
 ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
 GEOM = TowerGeometry(P)
+# 옆으로 들어와 놓는 자리가 있는 탑 (15층 탑의 15층 왼쪽 끝처럼). 13층 탑에는 없다
+SIDE = replace(P, build=replace(P.build, side_approach=frozenset({(13, 1)})))
 
 
 def held_block(f: Fakes) -> str:
@@ -86,14 +89,14 @@ def test_stack_puts_the_block_on_its_target_with_the_gap() -> None:
 
 
 def test_the_side_slot_comes_in_from_the_centre_side() -> None:
-    f = Fakes(P)
-    build_up_to(f, 14)
+    f = Fakes(SIDE)
+    build_up_to(f, 12)
     name = held_block(f)
     block = f.world.held
     n = len(f.robot.log)
-    assert run(stack(15, 1, name, GEOM, P), f.answer) == "placed"
+    assert run(stack(13, 1, name, GEOM, SIDE), f.answer) == "placed"
     start, beside = [q for q in f.robot.log[n:] if isinstance(q, Line)][:2]
-    place = place_target(GEOM, P, 15, 1)[:3, 3] * 1e3
+    place = place_target(GEOM, SIDE, 13, 1)[:3, 3] * 1e3
     tcp = place + np.array([0.0, 0.0, 9.0 - 4.5])
     assert start.to.xyz_mm == pytest.approx(tcp + np.array([0.0, -30.0, 3.0]))
     assert beside.to.xyz_mm == pytest.approx(tcp + np.array([0.0, 0.0, 3.0]))

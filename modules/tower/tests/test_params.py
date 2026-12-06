@@ -29,8 +29,8 @@ def test_repo_params_load_in_si() -> None:
     assert p.sim.friction == pytest.approx(0.2)
     assert p.sim.timestep == pytest.approx(0.001)
     assert p.tower.center == pytest.approx((0.170, 0.180))
-    assert p.tower.layers == 15
-    assert p.build.side_approach == {(15, 1)}
+    assert p.tower.layers == 13
+    assert not p.build.side_approach  # 13층은 39개 모두 위에서 놓는다
     assert p.diff.shift == pytest.approx(0.003)
     assert p.grip.tcp_below_top == pytest.approx(0.0045)
     assert p.pick.x == pytest.approx((0.100, 0.240))
@@ -61,8 +61,8 @@ def test_unknown_or_missing_keys_fail(change: Any, message: str) -> None:
     ("table", "key", "value"),
     [
         ("build", "layer_order", [0, 0, 1]),
-        ("build", "side_approach", [[15, 0]]),
-        ("build", "side_approach", [[16, 1]]),
+        ("build", "side_approach", [[13, 0]]),
+        ("build", "side_approach", [[14, 1]]),
         ("tower", "layers", 0),
         ("block", "thickness_mm", 0.0),
         ("groove", "half_width_mm", 10.0),

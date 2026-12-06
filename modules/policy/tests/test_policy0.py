@@ -24,7 +24,7 @@ POSE = Pose(xyz_mm=[0.0, 0.0, 0.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
 
 
 def tower(missing: set[tuple[int, int]]) -> TowerState:
-    keys = [(layer, index) for layer in range(1, 16) for index in (-1, 0, 1)]
+    keys = [(layer, index) for layer in range(1, 14) for index in (-1, 0, 1)]
     return TowerState(
         t_ms=0, slots=[Block(pose=POSE, slot=slot(*k)) for k in keys if k not in missing]
     )

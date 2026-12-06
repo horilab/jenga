@@ -2,11 +2,11 @@
 
 name = "hard"
 version = 1
-layers = 15
+layers = 13
 
 [remove]
-human = [1, 14]
-robot = [4, 14]
+human = [1, 12]
+robot = [4, 12]
 
 [attempts]
 limit = 1

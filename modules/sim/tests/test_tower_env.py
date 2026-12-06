@@ -1,7 +1,7 @@
-"""탑만 환경: 15층 탑이 서 있고, 가운데 블록을 밀면 그 블록만 나온다 (0003의 8의 블록 MJCF, 9의 단계 4).
+"""탑만 환경: 13층 탑이 서 있고, 가운데 블록을 밀면 그 블록만 나온다 (0003의 8의 블록 MJCF, 9의 단계 4).
 
-닿음 값은 블록 날 기록으로 맞출 때까지 가정이라, 숫자보다 성질을 본다: 닿음이 조금 파고들어 15층 탑은 1 mm쯤
-가라앉고, 밀면 가장 가볍게 눌린 맨 위층 블록이 몇 mm 끌려간다 (2026-12-04 재 보기).
+닿음 값은 블록 날 기록으로 맞출 때까지 가정이라, 숫자보다 성질을 본다: 닿음이 조금 파고들어 탑은 1 mm쯤
+가라앉고, 밀면 가장 가볍게 눌린 맨 위층 블록이 몇 mm 끌려간다 (15층 탑으로 2026-12-04 재 보기).
 """
 
 from pathlib import Path
@@ -25,7 +25,7 @@ def tilt(a: dict[str, np.ndarray], b: dict[str, np.ndarray]) -> float:
     return max(float(np.arccos(np.clip(a[n][:3, 2] @ b[n][:3, 2], -1, 1))) for n in a)
 
 
-def test_the_15_layer_tower_stands() -> None:
+def test_the_13_layer_tower_stands() -> None:
     env = TowerEnv(P, tower_layout(P))
     start = env.poses()
     env.run(0.5)
@@ -38,7 +38,7 @@ def test_the_15_layer_tower_stands() -> None:
 
 
 def test_pushing_a_centre_block_moves_only_that_block() -> None:
-    """5층 가운데 블록: 위 10층 30개(378 g)의 3분의 1이 얹혀, 위아래 면의 마찰(0.2)로 0.5 N쯤 든다."""
+    """5층 가운데 블록: 위 8층 24개(286 g)의 3분의 1이 얹혀, 위아래 면의 마찰(0.2)로 0.4 N쯤 든다."""
     env = TowerEnv(P, tower_layout(P))
     env.run(0.5)
     push = env.push(5, 0, 0.025)

@@ -25,7 +25,7 @@ POSE = Pose(xyz_mm=[0.0, 0.0, 0.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
 
 
 def tower(missing: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset()) -> TowerState:
-    keys = [(layer, index) for layer in range(1, 16) for index in (-1, 0, 1)]
+    keys = [(layer, index) for layer in range(1, 14) for index in (-1, 0, 1)]
     slots = [Slot.model_validate({"layer": k[0], "index": k[1]}) for k in keys if k not in missing]
     return TowerState(t_ms=0, slots=[Block(pose=POSE, slot=s) for s in slots])
 
@@ -35,7 +35,7 @@ def test_the_two_sets_differ_only_in_the_attempt_limit() -> None:
     assert (NORMAL.attempt_limit, HARD.attempt_limit) == (5, 1)
     normal, hard = NORMAL.values(), HARD.values()
     assert {k for k in normal if normal[k] != hard[k]} == {"name", "attempt_limit"}
-    assert normal["remove"] == {"human": [1, 14], "robot": [4, 14]}, "판 정보에 JSON 값으로 남는다"
+    assert normal["remove"] == {"human": [1, 12], "robot": [4, 12]}, "판 정보에 JSON 값으로 남는다"
     assert NORMAL.fingerprint() != HARD.fingerprint()
     assert (
         NORMAL.fingerprint() == load_rules(ROOT / "params" / "rules" / "normal.toml").fingerprint()
@@ -47,9 +47,9 @@ def test_removable_layers_per_side() -> None:
     full = tower()
     human = engine.removable("human", full)
     robot = engine.removable("robot", full)
-    assert {k[0] for k in human} == set(range(1, 15)), "사람은 1~14층"
-    assert {k[0] for k in robot} == set(range(4, 15)), "로봇은 4~14층 (0001)"
-    assert len(engine.removable("human", tower({(5, 0), (7, 1)}))) == 14 * 3 - 2
+    assert {k[0] for k in human} == set(range(1, 13)), "사람은 1~12층"
+    assert {k[0] for k in robot} == set(range(4, 13)), "로봇은 4~12층 (0001)"
+    assert len(engine.removable("human", tower({(5, 0), (7, 1)}))) == 12 * 3 - 2
 
 
 def test_normal_allows_five_touches_and_the_fifth_must_come_out() -> None:
@@ -87,7 +87,7 @@ def test_a_block_touched_this_turn_is_not_touched_again() -> None:
 
 def test_no_candidate_left_loses() -> None:
     engine = RuleEngine(NORMAL)
-    only = {(layer, index) for layer in range(1, 16) for index in (-1, 0, 1)} - {(4, 0), (5, 1)}
+    only = {(layer, index) for layer in range(1, 14) for index in (-1, 0, 1)} - {(4, 0), (5, 1)}
     few = tower(missing=only)
     turn = Turn("robot")
     for key in [(4, 0), (5, 1)]:
@@ -122,7 +122,7 @@ def data() -> dict[str, Any]:
         ("end", "collapse", "tower_only"),
         ("end", "time_limit_s", 60),
         ("attempts", "limit", 0),
-        ("remove", "robot", [4, 15]),
+        ("remove", "robot", [4, 13]),
     ],
 )
 def test_rules_the_engine_does_not_know_are_refused(table: str, key: str, value: Any) -> None:

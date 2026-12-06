@@ -43,8 +43,8 @@ def test_a_block_out_past_the_push_depth_is_not_in_its_slot() -> None:
 
 def test_blocks_seen_twice_are_gathered_and_sorted_into_top_and_off() -> None:
     slot = GEOM.T_cell_slot(7, 0)
-    top = spot_block(GEOM, 16, 0, 1, P.top.overhang)
-    top[2, 3] = GEOM.layer_top(15) + P.block.thickness / 2
+    top = spot_block(GEOM, 14, 0, 1, P.top.overhang)
+    top[2, 3] = GEOM.layer_top(13) + P.block.thickness / 2
     desk = np.eye(4)
     desk[:3, 3] = GEOM.center + np.array([0.11, 0.0, P.block.thickness / 2])
     shifted = top.copy()
@@ -59,12 +59,12 @@ def test_blocks_seen_twice_are_gathered_and_sorted_into_top_and_off() -> None:
 
 def test_the_height_counts_what_stands_on_top() -> None:
     built = GEOM.built_state()
-    assert height_layers(GEOM, P, built) == 15
-    lying = spot_block(GEOM, 16, 0, 1, 0.0)
-    lying[2, 3] = GEOM.layer_top(15) + P.block.thickness / 2
-    assert height_layers(GEOM, P, built.model_copy(update={"top": [block(lying)]})) == 16
+    assert height_layers(GEOM, P, built) == 13
+    lying = spot_block(GEOM, 14, 0, 1, 0.0)
+    lying[2, 3] = GEOM.layer_top(13) + P.block.thickness / 2
+    assert height_layers(GEOM, P, built.model_copy(update={"top": [block(lying)]})) == 14
     upright = np.eye(4)
     upright[:3, :3] = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
-    upright[:3, 3] = GEOM.center + np.array([0.0, 0.0, GEOM.layer_top(15) + P.block.length / 2])
+    upright[:3, 3] = GEOM.center + np.array([0.0, 0.0, GEOM.layer_top(13) + P.block.length / 2])
     standing = built.model_copy(update={"top": [block(upright)]})
-    assert height_layers(GEOM, P, standing) == 20  # 270 + 75 = 345 mm
+    assert height_layers(GEOM, P, standing) == 18  # 234 + 75 = 309 mm

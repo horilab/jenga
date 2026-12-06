@@ -80,10 +80,26 @@ def test_a_whole_game_alternates_turns_until_someone_loses(rules: RuleSet, first
     assert len(report.human_moves) == g.human.turns == len(report.robot_turns) - (first == "robot")
     placed = [m for m in report.robot_turns if m.placed is not None]
     assert len(placed) >= 3 and all(m.extracted is not None for m in placed)
-    assert all(m.placed is not None and m.placed[0] > 15 for m in placed)
+    assert all(m.placed is not None and m.placed[0] > 13 for m in placed)
     assert len(g.policies.decisions) == len(asked(g, SelectRequest)) + len(asked(g, SkillRequest))
     if report.result.reason == "no_place":
         assert TAKE_BLOCK in [r for r, _ in g.robot.locks], "든 블록은 사람에게 건넨다"
+
+
+def test_the_human_loses_when_no_block_is_left_to_touch() -> None:
+    """사람이 뺄 수 있는 층(1~12층)에 블록이 남지 않으면 로봇은 사람 차례를 열지 않고 사람이 진다 (0004의 2)."""
+    g = setup(NORMAL, "robot")
+    for layer in range(1, 13):
+        for index in (-1, 0, 1):
+            if (layer, index) != (5, 0):
+                i = g.world.block_at(layer, index)
+                assert i is not None
+                del g.world.blocks[i]
+    report = play(g)
+    assert report.result is not None
+    assert (report.result.loser, report.result.reason) == ("human", "no_candidate")
+    assert [m.extracted for m in report.robot_turns] == [(5, 0)]
+    assert HUMAN_TURN not in [r for r, _ in g.robot.locks]
 
 
 def pushes(g: GameFakes) -> list[GuardedLine]:

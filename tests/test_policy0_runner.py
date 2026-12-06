@@ -41,7 +41,7 @@ def test_the_game_asks_policy_0_over_the_bus(router: str) -> None:
     ]
     rules = load_rules(ROOT / "params" / "rules" / "normal.toml")
     engine = RuleEngine(rules)
-    keys = [(layer, index) for layer in range(1, 16) for index in (-1, 0, 1)]
+    keys = [(layer, index) for layer in range(1, 14) for index in (-1, 0, 1)]
     tower = TowerState(
         t_ms=0,
         slots=[
@@ -70,6 +70,6 @@ def test_the_game_asks_policy_0_over_the_bus(router: str) -> None:
             SkillRequest(rules=rules.label, slot=first, last_attempt=engine.last_attempt(turn)),
             SkillAnswer,
         )
-    assert len(choice.ranked) == len(candidates) == 11 * 3
+    assert len(choice.ranked) == len(candidates) == 9 * 3  # 로봇은 4~12층 (13층 탑)
     assert first.index == 0, "양옆이 다 있는 가운데 블록부터"
     assert skill.action == "push"

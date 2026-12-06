@@ -3,6 +3,7 @@
 사람(`FakeHuman`)은 잠금의 까닭대로 가짜 세상에 한다: 집는 자리 채우기, 흩어진 블록 치우기, 탑 반듯하게 하기.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,32 +26,34 @@ from jenga_game.fake import PICK_AREA_FULL, FakeHuman
 from jenga_msgs import Block
 from jenga_skills import WAIT
 from jenga_skills.fake import Fakes
-from jenga_tower import TowerGeometry, fit_block, load_params, place_target
+from jenga_tower import JengaParams, TowerGeometry, fit_block, load_params, place_target
 
 ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
 GEOM = TowerGeometry(P)
+# 옆으로 들어와 놓는 자리가 있는 탑 (15층 탑의 15층 왼쪽 끝처럼). 13층 탑에는 없다
+SIDE = replace(P, build=replace(P.build, side_approach=frozenset({(13, 1)})))
 
 
 def setup(
-    prefill: int = PICK_AREA_FULL, built: int = 0, **robot: object
+    prefill: int = PICK_AREA_FULL, built: int = 0, params: JengaParams = P, **robot: object
 ) -> tuple[Fakes, FakeHuman]:
-    f = Fakes(P, **robot)
+    f = Fakes(params, **robot)
     for layer in range(1, built + 1):
         for index in (-1, 0, 1):
             f.world.add(place_target(GEOM, P, layer, index))
     f.world.fill_pick_area(prefill)
-    human = FakeHuman(f, supply=45 - 3 * built - prefill)
+    human = FakeHuman(f, supply=39 - 3 * built - prefill)
     f.robot.human = human
     return f, human
 
 
-def build(f: Fakes) -> StackReport:
-    return run(build_tower(P), f.answer)
+def build(f: Fakes, params: JengaParams = P) -> StackReport:
+    return run(build_tower(params), f.answer)
 
 
 def assert_built(f: Fakes) -> None:
-    """45자리에 블록이 하나씩, 놓으려던 자리에 있고, 탑 둘레에 흩어진 블록이 없다."""
+    """39자리에 블록이 하나씩, 놓으려던 자리에 있고, 탑 둘레에 흩어진 블록이 없다."""
     slots = f.world.tower_slots()
     assert set(slots) == set(GEOM.slots())
     for (layer, index), i in slots.items():
@@ -69,22 +72,22 @@ def stack_starts(f: Fakes) -> list[str]:
     ]
 
 
-def test_builds_all_45_blocks_refilling_the_pick_area() -> None:
+def test_builds_all_39_blocks_refilling_the_pick_area() -> None:
     f, human = setup()
     report = build(f)
     assert_built(f)
-    assert report.placed == 45 and report.replaced == 0
-    assert report.locks == [REFILL] * 8 + [BUILT]
+    assert report.placed == 39 and report.replaced == 0
+    assert report.locks == [REFILL] * 7 + [BUILT]
     assert human.supply == 0
     assert stack_starts(f)[:3] == ["jenga/쌓기/01/0", "jenga/쌓기/01/-1", "jenga/쌓기/01/+1"]
-    assert stack_starts(f)[-3:] == ["jenga/쌓기/15/+1", "jenga/쌓기/15/0", "jenga/쌓기/15/-1"]
+    assert stack_starts(f)[-3:] == ["jenga/쌓기/13/0", "jenga/쌓기/13/-1", "jenga/쌓기/13/+1"]
 
 
 def test_continues_a_tower_that_is_partly_built() -> None:
     f, _ = setup(built=5)
     report = build(f)
     assert_built(f)
-    assert report.placed == 30
+    assert report.placed == 24
 
 
 def test_a_misplaced_block_is_picked_and_placed_again() -> None:
@@ -111,7 +114,7 @@ def test_a_collapse_while_stacking_is_tidied_and_rebuilt() -> None:
     report = build(f)
     assert_built(f)
     assert TIDY in report.locks
-    assert report.placed > 45
+    assert report.placed > 39
 
 
 def test_slips_are_retried_then_handed_to_the_human() -> None:
@@ -131,11 +134,11 @@ def test_touching_high_three_times_hands_over() -> None:
 
 
 def test_a_side_slot_blocked_by_its_centre_is_handed_over() -> None:
-    f, _ = setup(prefill=3, built=14)
-    f.world.add(place_target(GEOM, P, 15, 0))  # 사람이 15층 가운데를 먼저 놓았다
-    report = build(f)
+    f, _ = setup(prefill=3, built=12, params=SIDE)
+    f.world.add(place_target(GEOM, SIDE, 13, 0))  # 사람이 13층 가운데를 먼저 놓았다
+    report = build(f, SIDE)
     assert_built(f)
-    assert report.locks[0] == SIDE_FIRST.format(layer=15)
+    assert report.locks[0] == SIDE_FIRST.format(layer=13)
 
 
 def test_the_heat_gate_rests_on_the_way() -> None:

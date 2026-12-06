@@ -32,7 +32,7 @@ def compile_one(grooves: bool = True) -> tuple[mujoco.MjModel, mujoco.MjData]:
 def test_bodies_are_named_and_weighed_as_promised() -> None:
     model, _ = compile_one()
     names = block_names(P)
-    assert len(names) == 45 and names[0] == "block00" and names[-1] == "block44"
+    assert len(names) == 39 and names[0] == "block00" and names[-1] == "block38"
     for name in names:
         body = model.body(name)
         assert body.mass[0] == pytest.approx(0.01193)
@@ -47,7 +47,7 @@ def test_bodies_are_named_and_weighed_as_promised() -> None:
 
 def test_without_grooves_a_block_is_one_box() -> None:
     model, _ = compile_one(grooves=False)
-    assert model.ngeom == 45
+    assert model.ngeom == 39
 
 
 def test_the_design_grasp_opening_is_the_grip_width() -> None:
@@ -106,10 +106,10 @@ def test_closed_fingers_fit_the_lip() -> None:
     assert room == pytest.approx(0.0023, abs=0.1e-3)
 
 
-def test_the_tower_layout_puts_45_blocks_in_their_slots() -> None:
+def test_the_tower_layout_puts_39_blocks_in_their_slots() -> None:
     poses = tower_layout(P)
     model = mujoco.MjModel.from_xml_string(block_mjcf(P, poses, grooves=False))
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     tops = sorted(data.xpos[model.body(n).id][2] for n in block_names(P))
-    assert tops[0] == pytest.approx(0.009) and tops[-1] == pytest.approx(0.009 + 14 * 0.018)
+    assert tops[0] == pytest.approx(0.009) and tops[-1] == pytest.approx(0.009 + 12 * 0.018)
