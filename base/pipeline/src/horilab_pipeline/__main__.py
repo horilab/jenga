@@ -13,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from horilab_archive.db import connect, migrate
+from horilab_archive.nas import Nas
 from horilab_archive.settings import Settings
 from horilab_pipeline.autostart import autostart, stop_file
 from horilab_pipeline.flow import run_scheduler
@@ -67,6 +68,22 @@ def serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def pull_model(experiment: str, to: Path) -> int:
+    """견주기가 고른 모델을 받는다. 부류는 그 모델을 가르친 데이터셋 판(NAS)에서 읽는다."""
+    from horilab_learn.datasets import DatasetVersion
+    from horilab_learn.tracking import pull_chosen
+
+    settings = Settings.load()
+    nas = Nas.from_settings(settings)
+
+    def classes_of(path: str) -> list[str]:
+        return list(DatasetVersion.from_json(json.loads(nas.read_text(path))).classes)
+
+    spec = pull_chosen(settings.mlflow_uri, experiment, to, classes_of)
+    print("받았다:", spec.version, "→", to)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m horilab_pipeline",
@@ -105,6 +122,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     add.add_argument("--max-attempts", type=int, default=3)
     commands.add_parser("status", help="최근 할 일 20개와 일꾼을 보인다")
+    pull = commands.add_parser(
+        "pull-model",
+        help="실험에서 견주기가 고른 모델을 이 PC의 모델 폴더로 받는다 (가중치와 spec.json, 대결 중에는 이것만 읽는다)",
+    )
+    pull.add_argument("experiment", help="MLflow 실험 이름 (예: far-view)")
+    pull.add_argument("--to", type=Path, required=True, help="받을 폴더 (예: models/far-view)")
     step = commands.add_parser("run-step", help="일꾼이 부른다: 일 하나를 돌린다")
     step.add_argument("job_file", type=Path)
     step.add_argument("result_file", type=Path)
@@ -117,6 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command in ("worker", "scheduler"):
         return serve(args)
+    if args.command == "pull-model":
+        return pull_model(args.experiment, args.to)
     settings = Settings.load()
     with connect(settings) as conn:
         if args.command == "migrate":

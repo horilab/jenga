@@ -40,13 +40,41 @@
           "minimum": 0.0,
           "title": "Confidence",
           "type": "number"
+        },
+        "faces": {
+          "description": "실물 인식이 본 면 (0006의 4). 참값과 가짜 인식은 비워 둔다",
+          "items": {
+            "enum": [
+              "end",
+              "side",
+              "top"
+            ],
+            "type": "string"
+          },
+          "title": "Faces",
+          "type": "array"
+        },
+        "measured": {
+          "description": "가운데를 잰 블록 축 (0006의 4). 가려서 못 잰 축은 빠진다: x가 없으면 나온 길이를 믿을 수 없다",
+          "items": {
+            "enum": [
+              "x",
+              "y",
+              "z"
+            ],
+            "type": "string"
+          },
+          "title": "Measured",
+          "type": "array"
         }
       },
       "required": [
         "pose",
         "slot",
         "protrusion_mm",
-        "confidence"
+        "confidence",
+        "faces",
+        "measured"
       ],
       "title": "Block",
       "type": "object"
@@ -796,11 +824,73 @@
           },
           "title": "Blocks",
           "type": "array"
+        },
+        "camera": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "찍은 때의 카메라 자세 (셀 좌표계, 0006의 4). 참값과 가짜 인식은 없다"
+        },
+        "table_z_mm": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "탑 둘레 책상 높이 (셀 z) [mm]. 재지 못했으면 없다",
+          "title": "Table Z Mm"
+        },
+        "warnings": {
+          "items": {
+            "enum": [
+              "table_height",
+              "readings_differ"
+            ],
+            "type": "string"
+          },
+          "title": "Warnings",
+          "type": "array"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "쓴 모델 판 (이름@지문 앞 12자)",
+          "title": "Model"
+        },
+        "frames": {
+          "description": "쓴 장",
+          "items": {
+            "type": "string"
+          },
+          "title": "Frames",
+          "type": "array"
         }
       },
       "required": [
         "t_ms",
-        "blocks"
+        "blocks",
+        "camera",
+        "table_z_mm",
+        "warnings",
+        "model",
+        "frames"
       ],
       "title": "Seen",
       "type": "object"

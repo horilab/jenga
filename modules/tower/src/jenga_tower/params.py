@@ -43,6 +43,37 @@ class GrooveShape:
 
 
 @dataclass(frozen=True)
+class EndMarks:
+    """끝면의 칠한 홈 [m] (0006의 2의 4, 9). 줄은 두께 방향으로 길다."""
+
+    lateral: tuple[float, ...]
+    """홈마다의 블록 y 자리 (끝면 가운데에서)"""
+    width: float
+    length: float
+    """칠한 줄의 길이"""
+    length_tolerance: float
+    """읽은 줄 길이가 length ± 이것 밖이면 그 읽기를 버린다"""
+
+
+@dataclass(frozen=True)
+class LookValues:
+    """인식 (0006의 2, 5)."""
+
+    frames: int
+    """버티기 하나에서 쓰는 장 수"""
+    crop_margin_px: int
+    """깊이로 찾은 탑 윤곽에 더해 자르는 여유 [화소]"""
+    min_score: float
+    """모델 조각의 점수 문턱"""
+    table_warn: float
+    """탑 둘레 책상 높이가 이만큼 넘게 벗어나면 경고 [m]"""
+    differ: float
+    """가까운 보기: 한 끝면을 두 읽기가 이만큼 넘게 다르게 내면 경고 [m]"""
+    same_end: float
+    """먼 보기: 두 읽기가 이 안이면 같은 끝면을 낸 것이다 [m]"""
+
+
+@dataclass(frozen=True)
 class SimValues:
     """시뮬레이션의 과제 값 (0003의 9의 단계 4). 블록 날 기록으로 맞춘다."""
 
@@ -234,6 +265,8 @@ class HeatValues:
 class JengaParams:
     block: BlockSize
     groove: GrooveShape
+    marks: EndMarks
+    look: LookValues
     sim: SimValues
     tower: TowerPlace
     build: BuildPlan
@@ -275,6 +308,8 @@ def _range(table: str, key: str, value: Any) -> tuple[float, float]:
 TABLES = {
     "block",
     "groove",
+    "marks",
+    "look",
     "sim",
     "tower",
     "build",
@@ -314,6 +349,52 @@ def _groove(table: dict[str, Any], block: BlockSize) -> GrooveShape:
     if groove.half_length + groove.undercut >= block.length / 2:
         raise ValueError("[groove]의 넓어진 끝이 블록 끝을 넘는다")
     return groove
+
+
+MARK_KEYS = {"lateral_mm", "width_mm", "length_mm", "length_tolerance_mm"}
+LOOK_KEYS = {"frames", "crop_margin_px", "min_score", "table_warn_mm", "differ_mm", "same_end_mm"}
+
+
+def _marks(table: dict[str, Any], block: BlockSize) -> EndMarks:
+    marks = EndMarks(
+        lateral=tuple(float(v) * MM for v in table["lateral_mm"]),
+        width=float(table["width_mm"]) * MM,
+        length=float(table["length_mm"]) * MM,
+        length_tolerance=float(table["length_tolerance_mm"]) * MM,
+    )
+    _positive(
+        "marks",
+        {
+            "width_mm": marks.width,
+            "length_mm": marks.length,
+            "length_tolerance_mm": marks.length_tolerance,
+        },
+    )
+    if len(marks.lateral) < 2 or any(
+        abs(y) + marks.width / 2 > block.width / 2 for y in marks.lateral
+    ):
+        raise ValueError("[marks]의 lateral_mm는 둘 넘게, 끝면 안(블록 반폭 안)에 있어야 한다")
+    if marks.length > block.thickness:
+        raise ValueError("[marks]의 length_mm는 블록 두께보다 길 수 없다")
+    return marks
+
+
+def _look(table: dict[str, Any]) -> LookValues:
+    look = LookValues(
+        frames=int(table["frames"]),
+        crop_margin_px=int(table["crop_margin_px"]),
+        min_score=float(table["min_score"]),
+        table_warn=float(table["table_warn_mm"]) * MM,
+        differ=float(table["differ_mm"]) * MM,
+        same_end=float(table["same_end_mm"]) * MM,
+    )
+    if look.frames < 1 or look.crop_margin_px < 0 or not 0.0 < look.min_score < 1.0:
+        raise ValueError("[look]은 frames ≥ 1, crop_margin_px ≥ 0, 0 < min_score < 1이어야 한다")
+    _positive(
+        "look",
+        {"table_warn_mm": look.table_warn, "differ_mm": look.differ, "same_end_mm": look.same_end},
+    )
+    return look
 
 
 def parse(data: dict[str, Any]) -> JengaParams:
@@ -621,6 +702,8 @@ def parse(data: dict[str, Any]) -> JengaParams:
     return JengaParams(
         block=block,
         groove=groove,
+        marks=_marks(_table(data, "marks", MARK_KEYS), block),
+        look=_look(_table(data, "look", LOOK_KEYS)),
         sim=sim,
         tower=tower,
         build=build,

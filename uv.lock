@@ -28,6 +28,7 @@ members = [
     "jenga-game",
     "jenga-learn",
     "jenga-msgs",
+    "jenga-perception",
     "jenga-policy",
     "jenga-sim",
     "jenga-skills",
@@ -1381,6 +1382,7 @@ dependencies = [
     { name = "jenga-game" },
     { name = "jenga-learn" },
     { name = "jenga-msgs" },
+    { name = "jenga-perception" },
     { name = "jenga-policy" },
     { name = "jenga-sim" },
     { name = "jenga-skills" },
@@ -1419,6 +1421,7 @@ requires-dist = [
     { name = "jenga-game", editable = "modules/game" },
     { name = "jenga-learn", editable = "modules/learn" },
     { name = "jenga-msgs", editable = "modules/msgs" },
+    { name = "jenga-perception", editable = "modules/perception" },
     { name = "jenga-policy", editable = "modules/policy" },
     { name = "jenga-sim", editable = "modules/sim" },
     { name = "jenga-skills", editable = "modules/skills" },
@@ -1515,6 +1518,29 @@ dependencies = [
 requires-dist = [
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "pydantic", specifier = ">=2.14" },
+]
+
+[[package]]
+name = "jenga-perception"
+version = "0.1.0"
+source = { editable = "modules/perception" }
+dependencies = [
+    { name = "horilab-msgs" },
+    { name = "horilab-vision" },
+    { name = "jenga-msgs" },
+    { name = "jenga-tower" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-vision", editable = "base/vision" },
+    { name = "jenga-msgs", editable = "modules/msgs" },
+    { name = "jenga-tower", editable = "modules/tower" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "opencv-python", specifier = "==5.1.0.95" },
 ]
 
 [[package]]

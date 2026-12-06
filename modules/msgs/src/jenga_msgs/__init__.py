@@ -18,7 +18,7 @@ from jenga_msgs.game import (
     Side,
     StartGame,
 )
-from jenga_msgs.look import Look, LookWhat, Seen
+from jenga_msgs.look import Look, LookWhat, Seen, SeenWarning
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import (
     Probe,
@@ -30,14 +30,16 @@ from jenga_msgs.policy import (
     SkillRequest,
 )
 from jenga_msgs.poses import PoseTable
-from jenga_msgs.tower import Block, Slot, TowerState
+from jenga_msgs.tower import Axis, Block, Face, Slot, TowerState
 
 __all__ = [
+    "Axis",
     "Block",
     "CheckCollapse",
     "Collapse",
     "ConfirmFallen",
     "ConfirmMove",
+    "Face",
     "FallenConfirmed",
     "GameInfo",
     "GameResult",
@@ -52,6 +54,7 @@ __all__ = [
     "RulesUsed",
     "Scored",
     "Seen",
+    "SeenWarning",
     "SelectAnswer",
     "SelectRequest",
     "Side",

@@ -5,7 +5,8 @@
   낸다. 미리 배운 가중치에서 모델 전체를 다시 가르친다 (2026-12-06 조사: 작은 모델·작은 데이터에서 LoRA나 얼리기는
   이득이 없었다). RF-DETR은 여러 크기로 바꿔 넣는 늘리기를 끄고(작은 데이터에서 거의 도움이 안 되고 한 돌림이
   길다, 공식 안내) 오르지 않으면 일찍 멈춘다.
-- load_seg: 가중치 파일을 읽어 사진 한 장의 조각(부류, 점수, 마스크)을 낸다.
+- SegModel: 가중치 파일을 읽어 사진 한 장의 조각(부류, 점수, 마스크)을 낸다. load_seg는 모델 폴더를 지문을 본 뒤
+  읽는다 (spec.py).
 - 바깥으로 보내는 사용 통계는 끈다 (ultralytics의 sync, Hugging Face의 통계). 미리 배운 가중치는 처음 한 번 받는다.
 """
 
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from horilab_vision.spec import ModelSpec, checked_weights
 
 RFDETR_SIZES = ("nano", "small", "medium", "large", "xlarge", "2xlarge")
 YOLO_SIZES = ("n", "s", "m", "l", "x")
@@ -169,6 +172,12 @@ class SegModel:
         cls = [int(c) for c in result.boxes.cls.cpu().numpy()]
         scores = [float(s) for s in result.boxes.conf.cpu().numpy()]
         return [Piece(c, s, m) for c, s, m in zip(cls, scores, masks, strict=True)]
+
+
+def load_seg(folder: Path) -> tuple[ModelSpec, SegModel]:
+    """모델 폴더(가중치와 spec.json)를 가중치의 지문이 명세와 같은지 본 뒤 읽는다 (jenga 0008의 8)."""
+    spec, weights = checked_weights(folder)
+    return spec, SegModel(SegSpec.parse(spec.name), weights, spec.classes)
 
 
 def _rfdetr_class(size: str) -> Any:

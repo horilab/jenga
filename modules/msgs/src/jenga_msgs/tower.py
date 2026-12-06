@@ -24,6 +24,11 @@ class Slot(Message):
         return (self.layer, self.index)
 
 
+Face = Literal["end", "side", "top"]
+"""블록의 면: 끝면(블록 x 쪽), 긴 옆면(y 쪽), 윗면·밑면(z 쪽)."""
+Axis = Literal["x", "y", "z"]
+
+
 class Block(Message):
     """본 블록 하나."""
 
@@ -35,6 +40,10 @@ class Block(Message):
     """자리에 있는 블록이 길이 방향으로 제자리에서 움직인 길이 [mm]. +는 블록 좌표계의 x 쪽이다. 모르면 없다"""
     confidence: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
     """믿음 (0 ~ 1). 참값 인식은 1이다"""
+    faces: list[Face] = Field(default_factory=list)
+    """실물 인식이 본 면 (0006의 4). 참값과 가짜 인식은 비워 둔다"""
+    measured: list[Axis] = Field(default_factory=lambda: ["x", "y", "z"])
+    """가운데를 잰 블록 축 (0006의 4). 가려서 못 잰 축은 빠진다: x가 없으면 나온 길이를 믿을 수 없다"""
 
     @model_validator(mode="after")
     def _protrusion_needs_slot(self) -> Self:

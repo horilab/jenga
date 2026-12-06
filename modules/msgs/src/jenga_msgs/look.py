@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from horilab_msgs import Ask, Message
+from horilab_msgs import Ask, Message, Pose
 from jenga_msgs.tower import Block, Slot
 
 LookWhat = Literal["pick_area", "tower", "whole", "end_face", "out_end"]
@@ -28,6 +28,11 @@ class Look(Ask):
     """end_face와 out_end에서 볼 블록의 자리"""
 
 
+SeenWarning = Literal["table_height", "readings_differ"]
+"""table_height: 탑 둘레 책상 높이가 벗어났다 (카메라 자세가 틀어졌을 수 있다, 0006의 5). readings_differ: 한 끝면을
+두 읽기(상자 맞추기, 줄 읽기)가 다르게 냈다 (0006의 2의 5)."""
+
+
 class Seen(Message):
     """본 블록."""
 
@@ -35,3 +40,12 @@ class Seen(Message):
     """버스 시각 [ms]: 본 장의 때"""
     blocks: list[Block] = Field(default_factory=list)
     """본 블록의 자세와 믿음. 자리는 비워 둔다 (탑 계산이 맞춘다)"""
+    camera: Pose | None = None
+    """찍은 때의 카메라 자세 (셀 좌표계, 0006의 4). 참값과 가짜 인식은 없다"""
+    table_z_mm: float | None = None
+    """탑 둘레 책상 높이 (셀 z) [mm]. 재지 못했으면 없다"""
+    warnings: list[SeenWarning] = Field(default_factory=list)
+    model: str | None = None
+    """쓴 모델 판 (이름@지문 앞 12자)"""
+    frames: list[str] = Field(default_factory=list)
+    """쓴 장"""
