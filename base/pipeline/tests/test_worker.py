@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from horilab_archive.db import Conn
 from horilab_pipeline.jobs import enqueue
-from horilab_pipeline.worker import WorkerConfig, run_worker
+from horilab_pipeline.worker import WorkerConfig, mains_from_pmset, run_worker
 
 SPECS = {"gpu_mem_gb": 12, "ram_gb": 32, "cpus": 12}
 
@@ -81,6 +81,18 @@ def test_the_worker_drops_a_job_that_went_to_another_worker(db: Database) -> Non
     assert time.monotonic() - start < 15
     taken = job_row(db, job_id)
     assert (taken["state"], taken["worker"]) == ("running", "other")
+
+
+def test_a_laptop_on_battery_takes_no_jobs(db: Database) -> None:
+    job_id = enqueue(db.conn, "sleep", {"seconds": 0})
+    run_worker(db.connect, config(), once=True, log=quiet, mains=lambda: False)
+    assert job_row(db, job_id)["state"] == "queued"
+
+
+def test_pmset_tells_battery_from_mains() -> None:
+    assert mains_from_pmset("Now drawing from 'AC Power'\n -InternalBattery-0 100%; charged")
+    assert not mains_from_pmset("Now drawing from 'Battery Power'\n -InternalBattery-0 80%")
+    assert mains_from_pmset("Now drawing from 'UPS Power'")
 
 
 def test_an_approval_worker_stops_when_the_approval_ends(db: Database) -> None:

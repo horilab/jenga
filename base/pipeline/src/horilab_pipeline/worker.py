@@ -5,6 +5,8 @@
 - 승인을 받아야 하는 일꾼은 승인 시간이 끝나면 일을 멈추고 표에 돌려놓는다.
 - Ctrl+C면 하던 일을 멈추고 표에 돌려놓는다 (시도 수에 세지 않는다).
 - NAS에 못 붙으면 기다렸다 다시 붙는다. 돌던 일은 그동안 이어 돈다.
+- 전원이 꽂혀 있을 때만 일을 받는다 (노트북). 일꾼이 도는 동안 전원이 꽂혀 있으면 PC가 잠들지 않게 붙잡는다:
+  잠든 맥북은 전원을 꽂아도 깨지 않고 접속 때만 몇 초씩 깨어, 일이 몇 분씩 멈췄다 (2026-12-06 세 대 시험).
 """
 
 from __future__ import annotations
@@ -122,6 +124,75 @@ def ram_gb() -> float:
     return 0.0
 
 
+# 윈도 SetThreadExecutionState: 부른 스레드가 놓을 때까지 PC가 잠들지 않는다
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def mains_from_pmset(text: str) -> bool:
+    """맥 `pmset -g ps`의 첫 줄(Now drawing from 'AC Power' / 'Battery Power')로 전원이 꽂혀 있는지 본다."""
+    return "'Battery Power'" not in text
+
+
+def on_mains_power() -> bool:
+    """전원이 꽂혀 있나. 배터리가 없는 PC와 알 수 없을 때는 참이다."""
+    if sys.platform == "win32":
+
+        class PowerStatus(ctypes.Structure):
+            ac_line: int
+            _fields_ = [
+                ("ac_line", ctypes.c_ubyte),
+                ("battery_flag", ctypes.c_ubyte),
+                ("battery_percent", ctypes.c_ubyte),
+                ("saver", ctypes.c_ubyte),
+                ("life_s", ctypes.c_ulong),
+                ("full_life_s", ctypes.c_ulong),
+            ]
+
+        status = PowerStatus()
+        kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009
+        if not kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            return True
+        return status.ac_line != 0  # 0 배터리, 1 전원, 255 모름
+    if sys.platform == "darwin":
+        try:
+            done = subprocess.run(["pmset", "-g", "ps"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+        return mains_from_pmset(done.stdout)
+    return True
+
+
+class KeepAwake:
+    """일꾼이 도는 동안 전원이 꽂혀 있으면 PC가 잠들지 않게 붙잡는다.
+
+    맥: caffeinate -s를 일꾼에 묶어 띄운다 (전원이 꽂혀 있을 때만 먹고, 일꾼이 끝나면 같이 끝난다).
+    윈도: 전원이 꽂혀 있는 동안 SetThreadExecutionState로 잠들기를 막고, 배터리면 놓는다.
+    """
+
+    def __init__(self) -> None:
+        self._caffeinate: subprocess.Popen[bytes] | None = None
+        self._held = False
+
+    def start(self) -> None:
+        if sys.platform == "darwin" and shutil.which("caffeinate"):
+            self._caffeinate = subprocess.Popen(["caffeinate", "-s", "-w", str(os.getpid())])
+
+    def update(self, mains: bool) -> None:
+        if sys.platform == "win32" and mains != self._held:
+            flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if mains else 0)
+            kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009
+            kernel32.SetThreadExecutionState(ctypes.c_uint32(flags))
+            self._held = mains
+
+    def stop(self) -> None:
+        self.update(False)
+        if self._caffeinate is not None:
+            self._caffeinate.terminate()
+            self._caffeinate.wait()
+            self._caffeinate = None
+
+
 def config_from_settings(settings: Settings) -> WorkerConfig:
     """이 PC의 일꾼 설정. WORKER_NAME이 없으면 컴퓨터 이름이다."""
     own = settings.worker
@@ -172,12 +243,29 @@ def run_worker(
     *,
     once: bool = False,
     log: Callable[[str], None] = print,
+    mains: Callable[[], bool] = on_mains_power,
 ) -> None:
-    """일을 잡아 돌리기를 되풀이한다. once면 일 하나(없으면 바로)로 끝난다."""
+    """일을 잡아 돌리기를 되풀이한다. once면 일 하나(없으면 바로)로 끝난다. 배터리일 때는 일을 받지 않는다."""
     link = Link(connect)
+    awake = KeepAwake()
+    awake.start()
     registered = False
+    on_battery = False
     try:
         while True:
+            power = mains()
+            awake.update(power)
+            if not power:
+                if not on_battery:
+                    log("배터리라 일을 받지 않는다. 전원을 꽂으면 다시 받는다")
+                    on_battery = True
+                if once:
+                    return
+                time.sleep(config.idle_s)
+                continue
+            if on_battery:
+                log("전원이 꽂혀 다시 일을 받는다")
+                on_battery = False
             try:
                 if not registered:
                     link.call(
@@ -212,6 +300,7 @@ def run_worker(
             if once:
                 return
     finally:
+        awake.stop()
         link.close()
 
 
