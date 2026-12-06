@@ -22,7 +22,7 @@ def test_repo_params_load_in_si() -> None:
     assert (p.block.length, p.block.width, p.block.thickness) == pytest.approx(
         (0.075, 0.025, 0.018)
     )
-    assert p.block.mass == pytest.approx(0.0126)
+    assert p.block.mass == pytest.approx(0.01193)
     assert (p.groove.half_length, p.groove.lip, p.groove.undercut) == pytest.approx(
         (0.009, 0.003, 0.0032)
     )

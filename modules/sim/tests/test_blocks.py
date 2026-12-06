@@ -35,7 +35,7 @@ def test_bodies_are_named_and_weighed_as_promised() -> None:
     assert len(names) == 45 and names[0] == "block00" and names[-1] == "block44"
     for name in names:
         body = model.body(name)
-        assert body.mass[0] == pytest.approx(0.0126)
+        assert body.mass[0] == pytest.approx(0.01193)
         assert model.joint(name).type[0] == mujoco.mjtJoint.mjJNT_FREE
     outer = model.geom("block00/outer")
     assert outer.size == pytest.approx([0.0375, 0.0125, 0.009])

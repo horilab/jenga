@@ -48,7 +48,7 @@ def test_pick_puts_closed_fingers_into_the_groove_and_lifts() -> None:
     assert f.world.held is not None and f.robot.holding
     assert name in f.robot.attached
     attach = next(q for q in f.robot.log if isinstance(q, Attach))
-    assert attach.mass_g == pytest.approx(12.6)  # 든 짐 (horibot 0050의 8)
+    assert attach.mass_g == pytest.approx(11.93)  # 든 짐 (horibot 0050의 8)
     grips = [q.action for q in f.robot.log if isinstance(q, Grip)]
     assert grips == ["move", "expand"]
     into, up = [q for q in f.robot.log if isinstance(q, Line)]

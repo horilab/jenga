@@ -107,7 +107,7 @@ def test_the_pushed_end_is_held_from_the_side_and_pulled_out() -> None:
     grips = [q for q in log if isinstance(q, Grip)]
     assert [(g.action, g.width_mm) for g in grips[-2:]] == [("move", 30.0), ("close", 0.0)]
     attach = next(q for q in log if isinstance(q, Attach))
-    assert attach.mass_g == pytest.approx(12.6)
+    assert attach.mass_g == pytest.approx(11.93)
     pull = log[-1]
     assert isinstance(pull, GuardedLine) and pull.exit_to == pull.to, "쥐고 빼다 서면 마저 뺀다"
     assert f.world.block_at(LAYER, INDEX) is None

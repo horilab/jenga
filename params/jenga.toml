@@ -4,8 +4,8 @@
 [block]
 length_mm = 75.0
 width_mm = 25.0
-thickness_mm = 18.0
-mass_g = 12.6 # 슬라이서 어림 (0001의 블록). 잰 값이 오면 바꾼다
+thickness_mm = 18.0 # 설계 값. 잰 보통 블록 셋은 평균 18.17 (0006의 배경). 바꾸면 horibot 설계 자세와 시험을 같이 다시 셈한다
+mass_g = 11.93 # 잰 값: 처음 15개를 한꺼번에 179.01 g (2026-12-06, 디지털 저울). 슬라이서 어림은 12.6 g이었다
 
 # 윗면 가운데의 홈 (0001의 블록). horibot 커밋 40d1d9e의 packages/design/.../parts/jenga.py(SLOT_HL, SLOT_HW, EDGE)와
 # parts/gripper.py(BOX_LIP_T, BOX_CAVITY_R - BOX_LIP_R, BOX_HOLE_DEPTH)에서 옮겨 적었다
