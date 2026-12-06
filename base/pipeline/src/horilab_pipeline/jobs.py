@@ -43,10 +43,12 @@ def enqueue(
     max_attempts: int = 3,
     code_commit: str | None = None,
     not_before: datetime | None = None,
+    parent: int | None = None,
 ) -> int:
+    """일을 넣고 그 id를 돌려준다. parent는 이 일을 넣게 한 앞 일이다 (단계 잇기, flow.py)."""
     row = conn.execute(
-        "insert into jobs (kind, args, needs, priority, approval, max_attempts, code_commit, not_before) "
-        "values (%s, %s, %s, %s, %s, %s, %s, %s) returning id",
+        "insert into jobs (kind, args, needs, priority, approval, max_attempts, code_commit, "
+        "not_before, parent) values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id",
         (
             kind,
             Jsonb(args or {}),
@@ -56,6 +58,7 @@ def enqueue(
             max_attempts,
             code_commit,
             not_before,
+            parent,
         ),
     ).fetchone()
     assert row is not None

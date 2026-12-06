@@ -1,4 +1,4 @@
-"""python -m horilab_pipeline <명령>: 표 만들기, 일꾼, 일 넣기, 상황 보기 (jenga 0008)."""
+"""python -m horilab_pipeline <명령>: 표 만들기, 일꾼, 스케줄러, 일 넣기, 상황 보기 (jenga 0008)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from horilab_archive.db import connect, migrate
 from horilab_archive.settings import Settings
+from horilab_pipeline.flow import run_scheduler
 from horilab_pipeline.jobs import enqueue
 from horilab_pipeline.schema import SQL_DIRS
 from horilab_pipeline.steps import run_step
@@ -26,6 +27,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     worker = commands.add_parser("worker", help="이 PC의 일꾼을 돌린다 (Ctrl+C로 멈춘다)")
     worker.add_argument("--once", action="store_true", help="일 하나만 하고(없으면 바로) 끝낸다")
+    commands.add_parser(
+        "scheduler",
+        help="끝난 일의 다음 단계를 넣는다 (집 PC에서 하나만 돌린다, Ctrl+C로 멈춘다)",
+    )
     add = commands.add_parser("enqueue", help="할 일을 넣는다")
     add.add_argument("kind", help="단계 이름 (horilab_pipeline.steps.STEPS)")
     add.add_argument("--args", default="{}", help="설정 (JSON)")
@@ -46,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "worker":
         run_worker(lambda: connect(settings), config_from_settings(settings), once=args.once)
         return 0
+    if args.command == "scheduler":
+        run_scheduler(lambda: connect(settings))
+        return 0
     with connect(settings) as conn:
         if args.command == "migrate":
             applied = migrate(conn, SQL_DIRS)
@@ -64,13 +72,14 @@ def main(argv: list[str] | None = None) -> int:
             print("넣었다:", job_id)
         elif args.command == "status":
             for row in conn.execute(
-                "select id, kind, state, worker, attempts, created_at, error "
+                "select id, kind, state, worker, attempts, created_at, error, parent "
                 "from jobs order by id desc limit 20"
             ):
                 error = (row["error"] or "").strip().splitlines()
+                after = f"← {row['parent']} " if row["parent"] else ""
                 print(
                     f"{row['id']:>5} {row['kind']:<12} {row['state']:<9} {row['worker'] or '-':<12} "
-                    f"{row['attempts']}번 {row['created_at'].astimezone():%m-%d %H:%M} "
+                    f"{row['attempts']}번 {row['created_at'].astimezone():%m-%d %H:%M} {after}"
                     f"{error[-1][:60] if error else ''}"
                 )
             for row in conn.execute(
