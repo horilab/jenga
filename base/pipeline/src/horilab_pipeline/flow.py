@@ -11,16 +11,16 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import psycopg
 
 from horilab_archive.db import Conn
 from horilab_pipeline.jobs import Job, enqueue
-from horilab_pipeline.worker import Link, repo_commit
+from horilab_pipeline.worker import Halt, Link, repo_commit
 
 # 단계 잇기를 한 번에 하나만 하게 하는 잠금 번호 (이 데이터베이스 안에서만 쓴다)
 FOLLOW_LOCK = 8_000_801
@@ -122,19 +122,30 @@ def run_scheduler(
     idle_s: float = 30.0,
     log: Callable[[str], None] = print,
     rules: dict[str, Follow] = NEXT,
+    stop: Path | None = None,
 ) -> None:
-    """다음 단계 넣기를 되풀이한다 (집 PC에서 하나만 돈다). Ctrl+C로 멈춘다."""
+    """다음 단계 넣기를 되풀이한다 (집 PC에서 하나만 돈다). Ctrl+C나 stop 파일로 멈춘다."""
     link = Link(connect)
+    halt = Halt(stop)
     commit = repo_commit()
     log(f"스케줄러: 다음 단계를 아는 단계 {sorted(rules)}, 코드 {commit}")
+    offline = False
     try:
         while True:
             try:
                 for done_id, created in link.call(follow_up, rules=rules, commit=commit):
                     if created:
                         log(f"일 {done_id}이 끝나 다음 단계를 넣었다: {created}")
+                if offline:
+                    log("NAS에 다시 붙었다")
+                    offline = False
             except psycopg.OperationalError as error:
-                log(f"NAS에 못 붙었다 ({type(error).__name__}). {idle_s:g}초 뒤 다시 본다")
-            time.sleep(idle_s)
+                if not offline:
+                    log(
+                        f"NAS에 못 붙었다 ({type(error).__name__}). "
+                        f"{idle_s:g}초마다 다시 보고, 다시 붙으면 적는다"
+                    )
+                    offline = True
+            halt.pause(idle_s)
     finally:
         link.close()

@@ -1,19 +1,70 @@
-"""python -m horilab_pipeline <명령>: 표 만들기, 일꾼, 스케줄러, 일 넣기, 상황 보기 (jenga 0008)."""
+"""python -m horilab_pipeline <명령>: 표 만들기, 일꾼, 스케줄러, 자동 시작, 일 넣기, 상황 보기 (jenga 0008)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
+import signal
 import sys
+import traceback
+from collections.abc import Callable
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from horilab_archive.db import connect, migrate
 from horilab_archive.settings import Settings
+from horilab_pipeline.autostart import autostart, stop_file
 from horilab_pipeline.flow import run_scheduler
 from horilab_pipeline.jobs import enqueue
 from horilab_pipeline.schema import SQL_DIRS
 from horilab_pipeline.steps import run_step
-from horilab_pipeline.worker import config_from_settings, repo_commit, run_worker
+from horilab_pipeline.worker import StopRequested, config_from_settings, repo_commit, run_worker
+
+LOG_HELP = "기록을 이 파일에 시각과 함께 남긴다 (창 없이 뜰 때, 1 MB씩 넷까지). 옆의 .stop 파일이 생기면 멈춘다"
+
+
+def file_log(path: Path | None) -> Callable[[str], None]:
+    """기록할 곳: 파일을 주면 시각을 붙여 그 파일에 쓰고, 없으면 화면에 쓴다."""
+    if path is None:
+        return print
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger = logging.getLogger(f"horilab_pipeline.{path.stem}")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    logger.propagate = False
+    return logger.info
+
+
+def _stop_on_term(signum: int, frame: object) -> None:
+    raise StopRequested
+
+
+def serve(args: argparse.Namespace) -> int:
+    """일꾼이나 스케줄러를 돌린다. 멈추라는 말(멈춤 파일, SIGTERM)이면 하던 일을 표에 돌려놓고 0으로 끝난다."""
+    log = file_log(args.log)
+    halt = stop_file(args.log) if args.log else None
+    if halt is not None:
+        halt.unlink(missing_ok=True)  # 지난번에 멈출 때 놓은 파일
+    if sys.platform != "win32":
+        signal.signal(signal.SIGTERM, _stop_on_term)
+    try:
+        settings = Settings.load()
+        if args.command == "worker":
+            config = config_from_settings(settings)
+            run_worker(lambda: connect(settings), config, once=args.once, log=log, stop=halt)
+        else:
+            run_scheduler(lambda: connect(settings), log=log, stop=halt)
+    except StopRequested:
+        log("멈추라고 해서 멈췄다")
+        return 0
+    except Exception:
+        if args.log is not None:
+            log("잘못으로 멈췄다:\n" + traceback.format_exc())
+        raise
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,10 +78,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     worker = commands.add_parser("worker", help="이 PC의 일꾼을 돌린다 (Ctrl+C로 멈춘다)")
     worker.add_argument("--once", action="store_true", help="일 하나만 하고(없으면 바로) 끝낸다")
-    commands.add_parser(
+    worker.add_argument("--log", type=Path, help=LOG_HELP)
+    scheduler = commands.add_parser(
         "scheduler",
         help="끝난 일의 다음 단계를 넣는다 (집 PC에서 하나만 돌린다, Ctrl+C로 멈춘다)",
     )
+    scheduler.add_argument("--log", type=Path, help=LOG_HELP)
+    auto = commands.add_parser(
+        "autostart",
+        help="로그인하면 일꾼이 창 없이 뜨게 한다: on(깔고 띄움), start, stop(일을 돌려놓고 멈춤), "
+        "off(멈추고 지움), status",
+    )
+    auto.add_argument("action", choices=["on", "start", "stop", "off", "status"])
+    auto.add_argument("--scheduler", action="store_true", help="on: 스케줄러도 깐다 (집 PC)")
     add = commands.add_parser("enqueue", help="할 일을 넣는다")
     add.add_argument("kind", help="단계 이름 (horilab_pipeline.steps.STEPS)")
     add.add_argument("--args", default="{}", help="설정 (JSON)")
@@ -47,13 +107,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run-step":
         return run_step(args.job_file, args.result_file)
+    if args.command == "autostart":
+        print(autostart(args.action, scheduler=args.scheduler))
+        return 0
+    if args.command in ("worker", "scheduler"):
+        return serve(args)
     settings = Settings.load()
-    if args.command == "worker":
-        run_worker(lambda: connect(settings), config_from_settings(settings), once=args.once)
-        return 0
-    if args.command == "scheduler":
-        run_scheduler(lambda: connect(settings))
-        return 0
     with connect(settings) as conn:
         if args.command == "migrate":
             applied = migrate(conn, SQL_DIRS)

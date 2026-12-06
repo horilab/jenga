@@ -3,8 +3,9 @@
 - 켜지면 사양(그래픽카드 메모리, RAM, CPU 수)과 규칙을 일꾼 표에 알린다. 설정 파일의 WORKER_* 값이 잰 값보다 먼저다.
 - 일하는 동안 heartbeat_s마다 살아 있음을 적는다. 그사이 일이 넘어갔으면 하던 것을 버린다 (프로세스를 멈춘다).
 - 승인을 받아야 하는 일꾼은 승인 시간이 끝나면 일을 멈추고 표에 돌려놓는다.
-- Ctrl+C면 하던 일을 멈추고 표에 돌려놓는다 (시도 수에 세지 않는다).
-- NAS에 못 붙으면 기다렸다 다시 붙는다. 돌던 일은 그동안 이어 돈다.
+- Ctrl+C나 멈추라는 말(멈춤 파일, SIGTERM)이면 하던 일을 멈추고 표에 돌려놓는다 (시도 수에 세지 않는다).
+- NAS에 못 붙으면(집 밖 등) 기다렸다 다시 붙는다. 돌던 일은 그동안 이어 돈다. 기록은 끊길 때와 다시 붙을 때만
+  남기고, 일이 끝난 뒤 결과를 못 적어도 멈추지 않는다 (표가 그 일을 다른 일꾼에게 넘긴다).
 - 전원이 꽂혀 있을 때만 일을 받는다 (노트북). 일꾼이 도는 동안 전원이 꽂혀 있으면 PC가 잠들지 않게 붙잡는다:
   잠든 맥북은 전원을 꽂아도 깨지 않고 접속 때만 몇 초씩 깨어, 일이 몇 분씩 멈췄다 (2026-12-06 세 대 시험).
 """
@@ -45,6 +46,31 @@ from horilab_pipeline.jobs import (
 from horilab_pipeline.matching import approval_over
 
 TRUE = {"1", "true", "yes"}
+# 창 없이 뜬 일꾼(윈도 pythonw)이 부르는 명령 줄 프로그램이 창을 띄우지 않게 한다. 맥·리눅스는 0
+NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class StopRequested(KeyboardInterrupt):
+    """멈추라는 말 (멈춤 파일, SIGTERM). Ctrl+C처럼 하던 일을 표에 돌려놓고 끝내되, 잘못이 아니다."""
+
+
+@dataclass(frozen=True)
+class Halt:
+    """멈춤 파일: 생기면 멈춘다. 창 없이 뜬 윈도 일꾼은 Ctrl+C를 받지 못해 이것으로 멈춘다 (autostart stop)."""
+
+    path: Path | None = None
+
+    def check(self) -> None:
+        if self.path is not None and self.path.exists():
+            raise StopRequested
+
+    def pause(self, seconds: float) -> None:
+        """seconds 동안 쉬며 1초마다 멈춤 파일을 본다."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.check()
+            time.sleep(min(1.0, left))
+        self.check()
 
 
 @dataclass(frozen=True)
@@ -67,6 +93,7 @@ def repo_commit() -> str | None:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -83,6 +110,7 @@ def gpu_memory_gb() -> float:
             capture_output=True,
             text=True,
             timeout=30,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return 0.0
@@ -244,15 +272,21 @@ def run_worker(
     once: bool = False,
     log: Callable[[str], None] = print,
     mains: Callable[[], bool] = on_mains_power,
+    stop: Path | None = None,
 ) -> None:
-    """일을 잡아 돌리기를 되풀이한다. once면 일 하나(없으면 바로)로 끝난다. 배터리일 때는 일을 받지 않는다."""
+    """일을 잡아 돌리기를 되풀이한다. once면 일 하나(없으면 바로)로 끝난다. 배터리일 때는 일을 받지 않는다.
+    stop 파일이 생기면 하던 일을 표에 돌려놓고 StopRequested로 끝난다."""
     link = Link(connect)
+    halt = Halt(stop)
     awake = KeepAwake()
     awake.start()
     registered = False
     on_battery = False
+    # NAS에 못 붙는 동안 (집 밖 등). 30초마다 다시 보지만 기록은 끊길 때와 다시 붙을 때만 남긴다
+    offline = False
     try:
         while True:
+            halt.check()
             power = mains()
             awake.update(power)
             if not power:
@@ -261,7 +295,7 @@ def run_worker(
                     on_battery = True
                 if once:
                     return
-                time.sleep(config.idle_s)
+                halt.pause(config.idle_s)
                 continue
             if on_battery:
                 log("전원이 꽂혀 다시 일을 받는다")
@@ -287,16 +321,33 @@ def run_worker(
             except psycopg.OperationalError as error:
                 if once:
                     raise
-                log(f"NAS에 못 붙었다 ({type(error).__name__}). {config.idle_s:g}초 뒤 다시 본다")
-                time.sleep(config.idle_s)
+                if not offline:
+                    log(
+                        f"NAS에 못 붙었다 ({type(error).__name__}). "
+                        f"{config.idle_s:g}초마다 다시 보고, 다시 붙으면 적는다"
+                    )
+                    offline = True
+                halt.pause(config.idle_s)
                 continue
+            if offline:
+                log("NAS에 다시 붙었다")
+                offline = False
             if job is None:
                 if once:
                     return
-                time.sleep(config.idle_s)
+                halt.pause(config.idle_s)
                 continue
             log(f"일 {job.id} ({job.kind}) 시작: {job.attempts}번째")
-            log(f"일 {job.id}: {run_job(link, config, job)}")
+            try:
+                outcome = run_job(link, config, job, halt)
+            except psycopg.OperationalError as error:
+                # 끝난 뒤 결과를 적다 NAS가 끊겼다 (일하던 노트북을 들고 나갔을 때 등). 일꾼은 멈추지 않는다:
+                # 맡은 시간이 지나면 표가 그 일을 다른 일꾼에게 넘긴다
+                outcome = (
+                    f"NAS에 못 붙어 결과를 적지 못했다 ({type(error).__name__}). "
+                    "표가 다른 일꾼에게 넘긴다"
+                )
+            log(f"일 {job.id}: {outcome}")
             if once:
                 return
     finally:
@@ -304,7 +355,7 @@ def run_worker(
         link.close()
 
 
-def run_job(link: Link, config: WorkerConfig, job: Job) -> str:
+def run_job(link: Link, config: WorkerConfig, job: Job, halt: Halt | None = None) -> str:
     """일 하나를 따로 된 프로세스로 돌리고 표에 결과를 적는다. 어떻게 끝났는지를 돌려준다."""
     with tempfile.TemporaryDirectory(prefix=f"horilab-job-{job.id}-") as folder:
         work = Path(folder)
@@ -337,10 +388,11 @@ def run_job(link: Link, config: WorkerConfig, job: Job) -> str:
                 env=os.environ | {"PYTHONUTF8": "1"},
                 # 맥·리눅스: 자기 프로세스 묶음으로 띄워, 멈출 때 단계가 띄운 자식까지 같이 멈춘다
                 start_new_session=sys.platform != "win32",
+                creationflags=NO_WINDOW,
             )
             try:
-                stopped = _watch(link, config, job, process)
-            except KeyboardInterrupt:
+                stopped = _watch(link, config, job, process, halt or Halt())
+            except KeyboardInterrupt:  # Ctrl+C나 멈추라는 말 (StopRequested)
                 _stop(process)
                 _quietly(link, release, job.id, config.name, "일꾼을 멈췄다")
                 raise
@@ -357,15 +409,18 @@ def run_job(link: Link, config: WorkerConfig, job: Job) -> str:
 
 
 def _watch(
-    link: Link, config: WorkerConfig, job: Job, process: subprocess.Popen[bytes]
+    link: Link, config: WorkerConfig, job: Job, process: subprocess.Popen[bytes], halt: Halt
 ) -> str | None:
-    """프로세스가 끝날 때까지 살아 있음을 적는다. 스스로 끝났으면 None, 이쪽에서 멈췄으면 그 까닭."""
+    """프로세스가 끝날 때까지 살아 있음을 적는다. 스스로 끝났으면 None, 이쪽에서 멈췄으면 그 까닭.
+    멈춤 파일은 1초마다 본다 (생기면 StopRequested)."""
     while True:
-        try:
-            process.wait(timeout=config.heartbeat_s)
-            return None
-        except subprocess.TimeoutExpired:
-            pass
+        end = time.monotonic() + config.heartbeat_s
+        while (left := end - time.monotonic()) > 0:
+            try:
+                process.wait(timeout=min(1.0, left))
+                return None
+            except subprocess.TimeoutExpired:
+                halt.check()
         try:
             now = link.call(heartbeat, job.id, config.name, lease_s=config.lease_s)
         except psycopg.OperationalError:
@@ -386,7 +441,10 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
         return
     if sys.platform == "win32":
         subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            check=False,
+            creationflags=NO_WINDOW,
         )
     else:
         os.killpg(process.pid, signal.SIGTERM)

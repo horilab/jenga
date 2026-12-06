@@ -28,4 +28,6 @@ def test_settings_come_from_the_file_and_passwords_stay_out_of_repr(tmp_path: Pa
     assert "pw1" not in repr(settings)
     assert settings.conninfo()["dbname"] == "horilab"
     assert settings.conninfo("mlflow")["password"] == "pw2"
+    # 비밀번호를 그대로 달라는 서버(집 밖 네트워크의 같은 주소)에는 붙지 않는다
+    assert settings.conninfo()["require_auth"] == "scram-sha-256"
     assert settings.mlflow_uri == "http://nas.local:5555"

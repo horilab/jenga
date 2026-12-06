@@ -73,7 +73,11 @@ class Settings:
         )
 
     def conninfo(self, role: str = "horilab", dbname: str | None = None) -> dict[str, Any]:
-        """psycopg.connect에 넘길 값. 데이터베이스를 주지 않으면 역할과 같은 이름이다."""
+        """psycopg.connect에 넘길 값. 데이터베이스를 주지 않으면 역할과 같은 이름이다.
+
+        SCRAM으로만 로그인한다: 노트북이 집 밖 네트워크에서 NAS와 같은 주소의 다른 기기에 붙어도, 그 기기가
+        비밀번호를 그대로 달라고 하면 붙지 않는다 (NAS의 PostgreSQL은 SCRAM이다, 2026-12-06 확인).
+        """
         return {
             "host": self.host,
             "port": self.postgres_port,
@@ -81,6 +85,7 @@ class Settings:
             "dbname": dbname or role,
             "password": self.passwords[role],
             "connect_timeout": 5,
+            "require_auth": "scram-sha-256",
         }
 
     @property
