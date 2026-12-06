@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from horilab_pipeline.matching import allowed, approval_over, fits
+from horilab_pipeline.matching import allowed, approval_over, fits, size
 
 NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
 APPROVAL = {"needs_approval": True}
@@ -22,6 +22,12 @@ def test_a_job_fits_when_every_need_is_within_the_specs() -> None:
     assert not fits({"gpu_mem_gb": 16}, specs)
     # 그래픽카드가 없는 맥북에는 그래픽카드 일이 가지 않는다
     assert not fits({"gpu_mem_gb": 1}, {"ram_gb": 8, "cpus": 8})
+
+
+def test_bigger_jobs_rank_by_graphics_memory_then_ram_then_cpus() -> None:
+    assert size({}) == (0.0, 0.0, 0.0)
+    assert size({"gpu_mem_gb": 8, "cpus": 4}) == (8.0, 0.0, 4.0)
+    assert size({"gpu_mem_gb": 4}) > size({"ram_gb": 16}) > size({"cpus": 16}) > size({})
 
 
 def test_workers_without_the_approval_rule_take_any_job() -> None:

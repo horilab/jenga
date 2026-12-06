@@ -14,7 +14,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from horilab_archive.db import Conn
-from horilab_pipeline.matching import allowed, fits
+from horilab_pipeline.matching import allowed, fits, size
 
 # 한 번 잡을 때 살펴보는 줄 수. 밤마다 일이 수십 개라 넉넉하다
 CLAIM_BATCH = 200
@@ -85,37 +85,40 @@ def claim(
     lease_s: float,
     version: str | None = None,
 ) -> Job | None:
-    """이 일꾼에게 맞는 일 하나를 급한 차례로 잡는다. 없으면 None."""
+    """이 일꾼에게 맞는 일 하나를 잡는다: 급한 일 먼저, 같으면 큰 일(matching.size) 먼저, 같으면 먼저 넣은 일.
+    없으면 None."""
     with conn.transaction():
         clock = conn.execute("select now() as now").fetchone()
         assert clock is not None
         rows = conn.execute(
-            "select id, kind, args, needs, approval, attempts, max_attempts from jobs "
+            "select id, kind, args, needs, approval, attempts, max_attempts, priority from jobs "
             "where state = 'queued' and (not_before is null or not_before <= now()) "
             "order by priority desc, id limit %s for update skip locked",
             (CLAIM_BATCH,),
         ).fetchall()
-        for row in rows:
-            if not (
-                fits(row["needs"], specs) and allowed(row["approval"], rules, worker, clock["now"])
-            ):
-                continue
-            conn.execute(
-                "update jobs set state = 'running', worker = %s, attempts = attempts + 1, "
-                "started_at = now(), heartbeat_at = now(), "
-                "lease_until = now() + make_interval(secs => %s), ran_commit = %s where id = %s",
-                (worker, lease_s, version, row["id"]),
-            )
-            return Job(
-                id=int(row["id"]),
-                kind=row["kind"],
-                args=row["args"],
-                needs=row["needs"],
-                approval=row["approval"],
-                attempts=int(row["attempts"]) + 1,
-                max_attempts=int(row["max_attempts"]),
-            )
-    return None
+        fitting = [
+            row
+            for row in rows
+            if fits(row["needs"], specs) and allowed(row["approval"], rules, worker, clock["now"])
+        ]
+        if not fitting:
+            return None
+        row = max(fitting, key=lambda r: (r["priority"], size(r["needs"]), -r["id"]))
+        conn.execute(
+            "update jobs set state = 'running', worker = %s, attempts = attempts + 1, "
+            "started_at = now(), heartbeat_at = now(), "
+            "lease_until = now() + make_interval(secs => %s), ran_commit = %s where id = %s",
+            (worker, lease_s, version, row["id"]),
+        )
+        return Job(
+            id=int(row["id"]),
+            kind=row["kind"],
+            args=row["args"],
+            needs=row["needs"],
+            approval=row["approval"],
+            attempts=int(row["attempts"]) + 1,
+            max_attempts=int(row["max_attempts"]),
+        )
 
 
 def heartbeat(conn: Conn, job_id: int, worker: str, *, lease_s: float) -> datetime | None:

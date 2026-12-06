@@ -65,6 +65,17 @@ def test_urgent_jobs_go_first_and_needs_must_fit(db: Database) -> None:
     assert row(db.conn, too_big)["state"] == "queued"
 
 
+def test_a_big_worker_takes_the_big_jobs_first_and_leaves_small_ones(db: Database) -> None:
+    small = enqueue(db.conn, "sleep")
+    ram = enqueue(db.conn, "sleep", needs={"ram_gb": 16})
+    gpu = enqueue(db.conn, "sleep", needs={"gpu_mem_gb": 8})
+    # 맥북 크기의 일꾼은 들어가는 작은 일을 잡는다
+    mac = claim(db.conn, "mac", {"ram_gb": 8, "cpus": 8}, {}, lease_s=LEASE)
+    assert mac is not None and mac.id == small
+    # 3060 PC는 먼저 넣은 작은 일보다 그래픽카드 일, 그다음 RAM 일을 먼저 잡는다
+    assert [take(db.conn, "home").id for _ in range(2)] == [gpu, ram]
+
+
 def test_an_approval_worker_takes_only_approved_jobs(db: Database) -> None:
     plain = enqueue(db.conn, "sleep")
     clock = db.conn.execute("select now() as now").fetchone()
