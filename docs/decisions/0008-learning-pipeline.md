@@ -67,9 +67,9 @@
 | 7. 실물 기록으로 평가 | 빼 둔 실물 장으로 인식을 재고, 기록한 결정에 새 정책을 다시 물어 지금 판과 얼마나 다른지 본다 | 학습 뒤 |
 | 8. 관문과 받아 두기 | 4의 조건을 다 지나면 "실물에 쓰는 판"을 바꾸고, 집 PC가 모델 파일을 `models/`에 받는다. 판 중에는 이 파일만 읽는다 | 평가 뒤 |
 
-- 단계 이름(할 일의 종류)은 `horilab_pipeline`에 적고, 젠가만의 단계(탑 모양으로 정답 그리기 `label-tower`, `jenga_learn`)는 그 패키지 pyproject의 entry points로 이름만 건다. 파이프라인은 깔린 꾸러미의 이름표로 찾아 부르므로 바탕이 젠가 코드를 import하지 않는다.
-- NAS의 자리 (레포 이름 + 레포 안 경로): 정답 그리기 재료 `jenga/datasets/sources/<판>/`(블록 자리 `layout.json`, 버티기마다 카메라 자세 `poses/*.json`), 정답 묶음 `jenga/datasets/labels/<판>/`(장, 정답, 장마다 맞은 정도와 지문을 적은 `index.json`, 사람이 볼 겹친 그림), 데이터셋 판 `jenga/datasets/<이름>/<지문 앞 12자>.json`. 가르친 모델과 학습 기록은 MLflow(NAS)에 있다.
-- 분할 모델의 첫 길 (0006의 6): `label-tower` → `dataset` → `train-seg`(모델마다 하나, 집 PC 그래픽카드) → `compare-seg`(같은 데이터셋 판의 학습이 다 끝나면 한 번). 첫 일 하나를 넣으면 나머지는 단계 잇기로 이어진다.
+- 단계 이름(할 일의 종류)은 `horilab_pipeline`에 적고, 젠가만의 단계(탑 모양으로 정답 그리기 `label-tower`, 책상에 놓인 블록을 깊이로 그리기 `label-table`, `jenga_learn`)는 그 패키지 pyproject의 entry points로 이름만 건다. 파이프라인은 깔린 꾸러미의 이름표로 찾아 부르므로 바탕이 젠가 코드를 import하지 않는다.
+- NAS의 자리 (레포 이름 + 레포 안 경로): 정답 그리기 재료 `jenga/datasets/sources/<판>/`(블록 자리 `layout.json`, 버티기마다 카메라 자세 `poses/*.json`. `label-table`은 `poses/<장면>.json`만), 정답 묶음 `jenga/datasets/labels/<판>/`(장, 정답, 장마다 맞은 정도와 지문을 적은 `index.json`, 사람이 볼 겹친 그림), 데이터셋 판 `jenga/datasets/<이름>/<지문 앞 12자>.json`. 데이터셋 판 하나가 정답 묶음 여럿에서 고를 수 있다 (탑 정답과 책상 정답을 합친다. 첫 묶음 밖의 장은 제 묶음 자리를 적는다). 가르친 모델과 학습 기록은 MLflow(NAS)에 있다.
+- 분할 모델의 첫 길 (0006의 6): `label-tower` → `dataset` → `train-seg`(모델마다 하나, 집 PC 그래픽카드) → `compare-seg`(같은 데이터셋 판의 학습이 다 끝나면 한 번). 첫 일 하나를 넣으면 나머지는 단계 잇기로 이어진다. `label-table`도 같다: 데이터셋 설정의 `with`에 적은 정답 묶음(탑 정답)과 합친 판을 만든다.
 - 받아 두기(단계 8의 받기)는 관문이 생기기 전까지 명령 하나다 (`python -m horilab_pipeline pull-model <실험> --to models/<이름>`): 견주기가 고른 실행의 가중치와 명세(`spec.json`: 모델 이름, 지문, 부류, 입력 크기, MLflow 실행, 데이터셋 판)를 받는다. 대결 중 도는 인식은 가중치의 지문을 명세와 견준 뒤에만 읽는다 (8, `horilab_vision.spec`).
 
 ### 3. PC에 일을 나누기

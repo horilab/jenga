@@ -35,6 +35,28 @@ def test_held_out_groups_go_to_validation_and_bad_fits_are_dropped() -> None:
     assert changed.fingerprint != version.fingerprint
 
 
+def test_a_version_can_take_images_from_several_label_folders() -> None:
+    tower = [entry("s01_a", "s01", 0.8), entry("s02_a", "s02", 0.9)]
+    table = [entry("r1_s3_pick-4", "r1-s3", 0.85) | {"labels": "y"}]
+    version = build("x", tower + table, CLASSES, min_fit=0.72, hold_out=["s02", "r1-s3"])
+    assert version.sources() == {"x": ["s01_a", "s02_a"], "y": ["r1_s3_pick-4"]}
+    assert DatasetVersion.from_json(version.to_json()) == version
+    # 예전 판(장마다 labels가 없는 JSON)도 읽는다
+    old = version.to_json()
+    for part in ("train", "val"):
+        old[part] = [{k: v for k, v in e.items() if k != "labels"} for e in old[part]]
+    [(only, names)] = DatasetVersion.from_json(old).sources().items()
+    assert only == "x" and sorted(names) == ["r1_s3_pick-4", "s01_a", "s02_a"]
+    with pytest.raises(ValueError):
+        build(
+            "x",
+            [*tower, entry("s01_a", "s01", 0.8) | {"labels": "y"}],
+            CLASSES,
+            min_fit=0.72,
+            hold_out=[],
+        )
+
+
 def test_yolo_folder_holds_both_splits_and_refuses_changed_files(tmp_path: Path) -> None:
     source = tmp_path / "source"
     (source / "images").mkdir(parents=True)

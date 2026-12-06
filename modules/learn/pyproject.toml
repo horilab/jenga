@@ -1,7 +1,7 @@
 [project]
 name = "jenga-learn"
 version = "0.1.0"
-description = "젠가의 학습 단계: 탑 모양으로 정답 그리기 (jenga docs/decisions/0006-block-recognition.md의 6). 파이프라인에는 단계 이름으로만 걸린다 (entry points). 대결 밖에서 돈다"
+description = "젠가의 학습 단계: 탑 모양으로, 책상에 놓인 블록은 깊이로 정답 그리기 (jenga docs/decisions/0006-block-recognition.md의 6). 파이프라인에는 단계 이름으로만 걸린다 (entry points). 대결 밖에서 돈다"
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "horilab-archive",
@@ -13,9 +13,11 @@ dependencies = [
 
 [project.entry-points."horilab_pipeline.steps"]
 label-tower = "jenga_learn.label:label_step"
+label-table = "jenga_learn.label_table:label_table_step"
 
 [project.entry-points."horilab_pipeline.next"]
 label-tower = "jenga_learn.label:after_label"
+label-table = "jenga_learn.label_table:after_label_table"
 
 [tool.uv.sources]
 horilab-archive = { workspace = true }

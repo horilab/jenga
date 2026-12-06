@@ -44,7 +44,8 @@ class Camera:
 @dataclass(frozen=True)
 class Drawn:
     ids: np.ndarray  # 화소마다 면 번호 (0은 없음, 1부터 faces 차례)
-    faces: list[dict]  # 면마다 block, cls, cos, area
+    faces: list[dict]  # 면마다 block, cls, cos, area, axis, sign (블록 축과 바깥 쪽)
+    depth: np.ndarray | None = None  # 화소마다 그린 면까지의 카메라 z (m, 없는 곳 inf)
 
 
 def face_corners(
@@ -97,10 +98,19 @@ def render(
             rays = np.stack([(us - cx) / fx, (vs - cy) / fy, np.ones_like(us, float)], axis=-1)
             z = (nc @ pc[0]) / (rays @ nc)
             near = (polygon > 0) & (z < zbuf[y0:y1, x0:x1]) & (z > 0)
-            faces.append({"block": index, "cls": cls, "cos": cos, "area": int(polygon.sum())})
+            faces.append(
+                {
+                    "block": index,
+                    "cls": cls,
+                    "cos": cos,
+                    "area": int(polygon.sum()),
+                    "axis": axis,
+                    "sign": sign,
+                }
+            )
             ids[y0:y1, x0:x1][near] = len(faces)
             zbuf[y0:y1, x0:x1][near] = z[near]
-    return Drawn(ids, faces)
+    return Drawn(ids, faces, zbuf)
 
 
 def foreground(

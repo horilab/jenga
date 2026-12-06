@@ -3,7 +3,7 @@
 NAS를 오가는 것은 여기서 하고, 셈은 horilab_learn과 horilab_vision이 한다. 무거운 꾸러미(torch, 모델 꾸러미)는
 단계 안에서 부른다: 스케줄러가 다음 단계 함수(after_*)만 읽을 때 GPU 꾸러미를 띄우지 않게.
 
-- dataset: 정답 묶음(NAS)의 index.json에서 장을 골라 데이터셋 판(JSON)을 NAS에 쓴다.
+- dataset: 정답 묶음(NAS, 하나나 여럿)의 index.json에서 장을 골라 데이터셋 판(JSON)을 NAS에 쓴다.
 - train-seg: 데이터셋 판의 장을 PC로 받아 가르치고, 빼 둔 장으로 재고, NAS의 MLflow에 남긴다.
 - compare-seg: 같은 데이터셋 판으로 가르친 모델들을 견줘 고른다 (끝면 찾음, 0.05 안이면 RF-DETR, 0006의 6).
 """
@@ -36,12 +36,20 @@ def dataset_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
     from horilab_learn.datasets import build
 
     _, nas = _nas()
-    labels = str(args["labels"])
-    index = json.loads(nas.read_text(f"{labels}/index.json"))
+    sources = args["labels"] if isinstance(args["labels"], list) else [args["labels"]]
+    images: list[dict[str, Any]] = []
+    classes: list[str] | None = None
+    for labels in map(str, sources):
+        index = json.loads(nas.read_text(f"{labels}/index.json"))
+        if classes is not None and list(index["classes"]) != classes:
+            raise ValueError(f"부류가 다른 정답 묶음: {labels}")
+        classes = list(index["classes"])
+        images += [item | {"labels": labels} for item in index["images"]]
+    assert classes is not None
     version = build(
-        labels,
-        index["images"],
-        index["classes"],
+        str(sources[0]),
+        images,
+        classes,
         min_fit=float(args.get("min_fit", 0.72)),
         hold_out=[str(group) for group in args["hold_out"]],
     )
@@ -85,9 +93,9 @@ def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
     patience = int(args.get("patience", 10))
     with tempfile.TemporaryDirectory(prefix=f"horilab-train-{ctx.job_id}-") as tmp:
         work = Path(tmp)
-        names = [e.name for e in version.train + version.val]
-        files = [f"images/{n}.png" for n in names] + [f"labels/{n}.txt" for n in names]
-        nas.copy_down(version.labels, work / "source", files)
+        for labels, names in version.sources().items():
+            files = [f"images/{n}.png" for n in names] + [f"labels/{n}.txt" for n in names]
+            nas.copy_down(labels, work / "source", files)
         best, summary = train_and_evaluate(
             version,
             work / "source",

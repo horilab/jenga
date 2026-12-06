@@ -3,6 +3,7 @@
 원본 장은 판 폴더에 한 번 쓰고 고치지 않으므로, 판을 매길 것은 "무엇을 골랐나"와 정답뿐이다 (0008의 데이터의 판).
 정답 목록(index.json)은 정답 그리기 단계가 장마다 남긴다: 이름, 무리(통째로 빼 둘 단위, 젠가는 탑 상태), 정답이 맞은
 정도(fit), 장과 정답 파일의 지문. 장 파일은 images/<이름>.png, 정답은 labels/<이름>.txt(YOLO 분할 꼴)다.
+판 하나가 정답 묶음 여럿(탑 정답과 책상 정답)에서 장을 고를 수 있다: 첫 묶음 밖의 장은 제 묶음 자리(labels)를 적는다.
 """
 
 from __future__ import annotations
@@ -23,11 +24,12 @@ class Entry:
     fit: float
     image_sha256: str
     label_sha256: str
+    labels: str = ""  # 이 장의 정답 묶음 자리. 비면 판의 labels
 
 
 @dataclass(frozen=True)
 class DatasetVersion:
-    labels: str  # 정답 묶음의 자리 (NAS 경로)
+    labels: str  # 정답 묶음의 자리 (NAS 경로). 여럿이면 첫 묶음
     classes: list[str]
     train: list[Entry]
     val: list[Entry]
@@ -46,6 +48,13 @@ class DatasetVersion:
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self) | {"fingerprint": self.fingerprint}
+
+    def sources(self) -> dict[str, list[str]]:
+        """정답 묶음 자리마다 그 묶음에서 고른 장 이름."""
+        out: dict[str, list[str]] = {}
+        for e in self.train + self.val:
+            out.setdefault(e.labels or self.labels, []).append(e.name)
+        return out
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> DatasetVersion:
@@ -79,9 +88,13 @@ def build(
             fit=float(item["fit"]),
             image_sha256=str(item["image_sha256"]),
             label_sha256=str(item["label_sha256"]),
+            labels="" if item.get("labels", labels) == labels else str(item["labels"]),
         )
         for item in index
     ]
+    names = [e.name for e in entries]
+    if len(set(names)) != len(names):
+        raise ValueError("정답 묶음들에 같은 이름의 장이 있다")
     keep = sorted((e for e in entries if e.fit >= min_fit), key=lambda e: e.name)
     out = set(hold_out)
     return DatasetVersion(
