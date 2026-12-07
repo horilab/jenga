@@ -1,4 +1,4 @@
-"""분할 모델 단계의 잇기: 데이터셋 판 → 학습 둘 → 견주기 한 번 (NAS 시험 데이터베이스, conftest.py)."""
+"""분할 모델 단계의 잇기: 데이터셋 판 → 학습 (NAS 시험 데이터베이스, conftest.py)."""
 
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -30,7 +30,7 @@ def jobs(conn: Conn, kind: str) -> list[dict[str, Any]]:
     ).fetchall()
 
 
-def test_a_dataset_trains_each_model_then_compares_once(db: Database) -> None:
+def test_a_dataset_trains_the_model_and_the_chain_ends_there(db: Database) -> None:
     dataset = enqueue(
         db.conn,
         "dataset",
@@ -38,7 +38,7 @@ def test_a_dataset_trains_each_model_then_compares_once(db: Database) -> None:
             "labels": "x",
             "name": "y",
             "hold_out": ["s02"],
-            "train": ["rfdetr-seg-medium", "yolo26s-seg"],
+            "train": ["rfdetr-seg-medium"],
             "resolution": 576,
             "epochs": 60,
             "patience": 10,
@@ -46,15 +46,10 @@ def test_a_dataset_trains_each_model_then_compares_once(db: Database) -> None:
     )
     run(db.conn, dataset, {"dataset": "y/abc.json"})
     follow_up(db.conn)
-    trains = jobs(db.conn, "train-seg")
-    assert [t["args"]["model"] for t in trains] == ["rfdetr-seg-medium", "yolo26s-seg"]
-    assert all(t["args"]["resolution"] == 576 and t["needs"] == TRAIN_NEEDS for t in trains)
-    for t in trains:
-        model = t["args"]["model"]
-        run(db.conn, t["id"], {"model": model, "mlflow_run": model, "eval": {"by_class": {}}})
-        follow_up(db.conn)
-        # 앞 학습만 끝났을 때는 견주기를 넣지 않는다
-        assert len(jobs(db.conn, "compare-seg")) == (1 if t is trains[-1] else 0)
-    [compare] = jobs(db.conn, "compare-seg")
-    assert set(compare["args"]["runs"]) == {"rfdetr-seg-medium", "yolo26s-seg"}
-    assert follow_up(db.conn) == []
+    [train] = jobs(db.conn, "train-seg")
+    assert train["args"]["model"] == "rfdetr-seg-medium"
+    assert train["args"]["resolution"] == 576 and train["needs"] == TRAIN_NEEDS
+    result = {"model": "rfdetr-seg-medium", "mlflow_run": "r", "eval": {"by_class": {}}}
+    run(db.conn, train["id"], result)
+    # 견주기는 없다: 쓸 모델은 pull-model이 가장 새로 가르친 실행에서 받는다 (0006의 6)
+    assert follow_up(db.conn) == [(train["id"], [])]

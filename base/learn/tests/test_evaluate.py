@@ -1,6 +1,6 @@
 import numpy as np
 
-from horilab_learn.evaluate import Tally, choose, polygons_to_masks
+from horilab_learn.evaluate import Tally, polygons_to_masks
 from horilab_learn.tracking import flat_metrics
 
 CLASSES = ["end", "side", "top"]
@@ -36,25 +36,6 @@ def test_faces_are_matched_one_to_one_and_merges_are_counted() -> None:
 def test_label_text_becomes_masks() -> None:
     [(cls, mask)] = polygons_to_masks("2 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75", (40, 40))
     assert cls == 2 and 350 < int(mask.sum()) < 450
-
-
-def result(end: float) -> dict[str, object]:
-    return {"by_class": {"end": {"recall": end}}}
-
-
-def test_rfdetr_wins_ties_within_the_margin() -> None:
-    # 0006의 6: 끝면 찾음이 높은 쪽, 차가 0.05 안이면 RF-DETR
-    assert (
-        choose({"rfdetr-seg-medium": result(0.80), "yolo26s-seg": result(0.84)})[0]
-        == "rfdetr-seg-medium"
-    )
-    assert (
-        choose({"rfdetr-seg-medium": result(0.80), "yolo26s-seg": result(0.86)})[0] == "yolo26s-seg"
-    )
-    assert (
-        choose({"rfdetr-seg-medium": result(0.90), "yolo26s-seg": result(0.70)})[0]
-        == "rfdetr-seg-medium"
-    )
 
 
 def test_mlflow_metrics_are_flat_numbers() -> None:

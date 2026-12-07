@@ -73,9 +73,9 @@ def serve(args: argparse.Namespace) -> int:
 
 
 def pull_model(experiment: str, to: Path) -> int:
-    """견주기가 고른 모델을 받는다. 부류는 그 모델을 가르친 데이터셋 판(NAS)에서 읽는다."""
+    """실험 이름의 데이터셋 줄로 가장 새로 가르친 모델을 받는다. 부류는 그 모델을 가르친 데이터셋 판(NAS)에서 읽는다."""
     from horilab_learn.datasets import DatasetVersion
-    from horilab_learn.tracking import pull_chosen
+    from horilab_learn.tracking import pull_latest
 
     settings = Settings.load()
     nas = Nas.from_settings(settings)
@@ -83,7 +83,7 @@ def pull_model(experiment: str, to: Path) -> int:
     def classes_of(path: str) -> list[str]:
         return list(DatasetVersion.from_json(json.loads(nas.read_text(path))).classes)
 
-    spec = pull_chosen(settings.mlflow_uri, experiment, to, classes_of)
+    spec = pull_latest(settings.mlflow_uri, experiment, to, classes_of)
     print("받았다:", spec.version, "→", to)
     return 0
 
@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("status", help="최근 할 일 20개와 일꾼을 보인다")
     pull = commands.add_parser(
         "pull-model",
-        help="실험에서 견주기가 고른 모델을 이 PC의 모델 폴더로 받는다 (가중치와 spec.json, 대결 중에는 이것만 읽는다)",
+        help="실험 이름의 데이터셋 줄로 가장 새로 가르친 모델을 이 PC의 모델 폴더로 받는다 (가중치와 spec.json, 대결 중에는 이것만 읽는다)",
     )
     pull.add_argument("experiment", help="MLflow 실험 이름 (예: far-view)")
     pull.add_argument("--to", type=Path, required=True, help="받을 폴더 (예: models/far-view)")

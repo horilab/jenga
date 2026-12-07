@@ -2,7 +2,7 @@
 
 데이터셋은 이름(NAS 경로)과 지문만 붙인다 (mlflow.log_input, 자료 자체는 올리지 않는다). 가르친 가중치는 실행의
 파일로 올린다 (NAS의 /mlartifacts). 사진은 바깥 서비스에 올리지 않는다: MLflow도 NAS에 있다.
-견주기가 고른 모델은 pull_chosen이 PC의 모델 폴더(가중치와 spec.json)로 받는다. 대결 중에는 그 파일만 읽는다.
+쓸 모델은 pull_latest가 PC의 모델 폴더(가중치와 spec.json)로 받는다. 대결 중에는 그 파일만 읽는다.
 """
 
 from __future__ import annotations
@@ -11,9 +11,10 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
+from horilab_vision.models import SegSpec
 from horilab_vision.spec import ModelSpec, sha256_file
 
 
@@ -64,22 +65,29 @@ def log_training(
         return run.info.run_id
 
 
-def tag_runs(uri: str, tags: Mapping[str, Mapping[str, str]]) -> None:
-    """실행 id → 붙일 꼬리표 (견주기의 결과)."""
-    mlflow = _mlflow(uri)
-    client = mlflow.MlflowClient()
-    for run_id, pairs in tags.items():
-        for key, value in pairs.items():
-            client.set_tag(run_id, key, value)
+def latest_run(runs: Sequence[Any], experiment: str) -> Any | None:
+    """새것부터 놓인 실행들에서 받을 실행: 데이터셋 판이 실험 이름의 폴더(`<자리>/<실험>/<지문>.json`)에 있고 읽을 수
+    있는 모델인 첫 실행. 같은 실험에 다른 데이터셋으로 해 본 실행(깊이를 넣은 정답, 2026-12-07)과 더 가르치지 않는
+    YOLO26s 실행이 섞여 있다 (jenga 0006의 6)."""
+    for run in runs:
+        inputs = run.inputs.dataset_inputs
+        if not inputs or PurePosixPath(inputs[0].dataset.name).parent.name != experiment:
+            continue
+        try:
+            SegSpec.parse(str(run.data.params.get("model", "")))
+        except ValueError:
+            continue
+        return run
+    return None
 
 
-def pull_chosen(
+def pull_latest(
     uri: str,
     experiment: str,
     dest: Path,
     classes_of: Callable[[str], Sequence[str]],
 ) -> ModelSpec:
-    """실험에서 견주기가 고른 가장 새 실행(꼬리표 compare.chosen = true)의 가중치를 dest 폴더에 받고 명세(spec.json)를
+    """실험에서 실험 이름의 데이터셋 줄로 가장 새로 가르친 실행(latest_run)의 가중치를 dest 폴더에 받고 명세(spec.json)를
     쓴다 (0008의 2의 단계 8의 받아 두기). 부류는 그 실행의 데이터셋 판에서 읽는다: classes_of(데이터셋 NAS 경로)."""
     mlflow = _mlflow(uri)
     client = mlflow.MlflowClient()
@@ -88,17 +96,14 @@ def pull_chosen(
         raise LookupError(f"실험이 없다: {experiment}")
     runs = client.search_runs(
         [found.experiment_id],
-        filter_string="tags.`compare.chosen` = 'true'",
+        filter_string="attributes.status = 'FINISHED'",
         order_by=["attributes.start_time DESC"],
-        max_results=1,
+        max_results=500,
     )
-    if not runs:
-        raise LookupError(f"{experiment}에 견주기가 고른 실행이 없다")
-    run = runs[0]
-    inputs = run.inputs.dataset_inputs
-    if not inputs:
-        raise LookupError(f"실행 {run.info.run_id}에 데이터셋 판이 없다")
-    dataset = inputs[0].dataset.name
+    run = latest_run(runs, experiment)
+    if run is None:
+        raise LookupError(f"{experiment}에 그 이름의 데이터셋 줄로 가르친 실행이 없다")
+    dataset = run.inputs.dataset_inputs[0].dataset.name
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         local = Path(

@@ -1,7 +1,7 @@
 [project]
 name = "horilab-vision"
 version = "0.1.0"
-description = "모델 포트: 분할 모델을 가르치고 읽어 조각을 낸다. 모델 꾸러미(rfdetr, ultralytics)를 부르는 곳은 models.py 하나다 (jenga docs/decisions/0006-block-recognition.md의 6, 10)"
+description = "모델 포트: 분할 모델을 가르치고 읽어 조각을 낸다. 모델 꾸러미(rfdetr)를 부르는 곳은 models.py 하나다 (jenga docs/decisions/0006-block-recognition.md의 6, 10)"
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "numpy>=2.5",
@@ -13,11 +13,6 @@ dependencies = [
     "torch==2.15.0",
     "torchvision==0.29.2",
 ]
-
-[project.optional-dependencies]
-# AGPL-3.0이라 기본 환경에 넣지 않는다. 두 모델을 견주는 집 PC에만 깐다: uv sync --extra yolo (0006의 6)
-# (2026-11-26 판, 2026-12-06 허락. 8.4.228은 올린 지 일주일이 안 됐다)
-yolo = ["ultralytics==8.4.220"]
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

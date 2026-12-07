@@ -28,10 +28,6 @@ dependencies = [
     "jenga-tower",
 ]
 
-[project.optional-dependencies]
-# 집 PC만: YOLO26 견주기 (AGPL-3.0이라 기본 환경에 넣지 않는다, 0006의 6). uv sync --extra yolo
-yolo = ["horilab-vision[yolo]"]
-
 [tool.uv]
 package = false
 # uv 캐시(C:)와 레포(D:)가 다른 드라이브면 하드링크가 안 돼서 경고가 난다. 처음부터 복사로 둔다.

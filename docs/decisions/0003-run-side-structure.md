@@ -55,7 +55,7 @@
 | `horilab_runtime` | 모듈 틀(Zenoh 세션, 살아 있다는 표시, 시각, 끄기)과 띄우개 | zenoh, `horilab_msgs` |
 | `horilab_record` | 기록기: 대결 중 버스 메시지를 판 폴더의 MCAP으로 | zenoh, mcap, `horilab_runtime` |
 | `horilab_archive` | 판이 끝난 뒤 NAS로 올리기와 색인 (0046의 3). NAS 설정과 PostgreSQL 연결도 맡아 `horilab_pipeline`이 가져다 쓴다 | rclone, Postgres 라이브러리 |
-| `horilab_vision` | 모델 포트(분할 모델을 가르치고, 모델 파일을 읽어 조각이나 숫자를 낸다), 화소와 깊이, 상자 맞추기 ([0006](0006-block-recognition.md)의 10). 모델 꾸러미를 부르는 곳은 파일 하나다(`models.py`). AGPL인 ultralytics는 따로 까는 묶음(`yolo`)이다 | numpy, 분할 모델 꾸러미, PyTorch, `horilab_msgs` |
+| `horilab_vision` | 모델 포트(분할 모델을 가르치고, 모델 파일을 읽어 조각이나 숫자를 낸다), 화소와 깊이, 상자 맞추기 ([0006](0006-block-recognition.md)의 10). 모델 꾸러미를 부르는 곳은 파일 하나다(`models.py`) | numpy, 분할 모델 꾸러미, PyTorch, `horilab_msgs` |
 | `horilab_robot` | 로봇 포트(로봇에 보내는 물음과 답), `horibot_bus` 어댑터, 시험용 가짜 로봇, 열 거르기 | `horibot_bus` |
 | `horilab_policy` | 정책 약속: 층, 판, 명세, 받는 것과 내는 것의 틀. 계산만 한다 | pydantic |
 | `horilab_runner` | 정책 실행기 모듈: 판을 불러 결정을 내고, 결정마다 받은 것과 정책 판을 남긴다. 대결 중 돈다 | `horilab_runtime`, `horilab_policy` |

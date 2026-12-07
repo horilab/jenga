@@ -1,4 +1,4 @@
-"""분할 모델 단계 (jenga 0006의 6, 0008의 2): 데이터셋 판 → 학습 → 견주기.
+"""분할 모델 단계 (jenga 0006의 6, 0008의 2): 데이터셋 판 → 학습 (RF-DETR 하나).
 
 NAS를 오가는 것은 여기서 하고, 셈은 horilab_learn과 horilab_vision이 한다. 무거운 꾸러미(torch, 모델 꾸러미)는
 단계 안에서 부른다: 스케줄러가 다음 단계 함수(after_*)만 읽을 때 GPU 꾸러미를 띄우지 않게.
@@ -6,7 +6,7 @@ NAS를 오가는 것은 여기서 하고, 셈은 horilab_learn과 horilab_vision
 - dataset: 정답 묶음(NAS, 하나나 여럿)의 index.json에서 장을 골라 데이터셋 판(JSON)을 NAS에 쓴다.
 - train-seg: 데이터셋 판의 장을 PC로 받아 가르치고, 빼 둔 장으로 재고, NAS의 MLflow에 남긴다. 이 일의 작업 폴더에서
   가르쳐, 그래픽카드를 비켜 주거나 PC를 다시 켜서 끊겼다 같은 PC가 다시 잡으면 마지막 돌림부터 잇는다 (0008의 3).
-- compare-seg: 같은 데이터셋 판으로 가르친 모델들을 견줘 고른다 (끝면 찾음, 0.05 안이면 RF-DETR, 0006의 6).
+  쓸 모델은 pull-model이 실험 이름의 데이터셋 줄로 가장 새로 가르친 실행에서 받는다 (horilab_learn.tracking).
 """
 
 from __future__ import annotations
@@ -124,50 +124,3 @@ def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
         tags={"job": str(ctx.job_id), "worker": ctx.worker},
     )
     return {"model": model, "dataset": args["dataset"], "mlflow_run": run_id, "eval": summary}
-
-
-def after_train(conn: Conn, job: Job, result: dict[str, Any]) -> list[NextJob]:
-    """같은 데이터셋 판에서 나온 학습이 다 끝나면 견주기를 한 번 넣는다 (마지막에 끝난 학습이 넣는다)."""
-    row = conn.execute("select parent from jobs where id = %s", (job.id,)).fetchone()
-    if row is None or row["parent"] is None:
-        return []
-    siblings = conn.execute(
-        "select id, state, result from jobs where parent = %s and kind = 'train-seg' order by id",
-        (row["parent"],),
-    ).fetchall()
-    if any(s["state"] not in ("done", "failed", "cancelled") for s in siblings):
-        return []
-    ids = [s["id"] for s in siblings]
-    if conn.execute(
-        "select 1 from jobs where kind = 'compare-seg' and parent = any(%s)", (ids,)
-    ).fetchone():
-        return []
-    done = [s for s in siblings if s["state"] == "done" and s["result"]]
-    if len(done) < 2:
-        return []
-    runs = {s["result"]["model"]: s["result"] for s in done}
-    return [NextJob("compare-seg", {"runs": runs}, needs={})]
-
-
-def compare_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
-    from horilab_learn.evaluate import choose
-    from horilab_learn.tracking import tag_runs
-
-    settings = Settings.load()
-    runs: dict[str, dict[str, Any]] = args["runs"]
-    chosen, why = choose({name: run["eval"] for name, run in runs.items()})
-    tag_runs(
-        settings.mlflow_uri,
-        {
-            run["mlflow_run"]: {"compare.chosen": str(name == chosen).lower(), "compare.why": why}
-            for name, run in runs.items()
-        },
-    )
-    return {
-        "chosen": chosen,
-        "why": why,
-        "mlflow_run": runs[chosen]["mlflow_run"],
-        "end_recall": {
-            name: run["eval"]["by_class"]["end"]["recall"] for name, run in runs.items()
-        },
-    }

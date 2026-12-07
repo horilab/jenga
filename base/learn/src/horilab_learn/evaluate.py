@@ -100,31 +100,3 @@ def polygons_to_masks(text: str, shape: tuple[int, int]) -> list[tuple[int, np.n
         cv2.fillPoly(mask, [np.round(points).astype(np.int32)], 1)
         out.append((int(parts[0]), mask.astype(bool)))
     return out
-
-
-def choose(
-    results: dict[str, dict[str, object]],
-    *,
-    metric: str = "end",
-    prefer: str = "rfdetr",
-    margin: float = 0.05,
-) -> tuple[str, str]:
-    """견주기 (0006의 6): metric 부류의 찾음이 높은 모델을 고르되, prefer 집안과의 차가 margin 안이면 prefer를 고른다.
-    (고른 모델 이름, 까닭)."""
-
-    def recall(name: str) -> float:
-        by_class = results[name]["by_class"]
-        assert isinstance(by_class, dict)
-        value = by_class[metric]["recall"]
-        return float(value) if value is not None else 0.0
-
-    best = max(results, key=recall)
-    preferred = [name for name in results if name.startswith(prefer)]
-    if preferred and not best.startswith(prefer):
-        alt = max(preferred, key=recall)
-        if recall(best) - recall(alt) <= margin:
-            return alt, (
-                f"{metric} 찾음 {best} {recall(best):.3f}, {alt} {recall(alt):.3f}: "
-                f"차가 {margin} 안이라 {alt}"
-            )
-    return best, f"{metric} 찾음이 가장 높다: {best} {recall(best):.3f}"

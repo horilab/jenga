@@ -247,7 +247,7 @@ def test_packages_declare_their_imports(name: str) -> None:
     project = PROJECTS[name]
     data = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
     declared: set[str] = set()
-    # 따로 까는 묶음(optional-dependencies)도 적은 것이다: 그 꾸러미는 쓰는 함수 안에서 부른다 (예: ultralytics, 0006의 6)
+    # 따로 까는 묶음(optional-dependencies)도 적은 것이다: 그 꾸러미는 쓰는 함수 안에서 부른다
     extras = [
         r for group in data["project"].get("optional-dependencies", {}).values() for r in group
     ]

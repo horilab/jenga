@@ -109,7 +109,7 @@ def build(
 
 def write_yolo(version: DatasetVersion, source: Path, out: Path) -> Path:
     """source(images/, labels/)의 장으로 YOLO 분할 꼴 폴더를 만든다: train·valid의 images·labels와 data.yaml.
-    RF-DETR과 YOLO가 같은 폴더를 읽는다. 지문이 다른 파일이 섞이면 멈춘다."""
+    RF-DETR이 이 꼴의 폴더를 그대로 읽는다. 지문이 다른 파일이 섞이면 멈춘다."""
     for part, entries in (("train", version.train), ("valid", version.val)):
         for kind in ("images", "labels"):
             (out / part / kind).mkdir(parents=True, exist_ok=True)

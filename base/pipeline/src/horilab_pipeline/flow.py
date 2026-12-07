@@ -57,7 +57,6 @@ def sleep_next(conn: Conn, job: Job, result: dict[str, Any]) -> list[NextJob]:
 NEXT: dict[str, str] = {
     "sleep": "horilab_pipeline.flow:sleep_next",
     "dataset": "horilab_pipeline.learn_steps:after_dataset",
-    "train-seg": "horilab_pipeline.learn_steps:after_train",
 }
 NEXT_GROUP = "horilab_pipeline.next"
 

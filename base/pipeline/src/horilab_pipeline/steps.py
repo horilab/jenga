@@ -64,10 +64,9 @@ type Step = Callable[[dict[str, Any], StepContext], dict[str, Any]]
 
 STEPS: dict[str, str] = {
     "sleep": "horilab_pipeline.steps:sleep_step",
-    # 분할 모델: 정답 목록 → 데이터셋 판 → 학습 → 견주기 (0006의 6, 0008의 2)
+    # 분할 모델: 정답 목록 → 데이터셋 판 → 학습 (0006의 6, 0008의 2)
     "dataset": "horilab_pipeline.learn_steps:dataset_step",
     "train-seg": "horilab_pipeline.learn_steps:train_step",
-    "compare-seg": "horilab_pipeline.learn_steps:compare_step",
 }
 
 
