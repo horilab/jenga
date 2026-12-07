@@ -1,7 +1,10 @@
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from horilab_archive.nas import Nas, parse_lsjson
+import pytest
+
+from horilab_archive.nas import NO_WINDOW, Nas, parse_lsjson
 
 
 def test_lsjson_output_becomes_files() -> None:
@@ -15,6 +18,21 @@ def test_lsjson_output_becomes_files() -> None:
         ("color/000001.png", 812345),
     ]
     assert files[1].modified == datetime(2026, 12, 5, 23, 33, 24, tzinfo=UTC)
+
+
+def test_rclone_opens_no_console_window(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """창 없이 도는 일꾼(pythonw)이 rclone을 불러도 콘솔 창이 떴다 사라지지 않는다 (윈도)."""
+    flags: list[object] = []
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        flags.append(kwargs.get("creationflags"))
+        return subprocess.CompletedProcess[str]([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    nas = Nas(Path("rclone.exe"), Path("rclone.conf"), "nas:horilab")
+    nas.read_text("a.json")
+    nas.missing_up(tmp_path, "b")
+    assert flags == [NO_WINDOW, NO_WINDOW]
 
 
 def test_remote_paths_sit_under_the_share() -> None:

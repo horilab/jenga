@@ -15,6 +15,9 @@ from pathlib import Path
 
 from horilab_archive.settings import Settings
 
+# 윈도: 창 없이 도는 일꾼(pythonw)이 rclone(콘솔 프로그램)을 부르면 부를 때마다 새 콘솔 창이 떴다 사라진다
+NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 @dataclass(frozen=True)
 class NasFile:
@@ -64,6 +67,7 @@ class Nas:
             text=True,
             encoding="utf-8",
             check=False,
+            creationflags=NO_WINDOW,
         )
         if done.returncode != 0:
             raise RcloneError(
@@ -113,5 +117,6 @@ class Nas:
             text=True,
             encoding="utf-8",
             check=False,
+            creationflags=NO_WINDOW,
         )
         return [line[2:] for line in done.stdout.splitlines() if line[:1] in {"-", "*", "!"}]
