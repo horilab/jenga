@@ -77,6 +77,17 @@ class PathTo(Ask):
     allowed: list[Contact] = Field(default_factory=list)
 
 
+class Go(Ask):
+    """곧은 관절 이동: 길을 찾지 않고 관절마다 곧게 간다 (사슬로 미리 본 풀이를 그대로 갈 때). 답은 `Moved`다."""
+
+    to: Goal
+    precise: bool = False
+    """정밀하게 서기 (`PathTo`와 같다)"""
+    allowed: list[Contact] = Field(default_factory=list)
+    speed_percent: float | None = None
+    """빠르기 [%] (1 ~ 100). 없으면 100"""
+
+
 class Line(Ask):
     """직선 이동: 끝점이 곧게 간다. 답은 `Moved`다."""
 
@@ -149,6 +160,49 @@ class Detach(Ask):
 
     name: str
     group: str
+
+
+ChainStep = Go | Line | GuardedLine | Grip | Attach | Detach
+"""사슬의 걸음: 움직이는 물음과 같은 꼴이다. 그리퍼는 그 폭의 손가락으로 그 뒤 이동을 보고, 붙이기·떼기는 그 사슬
+안에서만 한다 (장면을 바꾸지 않는다)."""
+
+
+class Chain(Ask):
+    """사슬 물음 (horibot 0050의 4): 걸음을 차례로, 움직이지 않고 본다. 이동마다 앞 걸음의 끝 자세에서 컨트롤러에 계획만
+    받고(로봇 자신·책상·벽, 관절 한계) 실행과 같은 장면 검사로 견준다. 조종권 없이 묻고, 첫 막힘에서 멈춘다. 답은
+    `Checked`다."""
+
+    steps: list[ChainStep]
+    start: Joints | Named | None = None
+    """시작 자세. 없으면 지금 자세 (줄에 선 이동이 있으면 그 끝)"""
+    fingers_mm: float | None = None
+    """시작 손가락 폭 [mm]. 없으면 지금 폭"""
+
+
+class StepChecked(Message):
+    """사슬 걸음 하나의 답."""
+
+    ok: bool
+    """지난다 (이동이 아닌 걸음은 받으면 참)"""
+    end_deg: Joint6 | None = None
+    """이동의 끝 관절 각 [°]"""
+    duration_s: float | None = None
+    """이동의 시간 [s] (속도 비율 100 %에서)"""
+    nearest: str | None = None
+    """이동에서 가장 빠듯한 짝 (장면 검사, 사람이 읽는 글)"""
+    slack_mm: float | None = None
+    """그 짝의 남는 거리 [mm] (거리 - 여유)"""
+    why: str | None = None
+    """지나지 않는 까닭 (사람이 읽는 글)"""
+
+
+class Checked(Message):
+    """사슬 물음의 답."""
+
+    passed: bool
+    """모든 걸음이 지난다"""
+    steps: list[StepChecked]
+    """걸음마다의 답: 첫 막힘까지 (막힌 걸음이 마지막이다)"""
 
 
 class Lock(Ask):
@@ -256,8 +310,52 @@ class RobotState(Message):
 class Stopped(Exception):
     """멈춤: 로봇이 서서 물음이 끝나지 못했다. 실행기가 그 물음 자리에서 단계 생성기 안으로 던진다."""
 
-    def __init__(self, cause: StopCause, during: Ask) -> None:
-        super().__init__(f"{cause}: {type(during).__name__}")
+    def __init__(self, cause: StopCause, during: Ask, detail: str | None = None) -> None:
+        super().__init__(f"{cause}: {type(during).__name__}" + (f" ({detail})" if detail else ""))
         self.cause: StopCause = cause
         self.during = during
         """끝나지 못한 물음"""
+        self.detail = detail
+        """로봇이 알린 까닭 (사람이 읽는 글). 모르면 없다"""
+
+
+class Blocked(Exception):
+    """막힘: 장면이나 컨트롤러가 이동을 막아 움직이지 않았다 (길이 없음 포함). 흐름은 다른 풀이나 다음 과녁으로 간다.
+    실행기가 그 물음 자리에서 던진다."""
+
+    def __init__(
+        self,
+        during: Ask,
+        why: str,
+        *,
+        arm: str | None = None,
+        other: str | None = None,
+        distance_mm: float | None = None,
+        along: float | None = None,
+    ) -> None:
+        super().__init__(f"막힘 {type(during).__name__}: {why}")
+        self.during = during
+        self.why = why
+        """까닭 (사람이 읽는 글)"""
+        self.arm = arm
+        """막힌 팔 쪽 (부품 이름이나 붙인 물체). 모르면 없다"""
+        self.other = other
+        """막은 짝. 모르면 없다"""
+        self.distance_mm = distance_mm
+        """그 짝까지의 거리 [mm] (겹쳤으면 0)"""
+        self.along = along
+        """길의 어디 (0 ~ 1)"""
+
+
+class Refused(Exception):
+    """받지 않음: 로봇 모듈이 물음을 받지 않아 움직이지 않았다 (조종권 없음, 잠금, 틀린 값, 받을 수 없는 상태).
+    실행기가 그 물음 자리에서 던진다."""
+
+    def __init__(self, during: Ask, code: str, detail: str | None) -> None:
+        super().__init__(
+            f"받지 않음 {type(during).__name__}: {code}" + (f" ({detail})" if detail else "")
+        )
+        self.during = during
+        self.code = code
+        """갈래 (버스 답의 갈래: no_control, locked, bad_value, bad_state, failed)"""
+        self.detail = detail

@@ -1,17 +1,22 @@
 """로봇 포트 (jenga docs/decisions/0003-run-side-structure.md의 1, 3): 솜씨와 흐름이 로봇에 보내는 물음과 답, 열
 거르기. 시험용 가짜 로봇은 `horilab_robot.fake`에 있다.
 
-젠가를 모른다. 버스 어댑터(물음을 horibot 로봇 모듈의 메시지로 바꾸는 것)는 horibot의 응용 길이 생긴 뒤 더한다 (0003의
-9의 단계 5).
+젠가를 모른다. 버스 어댑터(물음을 horibot 로봇 모듈의 메시지로 바꾸는 것)는 `horilab_robot.bus`에 있다 (0003의 9의
+단계 5).
 """
 
 from horilab_robot.asks import (
     DESK,
     Attach,
+    Blocked,
     Box,
+    Chain,
+    ChainStep,
+    Checked,
     Contact,
     Detach,
     Done,
+    Go,
     Goal,
     Grip,
     GripAction,
@@ -26,10 +31,12 @@ from horilab_robot.asks import (
     Named,
     PathTo,
     ReadState,
+    Refused,
     Rest,
     Resume,
     RobotState,
     SceneSet,
+    StepChecked,
     StopCause,
     Stopped,
     TakeControl,
@@ -43,10 +50,15 @@ from horilab_robot.heat import HeatGate, heat_gate, hottest
 __all__ = [
     "DESK",
     "Attach",
+    "Blocked",
     "Box",
+    "Chain",
+    "ChainStep",
+    "Checked",
     "Contact",
     "Detach",
     "Done",
+    "Go",
     "Goal",
     "Grip",
     "GripAction",
@@ -62,10 +74,12 @@ __all__ = [
     "Named",
     "PathTo",
     "ReadState",
+    "Refused",
     "Rest",
     "Resume",
     "RobotState",
     "SceneSet",
+    "StepChecked",
     "StopCause",
     "Stopped",
     "TakeControl",

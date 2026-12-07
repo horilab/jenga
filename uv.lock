@@ -1045,6 +1045,15 @@ wheels = [
 ]
 
 [[package]]
+name = "horibot-bus"
+version = "0.1.0"
+source = { git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=68a7c08d583ef3d1e7fbc5185a9e356a4bba84d2#68a7c08d583ef3d1e7fbc5185a9e356a4bba84d2" }
+dependencies = [
+    { name = "eclipse-zenoh" },
+    { name = "pydantic" },
+]
+
+[[package]]
 name = "horilab-annotate"
 version = "0.1.0"
 source = { editable = "base/annotate" }
@@ -1187,6 +1196,7 @@ name = "horilab-robot"
 version = "0.1.0"
 source = { editable = "base/robot" }
 dependencies = [
+    { name = "horibot-bus" },
     { name = "horilab-msgs" },
     { name = "numpy" },
     { name = "pydantic" },
@@ -1194,6 +1204,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "horibot-bus", git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=68a7c08d583ef3d1e7fbc5185a9e356a4bba84d2" },
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "pydantic", specifier = ">=2.14" },
