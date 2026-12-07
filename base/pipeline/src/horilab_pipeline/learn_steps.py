@@ -6,6 +6,9 @@ NAS를 오가는 것은 여기서 하고, 셈은 horilab_learn과 horilab_vision
 - dataset: 정답 묶음(NAS, 하나나 여럿)의 index.json에서 장을 골라 데이터셋 판(JSON)을 NAS에 쓴다.
 - train-seg: 데이터셋 판의 장을 PC로 받아 가르치고, 빼 둔 장으로 재고, NAS의 MLflow에 남긴다. 이 일의 작업 폴더에서
   가르쳐, 그래픽카드를 비켜 주거나 PC를 다시 켜서 끊겼다 같은 PC가 다시 잡으면 마지막 돌림부터 잇는다 (0008의 3).
+  MLflow 실행의 시작은 이 일이 처음 가르치기 시작한 때(작업 폴더의 started.txt, 이어서 가르쳐도 그대로)이고 끝은
+  가르치기와 재기가 끝난 때다. 그래픽카드를 비켜 준 동안도 시간에 든다. 돌림마다의 지표(학습 폴더의 metrics.csv)를
+  곡선으로 남긴다.
   쓸 모델은 pull-model이 실험 이름의 데이터셋 줄로 가장 새로 가르친 실행에서 받는다 (horilab_learn.tracking).
 """
 
@@ -13,6 +16,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +89,7 @@ def after_dataset(conn: Conn, job: Job, result: dict[str, Any]) -> list[NextJob]
 def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
     from horilab_learn.datasets import DatasetVersion
     from horilab_learn.segment import train_and_evaluate
-    from horilab_learn.tracking import flat_metrics, log_training
+    from horilab_learn.tracking import epoch_history, flat_metrics, log_training
 
     settings, nas = _nas()
     version = DatasetVersion.from_json(json.loads(nas.read_text(str(args["dataset"]))))
@@ -93,6 +97,10 @@ def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
     resolution, epochs = int(args.get("resolution", 576)), int(args.get("epochs", 60))
     patience = int(args.get("patience", 10))
     work = ctx.work_folder()
+    stamp = work / "started.txt"
+    if not stamp.exists():
+        stamp.write_text(f"{time.time():.3f}", encoding="utf-8")
+    started = float(stamp.read_text(encoding="utf-8"))
     for labels, names in version.sources().items():
         files = [f"images/{n}.png" for n in names] + [f"labels/{n}.txt" for n in names]
         nas.copy_down(labels, work / "source", files)
@@ -122,5 +130,7 @@ def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
         dataset=(str(args["dataset"]), version.fingerprint),
         files={"model": best},
         tags={"job": str(ctx.job_id), "worker": ctx.worker},
+        history=epoch_history(work / "run" / "metrics.csv"),
+        window=(started, time.time()),
     )
     return {"model": model, "dataset": args["dataset"], "mlflow_run": run_id, "eval": summary}
