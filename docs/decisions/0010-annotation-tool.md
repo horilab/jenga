@@ -41,7 +41,8 @@
 
 ### 2. 집 밖에서 열기
 
-- 집 밖에서는 Tailscale로 연다. 인터넷에 문을 열지 않는다 ([0008](0008-learning-pipeline.md)의 7). 주소는 horibot [0052](https://github.com/horilab/horibot/blob/main/docs/decisions/0052-internal-pages.md)의 정문 뒤 이름 하나이고, 정문이 집 PC로 넘긴다.
+- 집 밖에서는 Tailscale로 연다. 인터넷에 문을 열지 않는다 ([0008](0008-learning-pipeline.md)의 7). 주소는 horibot [0052](https://github.com/horilab/horibot/blob/main/docs/decisions/0052-internal-pages.md)의 정문 뒤 이름 하나(`cvat.home.<도메인>`)이고, 정문이 집 PC로 넘긴다. 집 안에서도 같은 주소다.
+- 집 PC는 CVAT 문을 NAS(정문)에서 오는 연결에만 연다. 여는 법과 설정은 [base/annotate/cvat](../../base/annotate/cvat/README.md)에 있다.
 - PC가 꺼져 있으면 NAS의 집 PC 켜기 페이지로 켜고, 크롬 원격 데스크톱으로 로그인한다 (사용자).
 - Docker를 로그인하면 켜지게 바꾼다. CVAT는 Docker가 켜지면 저절로 뜬다. 학습 일꾼도 로그인하면 뜬다 (0008의 3).
 
