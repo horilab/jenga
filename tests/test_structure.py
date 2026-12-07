@@ -47,6 +47,8 @@ ALLOWED = {
         "horibot_sim",
     },
     "horilab_pipeline": {"horilab_archive", "horilab_learn"},
+    # 정답 도구(CVAT) 잇기. 파이프라인에는 entry points로 걸린다 (jenga 0010)
+    "horilab_annotate": {"horilab_archive", "horilab_pipeline"},
     "horilab_gateway": {"horilab_msgs", "horilab_runtime"},
     "jenga_msgs": {"horilab_msgs"},
     "jenga_tower": {"horilab_msgs", "jenga_msgs"},

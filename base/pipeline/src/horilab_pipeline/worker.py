@@ -3,6 +3,11 @@
 - 켜지면 사양(그래픽카드 메모리, RAM, CPU 수)과 규칙을 일꾼 표에 알린다. 설정 파일의 WORKER_* 값이 잰 값보다 먼저다.
 - 일하는 동안 heartbeat_s마다 살아 있음을 적는다. 그사이 일이 넘어갔으면 하던 것을 버린다 (프로세스를 멈춘다).
 - 승인을 받아야 하는 일꾼은 승인 시간이 끝나면 일을 멈추고 표에 돌려놓는다.
+- 단계가 기다리겠다고 하면(steps.Wait) 그 일을 시도 수에 세지 않고 표에 돌려놓는다. 표는 그때까지 내주지 않는다.
+- 그래픽카드 차례 (gpu.py): 앞 차례(실물 판, 사람)가 그래픽카드를 쓰는 동안 그래픽카드 일을 가져가지 않고, 돌던
+  그래픽카드 일은 멈춰 표에 돌려놓는다. 그래픽카드 일을 시작하기 전에 앞 차례의 프로그램을 내리고, 일이 없으면 올린다.
+- 일 번호마다의 작업 폴더(steps.jobs_dir)는 일이 끝나거나 아주 실패하면 지운다. 표에 돌려놓은 일의 폴더는 남겨,
+  다시 잡으면 학습이 마지막 저장 지점부터 잇는다. 켜질 때 표에서 끝났거나 없는 일의 폴더를 치운다.
 - Ctrl+C나 멈추라는 말(멈춤 파일, SIGTERM)이면 하던 일을 멈추고 표에 돌려놓는다 (시도 수에 세지 않는다).
 - NAS에 못 붙으면(집 밖 등) 기다렸다 다시 붙는다. 돌던 일은 그동안 이어 돈다. 기록은 끊길 때와 다시 붙을 때만
   남기고, 일이 끝난 뒤 결과를 못 적어도 멈추지 않는다 (표가 그 일을 다른 일꾼에게 넘긴다).
@@ -32,9 +37,11 @@ import psycopg
 
 from horilab_archive.db import Conn
 from horilab_archive.settings import Settings
+from horilab_pipeline.gpu import Arbiter, is_gpu_job
 from horilab_pipeline.jobs import (
     Job,
     claim,
+    defer,
     fail,
     finish,
     heartbeat,
@@ -44,6 +51,7 @@ from horilab_pipeline.jobs import (
     seen,
 )
 from horilab_pipeline.matching import approval_over
+from horilab_pipeline.steps import WAIT_FILE, jobs_dir
 
 TRUE = {"1", "true", "yes"}
 # 창 없이 뜬 일꾼(윈도 pythonw)이 부르는 명령 줄 프로그램이 창을 띄우지 않게 한다. 맥·리눅스는 0
@@ -83,6 +91,8 @@ class WorkerConfig:
     lease_s: float = 120.0
     heartbeat_s: float = 30.0
     idle_s: float = 30.0
+    # 그래픽카드 일을 돌리는 동안 앞 차례(실물 판, 사람)를 보는 간격
+    gpu_check_s: float = 5.0
 
 
 def repo_commit() -> str | None:
@@ -232,6 +242,8 @@ def config_from_settings(settings: Settings) -> WorkerConfig:
         "nas_files": float(own["nas_files"])
         if "nas_files" in own
         else (1.0 if settings.rclone and settings.rclone_config else 0.0),
+        # 정답 도구(CVAT)가 있는가: 설정 파일에 CVAT_URL이 있어야 한다 (jenga 0010)
+        "cvat": 1.0 if settings.cvat.get("url") else 0.0,
         "os": platform.system(),
     }
     rules = {"needs_approval": own.get("needs_approval", "").lower() in TRUE}
@@ -241,6 +253,31 @@ def config_from_settings(settings: Settings) -> WorkerConfig:
         rules=rules,
         version=repo_commit(),
     )
+
+
+def drop_folder(job_id: int) -> None:
+    """일의 작업 폴더를 지운다 (없으면 그만)."""
+    shutil.rmtree(jobs_dir() / str(job_id), ignore_errors=True)
+
+
+def sweep_folders(conn: Conn) -> list[int]:
+    """표에서 끝났거나 없는 일의 작업 폴더를 지운다 (PC가 꺼져 남은 것 등). 지운 일 번호."""
+    root = jobs_dir()
+    ids = (
+        sorted(int(p.name) for p in root.iterdir() if p.is_dir() and p.name.isdigit())
+        if root.exists()
+        else []
+    )
+    if not ids:
+        return []
+    rows = conn.execute(
+        "select id from jobs where id = any(%s) and state in ('queued', 'running')", (ids,)
+    ).fetchall()
+    alive = {int(row["id"]) for row in rows}
+    gone = [job_id for job_id in ids if job_id not in alive]
+    for job_id in gone:
+        drop_folder(job_id)
+    return gone
 
 
 class Link:
@@ -277,15 +314,19 @@ def run_worker(
     log: Callable[[str], None] = print,
     mains: Callable[[], bool] = on_mains_power,
     stop: Path | None = None,
+    gpu: Arbiter | None = None,
 ) -> None:
     """일을 잡아 돌리기를 되풀이한다. once면 일 하나(없으면 바로)로 끝난다. 배터리일 때는 일을 받지 않는다.
-    stop 파일이 생기면 하던 일을 표에 돌려놓고 StopRequested로 끝난다."""
+    stop 파일이 생기면 하던 일을 표에 돌려놓고 StopRequested로 끝난다. gpu는 이 PC의 그래픽카드 차례다:
+    앞 차례가 그래픽카드를 쓰는 동안은 그래픽카드 일을 가져가지 않는다."""
     link = Link(connect)
     halt = Halt(stop)
     awake = KeepAwake()
     awake.start()
     registered = False
     on_battery = False
+    # 그래픽카드를 쓰는 앞 차례 (바뀔 때만 기록한다)
+    blocked: str | None = None
     # NAS에 못 붙는 동안 (집 밖 등). 30초마다 다시 보지만 기록은 끊길 때와 다시 붙을 때만 남긴다
     offline = False
     try:
@@ -311,11 +352,21 @@ def run_worker(
                     )
                     registered = True
                     log(f"일꾼 {config.name}: 사양 {config.specs}, 규칙 {config.rules}")
+                    if swept := link.call(sweep_folders):
+                        log(f"끝난 일의 작업 폴더를 치웠다: {swept}")
                 link.call(requeue_expired)
+                ahead = gpu.blocker() if gpu is not None else None
+                if ahead != blocked:
+                    log(
+                        f"그래픽카드는 앞 차례가 쓴다 ({ahead}): 그래픽카드 일을 가져가지 않는다"
+                        if ahead
+                        else "그래픽카드가 비었다: 그래픽카드 일을 다시 가져간다"
+                    )
+                    blocked = ahead
                 job = link.call(
                     claim,
                     config.name,
-                    config.specs,
+                    config.specs if ahead is None else config.specs | {"gpu_mem_gb": 0.0},
                     config.rules,
                     lease_s=config.lease_s,
                     version=config.version,
@@ -337,13 +388,17 @@ def run_worker(
                 log("NAS에 다시 붙었다")
                 offline = False
             if job is None:
+                if gpu is not None:
+                    gpu.idle()
                 if once:
                     return
                 halt.pause(config.idle_s)
                 continue
+            if gpu is not None and is_gpu_job(job.needs):
+                gpu.before_gpu_job()
             log(f"일 {job.id} ({job.kind}) 시작: {job.attempts}번째")
             try:
-                outcome = run_job(link, config, job, halt)
+                outcome = run_job(link, config, job, halt, gpu)
             except psycopg.OperationalError as error:
                 # 끝난 뒤 결과를 적다 NAS가 끊겼다 (일하던 노트북을 들고 나갔을 때 등). 일꾼은 멈추지 않는다:
                 # 맡은 시간이 지나면 표가 그 일을 다른 일꾼에게 넘긴다
@@ -359,7 +414,9 @@ def run_worker(
         link.close()
 
 
-def run_job(link: Link, config: WorkerConfig, job: Job, halt: Halt | None = None) -> str:
+def run_job(
+    link: Link, config: WorkerConfig, job: Job, halt: Halt | None = None, gpu: Arbiter | None = None
+) -> str:
     """일 하나를 따로 된 프로세스로 돌리고 표에 결과를 적는다. 어떻게 끝났는지를 돌려준다."""
     with tempfile.TemporaryDirectory(prefix=f"horilab-job-{job.id}-") as folder:
         work = Path(folder)
@@ -395,7 +452,14 @@ def run_job(link: Link, config: WorkerConfig, job: Job, halt: Halt | None = None
                 creationflags=NO_WINDOW,
             )
             try:
-                stopped = _watch(link, config, job, process, halt or Halt())
+                stopped = _watch(
+                    link,
+                    config,
+                    job,
+                    process,
+                    halt or Halt(),
+                    gpu if is_gpu_job(job.needs) else None,
+                )
             except KeyboardInterrupt:  # Ctrl+C나 멈추라는 말 (StopRequested)
                 _stop(process)
                 _quietly(link, release, job.id, config.name, "일꾼을 멈췄다")
@@ -403,20 +467,37 @@ def run_job(link: Link, config: WorkerConfig, job: Job, halt: Halt | None = None
         if stopped:
             return stopped
         output = log_file.read_text(encoding="utf-8", errors="replace")
+        wait_file = work / WAIT_FILE
+        if process.returncode == 0 and wait_file.exists():
+            wait = json.loads(wait_file.read_text(encoding="utf-8"))
+            seconds, reason = float(wait["seconds"]), str(wait["reason"])
+            if link.call(defer, job.id, config.name, seconds, reason):
+                return f"기다림: {reason} ({seconds:g}초 뒤 다시)"
+            return "기다리겠다고 했지만 그사이 다른 일꾼에게 넘어간 일이다"
         if process.returncode == 0 and result_file.exists():
             result = json.loads(result_file.read_text(encoding="utf-8"))
             if link.call(finish, job.id, config.name, result):
+                drop_folder(job.id)
                 return "끝"
             return "끝났지만 그사이 다른 일꾼에게 넘어간 일이라 결과를 버렸다"
         state = link.call(fail, job.id, config.name, f"끝 코드 {process.returncode}\n{output}")
+        if state == "failed":
+            drop_folder(job.id)
         return f"실패 (표에서 {state})"
 
 
 def _watch(
-    link: Link, config: WorkerConfig, job: Job, process: subprocess.Popen[bytes], halt: Halt
+    link: Link,
+    config: WorkerConfig,
+    job: Job,
+    process: subprocess.Popen[bytes],
+    halt: Halt,
+    gpu: Arbiter | None = None,
 ) -> str | None:
     """프로세스가 끝날 때까지 살아 있음을 적는다. 스스로 끝났으면 None, 이쪽에서 멈췄으면 그 까닭.
-    멈춤 파일은 1초마다 본다 (생기면 StopRequested)."""
+    멈춤 파일은 1초마다 본다 (생기면 StopRequested). 그래픽카드 일이면 gpu_check_s마다 앞 차례를 보고,
+    앞 차례가 그래픽카드를 쓰려 하면 멈춰 표에 돌려놓는다 (시도 수에 세지 않는다)."""
+    next_gpu_check = time.monotonic() + config.gpu_check_s
     while True:
         end = time.monotonic() + config.heartbeat_s
         while (left := end - time.monotonic()) > 0:
@@ -425,6 +506,12 @@ def _watch(
                 return None
             except subprocess.TimeoutExpired:
                 halt.check()
+            if gpu is not None and time.monotonic() >= next_gpu_check:
+                next_gpu_check = time.monotonic() + config.gpu_check_s
+                if (ahead := gpu.blocker()) is not None:
+                    _stop(process)
+                    _quietly(link, release, job.id, config.name, f"그래픽카드를 비켜 줬다: {ahead}")
+                    return f"그래픽카드를 비켜 줬다 ({ahead}): 표에 돌려놓았다"
         try:
             now = link.call(heartbeat, job.id, config.name, lease_s=config.lease_s)
         except psycopg.OperationalError:

@@ -169,6 +169,19 @@ def release(conn: Conn, job_id: int, worker: str, reason: str) -> bool:
     return row is not None
 
 
+def defer(conn: Conn, job_id: int, worker: str, seconds: float, reason: str) -> bool:
+    """바깥 일을 기다리는 일을 표에 돌려놓고 seconds초 동안 내주지 않는다 (0008의 3의 기다리기).
+    시도 수에 세지 않는다. 그사이 넘어간 일이면 거짓."""
+    row = conn.execute(
+        "update jobs set state = 'queued', worker = null, lease_until = null, "
+        "attempts = greatest(attempts - 1, 0), error = %s, "
+        "not_before = now() + make_interval(secs => %s) "
+        "where id = %s and worker = %s and state = 'running' returning id",
+        (reason[-ERROR_TAIL:], seconds, job_id, worker),
+    ).fetchone()
+    return row is not None
+
+
 def register_worker(
     conn: Conn, name: str, specs: dict[str, Any], rules: dict[str, Any], version: str | None
 ) -> None:

@@ -1,0 +1,36 @@
+[project]
+name = "horilab-annotate"
+version = "0.1.0"
+description = "정답 도구 잇기: 고칠 장과 미리 그린 정답을 CVAT 일감으로 올리고, 끝낸 장을 정답 묶음으로 받는다. 그래픽카드 차례의 사람(CVAT를 쓰는 중인지 보기, 클릭 AI 올리고 내리기) (jenga docs/decisions/0010-annotation-tool.md). 파이프라인에는 entry points로 걸린다. 대결 밖에서 돈다. CVAT를 띄우는 설정은 cvat/에 있다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    # CVAT 서버 v2.84.0과 같은 판 (2026-11-24에 올라옴, 2026-12-07 사용자 허락)
+    "cvat-sdk==2.84.0",
+    "horilab-archive",
+    "horilab-pipeline",
+    "numpy>=2.5",
+    "opencv-python==5.1.0.95",
+    # cvat-sdk가 쓰는 연결의 오류(CVAT가 꺼져 있을 때)를 잡는다. 판은 cvat-sdk가 고른 것을 따른다
+    "urllib3",
+]
+
+[project.entry-points."horilab_pipeline.steps"]
+cvat-send = "horilab_annotate.steps:send_step"
+cvat-receive = "horilab_annotate.steps:receive_step"
+
+[project.entry-points."horilab_pipeline.next"]
+cvat-send = "horilab_annotate.steps:after_send"
+
+[project.entry-points."horilab_pipeline.gpu"]
+cvat = "horilab_annotate.gpu:make_user"
+
+[tool.uv.sources]
+horilab-archive = { workspace = true }
+horilab-pipeline = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"

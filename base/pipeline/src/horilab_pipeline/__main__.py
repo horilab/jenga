@@ -17,6 +17,7 @@ from horilab_archive.nas import Nas
 from horilab_archive.settings import Settings
 from horilab_pipeline.autostart import autostart, stop_file
 from horilab_pipeline.flow import run_scheduler
+from horilab_pipeline.gpu import hold_gpu, load_arbiter
 from horilab_pipeline.jobs import enqueue
 from horilab_pipeline.schema import SQL_DIRS
 from horilab_pipeline.steps import run_step
@@ -55,7 +56,10 @@ def serve(args: argparse.Namespace) -> int:
         settings = Settings.load()
         if args.command == "worker":
             config = config_from_settings(settings)
-            run_worker(lambda: connect(settings), config, once=args.once, log=log, stop=halt)
+            gpu = load_arbiter(settings, log)
+            run_worker(
+                lambda: connect(settings), config, once=args.once, log=log, stop=halt, gpu=gpu
+            )
         else:
             run_scheduler(lambda: connect(settings), log=log, stop=halt)
     except StopRequested:
@@ -120,6 +124,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="NAS 파일(사진, 데이터셋)을 오가는 일 (rclone이 있는 PC로만)",
     )
+    add.add_argument(
+        "--cvat", action="store_true", help="정답 도구(CVAT) 일감을 오가는 일 (CVAT가 있는 PC로만)"
+    )
     add.add_argument("--max-attempts", type=int, default=3)
     commands.add_parser("status", help="최근 할 일 20개와 일꾼을 보인다")
     pull = commands.add_parser(
@@ -128,6 +135,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     pull.add_argument("experiment", help="MLflow 실험 이름 (예: far-view)")
     pull.add_argument("--to", type=Path, required=True, help="받을 폴더 (예: models/far-view)")
+    hold = commands.add_parser(
+        "hold-gpu",
+        help="실물 판 동안 이 PC의 그래픽카드를 붙잡는다: 일꾼이 그래픽카드 일을 멈추고 클릭 AI를 내린다 "
+        "(Ctrl+C나 프로세스가 끝나면 풀린다, jenga 0010의 3)",
+    )
+    hold.add_argument("--reason", default="실물 판", help="상황 보기와 일꾼 기록에 나올 까닭")
     step = commands.add_parser("run-step", help="일꾼이 부른다: 일 하나를 돌린다")
     step.add_argument("job_file", type=Path)
     step.add_argument("result_file", type=Path)
@@ -135,6 +148,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run-step":
         return run_step(args.job_file, args.result_file)
+    if args.command == "hold-gpu":
+        print(f"그래픽카드를 붙잡았다 ({args.reason}). Ctrl+C로 푼다")
+        try:
+            hold_gpu(args.reason)
+        except KeyboardInterrupt:
+            print("풀었다")
+        return 0
     if args.command == "autostart":
         print(autostart(args.action, scheduler=args.scheduler))
         return 0
@@ -153,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ram_gb": args.ram_gb,
                 "cpus": args.cpus,
                 "nas_files": 1 if args.nas_files else 0,
+                "cvat": 1 if args.cvat else 0,
             }
             job_id = enqueue(
                 conn,
@@ -166,15 +187,20 @@ def main(argv: list[str] | None = None) -> int:
             print("넣었다:", job_id)
         elif args.command == "status":
             for row in conn.execute(
-                "select id, kind, state, worker, attempts, created_at, error, parent "
+                "select id, kind, state, worker, attempts, created_at, error, parent, "
+                "state = 'queued' and not_before > now() as waiting, not_before "
                 "from jobs order by id desc limit 20"
             ):
-                error = (row["error"] or "").strip().splitlines()
+                # 끝난 일에는 앞 시도의 잘못이나 기다린 까닭을 내지 않는다 (몇 번 돌았는지는 시도 수로 보인다)
+                error = (row["error"] or "").strip().splitlines() if row["state"] != "done" else []
                 after = f"← {row['parent']} " if row["parent"] else ""
+                # 기다리는 일(0008의 3): 다시 볼 시각과 까닭
+                state = "기다림" if row["waiting"] else row["state"]
+                until = f"~{row['not_before'].astimezone():%H:%M} " if row["waiting"] else ""
                 print(
-                    f"{row['id']:>5} {row['kind']:<12} {row['state']:<9} {row['worker'] or '-':<12} "
+                    f"{row['id']:>5} {row['kind']:<12} {state:<9} {row['worker'] or '-':<12} "
                     f"{row['attempts']}번 {row['created_at'].astimezone():%m-%d %H:%M} {after}"
-                    f"{error[-1][:60] if error else ''}"
+                    f"{until}{error[-1][:60] if error else ''}"
                 )
             for row in conn.execute(
                 "select name, specs, rules, version, last_seen from workers order by name"

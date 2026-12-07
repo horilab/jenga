@@ -10,7 +10,8 @@ from datetime import datetime
 from typing import Any
 
 # nas_files: NAS 파일에 닿는 PC면 1 (설정 파일에 rclone과 그 설정이 있다). 사진과 데이터셋을 오가는 일이 쓴다
-RESOURCES = ("gpu_mem_gb", "ram_gb", "cpus", "nas_files")
+# cvat: 정답 도구(CVAT)가 있는 PC면 1 (설정 파일에 CVAT_URL이 있다, jenga 0010). CVAT 일감을 오가는 일이 쓴다
+RESOURCES = ("gpu_mem_gb", "ram_gb", "cpus", "nas_files", "cvat")
 
 
 def fits(needs: dict[str, Any], specs: dict[str, Any]) -> bool:

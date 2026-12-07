@@ -1,4 +1,4 @@
-"""NAS 설정: 주소, 포트, 비밀번호, rclone, 이 PC의 일꾼 설정을 레포 밖 파일에서 읽는다
+"""NAS 설정: 주소, 포트, 비밀번호, rclone, 이 PC의 일꾼 설정, 정답 도구(CVAT) 계정을 레포 밖 파일에서 읽는다
 (꼴은 base/pipeline/nas/.env.example).
 
 파일 자리는 환경 변수 HORILAB_PIPELINE_ENV, 없으면 홈 폴더의 horilab-pipeline.env다. 비밀번호는 기록이나 화면에
@@ -46,6 +46,8 @@ class Settings:
     rclone: Path | None = None
     rclone_config: Path | None = None
     nas_root: str = "nas:horilab"
+    # CVAT_* 값 (앞머리를 떼고 소문자로): 정답 도구의 주소, 이름, 비밀번호 (jenga 0010, CVAT가 있는 PC만)
+    cvat: dict[str, str] = field(default_factory=dict, repr=False)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:
@@ -70,6 +72,11 @@ class Settings:
             rclone=Path(values["RCLONE"]) if values.get("RCLONE") else None,
             rclone_config=Path(values["RCLONE_CONFIG"]) if values.get("RCLONE_CONFIG") else None,
             nas_root=values.get("NAS_ROOT", "nas:horilab"),
+            cvat={
+                key.removeprefix("CVAT_").lower(): value
+                for key, value in values.items()
+                if key.startswith("CVAT_")
+            },
         )
 
     def conninfo(self, role: str = "horilab", dbname: str | None = None) -> dict[str, Any]:

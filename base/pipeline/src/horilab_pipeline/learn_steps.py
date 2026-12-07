@@ -4,7 +4,8 @@ NAS를 오가는 것은 여기서 하고, 셈은 horilab_learn과 horilab_vision
 단계 안에서 부른다: 스케줄러가 다음 단계 함수(after_*)만 읽을 때 GPU 꾸러미를 띄우지 않게.
 
 - dataset: 정답 묶음(NAS, 하나나 여럿)의 index.json에서 장을 골라 데이터셋 판(JSON)을 NAS에 쓴다.
-- train-seg: 데이터셋 판의 장을 PC로 받아 가르치고, 빼 둔 장으로 재고, NAS의 MLflow에 남긴다.
+- train-seg: 데이터셋 판의 장을 PC로 받아 가르치고, 빼 둔 장으로 재고, NAS의 MLflow에 남긴다. 이 일의 작업 폴더에서
+  가르쳐, 그래픽카드를 비켜 주거나 PC를 다시 켜서 끊겼다 같은 PC가 다시 잡으면 마지막 돌림부터 잇는다 (0008의 3).
 - compare-seg: 같은 데이터셋 판으로 가르친 모델들을 견줘 고른다 (끝면 찾음, 0.05 안이면 RF-DETR, 0006의 6).
 """
 
@@ -91,38 +92,37 @@ def train_step(args: dict[str, Any], ctx: StepContext) -> dict[str, Any]:
     model = str(args["model"])
     resolution, epochs = int(args.get("resolution", 576)), int(args.get("epochs", 60))
     patience = int(args.get("patience", 10))
-    with tempfile.TemporaryDirectory(prefix=f"horilab-train-{ctx.job_id}-") as tmp:
-        work = Path(tmp)
-        for labels, names in version.sources().items():
-            files = [f"images/{n}.png" for n in names] + [f"labels/{n}.txt" for n in names]
-            nas.copy_down(labels, work / "source", files)
-        best, summary = train_and_evaluate(
-            version,
-            work / "source",
-            work,
-            model,
-            resolution=resolution,
-            epochs=epochs,
-            patience=patience,
-        )
-        run_id = log_training(
-            settings.mlflow_uri,
-            experiment=str(args.get("experiment", "far-view")),
-            run_name=f"{model}-{version.fingerprint[:8]}",
-            params={
-                "model": model,
-                "resolution": resolution,
-                "epochs": epochs,
-                "patience": patience,
-                "train_images": len(version.train),
-                "val_images": len(version.val),
-                "hold_out": ",".join(version.hold_out),
-            },
-            metrics=flat_metrics(summary),
-            dataset=(str(args["dataset"]), version.fingerprint),
-            files={"model": best},
-            tags={"job": str(ctx.job_id), "worker": ctx.worker},
-        )
+    work = ctx.work_folder()
+    for labels, names in version.sources().items():
+        files = [f"images/{n}.png" for n in names] + [f"labels/{n}.txt" for n in names]
+        nas.copy_down(labels, work / "source", files)
+    best, summary = train_and_evaluate(
+        version,
+        work / "source",
+        work,
+        model,
+        resolution=resolution,
+        epochs=epochs,
+        patience=patience,
+    )
+    run_id = log_training(
+        settings.mlflow_uri,
+        experiment=str(args.get("experiment", "far-view")),
+        run_name=f"{model}-{version.fingerprint[:8]}",
+        params={
+            "model": model,
+            "resolution": resolution,
+            "epochs": epochs,
+            "patience": patience,
+            "train_images": len(version.train),
+            "val_images": len(version.val),
+            "hold_out": ",".join(version.hold_out),
+        },
+        metrics=flat_metrics(summary),
+        dataset=(str(args["dataset"]), version.fingerprint),
+        files={"model": best},
+        tags={"job": str(ctx.job_id), "worker": ctx.worker},
+    )
     return {"model": model, "dataset": args["dataset"], "mlflow_run": run_id, "eval": summary}
 
 

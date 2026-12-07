@@ -1,0 +1,99 @@
+# Copyright (C) CVAT.ai Corporation
+#
+# SPDX-License-Identifier: MIT
+#
+# CVAT v2.84.0의 serverless/pytorch/facebookresearch/sam/nuclio/function-gpu.yaml에서 둘만 바꿨다
+# (jenga docs/decisions/0010의 3, 4).
+# - 문 번호를 8101로 고정한다 (triggers.myHttpTrigger.attributes.port). 정하지 않으면 Docker나 PC를
+#   다시 켤 때 번호가 바뀌어 CVAT가 클릭 AI를 못 부른다 (CVAT 이슈 #10307).
+# - 파이썬 꾸러미와 SAM 코드의 판을 고정한다. 꾸러미는 CVAT가 받던 것과 같고, 판은 아래 명령이 고른
+#   일주일 넘은 판이다. 판을 올릴 때는 날짜만 바꿔 다시 돌리고 그 목록으로 바꾼다:
+#   printf 'torch\ntorchvision\ntorchaudio\npycocotools\nmatplotlib\nonnxruntime\nonnx\n' > req.in
+#   uv pip compile req.in --no-config --python-version 3.10 --python-platform x86_64-manylinux_2_35
+#     --exclude-newer 2026-11-30 --no-header --no-annotate
+
+metadata:
+  name: pth-facebookresearch-sam-vit-h
+  namespace: cvat
+  annotations:
+    name: Segment Anything
+    version: 2
+    type: interactor
+    spec:
+    min_pos_points: 0
+    min_neg_points: 0
+    startswith_box_optional: true
+    animated_gif: https://raw.githubusercontent.com/cvat-ai/cvat/develop/site/content/en/images/hrnet_example.gif
+    help_message: The interactor allows to get a mask of an object using at least one positive, and any negative points inside it
+
+spec:
+  description: Interactive object segmentation with Segment-Anything
+  runtime: 'python:3.10'
+  handler: main:handler
+  eventTimeout: 30s
+  env:
+    - name: PYTHONPATH
+      value: /opt/nuclio/sam
+
+  build:
+    image: cvat.pth.facebookresearch.sam.vit_h:latest-gpu
+    baseImage: ubuntu:22.04
+
+    directives:
+      preCopy:
+      # set NVIDIA container runtime settings
+        - kind: ENV
+          value: NVIDIA_VISIBLE_DEVICES=all
+        - kind: ENV
+          value: NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      # disable interactive frontend
+        - kind: ENV
+          value: DEBIAN_FRONTEND=noninteractive
+      # set workdir
+        - kind: WORKDIR
+          value: /opt/nuclio/sam
+      # install basic deps
+        - kind: RUN
+          value: apt-get update && apt-get -y install curl git python3 python3-pip python-is-python3 ffmpeg libsm6 libxext6 && rm -rf /var/lib/apt/lists/*
+      # install sam deps (판 고정, 머리 글)
+        - kind: RUN
+          value: >-
+            pip3 install --no-cache-dir
+            coloredlogs==15.0.1 contourpy==1.3.2 cuda-bindings==13.4.4 cuda-pathfinder==1.8.3
+            cuda-toolkit==13.0.3.0 cycler==0.12.1 filelock==4.1.0 flatbuffers==25.12.19
+            fonttools==4.65.0 fsspec==2026.9.0 humanfriendly==10.0 jinja2==3.1.6 kiwisolver==1.5.1
+            markupsafe==3.0.4 matplotlib==3.10.9 ml-dtypes==0.7.0 mpmath==1.3.0 networkx==3.4.2
+            numpy==2.2.6 nvidia-cublas==13.1.1.3 nvidia-cuda-cupti==13.0.85 nvidia-cuda-nvrtc==13.0.88
+            nvidia-cuda-runtime==13.0.96 nvidia-cudnn-cu13==9.24.0.43 nvidia-cufft==12.0.0.61
+            nvidia-cufile==1.15.1.6 nvidia-curand==10.4.0.35 nvidia-cusolver==12.0.4.66
+            nvidia-cusparse==12.6.3.3 nvidia-cusparselt-cu13==0.8.1 nvidia-nccl-cu13==2.30.7
+            nvidia-nvjitlink==13.5.37 nvidia-nvshmem-cu13==3.4.5 nvidia-nvtx==13.0.85 onnx==1.23.2
+            onnxruntime==1.23.2 packaging==26.4 pillow==12.3.0 protobuf==7.36.2 pycocotools==2.0.11
+            pyparsing==3.3.3 python-dateutil==3.0.0 setuptools==84.2.1 six==1.17.0 sympy==1.14.0
+            torch==2.14.1 torchaudio==2.11.1 torchvision==0.29.2 triton==3.8.0
+            typing-extensions==4.16.0 tzdata==2026.6
+      # install sam code (2024-09-18의 main)
+        - kind: RUN
+          value: pip3 install --no-cache-dir git+https://github.com/facebookresearch/segment-anything.git@dca509fe793f601edb92606367a655c15ac00fdf
+      # download sam weights
+        - kind: RUN
+          value: curl -O https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth
+
+  triggers:
+    myHttpTrigger:
+      numWorkers: 1
+      kind: 'http'
+      workerAvailabilityTimeoutMilliseconds: 10000
+      attributes:
+        maxRequestBodySize: 33554432 # 32MB
+        port: 8101
+  resources:
+    limits:
+      nvidia.com/gpu: 1
+
+  platform:
+    attributes:
+      restartPolicy:
+        name: always
+        maximumRetryCount: 3
+      mountMode: volume

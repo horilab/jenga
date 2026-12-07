@@ -11,8 +11,16 @@ import psycopg
 import pytest
 
 from horilab_archive.db import Conn
+from horilab_pipeline.gpu import Arbiter
 from horilab_pipeline.jobs import enqueue
-from horilab_pipeline.worker import StopRequested, WorkerConfig, mains_from_pmset, run_worker
+from horilab_pipeline.steps import jobs_dir
+from horilab_pipeline.worker import (
+    StopRequested,
+    WorkerConfig,
+    mains_from_pmset,
+    run_worker,
+    sweep_folders,
+)
 
 SPECS = {"gpu_mem_gb": 12, "ram_gb": 32, "cpus": 12}
 
@@ -33,11 +41,30 @@ def config(name: str = "home", rules: dict[str, Any] | None = None) -> WorkerCon
         lease_s=30.0,
         heartbeat_s=0.2,
         idle_s=0.2,
+        gpu_check_s=0.2,
     )
 
 
 def quiet(_: str) -> None:
     pass
+
+
+class FakeArbiter(Arbiter):
+    """앞 차례를 손으로 바꾸는 그래픽카드 차례."""
+
+    def __init__(self, ahead: str | None = None) -> None:
+        super().__init__([])
+        self.ahead = ahead
+        self.calls: list[str] = []
+
+    def blocker(self) -> str | None:
+        return self.ahead
+
+    def before_gpu_job(self) -> None:
+        self.calls.append("before")
+
+    def idle(self) -> None:
+        self.calls.append("idle")
 
 
 def job_row(db: Database, job_id: int) -> dict[str, Any]:
@@ -65,6 +92,97 @@ def test_a_failing_step_records_the_error(db: Database) -> None:
     failed = job_row(db, job_id)
     assert failed["state"] == "failed"
     assert "일부러 실패" in failed["error"]
+
+
+def test_a_waiting_step_goes_back_to_the_table_without_using_an_attempt(db: Database) -> None:
+    job_id = enqueue(db.conn, "sleep", {"seconds": 0, "wait": 60}, max_attempts=1)
+    logs: list[str] = []
+    run_worker(db.connect, config(), once=True, log=logs.append)
+    back = db.conn.execute(
+        "select state, worker, attempts, error, not_before > now() + interval '50 seconds' as later "
+        "from jobs where id = %s",
+        (job_id,),
+    ).fetchone()
+    assert back is not None
+    assert (back["state"], back["worker"], back["attempts"]) == ("queued", None, 0)
+    assert (back["error"], back["later"]) == ("시험 단계가 기다린다", True)
+    assert "기다림" in logs[-1]
+    # 기다리는 동안은 다시 내주지 않는다
+    run_worker(db.connect, config(), once=True, log=quiet)
+    assert job_row(db, job_id)["attempts"] == 0
+
+
+@pytest.fixture
+def jobs_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """일의 작업 폴더를 시험 폴더 밑으로 (단계 프로세스도 같은 환경 변수를 받는다)."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return jobs_dir()
+
+
+def test_a_done_job_leaves_no_work_folder_but_a_waiting_job_keeps_it(
+    db: Database, jobs_root: Path
+) -> None:
+    done = enqueue(db.conn, "sleep", {"seconds": 0, "touch": True})
+    run_worker(db.connect, config(), once=True, log=quiet)
+    assert job_row(db, done)["state"] == "done"
+    assert not (jobs_root / str(done)).exists()
+    waiting = enqueue(db.conn, "sleep", {"seconds": 0, "touch": True, "wait": 60})
+    run_worker(db.connect, config(), once=True, log=quiet)
+    assert (jobs_root / str(waiting) / "touched").read_text(encoding="utf-8") == "1"
+
+
+def test_a_starting_worker_sweeps_folders_of_finished_and_unknown_jobs(
+    db: Database, jobs_root: Path
+) -> None:
+    queued = enqueue(db.conn, "sleep", {"seconds": 0}, not_before=None)
+    db.conn.execute(
+        "update jobs set not_before = now() + interval '1 hour' where id = %s", (queued,)
+    )
+    finished = enqueue(db.conn, "sleep", {"seconds": 0})
+    db.conn.execute("update jobs set state = 'done' where id = %s", (finished,))
+    for job_id in (queued, finished, 999_999):
+        (jobs_root / str(job_id)).mkdir(parents=True)
+    assert sweep_folders(db.conn) == sorted([finished, 999_999])
+    assert sorted(p.name for p in jobs_root.iterdir()) == [str(queued)]
+
+
+def test_a_card_in_use_keeps_graphics_jobs_waiting_but_not_other_jobs(db: Database) -> None:
+    graphics = enqueue(db.conn, "sleep", {"seconds": 0}, needs={"gpu_mem_gb": 8})
+    other = enqueue(db.conn, "sleep", {"seconds": 0})
+    arbiter = FakeArbiter("사람이 CVAT에서 고치는 중")
+    run_worker(db.connect, config(), once=True, log=quiet, gpu=arbiter)
+    assert (job_row(db, other)["state"], job_row(db, graphics)["state"]) == ("done", "queued")
+    arbiter.ahead = None
+    run_worker(db.connect, config(), once=True, log=quiet, gpu=arbiter)
+    assert job_row(db, graphics)["state"] == "done"
+    run_worker(db.connect, config(), once=True, log=quiet, gpu=arbiter)
+    # 그래픽카드 일 앞에서 앞 차례를 내리고, 일이 없으면 올린다
+    assert arbiter.calls == ["before", "idle"]
+
+
+def test_a_graphics_job_steps_aside_for_a_person_without_using_an_attempt(db: Database) -> None:
+    job_id = enqueue(db.conn, "sleep", {"seconds": 30}, needs={"gpu_mem_gb": 8})
+    arbiter = FakeArbiter()
+
+    def person_comes() -> None:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and job_row(db, job_id)["worker"] != "home":
+            time.sleep(0.05)
+        time.sleep(0.3)
+        arbiter.ahead = "사람이 CVAT에서 고치는 중"
+
+    thread = threading.Thread(target=person_comes)
+    thread.start()
+    start = time.monotonic()
+    logs: list[str] = []
+    run_worker(db.connect, config(), once=True, log=logs.append, gpu=arbiter)
+    thread.join()
+    assert time.monotonic() - start < 15
+    back = job_row(db, job_id)
+    assert (back["state"], back["attempts"]) == ("queued", 0)
+    assert back["error"] == "그래픽카드를 비켜 줬다: 사람이 CVAT에서 고치는 중"
+    assert "비켜 줬다" in logs[-1]
 
 
 def test_the_worker_drops_a_job_that_went_to_another_worker(db: Database) -> None:

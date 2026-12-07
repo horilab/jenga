@@ -1,0 +1,15 @@
+# CVAT v2.84.0의 docker-compose.yml에 덧대는 설정 (README의 띄우기).
+# 집 PC 안의 프로그램이 127.0.0.1로도 붙게 한다. 이 PC에서는 Docker가 연 문에 IPv6(::1)로 붙으면 답이 없어,
+# "localhost"로 붙는 프로그램 가운데 IPv4로 바로 넘어가지 않는 것(파이썬 등)은 붙을 때마다 21초를 기다린다
+# (2026-12-07 잼). 파이프라인은 http://127.0.0.1:8080으로 붙는다. 규칙은 CVAT의 것에 Host 하나만 더했다:
+# CVAT 판을 올리면 docker-compose.yml의 같은 규칙과 견준다.
+services:
+  cvat_server:
+    labels:
+      traefik.http.routers.cvat.rule:
+        (Host(`localhost`) || Host(`127.0.0.1`)) &&
+        (PathPrefix(`/api/`) || PathPrefix(`/static/`) || PathPrefix(`/admin`)
+          || PathPrefix(`/django-rq`))
+  cvat_ui:
+    labels:
+      traefik.http.routers.cvat-ui.rule: Host(`localhost`) || Host(`127.0.0.1`)

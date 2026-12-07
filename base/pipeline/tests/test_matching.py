@@ -25,11 +25,14 @@ def test_a_job_fits_when_every_need_is_within_the_specs() -> None:
     # NAS 파일을 오가는 일은 rclone이 있는 PC로만 간다
     assert not fits({"nas_files": 1}, specs)
     assert fits({"nas_files": 1}, specs | {"nas_files": 1.0})
+    # CVAT 일감을 오가는 일은 CVAT가 있는 PC로만 간다 (jenga 0010)
+    assert not fits({"cvat": 1}, specs)
+    assert fits({"cvat": 1}, specs | {"cvat": 1.0})
 
 
 def test_bigger_jobs_rank_by_graphics_memory_then_ram_then_cpus() -> None:
-    assert size({}) == (0.0, 0.0, 0.0, 0.0)
-    assert size({"gpu_mem_gb": 8, "cpus": 4}) == (8.0, 0.0, 4.0, 0.0)
+    assert size({}) == (0.0, 0.0, 0.0, 0.0, 0.0)
+    assert size({"gpu_mem_gb": 8, "cpus": 4}) == (8.0, 0.0, 4.0, 0.0, 0.0)
     assert size({"gpu_mem_gb": 4}) > size({"ram_gb": 16}) > size({"cpus": 16}) > size({})
 
 

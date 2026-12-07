@@ -65,6 +65,19 @@ def quiet() -> None:
     os.environ.setdefault("YOLO_VERBOSE", "False")
 
 
+def _yolo_finished(point: Path) -> bool:
+    """ultralytics는 끝난 학습의 저장 지점에 epoch -1을 적는다."""
+    import torch
+
+    return int(torch.load(point, map_location="cpu", weights_only=False).get("epoch", -1)) == -1
+
+
+def resume_point(spec: SegSpec, out: Path) -> Path | None:
+    """out에서 끊긴 학습의 마지막 저장 지점 (학습기가 돌림마다 덮어쓴다). 없으면 None (처음부터 가르친다)."""
+    path = out / "last.ckpt" if spec.family == "rfdetr" else out / "train" / "weights" / "last.pt"
+    return path if path.exists() else None
+
+
 def train_seg(
     spec: SegSpec,
     data: Path,
@@ -76,16 +89,21 @@ def train_seg(
     seed: int = 0,
     log: Callable[[str], None] = print,
 ) -> Path:
-    """data(YOLO 분할 꼴)로 가르치고 가장 나은 가중치 파일을 돌려준다. out에 학습 기록이 남는다."""
+    """data(YOLO 분할 꼴)로 가르치고 가장 나은 가중치 파일을 돌려준다. out에 학습 기록이 남는다.
+    out에 끊긴 학습의 저장 지점이 있으면 거기서 잇는다 (jenga 0008의 3): 같은 일을 다시 잡은 일꾼이 같은 out을 준다."""
     spec.check_resolution(resolution)
     quiet()
     out.mkdir(parents=True, exist_ok=True)
+    point = resume_point(spec, out)
+    if point is not None:
+        log(f"{spec.name}: 끊긴 학습을 {point.name}에서 잇는다")
     if spec.family == "rfdetr":
         model = _rfdetr_class(spec.size)(resolution=resolution)
         log(
             f"{spec.name}: 입력 {resolution}, 최대 {epochs}돌림, {patience}돌림 동안 안 오르면 멈춘다"
         )
         model.train(
+            resume=str(point) if point is not None else None,
             dataset_dir=str(data),
             dataset_file="yolo",
             epochs=epochs,
@@ -110,25 +128,34 @@ def train_seg(
 
         settings.update({"sync": False})
         WEIGHTS_CACHE.mkdir(parents=True, exist_ok=True)
-        model = YOLO(str(WEIGHTS_CACHE / f"{spec.name}.pt"))
         log(
             f"{spec.name}: 입력 {resolution}, 최대 {epochs}돌림, {patience}돌림 동안 안 오르면 멈춘다"
         )
-        model.train(
-            data=str(data / "data.yaml"),
-            imgsz=resolution,
-            epochs=epochs,
-            patience=patience,
-            batch=8,
-            seed=seed,
-            deterministic=True,
-            workers=0,
-            project=str(out),
-            name="train",
-            exist_ok=True,
-            plots=False,
-            verbose=False,
-        )
+        if point is not None:
+            # 이미 끝난 학습(끝난 뒤 재기에서 끊겼다)은 잇지 않고 남은 가중치를 쓴다. 끝난 저장 지점을
+            # resume=True로 주면 ultralytics 8.4는 멈추지 않고 기본 설정(coco8-seg, 전역 runs_dir)으로 새로
+            # 가르친다 (2026-12-07 시험에서 다른 프로젝트 폴더에 학습이 생겼다)
+            if _yolo_finished(point):
+                log(f"{spec.name}: 이미 끝난 학습이라 남은 가중치를 쓴다")
+            else:
+                # 이을 때는 저장 지점에 적힌 설정(데이터 자리, 돌림 수, 저장 자리)으로 잇는다
+                YOLO(str(point)).train(resume=True)
+        else:
+            YOLO(str(WEIGHTS_CACHE / f"{spec.name}.pt")).train(
+                data=str(data / "data.yaml"),
+                imgsz=resolution,
+                epochs=epochs,
+                patience=patience,
+                batch=8,
+                seed=seed,
+                deterministic=True,
+                workers=0,
+                project=str(out),
+                name="train",
+                exist_ok=True,
+                plots=False,
+                verbose=False,
+            )
         best = out / "train" / "weights" / "best.pt"
     if not best.exists():
         raise FileNotFoundError(f"가르친 가중치가 없다: {best}")
