@@ -17,7 +17,7 @@ build-backend = "uv_build"
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
-horibot-bus = { git = "https://github.com/horilab/horibot", subdirectory = "packages/bus", rev = "68a7c08d583ef3d1e7fbc5185a9e356a4bba84d2" }
+horibot-bus = { git = "https://github.com/horilab/horibot", subdirectory = "packages/bus", rev = "97811d765e446276dc0ac13d6de2c35c7ad99077" }
 
 [tool.ruff]
 extend = "../../pyproject.toml"

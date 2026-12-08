@@ -13,6 +13,7 @@ import pytest
 
 from horilab_runtime import free_endpoint, open_router
 from horilab_runtime.launch import (
+    KeyReady,
     Launcher,
     LaunchError,
     PortReady,
@@ -178,3 +179,60 @@ def test_a_missing_program_is_reported(router: str, tmp_path: Path) -> None:
     missing = ProcessSpec(name="router", cmd=[".tools/nothing/bin/zenohd"], ready=PortReady(port=1))
     with pytest.raises(LaunchError, match=r"tools/install\.py"):
         Launcher(stack(router, missing), root=tmp_path, out=Lines()).run()
+
+
+HORIBOT_MODULE = """
+import signal
+import sys
+import threading
+import zenoh
+from horilab_runtime import open_session
+stop = threading.Event()
+signal.signal(signal.SIGINT, lambda *_: stop.set())
+if sys.platform == "win32":
+    signal.signal(signal.SIGBREAK, lambda *_: stop.set())
+key, record, router = sys.argv[1], sys.argv[2], sys.argv[3]
+with open_session(router) as session:
+    queryable = session.declare_queryable(key, lambda query: (query.reply(key, "{}"), query.drop()))
+    while not stop.wait(0.2):  # 윈도는 신호가 긴 기다림을 깨우지 않는다 (카메라 모듈도 0.5 s씩 본다)
+        pass
+    queryable.undeclare()
+with open(record, "w", encoding="utf-8") as f:
+    f.write("곱게 끝났다")
+"""
+"""horibot 모듈 자리: 물으면 답하는 키를 내고, OS 신호를 받으면 받은 판 폴더에 적고 끝난다 (버스의 끄기 신호를 모른다)."""
+
+
+def test_a_horibot_module_gets_the_run_folder_and_a_signal_to_stop(
+    router: str, tmp_path: Path
+) -> None:
+    spec = ProcessSpec(
+        name="camera",
+        cmd=[
+            "python",
+            "-c",
+            HORIBOT_MODULE,
+            "test/camera/info",
+            "{run}/camera/done.txt",
+            "{router}",
+        ],
+        ready=KeyReady(key="test/camera/info"),
+        stop_signal=True,
+        stop_timeout_s=10.0,
+    )
+    (tmp_path / "records" / "games").mkdir(parents=True)
+    out = Lines()
+    launcher = Launcher(stack(router, spec), root=tmp_path, out=out)
+    codes: list[int] = []
+    thread = threading.Thread(target=lambda: codes.append(launcher.run()))
+    thread.start()
+    out.wait_for("camera 준비됨")
+    assert launcher.run_dir is not None
+    (launcher.run_dir / "camera").mkdir()
+    launcher.stop()
+    thread.join(timeout=60)
+    assert codes == [0]
+    assert (launcher.run_dir / "camera" / "done.txt").read_text(
+        encoding="utf-8"
+    ) == "곱게 끝났다", "판 폴더를 인자로 받고, 신호를 받아 곱게 끝났다"
+    out.wait_for("camera 꺼짐 (코드", timeout=0)

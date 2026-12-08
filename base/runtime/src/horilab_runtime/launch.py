@@ -3,12 +3,15 @@
 
     uv run horilab-launch stacks/fake.toml
 
-- 띄우기: 앞 프로세스가 준비된 뒤 다음을 띄운다. 준비는 모듈이면 살아 있음 토큰(`<응용>/alive/<이름>`), horibot 실행
-  파일과 라우터면 듣는 포트다. 준비 중에 코드 0으로 끝난 모듈은 할 일을 마친 것으로 본다.
-- 끄기: 거꾸로. 모듈에는 끄기 신호를 버스로 보내고 끝나기를 기다린 뒤, 시간이 지나면 강제로 끈다. 다른 것은 바로
-  끈다. Windows에는 SIGTERM이 없어서 끄는 차례를 OS 신호가 아니라 버스로 지킨다.
+- 띄우기: 앞 프로세스가 준비된 뒤 다음을 띄운다. 준비는 모듈이면 살아 있음 토큰(`<응용>/alive/<이름>`), 라우터와
+  horibot 실행 파일이면 듣는 포트, horibot 모듈이면 물으면 답하는 키(`ready = { key = "camera/wrist/info" }`)다. 준비
+  중에 코드 0으로 끝난 모듈은 할 일을 마친 것으로 본다.
+- 끄기: 거꾸로. 모듈에는 끄기 신호를 버스로 보내고 끝나기를 기다린 뒤, 시간이 지나면 강제로 끈다. 버스의 끄기
+  신호를 모르는 horibot 모듈(`stop_signal = true`)에는 OS 신호(윈도는 Ctrl+Break)를 먼저 보내 곱게 끝내게 한다. 다른
+  것은 바로 끈다. Windows에는 SIGTERM이 없어서 끄는 차례를 OS 신호가 아니라 버스로 지킨다.
 - 자식은 따로 된 프로세스 묶음으로 띄워 창의 Ctrl+C는 띄우개만 받는다. 자식의 출력은 이름을 붙여 띄우개 창에 낸다.
-- 판 폴더(`<records>/<날짜>_<시각>_<종류>-<이름>/`)를 만들어 모든 프로세스에 환경 변수로 준다 (0003의 6).
+- 판 폴더(`<records>/<날짜>_<시각>_<종류>-<이름>/`)를 만들어 모든 프로세스에 환경 변수로 주고, 명령 인자의 `{run}`도
+  판 폴더로 채운다 (horibot 모듈은 인자로 받는다, 0003의 6).
 - 모듈의 건강을 모아 바뀔 때 보인다 (horibot 0046의 9).
 """
 
@@ -16,6 +19,7 @@ import argparse
 import itertools
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -57,6 +61,14 @@ class PortReady(BaseModel):
     port: int = Field(gt=0, lt=65536)
 
 
+class KeyReady(BaseModel):
+    """그 키에 물으면 답이 오면 준비된 것이다 (horibot의 모듈: 카메라 모듈 `camera/<카메라>/info`, 캘리브레이션 모듈
+    `calibration/info`, 로봇 모듈 `robot/<로봇>/info`)."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: str
+
+
 class ProcessSpec(BaseModel):
     """묶음의 프로세스 하나."""
 
@@ -64,13 +76,18 @@ class ProcessSpec(BaseModel):
     name: str
     """모듈 이름: 키의 한 마디가 된다"""
     cmd: list[str] = Field(min_length=1)
-    """명령. 맨 앞이 `python`이면 띄우개와 같은 Python이고, `/`가 든 길은 레포 뿌리에서 찾는다"""
-    ready: Literal["alive"] | PortReady = "alive"
+    """명령. 맨 앞이 `python`이면 띄우개와 같은 Python이고, `/`가 든 길은 레포 뿌리에서 찾는다. 인자의 `{run}`은 판
+    폴더, `{router}`는 묶음의 라우터로 바꾼다 (horibot 모듈에 판 폴더를 넘긴다, 0003의 6)"""
+    ready: Literal["alive"] | PortReady | KeyReady = "alive"
     env: dict[str, str] = Field(default_factory=dict)
     """더할 환경 변수 (예: zenohd의 RUST_LOG)"""
     start_timeout_s: float = Field(default=30.0, gt=0)
     stop_timeout_s: float = Field(default=10.0, gt=0)
     """끄기 신호를 보낸 뒤 이만큼 기다리고 강제로 끈다"""
+    stop_signal: bool = False
+    """끌 때 OS 신호(윈도는 Ctrl+Break: 따로 된 프로세스 묶음이라 그 프로세스에만 간다, 그 밖은 SIGINT)를 먼저 보내
+    곱게 끝내게 한다. 버스의 끄기 신호를 모르는 horibot 모듈에 쓴다: 카메라 모듈은 남은 무손실 장과 meta.json을 쓴다
+    (horibot 0053의 5). 윈도의 terminate는 바로 죽여 이것을 쓰지 못한다"""
 
 
 class StackSpec(BaseModel):
@@ -216,7 +233,7 @@ class Launcher:
         if self.stack.namespace:
             env[ENV_NAMESPACE] = self.stack.namespace
         env.update(spec.env)
-        cmd = [self._resolve(spec.cmd[0]), *spec.cmd[1:]]
+        cmd = [self._resolve(spec.cmd[0]), *(self._fill(arg) for arg in spec.cmd[1:])]
         if sys.platform == "win32":
             popen = subprocess.Popen(
                 cmd,
@@ -242,6 +259,10 @@ class Launcher:
         self.children.append(child)
         self.out(f"[띄우개] {spec.name} 띄움 (pid {popen.pid})")
         return child
+
+    def _fill(self, arg: str) -> str:
+        """명령 인자의 `{run}`(판 폴더)과 `{router}`(묶음의 라우터)를 채운다."""
+        return arg.replace("{run}", str(self.run_dir)).replace("{router}", self.stack.router)
 
     def _pump(self, name: str, stream: IO[bytes]) -> None:
         for raw in iter(stream.readline, b""):
@@ -281,6 +302,9 @@ class Launcher:
     def _ready(self, spec: ProcessSpec) -> bool:
         if isinstance(spec.ready, PortReady):
             return _port_open(spec.ready.port)
+        if isinstance(spec.ready, KeyReady):
+            replies = self._bus().get(spec.ready.key, timeout=0.5)
+            return any(reply.ok is not None for reply in replies)
         self._bus()
         with self._seen_lock:
             return spec.name in self._seen
@@ -329,7 +353,15 @@ class Launcher:
 
     def _stop_child(self, child: _Child) -> None:
         spec, popen = child.spec, child.popen
-        if popen.poll() is None and spec.ready == "alive" and self._session is not None:
+        if popen.poll() is None and spec.stop_signal:
+            popen.send_signal(signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGINT)
+            try:
+                popen.wait(timeout=spec.stop_timeout_s)
+            except subprocess.TimeoutExpired:
+                self.out(
+                    f"[띄우개] {spec.name}이 {spec.stop_timeout_s:g}초 안에 끝나지 않아 강제로 끈다"
+                )
+        elif popen.poll() is None and spec.ready == "alive" and self._session is not None:
             self._send_shutdown(spec.name)
             try:
                 popen.wait(timeout=spec.stop_timeout_s)
