@@ -63,7 +63,7 @@
 
 - 윈도나 Docker를 다시 켜면 Docker가 함수에 새 문 번호를 주는데, Nuclio는 옛 번호를 기억해 클릭 AI가 끊긴다. CVAT 개발자는 자기 쪽에서 고칠 수 없다며 이슈를 닫고, 지우고 다시 깔기를 권했다 ([#10307](https://github.com/cvat-ai/cvat/issues/10307), 원문 확인). 리눅스에서도 같은 일이 보고됐다 ([#6244](https://github.com/cvat-ai/cvat/issues/6244), 원문 확인).
 - 함수 설정(`function-gpu.yaml`의 HTTP 트리거 `port`)에 번호를 고정한다. 한 사용자가 이렇게 고쳤다고 보고했고 (#6244), nuclio 문서도 비워 두면 아무 번호나 고른다고 한다 ([HTTP 트리거](https://docs.nuclio.io/en/stable/reference/triggers/http.html), 원문 확인). 번호는 8101이다 ([sam-gpu.yaml](../../base/annotate/cvat/sam-gpu.yaml)). Docker를 다시 켜도 같은 번호로 뜨고 CVAT가 찾는 것을 2026-12-07에 봤다.
-- PC를 다시 켜서도 끊기지 않는지 본다. 끊기면 PC가 켜질 때 함수를 지우고 다시 까는 일을 저절로 돌린다.
+- PC를 다시 켜도 끊기지 않았다 (2026-12-08 밤): 로그인 뒤 함수가 8101로 떴고, CVAT를 거친 부르기가 처음 4.0초, 다음 2.2초로 2026-12-07과 같았다. 앞으로 끊기면 PC가 켜질 때 함수를 지우고 다시 까는 일을 저절로 돌린다.
 
 ### 5. 만드는 순서
 
