@@ -29,8 +29,9 @@ from horilab_learn.datasets import sha256_file
 from horilab_pipeline.flow import NextJob
 from horilab_pipeline.jobs import Job
 from horilab_pipeline.steps import StepContext
+from horilab_vision.table import stacked_depth
 from jenga_learn.render import CLASSES
-from jenga_learn.table import View, gripper_mask, label_view, median_depth
+from jenga_learn.table import View, gripper_mask, label_view
 
 BLOCK_MM = (75.0, 25.0, 18.17)  # 길이, 폭, 두께 (잰 두께, jenga 0006의 배경)
 CHECK_EVERY = 5
@@ -62,7 +63,7 @@ def load(frames_dir: Path, hold: dict[str, Any], K: np.ndarray, scale: float) ->
     ir = cv2.imread(str(frames_dir / folder / ir_name), cv2.IMREAD_GRAYSCALE)
     if ir is None or not depths:
         return None
-    return View(ir, median_depth(depths), K, np.array(hold["T_cam"], float))
+    return View(ir, stacked_depth(depths), K, np.array(hold["T_cam"], float))
 
 
 def _label(job: tuple[str, View, np.ndarray, tuple[float, float, float]]) -> tuple[str, Any]:

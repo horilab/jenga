@@ -16,13 +16,13 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 
 import cv2
 import numpy as np
 
+from horilab_vision.table import Plane, cloud, find_table
 from jenga_learn.render import Block, Camera, Drawn, label_lines, render
 
 # 일할 곳 (셀 x, y 범위, m): 집는 자리(블록을 쏟는 곳)와 탑 자리. 팔이 아는 카메라 자세로 넉넉히 가른다
@@ -59,13 +59,6 @@ def bands(block: tuple[float, float, float]) -> tuple[Band, ...]:
 
 
 @dataclass(frozen=True)
-class Plane:
-    n: np.ndarray  # 카메라 쪽(위)을 보는 단위 법선, 카메라 좌표
-    d: float  # n·p + d = 0. d는 카메라의 책상 위 높이
-    inliers: int = 0
-
-
-@dataclass(frozen=True)
 class Fit:
     band: str
     center: np.ndarray  # 블록 가운데, 카메라 좌표
@@ -86,67 +79,6 @@ def gripper_mask(irs: list[np.ndarray]) -> np.ndarray:
     """보기마다 같은 자리에 비치는 검은 그리퍼: 장면의 왼쪽 눈 영상 가운데 값이 어두운 곳을 7화소 넓힌다."""
     med = np.median(np.stack(irs), axis=0)
     return cv2.dilate((med < 30).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
-
-
-def median_depth(depths: list[np.ndarray]) -> np.ndarray:
-    """버티기 장들의 깊이 가운데 값 (0은 빼고)."""
-    stack = np.stack(depths).astype(np.float32)
-    stack[stack <= 0] = np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        out = np.nanmedian(stack, axis=0)
-    return np.nan_to_num(out, nan=0.0).astype(np.float32)
-
-
-def cloud(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
-    h, w = depth.shape
-    us, vs = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    x = (us - K[0, 2]) / K[0, 0] * depth
-    y = (vs - K[1, 2]) / K[1, 1] * depth
-    return np.stack([x, y, depth], axis=-1)
-
-
-def find_table(pts: np.ndarray, T_arm: np.ndarray, rng: np.random.Generator) -> Plane:
-    n0 = T_arm[:3, :3].T @ np.array([0.0, 0.0, 1.0])
-    d0 = float(T_arm[2, 3])
-    p = pts[pts[:, 2] > 0.05]
-    near = p[np.abs(p @ n0 + d0) < 0.04]
-    planes: list[Plane] = []
-    rest = near
-    for _ in range(3):
-        if len(rest) < 500:
-            break
-        idx = rng.integers(0, len(rest), size=(300, 3))
-        a, b, c = rest[idx[:, 0]], rest[idx[:, 1]], rest[idx[:, 2]]
-        n = np.cross(b - a, c - a)
-        norm = np.linalg.norm(n, axis=1)
-        ok = norm > 1e-9
-        n, a = n[ok] / norm[ok, None], a[ok]
-        n *= np.sign(n @ n0)[:, None]
-        good = n @ n0 > np.cos(np.radians(8))
-        n, a = n[good], a[good]
-        if len(n) == 0:
-            break
-        d = -np.einsum("ij,ij->i", n, a)
-        sample = rest[rng.integers(0, len(rest), size=min(len(rest), 20000))]
-        k = int(np.argmax((np.abs(sample @ n.T + d) < 0.0015).sum(axis=0)))
-        inl = rest[np.abs(rest @ n[k] + d[k]) < 0.002]
-        centroid = inl.mean(axis=0)
-        _, _, vt = np.linalg.svd(inl - centroid, full_matrices=False)
-        nn = vt[2] if vt[2] @ n0 > 0 else -vt[2]
-        plane = Plane(nn, -float(nn @ centroid), len(inl))
-        planes.append(plane)
-        rest = rest[np.abs(rest @ plane.n + plane.d) > 0.004]
-    ok_planes = [
-        q
-        for q in planes
-        if q.inliers > 0.03 * len(near)
-        and abs(q.d - d0) < 0.025
-        and q.n @ n0 > np.cos(np.radians(5))
-    ]
-    if not ok_planes:
-        raise ValueError("책상 평면을 찾지 못했다")
-    return max(ok_planes, key=lambda q: q.d)
 
 
 def in_areas(P: np.ndarray, T: np.ndarray) -> np.ndarray:

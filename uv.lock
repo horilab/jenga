@@ -1505,6 +1505,7 @@ dependencies = [
     { name = "horilab-archive" },
     { name = "horilab-learn" },
     { name = "horilab-pipeline" },
+    { name = "horilab-vision" },
     { name = "numpy" },
     { name = "opencv-python" },
 ]
@@ -1514,6 +1515,7 @@ requires-dist = [
     { name = "horilab-archive", editable = "base/archive" },
     { name = "horilab-learn", editable = "base/learn" },
     { name = "horilab-pipeline", editable = "base/pipeline" },
+    { name = "horilab-vision", editable = "base/vision" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "opencv-python", specifier = "==5.1.0.95" },
 ]
@@ -1538,6 +1540,7 @@ name = "jenga-perception"
 version = "0.1.0"
 source = { editable = "modules/perception" }
 dependencies = [
+    { name = "horibot-bus" },
     { name = "horilab-msgs" },
     { name = "horilab-vision" },
     { name = "jenga-msgs" },
@@ -1548,6 +1551,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "horibot-bus", git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=97811d765e446276dc0ac13d6de2c35c7ad99077" },
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "horilab-vision", editable = "base/vision" },
     { name = "jenga-msgs", editable = "modules/msgs" },

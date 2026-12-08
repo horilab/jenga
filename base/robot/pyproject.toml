@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "로봇 포트: 솜씨가 로봇에 보내는 물음과 답, 시험용 가짜 로봇, 열 거르기, 버스 어댑터 (jenga docs/decisions/0003-run-side-structure.md)"
 requires-python = ">=3.12,<3.15"
 dependencies = [
-    # 버스 어댑터: horibot의 버스 패키지 (0003의 7). 1.0 태그 전까지는 커밋으로 묶는다
+    # 버스 어댑터: horibot의 버스 패키지 (0003의 7). 묶는 커밋은 뿌리 pyproject의 sources
     "horibot-bus",
     "horilab-msgs",
     "numpy>=2.5",
@@ -17,7 +17,6 @@ build-backend = "uv_build"
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
-horibot-bus = { git = "https://github.com/horilab/horibot", subdirectory = "packages/bus", rev = "97811d765e446276dc0ac13d6de2c35c7ad99077" }
 
 [tool.ruff]
 extend = "../../pyproject.toml"

@@ -7,6 +7,8 @@ dependencies = [
     "horilab-archive",
     "horilab-learn",
     "horilab-pipeline",
+    # 책상 평면 찾기 (horilab_vision.table, 인식과 같은 셈)
+    "horilab-vision",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
 ]
@@ -20,6 +22,7 @@ label-tower = "jenga_learn.label:after_label"
 label-table = "jenga_learn.label_table:after_label_table"
 
 [tool.uv.sources]
+horilab-vision = { workspace = true }
 horilab-archive = { workspace = true }
 horilab-learn = { workspace = true }
 horilab-pipeline = { workspace = true }
