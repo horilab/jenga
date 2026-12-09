@@ -7,7 +7,12 @@
 - 벌려 잡기·닫아 잡기가 막히지 않고 그 폭에 닿으면(못 잡음) 팔이 멀쩡할 때는 멈춤이 아니라 `Gripped(holding=False)`다.
   잡았는지의 판단은 흐름이 사진으로 한다 (컨트롤러의 "못 잡았다"만으로 손가락을 모으지 않는다).
 - 길 찾아 가기는 길 물음의 경유 자세를 그대로 간다. 정밀하게 서기면 길 물음의 답에 다가가는 자리가 이미 들어 있어
-  이동에는 다시 붙이지 않는다.
+  이동에는 다시 붙이지 않는다. 블렌드(`blend_mm`)는 그 경유 자세 묶음에 싣고, 방향 조건(`keep`)은 길 물음과 이동에
+  같이 싣는다 (찾은 길과 간 길을 같은 조건으로 본다).
+- 방향 조건의 좌표계는 붙인 물체 이름이다 (포트는 "쥔 물체"라고만 한다).
+- 닿아도 되는 짝의 물체 쪽이 이 어댑터가 비운 묶음(물체가 없는 묶음)이면 그 짝은 보내지 않는다: 닿을 것이 없고, 로봇
+  모듈은 장면에 없는 이름을 받지 않는다 (2026-12-09 시뮬레이션 판: 첫 블록을 놓을 때 빈 탑 묶음). 한 번도 넣지 않은
+  이름은 그대로 보내 로봇 모듈이 틀린 이름을 알린다.
 - 장면의 물체는 이 어댑터가 받은 여유(`margin_mm`)로 넣는다: 포트의 상자에는 여유가 없다. 이동 하나만 다른 여유가
   필요하면 물음에 싣는다 (`Margin`, 버스의 MarginOverride).
 - 붙이기·떼기는 로봇 모듈이 팔이 다 선 뒤(도는 명령과 줄에 선 명령이 없을 때)에만 받아서, 상태가 그렇게 보일 때까지
@@ -41,7 +46,9 @@ from horilab_robot.asks import (
     Gripped,
     Guarded,
     GuardedLine,
+    Ik,
     Joints,
+    Keep,
     Line,
     Lock,
     Locked,
@@ -55,6 +62,7 @@ from horilab_robot.asks import (
     Resume,
     RobotState,
     SceneSet,
+    Solved,
     StepChecked,
     StopCause,
     Stopped,
@@ -103,6 +111,7 @@ class BusLike(Protocol):
         touch: list[bus.TouchPair] | None = None,
         margins: list[bus.MarginOverride] | None = None,
         precise: bool = False,
+        keep: bus.Keep | None = None,
     ) -> tuple[int, bus.MovePlan]: ...
 
     def wait_done(self, request_id: int, timeout: float) -> bus.RequestDoneEvent: ...
@@ -117,7 +126,12 @@ class BusLike(Protocol):
         margins: list[bus.MarginOverride] | None = None,
         precise: bool = False,
         fingers_mm: float | None = None,
+        keep: bus.Keep | None = None,
     ) -> tuple[bus.PathAnswer, str | None]: ...
+
+    def ik(
+        self, pose: bus.Pose, *, near_deg: list[float] | None = None, every: bool = False
+    ) -> list[list[float]]: ...
 
     def chain(
         self,
@@ -163,7 +177,10 @@ def to_bus_goal(goal: Goal) -> bus.NamedGoal | bus.JointsGoal | bus.PoseGoal:
         return bus.NamedGoal(name=goal.name)
     if isinstance(goal, Joints):
         return bus.JointsGoal(q_deg=list(goal.q_deg))
-    return bus.PoseGoal(xyz_mm=list(goal.pose.xyz_mm), quat_xyzw=list(goal.pose.quat_xyzw))
+    near = None if goal.near_deg is None else list(goal.near_deg)
+    return bus.PoseGoal(
+        xyz_mm=list(goal.pose.xyz_mm), quat_xyzw=list(goal.pose.quat_xyzw), near_deg=near
+    )
 
 
 def to_bus_start(start: Joints | Named | None) -> bus.JointsGoal | bus.NamedGoal | None:
@@ -203,6 +220,12 @@ class BusRobot:
         self.human_timeout_s = human_timeout_s
         self.held: str | None = None
         """도구에 붙인 물체의 이름"""
+        self.groups: dict[str, set[str]] = {}
+        """이 어댑터가 장면에 넣은 묶음 → 그 묶음의 물체 이름 (붙인 물체는 빠진다)"""
+
+    def tcp(self) -> Pose | None:
+        """받은 상태의 끝점 (모르면 없다): 감싸는 쪽(시뮬레이션 길)이 이동 앞뒤의 자리를 읽는다."""
+        return self._tcp()
 
     def answer(self, q: Ask) -> object:
         """물음 하나에 답한다."""
@@ -210,10 +233,10 @@ class BusRobot:
             return self._path_to(q)
         if isinstance(q, Go):
             motion = bus.JointMove(to=to_bus_goal(q.to), speed_percent=q.speed_percent)
-            return self._moved(q, motion, q.allowed, q.margins, precise=q.precise)
+            return self._moved(q, motion, q.allowed, q.margins, q.keep, precise=q.precise)
         if isinstance(q, Line):
             motion = bus.LineMove(to=self._pose_goal(q.to), speed_mm_s=q.speed_mm_s)
-            return self._moved(q, motion, q.allowed, q.margins)
+            return self._moved(q, motion, q.allowed, q.margins, q.keep)
         if isinstance(q, GuardedLine):
             return self._guarded(q)
         if isinstance(q, Grip):
@@ -225,10 +248,13 @@ class BusRobot:
                 self._object(name, box.pose, box.size_mm, q.group) for name, box in q.boxes.items()
             ]
             self._call(q, lambda: self.robot.scene_group(q.group, objects))
+            self.groups[q.group] = set(q.boxes)
             return Done()
         if isinstance(q, Attach):
             self._wait_still()
             # 붙인 물체는 묶음에 남으면 묶음을 바꿀 때 같이 빠진다: 묶음 없이 다시 넣고 붙인다
+            for names in self.groups.values():
+                names.discard(q.name)
             obj = self._object(q.name, q.box.pose, q.box.size_mm, None)
             self._call(q, lambda: self.robot.scene_add([obj]))
             self._call(q, lambda: self.robot.scene_attach(q.name, q.mass_g))
@@ -268,6 +294,12 @@ class BusRobot:
         if isinstance(q, Wait):
             self._wait(q.seconds)
             return Waited()
+        if isinstance(q, Ik):
+            near = None if q.near_deg is None else list(q.near_deg)
+            found = self._call(
+                q, lambda: self.robot.ik(to_bus_pose(q.pose), near_deg=near, every=q.every)
+            )
+            return Solved(q_deg=[list(s) for s in found])
         raise TypeError(f"버스 어댑터가 모르는 물음이다: {type(q).__name__}")
 
     # 움직임
@@ -275,17 +307,20 @@ class BusRobot:
     def _path_to(self, q: PathTo) -> Moved:
         touch = self._touch(q.allowed, self.held)
         margins = self._margins(q.margins)
+        keep = self._keep(q.keep, self.held)
         found, why = self._call(
             q,
             lambda: self.robot.path(
-                to_bus_goal(q.to), touch=touch, margins=margins, precise=q.precise
+                to_bus_goal(q.to), touch=touch, margins=margins, precise=q.precise, keep=keep
             ),
         )
         if not found.found:
             raise self._blocked(q, why or "길이 없다", found.blocked)
-        motion = bus.WaypointsMove(q_deg=[list(p) for p in found.waypoints_deg])
+        motion = bus.WaypointsMove(
+            q_deg=[list(p) for p in found.waypoints_deg], blend_mm=q.blend_mm
+        )
         # 정밀하게 서기의 다가가는 자리는 경유 자세에 이미 들어 있다
-        return self._moved(q, motion, q.allowed, q.margins)
+        return self._moved(q, motion, q.allowed, q.margins, q.keep)
 
     def _moved(
         self,
@@ -293,12 +328,14 @@ class BusRobot:
         motion: bus.JointMove | bus.LineMove | bus.WaypointsMove,
         allowed: list[Contact],
         margins: list[Margin],
+        keep: Keep | None,
         *,
         precise: bool = False,
     ) -> Moved:
         touch = self._touch(allowed, self.held)
         over = self._margins(margins)
-        self._run(q, lambda: self._send_move(q, motion, touch, precise, over))
+        kept = self._keep(keep, self.held)
+        self._run(q, lambda: self._send_move(q, motion, touch, precise, over, kept))
         return Moved(tcp=self._tcp())
 
     def _guarded(self, q: GuardedLine) -> Guarded:
@@ -306,7 +343,8 @@ class BusRobot:
         motion = bus.LineMove(to=self._pose_goal(q.to), speed_mm_s=q.speed_mm_s, guard=guard)
         touch = self._touch(q.allowed, self.held)
         over = self._margins(q.margins)
-        done = self._run(q, lambda: self._send_move(q, motion, touch, False, over))
+        kept = self._keep(q.keep, self.held)
+        done = self._run(q, lambda: self._send_move(q, motion, touch, False, over, kept))
         tcp = self._tcp()
         assert tcp is not None, "지킴이 직선 뒤 끝점을 모른다 (관절을 다 읽지 못했다)"
         trip = done.guard
@@ -349,6 +387,7 @@ class BusRobot:
             raise Refused(q, "bad_state", f"뗀 물체 {q.name}이 장면에 없다")
         regrouped = placed.model_copy(update={"group": q.group})
         self._call(q, lambda: self.robot.scene_add([regrouped]))
+        self.groups.setdefault(q.group, set()).add(q.name)
         return Done()
 
     def _chain(self, q: Chain) -> Checked:
@@ -392,7 +431,11 @@ class BusRobot:
             motion = bus.LineMove(to=self._pose_goal(step.to), speed_mm_s=step.speed_mm_s)
         touch = self._touch(step.allowed, held)
         margins = self._margins(step.margins)
-        return bus.ChainMoveStep(motion=motion, touch=touch, margins=margins, precise=precise), held
+        keep = self._keep(step.keep, held)
+        converted = bus.ChainMoveStep(
+            motion=motion, touch=touch, margins=margins, precise=precise, keep=keep
+        )
+        return converted, held
 
     @staticmethod
     def _step_checked(step: bus.ChainStepAnswer) -> StepChecked:
@@ -424,10 +467,13 @@ class BusRobot:
         touch: list[bus.TouchPair],
         precise: bool,
         margins: list[bus.MarginOverride],
+        keep: bus.Keep | None = None,
     ) -> int:
         request_id, _ = self._call(
             q,
-            lambda: self.robot.move(motion, touch=touch, margins=margins or None, precise=precise),
+            lambda: self.robot.move(
+                motion, touch=touch, margins=margins or None, precise=precise, keep=keep
+            ),
         )
         return request_id
 
@@ -540,9 +586,25 @@ class BusRobot:
     def _margins(margins: list[Margin]) -> list[bus.MarginOverride]:
         return [bus.MarginOverride(object=m.other, margin_mm=m.mm) for m in margins]
 
+    @staticmethod
+    def _keep(keep: Keep | None, held: str | None) -> bus.Keep | None:
+        """방향 조건: 쥔 물체의 축이면 그 좌표계는 붙인 물체 이름이다."""
+        if keep is None:
+            return None
+        if keep.held and held is None:
+            raise ValueError("붙인 물체가 없는데 쥔 물체의 방향 조건을 줬다")
+        return bus.Keep(
+            frame=held if keep.held else None,
+            axis=list(keep.axis),
+            toward=None if keep.toward is None else list(keep.toward),
+            max_deg=keep.max_deg,
+        )
+
     def _touch(self, allowed: list[Contact], held: str | None) -> list[bus.TouchPair]:
         pairs: list[bus.TouchPair] = []
         for contact in allowed:
+            if contact.other in self.groups and not self.groups[contact.other]:
+                continue  # 비운 묶음: 닿을 것이 없다
             if contact.part == "fingers":
                 arm = FINGERS
             elif held is None:
@@ -589,6 +651,7 @@ class BusRobot:
         temps.append(None if gripper is None or gripper.temp_c is None else float(gripper.temp_c))
         return RobotState(
             tcp=None if c.tcp is None else from_bus_pose(c.tcp),
+            q_deg=[None if q is None else float(q) for q in c.q_deg],
             holding=gripper is not None and gripper.held is not None,
             temp_c=temps,
             temp_warn_c=info.temp_warn_c,

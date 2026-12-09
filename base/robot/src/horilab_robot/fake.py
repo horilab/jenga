@@ -1,6 +1,9 @@
 """시험용 가짜 로봇 (jenga 0003의 8): 로봇 포트의 물음에 정한 대로 답한다. 기구학은 흉내 내지 않는다.
 
 - 이름 자세의 끝점은 표(`poses`)로 받는다. 표에 없는 이름이나 관절 각으로 가면 끝점을 모른다.
+- IK 물음은 시험이 준 풀이(`ik`)로 답한다. 없으면 가짜 기구학(`tool_q`: J6만 도구 x의 방향, 나머지 0)이다. 상태의 관절
+  각도 그 셈이다. 방향 조건과 블렌드는 보지 않는다.
+- 사슬 물음은 움직이지 않고, 시험이 준 판정(`chain_ok`)이 지나게 하면 모든 걸음이 지난다. 없으면 늘 지난다.
 - 직선은 끝점을 그 자세로 옮긴다. 지킴이 있는 직선은 세상(`World`)이 그 움직임대로 바뀌며 서는 곳과 부하를 낸다.
 - 그리퍼의 잡기와 풀기는 세상에 알린다. 세상이 없으면 잡히는 것이 없다.
 - 서보 온도는 움직임 물음마다 정한 만큼 오르고, 쉬는 동안 기다리면 정한 빠르기로 내린다. 쉬는 기준에 닿으면 과열
@@ -12,6 +15,7 @@
   시험은 거기서 사람이 하는 일(블록 채우기, 탑 고치기, 사람 차례의 수)을 세상에 한다.
 """
 
+import math
 from collections.abc import Callable
 from typing import Protocol
 
@@ -22,6 +26,8 @@ from horilab_msgs import Ask, Note, Noted, Pose, Wait, Waited
 from horilab_robot.asks import (
     Attach,
     Box,
+    Chain,
+    Checked,
     Detach,
     Done,
     Goal,
@@ -30,6 +36,7 @@ from horilab_robot.asks import (
     Gripped,
     Guarded,
     GuardedLine,
+    Ik,
     Joints,
     Line,
     Lock,
@@ -42,6 +49,8 @@ from horilab_robot.asks import (
     Resume,
     RobotState,
     SceneSet,
+    Solved,
+    StepChecked,
     StopCause,
     Stopped,
     TakeControl,
@@ -79,6 +88,12 @@ class World(Protocol):
         ...
 
 
+def tool_q(T: NDArray[np.float64]) -> list[float]:
+    """가짜 기구학의 관절 각 [°]: J6만 도구 x의 셀 xy 방향이고 나머지는 0이다. 도구 축 둘레 반 바퀴 돌린 두 자세는 J6가
+    180° 다르다 (손목을 덜 돌리는 쪽 고르기를 시험한다)."""
+    return [0.0, 0.0, 0.0, 0.0, 0.0, math.degrees(math.atan2(float(T[1, 0]), float(T[0, 0])))]
+
+
 def between(start: NDArray[np.float64], end: NDArray[np.float64], f: float) -> NDArray[np.float64]:
     """start에서 end로 f만큼 간 자세 (방향은 end)."""
     T = end.copy()
@@ -105,10 +120,16 @@ class FakeRobot:
         stops: dict[int, StopCause] | None = None,
         human: Callable[[str], None] | None = None,
         on_resume: Callable[[StopCause], None] | None = None,
+        ik: Callable[[Ik], list[list[float]]] | None = None,
+        chain_ok: Callable[[Chain], bool] | None = None,
         max_asks: int = 100_000,
     ) -> None:
         self.world = world
         self.poses = dict(poses or {})
+        self.ik = ik
+        """IK 물음의 풀이: 관절 한계 안의 해를 기준에 가까운 차례로"""
+        self.chain_ok = chain_ok
+        """사슬 물음의 판정: 거짓이면 첫 걸음에서 막힌다"""
         self.temp_c = [temp_c] * SERVOS
         self.temp_warn_c = temp_warn_c
         self.temp_rest_c = temp_rest_c
@@ -186,8 +207,10 @@ class FakeRobot:
             self.control = True
             return Done()
         if isinstance(q, ReadState):
+            q_now: list[float | None] | None = None if self.tcp is None else list(tool_q(self.tcp))
             return RobotState(
                 tcp=None if self.tcp is None else Pose.from_matrix(self.tcp),
+                q_deg=q_now,
                 holding=self.holding,
                 temp_c=list(self.temp_c),
                 temp_warn_c=self.temp_warn_c,
@@ -214,6 +237,13 @@ class FakeRobot:
             return Waited()
         if isinstance(q, Note):
             return Noted()  # 실행기처럼 받아 두기만 한다 (시험은 log에서 본다)
+        if isinstance(q, Ik):
+            solutions = [tool_q(q.pose.to_matrix())] if self.ik is None else self.ik(q)
+            return Solved(q_deg=solutions if q.every else solutions[:1])
+        if isinstance(q, Chain):
+            if self.chain_ok is None or self.chain_ok(q):
+                return Checked(passed=True, steps=[StepChecked(ok=True) for _ in q.steps])
+            return Checked(passed=False, steps=[StepChecked(ok=False, why="가짜 사슬 판정")])
         raise TypeError(f"가짜 로봇이 모르는 물음이다: {type(q).__name__}")
 
     def now_ms(self) -> int:

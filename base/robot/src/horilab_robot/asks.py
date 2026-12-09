@@ -40,10 +40,14 @@ class Joints(Message):
 
 
 class ToPose(Message):
-    """끝점 자세: 앞 자세에 가장 가까운 IK 해로 간다."""
+    """끝점 자세: 기준 자세(`near_deg`, 없으면 앞 자세)에 가장 가까운 IK 해로 간다 (horibot 0055의 1, UR의 qnear).
+    로봇 모듈은 팔 꼴을 스스로 바꾸지 않는다: 그 해의 길이 막히면 `Blocked`이고, 다른 꼴은 흐름이 `Ik`로 해를 물어
+    기준으로 준다."""
 
     kind: Literal["pose"] = "pose"
     pose: Pose
+    near_deg: Joint6 | None = None
+    """기준 자세 [°]: 이 관절 각에 가장 가까운 해. 없으면 앞 자세(줄의 앞 이동이 끝나는 자세, 줄이 비면 지금 자세)"""
 
 
 Goal = Annotated[Named | Joints | ToPose, Field(discriminator="kind")]
@@ -78,6 +82,37 @@ class Margin(Message):
     """여유 [mm]"""
 
 
+class Keep(Message):
+    """든 물체의 방향 조건 (horibot 0055의 2): 가는 내내 쥔 물체(없으면 도구)의 축 `axis`와 셀 좌표계의 방향 `toward`
+    사이의 각이 `max_deg`를 넘지 않는다. `toward` 둘레로 도는 것은 자유다. 로봇 모듈이 길을 따라 보정 기구학으로 재고,
+    넘는 이동은 `Blocked`다. 길 찾기는 조건을 지키는 손목 꼴 안에서 찾는다. 정밀하게 서기와는 같이 쓰지 않는다: 마지막
+    다가감이 J2+J3+J4를 12° 바꿔 든 물체가 그만큼 기운다."""
+
+    held: bool = True
+    """참이면 붙인 물체(`Attach`)의 좌표계, 거짓이면 도구 좌표계 (끝점)"""
+    axis: Vec3
+    """그 좌표계의 축 (0이 아닌 벡터, 길이는 상관없다): 블록이면 윗면 법선"""
+    toward: Vec3 | None = None
+    """셀 좌표계의 방향 (0이 아닌 벡터). 없으면 위 (+z)"""
+    max_deg: Annotated[float, Field(gt=0.0, le=180.0)]
+    """넘지 않을 각 [°]"""
+
+    @model_validator(mode="after")
+    def _nonzero(self) -> Self:
+        for name, v in (("axis", self.axis), ("toward", self.toward)):
+            if v is not None and not any(v):
+                raise ValueError(f"방향 조건의 {name}이 0 벡터다")
+        return self
+
+
+def _not_precise_with_keep(precise: bool, keep: Keep | None) -> None:
+    if precise and keep is not None:
+        raise ValueError(
+            "정밀하게 서기와 방향 조건은 같이 쓰지 않는다 (horibot 0055의 2): 든 물체는 바로 위의 다가가는 점까지 간 뒤"
+            " 직선으로 내려간다"
+        )
+
+
 class PathTo(Ask):
     """길 찾아 가기: 로봇 모듈이 장면을 피하는 길을 찾아 관절 이동으로 간다. 답은 `Moved`다."""
 
@@ -86,6 +121,17 @@ class PathTo(Ask):
     """정밀하게 서기: 늘 같은 마지막 움직임으로 다가간다 (보는 자세, 미는 자세)"""
     allowed: list[Contact] = Field(default_factory=list)
     margins: list[Margin] = Field(default_factory=list)
+    keep: Keep | None = None
+    """든 물체의 방향 조건. 없으면 보지 않는다"""
+    blend_mm: Annotated[float, Field(ge=0.0, le=100.0)] | None = None
+    """찾은 경유 자세 사이를 서지 않고 잇는 겹침의 상한 [mm] (horibot 0033의 블렌드): 로봇 모듈이 이 값, 5, 0의 차례로
+    계획해 장면과 견주고 처음 지나는 값으로 가서, 꺾인 길에서 팔이 벗어나는 양은 쓴 값 안이다. 없으면 경유 자세마다
+    선다. 따로 보낸 두 물음 사이는 잇지 않는다"""
+
+    @model_validator(mode="after")
+    def _keep_is_not_precise(self) -> Self:
+        _not_precise_with_keep(self.precise, self.keep)
+        return self
 
 
 class Go(Ask):
@@ -96,8 +142,15 @@ class Go(Ask):
     """정밀하게 서기 (`PathTo`와 같다)"""
     allowed: list[Contact] = Field(default_factory=list)
     margins: list[Margin] = Field(default_factory=list)
+    keep: Keep | None = None
+    """든 물체의 방향 조건 (`PathTo`와 같다)"""
     speed_percent: float | None = None
     """빠르기 [%] (1 ~ 100). 없으면 100"""
+
+    @model_validator(mode="after")
+    def _keep_is_not_precise(self) -> Self:
+        _not_precise_with_keep(self.precise, self.keep)
+        return self
 
 
 class Line(Ask):
@@ -108,6 +161,8 @@ class Line(Ask):
     """끝점의 빠르기 [mm/s]. 없으면 로봇 설정의 값"""
     allowed: list[Contact] = Field(default_factory=list)
     margins: list[Margin] = Field(default_factory=list)
+    keep: Keep | None = None
+    """든 물체의 방향 조건 (`PathTo`와 같다)"""
     exit_to: Pose | None = None
     """나가는 직선: 이 물음 도중에 서면, 이어 갈 때 이 자세로 곧게 나온다. 없으면 나가는 직선이 없다"""
 
@@ -123,6 +178,8 @@ class GuardedLine(Ask):
     """서는 기준: 팔 관절 하나라도 서보 부하가 출발 때보다 이만큼 넘게 바뀌면(어느 쪽이든) 선다 [%] (horibot 0050의 9)"""
     allowed: list[Contact] = Field(default_factory=list)
     margins: list[Margin] = Field(default_factory=list)
+    keep: Keep | None = None
+    """든 물체의 방향 조건 (`PathTo`와 같다)"""
     exit_to: Pose | None = None
     """나가는 직선 (`Line`과 같다)"""
 
@@ -219,6 +276,27 @@ class Checked(Message):
     """걸음마다의 답: 첫 막힘까지 (막힌 걸음이 마지막이다)"""
 
 
+class Ik(Ask):
+    """IK 물음 (horibot 0055의 1, UR의 get_inverse_kin): 끝점 자세의 관절 한계 안 해를 기준 자세에 가까운 차례로 묻는다.
+    장면은 보지 않고, 움직이지 않으며 조종권 없이 묻는다. 다른 팔 꼴로 가려면 그 해를 `ToPose`의 기준으로 준다. 답은
+    `Solved`다."""
+
+    pose: Pose
+    """끝점 자세 (셀 좌표계)"""
+    near_deg: Joint6 | None = None
+    """기준 자세 [°]. 없으면 지금 자세 (줄에 선 이동이 있으면 그 끝)"""
+    every: bool = False
+    """관절 한계 안의 해를 모두. 거짓이면 가장 가까운 해 하나 (UR과 같다)"""
+
+
+class Solved(Message):
+    """IK 물음의 답."""
+
+    q_deg: list[Joint6]
+    """관절 한계 안의 해 [°]: 기준 자세에 가까운 차례 (관절마다 각 차의 제곱 합). 첫 해가 이동이 쓰는 해다. 닿지
+    않으면 빈 목록"""
+
+
 class Lock(Ask):
     """사람 확인 잠금을 건다 (jenga 0002의 1). 걸고 바로 답한다. 화면에 까닭을 보인다. 답은 `Locked`다."""
 
@@ -311,6 +389,8 @@ class RobotState(Message):
 
     tcp: Pose | None
     """끝점. 모르면 없다"""
+    q_deg: list[float | None] | None = None
+    """관절 각 J1 ~ J6 [°]: IK 해를 지금 자세와 견줄 때 쓴다. 읽지 못한 관절은 없다"""
     holding: bool
     """그리퍼가 쥔 것이 있다"""
     temp_c: list[float | None]
