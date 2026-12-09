@@ -31,6 +31,7 @@ members = [
     "jenga-msgs",
     "jenga-perception",
     "jenga-policy",
+    "jenga-replay",
     "jenga-sim",
     "jenga-skills",
     "jenga-tower",
@@ -1403,6 +1404,7 @@ dependencies = [
     { name = "jenga-msgs" },
     { name = "jenga-perception" },
     { name = "jenga-policy" },
+    { name = "jenga-replay" },
     { name = "jenga-sim" },
     { name = "jenga-skills" },
     { name = "jenga-tower" },
@@ -1437,6 +1439,7 @@ requires-dist = [
     { name = "jenga-msgs", editable = "modules/msgs" },
     { name = "jenga-perception", editable = "modules/perception" },
     { name = "jenga-policy", editable = "modules/policy" },
+    { name = "jenga-replay", editable = "modules/replay" },
     { name = "jenga-sim", editable = "modules/sim" },
     { name = "jenga-skills", editable = "modules/skills" },
     { name = "jenga-tower", editable = "modules/tower" },
@@ -1577,6 +1580,29 @@ requires-dist = [
     { name = "horilab-policy", editable = "base/policy" },
     { name = "jenga-msgs", editable = "modules/msgs" },
     { name = "numpy", specifier = ">=2.5" },
+]
+
+[[package]]
+name = "jenga-replay"
+version = "0.1.0"
+source = { editable = "modules/replay" }
+dependencies = [
+    { name = "horibot-bus" },
+    { name = "horilab-vision" },
+    { name = "jenga-perception" },
+    { name = "jenga-tower" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "horibot-bus", git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=97811d765e446276dc0ac13d6de2c35c7ad99077" },
+    { name = "horilab-vision", editable = "base/vision" },
+    { name = "jenga-perception", editable = "modules/perception" },
+    { name = "jenga-tower", editable = "modules/tower" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "opencv-python", specifier = "==5.1.0.95" },
 ]
 
 [[package]]

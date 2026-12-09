@@ -23,6 +23,7 @@ dependencies = [
     "jenga-msgs",
     "jenga-perception",
     "jenga-policy",
+    "jenga-replay",
     "jenga-sim",
     "jenga-skills",
     "jenga-tower",
@@ -61,6 +62,7 @@ jenga-learn = { workspace = true }
 jenga-msgs = { workspace = true }
 jenga-perception = { workspace = true }
 jenga-policy = { workspace = true }
+jenga-replay = { workspace = true }
 jenga-sim = { workspace = true }
 jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }

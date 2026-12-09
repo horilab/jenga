@@ -74,6 +74,8 @@ ALLOWED = {
         "jenga_tower",
     },
     "jenga_sim": {"horibot_sim", "horilab_msgs", "horilab_runtime", "jenga_msgs", "jenga_tower"},
+    # 재생 벤치: 지난 판의 기록을 보기에 다시 넣는다. 대결 밖에서 돈다 (0003의 9의 걸음 0)
+    "jenga_replay": {"horibot_bus", "horilab_vision", "jenga_perception", "jenga_tower"},
     # 탑 모양으로 정답 그리기. 파이프라인에는 entry points로 이름만 걸린다 (바탕은 젠가를 부르지 않는다)
     "jenga_learn": {"horilab_archive", "horilab_learn", "horilab_pipeline", "horilab_vision"},
     "jenga_backend": {"horilab_gateway", "horilab_msgs", "horilab_runtime", "jenga_msgs"},

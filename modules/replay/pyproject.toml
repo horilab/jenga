@@ -1,0 +1,26 @@
+[project]
+name = "jenga-replay"
+version = "0.1.0"
+description = "재생 벤치: 지난 실물 판의 기록(버티기의 장, 팔이 셈한 카메라 자리, 판 중의 답)을 보기에 다시 넣어 방법마다 숫자표를 낸다 (jenga docs/decisions/0003-run-side-structure.md의 9의 걸음 0). 대결 밖에서 돈다"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    # 책상 평면 고침 (horibot 0054의 5의 도우미): 판 중과 같은 셈
+    "horibot-bus",
+    "horilab-vision",
+    "jenga-perception",
+    "jenga-tower",
+    "numpy>=2.5",
+    "opencv-python==5.1.0.95",
+]
+
+[tool.uv.sources]
+horilab-vision = { workspace = true }
+jenga-perception = { workspace = true }
+jenga-tower = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"
