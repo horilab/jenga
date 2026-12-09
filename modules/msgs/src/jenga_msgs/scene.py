@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from horilab_msgs import Ask, Message, Pose
+from horilab_msgs import Ask, Message, Note, Pose
 from jenga_msgs.tower import Slot
 
 Shape = Literal["up", "flipped", "side", "end", "leaning", "unknown"]
@@ -119,19 +119,24 @@ class JudgeAnswer(Message):
     """못 할 때 블록마다 막힌 까닭 한 줄"""
 
 
-class Attempt(Message):
-    """시도 기록 하나 (0003의 6)."""
+class Attempt(Note):
+    """시도 기록 하나 (0003의 6): 판단이 고른 시도 하나와 그 결과. 흐름이 결과가 난 뒤에 내고, 실행기가 수 기록에
+    남긴다. 솜씨 걸음마다의 앞뒤(잡은 폭, 놓은 높이, 지킴이)는 바로 앞의 수 기록에 있고, 걸린 시간은 판단 물음부터 이
+    기록까지의 기록 시각(`StepRecord.t`)으로 낸다."""
 
     n: Annotated[int, Field(ge=1)]
-    t_ms: Annotated[int, Field(ge=0)]
+    """이 판의 시도 차례"""
     goal: Slot | None = None
     scene: SceneState
+    """판단에 준 장면"""
     choice: Choice
+    """고른 시도 (늘어놓은 것의 첫째)"""
     ranked: list[Choice]
     ok: bool
+    """뜻한 것을 했다: 집어 놓기는 놓았다, 보기는 봤다, 맡기기는 사람이 마쳤다"""
     outcome: str
+    """결과 이름: 솜씨가 낸 것(placed, missed, high, no_contact), seen, handed_over, stopped"""
     measured: dict[str, float] = Field(default_factory=dict)
     """한 사진 안에서 잰 값 [mm, °] (가까운 보기 홈 차, 놓인 어긋남 …)"""
-    seconds: Annotated[float, Field(ge=0.0)]
     human: str | None = None
-    """사람이 끼어든 때의 까닭"""
+    """사람이 끼어든 까닭 (잠금이나 멈춤의 까닭)"""

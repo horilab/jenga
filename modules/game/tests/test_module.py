@@ -87,6 +87,7 @@ def test_the_game_module_builds_the_tower_plays_a_game_and_the_run_is_recorded(
     assert len(steps) == 2 * len(asks), "물음마다 앞뒤로 남는다"
     kinds = Counter(s.type for s in asks)
     assert kinds["StartGame"] == 1 and kinds["SelectRequest"] > 0 and kinds["SkillRequest"] > 0
+    assert kinds["JudgeRequest"] > 0 and kinds["Attempt"] > 0, "판단 물음과 시도 기록도 남는다"
     locks = [reason(s) for s in asks if s.type == "Lock"]
     assert HUMAN_TURN in locks[locks.index(BUILT) :], "쌓은 뒤 판을 둔다"
     assert locks[-1].startswith("판이 끝났습니다")

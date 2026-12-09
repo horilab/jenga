@@ -32,6 +32,15 @@ class Waited(Message):
     """기다림이 끝났다."""
 
 
+class Note(Ask):
+    """기록에 남길 것 (0003의 6의 수 기록, 시도 기록 같은 것): 실행기가 바깥에 묻지 않고 물음처럼 앞뒤로 남긴다. 응용이
+    제 기록을 이 타입에서 내린다. 답은 `Noted`다."""
+
+
+class Noted(Message):
+    """기록에 남겼다."""
+
+
 def ask[T](question: Ask, kind: type[T]) -> Steps[T]:
     """물음 하나를 내고 kind 타입의 답을 받는다. 다른 타입이 오면 실행기나 가짜가 틀린 것이다."""
     reply = yield question

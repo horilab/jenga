@@ -2,16 +2,12 @@
   "$defs": {
     "Attempt": {
       "additionalProperties": false,
-      "description": "시도 기록 하나 (0003의 6).",
+      "description": "시도 기록 하나 (0003의 6): 판단이 고른 시도 하나와 그 결과. 흐름이 결과가 난 뒤에 내고, 실행기가 수 기록에\n남긴다. 솜씨 걸음마다의 앞뒤(잡은 폭, 놓은 높이, 지킴이)는 바로 앞의 수 기록에 있고, 걸린 시간은 판단 물음부터 이\n기록까지의 기록 시각(`StepRecord.t`)으로 낸다.",
       "properties": {
         "n": {
+          "description": "이 판의 시도 차례",
           "minimum": 1,
           "title": "N",
-          "type": "integer"
-        },
-        "t_ms": {
-          "minimum": 0,
-          "title": "T Ms",
           "type": "integer"
         },
         "goal": {
@@ -26,10 +22,12 @@
           "default": null
         },
         "scene": {
-          "$ref": "#/$defs/SceneState"
+          "$ref": "#/$defs/SceneState",
+          "description": "판단에 준 장면"
         },
         "choice": {
-          "$ref": "#/$defs/Choice"
+          "$ref": "#/$defs/Choice",
+          "description": "고른 시도 (늘어놓은 것의 첫째)"
         },
         "ranked": {
           "items": {
@@ -39,10 +37,12 @@
           "type": "array"
         },
         "ok": {
+          "description": "뜻한 것을 했다: 집어 놓기는 놓았다, 보기는 봤다, 맡기기는 사람이 마쳤다",
           "title": "Ok",
           "type": "boolean"
         },
         "outcome": {
+          "description": "결과 이름: 솜씨가 낸 것(placed, missed, high, no_contact), seen, handed_over, stopped",
           "title": "Outcome",
           "type": "string"
         },
@@ -54,11 +54,6 @@
           "title": "Measured",
           "type": "object"
         },
-        "seconds": {
-          "minimum": 0.0,
-          "title": "Seconds",
-          "type": "number"
-        },
         "human": {
           "anyOf": [
             {
@@ -69,13 +64,12 @@
             }
           ],
           "default": null,
-          "description": "사람이 끼어든 때의 까닭",
+          "description": "사람이 끼어든 까닭 (잠금이나 멈춤의 까닭)",
           "title": "Human"
         }
       },
       "required": [
         "n",
-        "t_ms",
         "goal",
         "scene",
         "choice",
@@ -83,7 +77,6 @@
         "ok",
         "outcome",
         "measured",
-        "seconds",
         "human"
       ],
       "title": "Attempt",

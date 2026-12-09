@@ -19,7 +19,7 @@ from horilab_msgs.bus import (
     wrap,
 )
 from horilab_msgs.pose import Pose, quat_to_rotation, rotation_to_quat
-from horilab_msgs.steps import Ask, Steps, Wait, Waited, ask, run
+from horilab_msgs.steps import Ask, Note, Noted, Steps, Wait, Waited, ask, run
 
 __all__ = [
     "Ask",
@@ -27,6 +27,8 @@ __all__ = [
     "Health",
     "HealthState",
     "Message",
+    "Note",
+    "Noted",
     "Pose",
     "Quat",
     "RunInfo",

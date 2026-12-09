@@ -25,7 +25,7 @@ from jenga_game import (
     build_tower,
 )
 from jenga_game.fake import PICK_AREA_FULL, FakeHuman, FakePolicies
-from jenga_msgs import JudgeRequest
+from jenga_msgs import Attempt, JudgeRequest
 from jenga_scene import same_scene
 from jenga_skills import WAIT
 from jenga_skills.fake import Fakes
@@ -73,6 +73,26 @@ def assert_no_repeat(report: StackReport) -> None:
             failed.append((t.key, t.fingerprint))
 
 
+OUTCOMES = {
+    "pick_place": {"placed", "missed", "high", "no_contact", "stopped"},
+    "view": {"seen", "stopped"},
+    "hand_over": {"handed_over", "stopped"},
+}
+
+
+def assert_attempts(f: Fakes, report: StackReport) -> list[Attempt]:
+    """시도 기록: 판단이 고른 시도마다 하나씩 차례 번호가 붙고, 시도의 꼴에 맞는 결과와 사람의 까닭이 남는다."""
+    out = [q for q in f.robot.log if isinstance(q, Attempt)]
+    assert [a.n for a in out] == list(range(1, report.attempts + 1))
+    for a in out:
+        assert a.choice == a.ranked[0]
+        assert a.outcome in OUTCOMES[a.choice.kind], a.outcome
+        assert a.ok == (a.outcome in {"placed", "seen", "handed_over"})
+        assert (a.human is not None) == (a.outcome in {"handed_over", "stopped"})
+    assert sum(a.outcome == "placed" for a in out) <= report.placed
+    return out
+
+
 def assert_built(f: Fakes) -> None:
     """39자리에 블록이 하나씩, 놓으려던 자리에 있고, 탑 둘레에 흩어진 블록이 없다."""
     slots = f.world.tower_slots()
@@ -102,6 +122,9 @@ def test_builds_all_39_blocks_refilling_the_pick_area() -> None:
     assert human.supply == 0
     assert stack_starts(f)[:3] == ["jenga/쌓기/01/0", "jenga/쌓기/01/-1", "jenga/쌓기/01/+1"]
     assert stack_starts(f)[-3:] == ["jenga/쌓기/13/0", "jenga/쌓기/13/-1", "jenga/쌓기/13/+1"]
+    picks = [a for a in assert_attempts(f, report) if a.choice.kind == "pick_place"]
+    assert [a.outcome for a in picks] == ["placed"] * 39
+    assert all(a.goal is not None and a.choice.slot == a.goal for a in picks)
 
 
 def test_continues_a_tower_that_is_partly_built() -> None:
@@ -147,6 +170,7 @@ def test_a_missed_block_is_not_grabbed_again_in_the_same_scene() -> None:
     assert CANNOT_PICK not in report.locks
     assert sum(1 for t in report.tried if t.key.startswith("pick:") and not t.ok) == 4
     assert_no_repeat(report)
+    assert [a.outcome for a in assert_attempts(f, report)].count("missed") == 4
 
 
 def test_when_every_block_slips_the_judge_hands_over_with_reasons_then_continues() -> None:
@@ -157,6 +181,8 @@ def test_when_every_block_slips_the_judge_hands_over_with_reasons_then_continues
     assert report.locks.count(CANNOT_PICK) == 1
     assert report.cannot and all("같은 장면에서 이미 실패" in r for r in report.cannot[0])
     assert_no_repeat(report)
+    handed = [a for a in assert_attempts(f, report) if a.choice.kind == "hand_over"]
+    assert [(a.outcome, a.human) for a in handed] == [("handed_over", CANNOT_PICK)]
 
 
 def test_touching_high_three_times_hands_over() -> None:
@@ -165,6 +191,9 @@ def test_touching_high_three_times_hands_over() -> None:
     report = build(f)
     assert_built(f)
     assert CANNOT_PLACE.format(layer=1) in report.locks
+    assert (
+        assert_attempts(f, report)[0].outcome == "high"
+    )  # 든 채 다시 놓기는 판단이 고른 시도가 아니다
 
 
 def test_a_side_slot_blocked_by_its_centre_is_handed_over() -> None:
@@ -190,7 +219,7 @@ def test_stops_are_recovered_through_the_exit_line(cause: StopCause) -> None:
     report = build(f)
     assert_built(f)
     assert report.stops == [cause] * len(stops)
-    log = f.robot.log
+    log = [q for q in f.robot.log if not isinstance(q, Attempt)]  # 기록은 로봇에 가지 않는다
     exits = 0
     for r, q in enumerate(log):
         if not isinstance(q, Resume):
@@ -202,6 +231,8 @@ def test_stops_are_recovered_through_the_exit_line(cause: StopCause) -> None:
             assert isinstance(exit_line, Line) and exit_line.to == stopped.exit_to
             exits += 1
     assert exits > 0
+    cut = [a for a in assert_attempts(f, report) if a.outcome == "stopped"]
+    assert cut and all(a.human == f"멈춤 ({cause})" for a in cut)
 
 
 def flipped_at(f: Fakes, spot: int) -> int:
@@ -259,6 +290,7 @@ def test_fifteen_blocks_of_mixed_shapes_are_stacked_by_the_judge() -> None:
     assert report.placed == 15
     assert report.locks.count(CANNOT_PICK) == 1
     assert_no_repeat(report)
+    assert_attempts(f, report)
 
 
 def run_five(f: Fakes, params: JengaParams) -> StackReport:

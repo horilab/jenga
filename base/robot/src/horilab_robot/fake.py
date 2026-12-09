@@ -18,7 +18,7 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from horilab_msgs import Ask, Pose, Wait, Waited
+from horilab_msgs import Ask, Note, Noted, Pose, Wait, Waited
 from horilab_robot.asks import (
     Attach,
     Box,
@@ -212,6 +212,8 @@ class FakeRobot:
                 drop = self.cool_per_s_c * q.seconds
                 self.temp_c = [max(self.ambient_c, t - drop) for t in self.temp_c]
             return Waited()
+        if isinstance(q, Note):
+            return Noted()  # 실행기처럼 받아 두기만 한다 (시험은 log에서 본다)
         raise TypeError(f"가짜 로봇이 모르는 물음이다: {type(q).__name__}")
 
     def now_ms(self) -> int:

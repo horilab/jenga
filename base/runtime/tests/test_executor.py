@@ -4,8 +4,12 @@ import threading
 
 import pytest
 
-from horilab_msgs import Ask, StepRecord, Steps, Wait, Waited, ask
+from horilab_msgs import Ask, Note, Noted, StepRecord, Steps, Wait, Waited, ask
 from horilab_runtime import Executor, Interrupted, ManualClock
+
+
+class Mark(Note):
+    text: str
 
 
 class Halted(Exception):
@@ -71,3 +75,29 @@ def test_the_shutdown_signal_stops_before_the_next_ask() -> None:
         executor.run(waits(3))
     assert [(r.n, r.phase) for r in records] == [(1, "ask"), (1, "reply"), (2, "error")]
     assert records[-1].body == {"ask": "Wait"}
+
+
+def test_a_note_is_recorded_without_asking_outside_even_after_the_shutdown_signal() -> None:
+    def steps() -> Steps[None]:
+        yield from ask(Mark(text="시도 하나"), Noted)
+        yield from ask(Wait(seconds=1.0), Waited)
+
+    records: list[StepRecord] = []
+    asked: list[Ask] = []
+    stopping = threading.Event()
+    stopping.set()  # 시도를 마친 뒤 끄기 신호가 왔다
+
+    def answer(q: Ask) -> object:
+        asked.append(q)
+        return Waited()
+
+    executor = Executor(answer, record=records.append, clock=ManualClock(), stopping=stopping)
+    with pytest.raises(Interrupted):
+        executor.run(steps())
+    assert asked == []
+    assert [(r.n, r.phase, r.type) for r in records] == [
+        (1, "ask", "Mark"),
+        (1, "reply", "Noted"),
+        (2, "error", "Interrupted"),
+    ]
+    assert records[0].body == {"text": "시도 하나"}

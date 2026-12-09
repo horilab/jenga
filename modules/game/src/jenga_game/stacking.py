@@ -8,6 +8,8 @@
   합침)과 이 판의 시도를 주면 집기, 다시 보기, 사람에게 맡기기 가운데 하나를 고른다. 같은 장면에서 실패한 시도는 다시
   하지 않고, 남은 길이 없으면 "못 한다"와 블록마다 까닭을 낸다 (그때 사람에게 맡긴다). 사람에게 맡긴 뒤로는 앞 실패의
   장면을 잊는다 (사람이 집는 자리를 만졌을 수 있다). 성공 어림의 바탕으로는 남는다.
+- 판단이 고른 시도마다 결과가 나면 시도 기록(`Attempt`, 0003의 6)을 낸다: 집어 놓기는 놓기의 결과나 놓친 때, 보기는 본
+  뒤, 맡기기는 사람이 마친 뒤, 멈추면 그때.
 - 사람에게 맡기기: 대기 자세로 가서 잠금을 걸고, 풀리면 탑 묶음을 덩어리로 덮은 뒤 다시 본다 (사람이 탑을 만졌을 수
   있어서다). 집는 자리가 비었을 때, 탑 둘레에 블록이 흩어졌을 때(쌓다 무너짐)도 같다.
 - 블록마다 집기 전에 열을 거른다 (0002의 3).
@@ -21,7 +23,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from horilab_msgs import Steps, ask
+from horilab_msgs import Noted, Steps, ask
 from horilab_robot import (
     Done,
     GuardedLine,
@@ -41,7 +43,16 @@ from horilab_robot import (
     WaitUnlock,
     heat_gate,
 )
-from jenga_msgs import Block, JudgeAnswer, JudgeRequest, SceneBlock, Slot, Tried
+from jenga_msgs import (
+    Attempt,
+    Block,
+    JudgeAnswer,
+    JudgeRequest,
+    SceneBlock,
+    SceneState,
+    Slot,
+    Tried,
+)
 from jenga_scene import Scene, fingerprint
 from jenga_skills import (
     PICK_AREA,
@@ -98,6 +109,17 @@ class StackReport:
     """집는 자리의 시도 (보기와 집기, 차례대로)"""
     cannot: list[list[str]] = field(default_factory=list)
     """판단이 "못 한다"를 낸 때마다 블록별 까닭"""
+    attempts: int = 0
+    """남긴 시도 기록 수"""
+
+
+@dataclass
+class _Trying:
+    """판단이 고른, 결과를 기다리는 시도."""
+
+    goal: Slot
+    scene: SceneState
+    answer: JudgeAnswer
 
 
 @dataclass
@@ -125,6 +147,7 @@ class _Stacking:
         self.scene = Scene(params)
         """집는 자리의 장면 (보기마다 합친다)"""
         self.tried = self.report.tried
+        self.trying: _Trying | None = None
         self.pick_region = (
             np.array([params.pick.x[0], params.pick.y[0]]),
             np.array([params.pick.x[1], params.pick.y[1]]),
@@ -203,8 +226,10 @@ class _Stacking:
                 JudgeAnswer,
             )
             choice = answer.ranked[0]
+            self.trying = _Trying(goal, state, answer)
             if choice.kind == "view" and not answer.cannot:
                 yield from self.look_pick()
+                yield from self.note(True, "seen")
                 continue
             if answer.cannot or choice.kind != "pick_place" or choice.block is None:
                 self.report.cannot.append(answer.reasons)
@@ -226,7 +251,8 @@ class _Stacking:
             )
             if held:
                 self.scene.remove(choice.block)
-                return True
+                return True  # 시도 기록은 놓은 뒤에
+            yield from self.note(False, "missed")
             self.scene.touch([choice.block])
 
     def look_pick(self) -> Steps[None]:
@@ -248,6 +274,26 @@ class _Stacking:
             )
         )
 
+    def note(self, ok: bool, outcome: str, human: str | None = None) -> Steps[None]:
+        """결과를 기다리던 시도가 있으면 시도 기록으로 남긴다 (0003의 6)."""
+        trying, self.trying = self.trying, None
+        if trying is None:
+            return
+        self.report.attempts += 1
+        yield from ask(
+            Attempt(
+                n=self.report.attempts,
+                goal=trying.goal,
+                scene=trying.scene,
+                choice=trying.answer.ranked[0],
+                ranked=trying.answer.ranked,
+                ok=ok,
+                outcome=outcome,
+                human=human,
+            ),
+            Noted,
+        )
+
     @staticmethod
     def pool(blocks: list[SceneBlock]) -> list[SceneBlock]:
         """집는 자리에 있는 듯한 블록 (번호 차례)."""
@@ -262,6 +308,7 @@ class _Stacking:
         """든 블록을 자리에 놓는다. 놓았으면 참이다. 놓지 못하면 든 채 나오고, 여러 번 못 놓았으면 사람에게 맡긴다."""
         assert self.hand.name is not None
         outcome = yield from stack(layer, index, self.hand.name, self.geom, self.p)
+        yield from self.note(outcome == "placed", outcome)
         if outcome == "placed":
             self.hand = _Hand()
             self.tries[(layer, index)] = 0
@@ -300,6 +347,7 @@ class _Stacking:
         yield from ask(Lock(reason=reason), Locked)
         self.report.locks.append(reason)
         yield from ask(WaitUnlock(), Unlocked)
+        yield from self.note(True, "handed_over", reason)
         yield from ask(stale_tower(self.geom, self.p, self.layer), Done)
         # 사람이 손댄 뒤로는 앞 실패의 장면을 잊는다 (성공 어림의 바탕으로는 남긴다)
         self.tried[:] = [
@@ -309,7 +357,8 @@ class _Stacking:
 
     def recover(self, stopped: Stopped) -> Steps[None]:
         """멈춤에서 이어 간다: 사람이 할 일을 마치기를 기다려 조종권을 다시 받고, 나가는 직선으로 나온 뒤 탑 묶음을
-        덩어리로 덮는다. 든 것이 있는지는 로봇 상태로 다시 안다."""
+        덩어리로 덮는다. 든 것이 있는지는 로봇 상태로 다시 안다. 하던 시도는 멈춘 것으로 남긴다."""
+        yield from self.note(False, "stopped", f"멈춤 ({stopped.cause})")
         q = stopped.during
         exit_line = None
         if isinstance(q, Line | GuardedLine) and q.exit_to is not None:

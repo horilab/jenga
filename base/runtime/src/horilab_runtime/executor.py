@@ -3,6 +3,8 @@
 - 물음마다 앞뒤로 기록한다: 보내기 전(ask), 답을 받은 뒤(reply), 답 대신 예외(멈춤 등)가 오면(error). 기록은 수 기록
   파일과 버스로 간다 (0003의 6). 물음을 보내기 전에 그 물음(나가는 직선 포함)이 남아서, 모듈이 죽어도 어디서 섰는지 안다.
 - 끄기 신호가 서면 다음 물음 앞에서 `Interrupted`를 흐름에 던진다. 흐름은 멈춤(`Stopped`)만 잡으므로 밖으로 나온다.
+- 기록에 남길 것(`Note`, 시도 기록 같은 것)은 바깥에 묻지 않고 물음처럼 앞뒤로 남긴다. 이미 한 일의 기록이라 끄기
+  신호가 서도 남긴다.
 """
 
 import threading
@@ -10,7 +12,7 @@ from collections.abc import Callable
 
 from pydantic import BaseModel, JsonValue
 
-from horilab_msgs import Ask, StepPhase, StepRecord, Steps, run
+from horilab_msgs import Ask, Note, Noted, StepPhase, StepRecord, Steps, run
 from horilab_runtime.clock import Clock
 
 
@@ -61,6 +63,11 @@ class Executor:
 
     def _answer(self, q: Ask) -> object:
         self.asks += 1
+        if isinstance(q, Note):
+            noted = Noted()
+            self._record("ask", type(q).__name__, _dump(q))
+            self._record("reply", type(noted).__name__, _dump(noted))
+            return noted
         if self.stopping is not None and self.stopping.is_set():
             self._record("error", Interrupted.__name__, {"ask": type(q).__name__})
             raise Interrupted(f"끄기 신호: {type(q).__name__}을 보내지 않았다")
