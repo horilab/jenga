@@ -24,6 +24,8 @@ from jenga_game.stacking import build_tower
 from jenga_msgs import (
     GameInfo,
     GameStart,
+    JudgeAnswer,
+    JudgeRequest,
     RulesUsed,
     SelectAnswer,
     SelectRequest,
@@ -44,6 +46,7 @@ SETTINGS_DIR = "settings"
 POLICIES: dict[type[Ask], tuple[str, type[BaseModel]]] = {
     SelectRequest: ("select", SelectAnswer),
     SkillRequest: ("skill", SkillAnswer),
+    JudgeRequest: ("judge", JudgeAnswer),
 }
 """게임이 묻는 정책: 물음 타입 → (정책 이름, 답 타입)"""
 

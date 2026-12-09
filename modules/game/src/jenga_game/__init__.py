@@ -23,7 +23,6 @@ from jenga_game.stacking import (
     TIDY,
     StackReport,
     build_tower,
-    choose,
 )
 
 __all__ = [
@@ -41,6 +40,5 @@ __all__ = [
     "RobotMove",
     "StackReport",
     "build_tower",
-    "choose",
     "play_game",
 ]

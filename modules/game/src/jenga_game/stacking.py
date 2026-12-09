@@ -4,6 +4,10 @@
   멈춤에서 이어 갈 때 같은 길로 간다. 한 층을 놓는 동안에는 탑을 보지 않는다.
 - 허용 폭을 넘게 어긋난 블록은 다시 집어 놓는다. 한 자리에 다시 놓기나 놓기를 정한 횟수만큼 해도 안 되면 사람에게
   맡긴다.
+- 집을 블록은 판단(`JudgeRequest`, 0007의 10, 2026-12-09 걸음 2)에 묻는다: 집는 자리의 장면(`jenga_scene`, 보기마다
+  합침)과 이 판의 시도를 주면 집기, 다시 보기, 사람에게 맡기기 가운데 하나를 고른다. 같은 장면에서 실패한 시도는 다시
+  하지 않고, 남은 길이 없으면 "못 한다"와 블록마다 까닭을 낸다 (그때 사람에게 맡긴다). 사람에게 맡긴 뒤로는 앞 실패의
+  장면을 잊는다 (사람이 집는 자리를 만졌을 수 있다). 성공 어림의 바탕으로는 남는다.
 - 사람에게 맡기기: 대기 자세로 가서 잠금을 걸고, 풀리면 탑 묶음을 덩어리로 덮은 뒤 다시 본다 (사람이 탑을 만졌을 수
   있어서다). 집는 자리가 비었을 때, 탑 둘레에 블록이 흩어졌을 때(쌓다 무너짐)도 같다.
 - 블록마다 집기 전에 열을 거른다 (0002의 3).
@@ -14,6 +18,8 @@
 
 from collections import Counter
 from dataclasses import dataclass, field
+
+import numpy as np
 
 from horilab_msgs import Steps, ask
 from horilab_robot import (
@@ -35,7 +41,8 @@ from horilab_robot import (
     WaitUnlock,
     heat_gate,
 )
-from jenga_msgs import Block
+from jenga_msgs import Block, JudgeAnswer, JudgeRequest, SceneBlock, Slot, Tried
+from jenga_scene import Scene, fingerprint
 from jenga_skills import (
     PICK_AREA,
     PICK_VIEW,
@@ -87,6 +94,10 @@ class StackReport:
     """걸었던 잠금의 까닭 (차례대로)"""
     stops: list[StopCause] = field(default_factory=list)
     """멈춘 까닭 (차례대로)"""
+    tried: list[Tried] = field(default_factory=list)
+    """집는 자리의 시도 (보기와 집기, 차례대로)"""
+    cannot: list[list[str]] = field(default_factory=list)
+    """판단이 "못 한다"를 낸 때마다 블록별 까닭"""
 
 
 @dataclass
@@ -111,6 +122,13 @@ class _Stacking:
         self.tries: Counter[tuple[int, int]] = Counter()
         self.layer = 1
         """지금 쌓거나 보는 층: 보는 자세와 덮는 덩어리의 높이를 고른다"""
+        self.scene = Scene(params)
+        """집는 자리의 장면 (보기마다 합친다)"""
+        self.tried = self.report.tried
+        self.pick_region = (
+            np.array([params.pick.x[0], params.pick.y[0]]),
+            np.array([params.pick.x[1], params.pick.y[1]]),
+        )
 
     def run(self) -> Steps[StackReport]:
         while True:
@@ -156,28 +174,84 @@ class _Stacking:
             if not self.hand.holding:
                 if (yield from heat_gate(self.gate, Named(name=WAIT))):
                     self.report.rests += 1
-                if not (yield from self.fetch()):
+                if not (
+                    yield from self.fetch(Slot.model_validate({"layer": layer, "index": index}))
+                ):
                     return
             if not (yield from self.place(layer, index)):
                 return
             self.report.placed += 1
 
-    def fetch(self) -> Steps[bool]:
-        """집는 자리에서 블록 하나를 집어 든다. 사람에게 맡겼으면 거짓이다."""
-        fails = 0
+    def fetch(self, goal: Slot) -> Steps[bool]:
+        """집는 자리에서 블록 하나를 집어 든다 (goal에 놓으려고): 장면을 들고 판단에 무엇을 할지 묻는다. 사람에게
+        맡겼으면 거짓이다."""
+        yield from self.look_pick()
         while True:
-            seen = yield from look(PICK_VIEW, "pick_area")
-            yield from ask(pick_area_scene(seen.blocks, self.p), Done)
-            if not seen.blocks:
+            state = self.scene.state()
+            pool = self.pool(state.blocks)
+            if not pool:
                 yield from self.hand_over(REFILL)
                 return False
-            i = choose(seen.blocks)
-            if (yield from self.grab(seen.blocks[i], pick_name(i), PICK_AREA)):
-                return True
-            fails += 1
-            if fails > self.p.pick.retries:
+            answer = yield from ask(
+                JudgeRequest(
+                    goal=goal,
+                    scene=state,
+                    tried=list(self.tried),
+                    pickable=[b.id for b in pool],
+                    views=[PICK_VIEW],
+                ),
+                JudgeAnswer,
+            )
+            choice = answer.ranked[0]
+            if choice.kind == "view" and not answer.cannot:
+                yield from self.look_pick()
+                continue
+            if answer.cannot or choice.kind != "pick_place" or choice.block is None:
+                self.report.cannot.append(answer.reasons)
                 yield from self.hand_over(CANNOT_PICK)
                 return False
+            ids = [b.id for b in pool]
+            i = ids.index(choice.block)
+            yield from ask(pick_area_scene([Block(pose=b.pose) for b in pool], self.p), Done)
+            held = yield from self.grab(Block(pose=pool[i].pose), pick_name(i), PICK_AREA)
+            self.tried.append(
+                Tried(
+                    key=choice.key,
+                    fingerprint=choice.fingerprint,
+                    situation=choice.situation,
+                    ok=held,
+                    outcome="held" if held else "missed",
+                    t_ms=self.scene.t_ms,
+                )
+            )
+            if held:
+                self.scene.remove(choice.block)
+                return True
+            self.scene.touch([choice.block])
+
+    def look_pick(self) -> Steps[None]:
+        """집는 자리를 보고 장면에 넣는다. 본 것도 시도로 남긴다 (같은 장면을 같은 자리에서 다시 보지 않게)."""
+        seen = yield from look(PICK_VIEW, "pick_area")
+        self.scene.add_view(seen, self.pick_region)
+        state = self.scene.state()
+        yield from ask(
+            pick_area_scene([Block(pose=b.pose) for b in self.pool(state.blocks)], self.p), Done
+        )
+        self.tried.append(
+            Tried(
+                key=f"view:{PICK_VIEW}",
+                fingerprint=fingerprint(state, None),
+                situation="",
+                ok=True,
+                outcome="seen",
+                t_ms=state.t_ms,
+            )
+        )
+
+    @staticmethod
+    def pool(blocks: list[SceneBlock]) -> list[SceneBlock]:
+        """집는 자리에 있는 듯한 블록 (번호 차례)."""
+        return [b for b in blocks if b.slot is None and b.exist >= 0.5]
 
     def grab(self, block: Block, name: str, group: str) -> Steps[bool]:
         self.hand.name = name
@@ -227,6 +301,11 @@ class _Stacking:
         self.report.locks.append(reason)
         yield from ask(WaitUnlock(), Unlocked)
         yield from ask(stale_tower(self.geom, self.p, self.layer), Done)
+        # 사람이 손댄 뒤로는 앞 실패의 장면을 잊는다 (성공 어림의 바탕으로는 남긴다)
+        self.tried[:] = [
+            t if t.ok else t.model_copy(update={"fingerprint": ""}) for t in self.tried
+        ]
+        self.scene.touch(list(self.scene.blocks))
 
     def recover(self, stopped: Stopped) -> Steps[None]:
         """멈춤에서 이어 간다: 사람이 할 일을 마치기를 기다려 조종권을 다시 받고, 나가는 직선으로 나온 뒤 탑 묶음을
@@ -251,14 +330,6 @@ class _Stacking:
         self.hand.holding = state.holding
         if not state.holding:
             self.hand.name = None
-
-
-def choose(blocks: list[Block]) -> int:
-    """집는 자리에서 집을 블록: 가장 높이 있는 것(기대어 얹힌 블록부터, 0001의 비전), 그다음 믿음이 큰 것."""
-    return max(
-        range(len(blocks)),
-        key=lambda i: (round(blocks[i].pose.xyz_mm[2], 1), blocks[i].confidence, -i),
-    )
 
 
 def build_tower(params: JengaParams) -> Steps[StackReport]:

@@ -26,6 +26,7 @@ cmd = [
     "python", "-m", "horilab_runner",
     "--policy", "params/policies/select-0.toml",
     "--policy", "params/policies/skill-0.toml",
+    "--policy", "params/policies/judge-0.toml",
 ]
 
 [[process]]

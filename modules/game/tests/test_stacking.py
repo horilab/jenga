@@ -1,6 +1,7 @@
 """처음 쌓기 흐름을 가짜 셋으로 끝까지 돌린다 (0003의 8의 시험할 경우: 쌓기, 어디서든).
 
-사람(`FakeHuman`)은 잠금의 까닭대로 가짜 세상에 한다: 집는 자리 채우기, 흩어진 블록 치우기, 탑 반듯하게 하기.
+사람(`FakeHuman`)은 잠금의 까닭대로 가짜 세상에 한다: 집는 자리 채우기, 흩어진 블록 치우기, 탑 반듯하게 하기, 집는
+자리의 뒤집히거나 선 블록 눕히기. 집을 블록은 판단 정책 0판(`params/policies/judge-0.toml`)이 고른다 (프로세스 안).
 """
 
 from dataclasses import replace
@@ -9,7 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from horilab_msgs import Pose, run
+from horilab_msgs import run
+from horilab_policy import load_spec
 from horilab_robot import GuardedLine, Line, Named, PathTo, Resume, StopCause, TakeControl
 from jenga_game import (
     BUILT,
@@ -22,17 +24,20 @@ from jenga_game import (
     StackReport,
     build_tower,
 )
-from jenga_game.fake import PICK_AREA_FULL, FakeHuman
-from jenga_msgs import Block
+from jenga_game.fake import PICK_AREA_FULL, FakeHuman, FakePolicies
+from jenga_msgs import JudgeRequest
+from jenga_scene import same_scene
 from jenga_skills import WAIT
 from jenga_skills.fake import Fakes
-from jenga_tower import JengaParams, TowerGeometry, fit_block, load_params, place_target
+from jenga_tower import JengaParams, TowerGeometry, load_params, place_target
+from jenga_tower.pick import pick_spots
 
 ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
 GEOM = TowerGeometry(P)
 # 옆으로 들어와 놓는 자리가 있는 탑 (15층 탑의 15층 왼쪽 끝처럼). 13층 탑에는 없다
 SIDE = replace(P, build=replace(P.build, side_approach=frozenset({(13, 1)})))
+JUDGE = load_spec(ROOT / "params" / "policies" / "judge-0.toml")
 
 
 def setup(
@@ -48,8 +53,24 @@ def setup(
     return f, human
 
 
-def build(f: Fakes, params: JengaParams = P) -> StackReport:
-    return run(build_tower(params), f.answer)
+def build(f: Fakes, params: JengaParams = P, seed: int = 0) -> StackReport:
+    policies = FakePolicies([JUDGE], seed)
+
+    def answer(q: object) -> object:
+        return policies.answer(q) if isinstance(q, JudgeRequest) else f.answer(q)  # type: ignore[arg-type]
+
+    return run(build_tower(params), answer)
+
+
+def assert_no_repeat(report: StackReport) -> None:
+    """같은 장면에서 실패한 집기를 다시 하지 않았다 (사람에게 맡긴 뒤로는 앞 실패를 잊는다: 지문이 비었다)."""
+    failed: list[tuple[str, str]] = []
+    for t in report.tried:
+        if not t.key.startswith("pick:") or not t.fingerprint:
+            continue
+        assert not any(k == t.key and same_scene(fp, t.fingerprint) for k, fp in failed), t
+        if not t.ok:
+            failed.append((t.key, t.fingerprint))
 
 
 def assert_built(f: Fakes) -> None:
@@ -117,12 +138,25 @@ def test_a_collapse_while_stacking_is_tidied_and_rebuilt() -> None:
     assert report.placed > 39
 
 
-def test_slips_are_retried_then_handed_to_the_human() -> None:
+def test_a_missed_block_is_not_grabbed_again_in_the_same_scene() -> None:
+    """놓친 블록은 장면이 그대로면 다시 집지 않고 다른 블록을 집는다: 네 번 놓쳐도 사람에게 맡기지 않는다."""
     f, _ = setup()
-    f.world.slips = 3 + 1  # 세 번 내리 놓쳐 사람에게 맡기고, 그 뒤 한 번 더 놓쳤다가 다시 잡는다
+    f.world.slips = 3 + 1
+    report = build(f)
+    assert_built(f)
+    assert CANNOT_PICK not in report.locks
+    assert sum(1 for t in report.tried if t.key.startswith("pick:") and not t.ok) == 4
+    assert_no_repeat(report)
+
+
+def test_when_every_block_slips_the_judge_hands_over_with_reasons_then_continues() -> None:
+    f, _ = setup()
+    f.world.slips = PICK_AREA_FULL + 2
     report = build(f)
     assert_built(f)
     assert report.locks.count(CANNOT_PICK) == 1
+    assert report.cannot and all("같은 장면에서 이미 실패" in r for r in report.cannot[0])
+    assert_no_repeat(report)
 
 
 def test_touching_high_three_times_hands_over() -> None:
@@ -170,14 +204,65 @@ def test_stops_are_recovered_through_the_exit_line(cause: StopCause) -> None:
     assert exits > 0
 
 
-def test_choose_takes_the_highest_block_first() -> None:
-    from jenga_game import choose
+def flipped_at(f: Fakes, spot: int) -> int:
+    """집는 자리 spot번 칸에 뒤집힌 블록 (홈이 아래)."""
+    T = pick_spots(P)[spot].copy()
+    T[:3, :3] = T[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+    return f.world.add(T)
 
-    flat = Block(pose=Pose(xyz_mm=[150.0, -150.0, 9.0], quat_xyzw=[0, 0, 0, 1]))
-    leaning = Block(pose=Pose(xyz_mm=[180.0, -150.0, 15.0], quat_xyzw=[0, 0.1, 0, 0.995]))
-    assert choose([flat, leaning]) == 1
-    sure = flat.model_copy(update={"confidence": 1.0})
-    unsure = flat.model_copy(update={"confidence": 0.5})
-    assert choose([unsure, sure]) == 1
-    assert fit_block(GEOM, P, flat) is None  # 집는 자리의 블록은 탑 자리에 맞지 않는다
-    assert np.isfinite(leaning.pose.to_matrix()).all()
+
+def leaning_on(f: Fakes, lower: int) -> int:
+    """lower(집는 자리 칸의 블록: 길이가 셀 y 쪽)의 -y 끝 위 모서리에 밑면이 걸친 25° 기운 블록 (낮은 끝은 책상에)."""
+    L = f.world.blocks[lower]
+    t, half = P.block.thickness, P.block.length / 2
+    th = np.radians(25.0)
+    x_a = np.array([0.0, np.cos(th), np.sin(th)])  # 낮은 끝(-y) → 높은 끝
+    z_a = np.array([0.0, -np.sin(th), np.cos(th)])
+    edge = L[:3, 3] + np.array([0.0, -half, t / 2])
+    T = np.eye(4)
+    T[:3, :3] = np.stack([x_a, np.cross(z_a, x_a), z_a], 1)
+    T[:3, 3] = edge - (t / np.sin(th) - half) * x_a + t / 2 * z_a
+    return f.world.add(T)
+
+
+def test_a_flipped_block_is_left_until_the_human_lays_it_flat() -> None:
+    f, _ = setup(prefill=PICK_AREA_FULL - 1)
+    flipped_at(f, PICK_AREA_FULL - 1)
+    report = build(f)
+    assert_built(f)
+    assert report.locks.count(CANNOT_PICK) == 1
+    assert any("뒤집혀" in r for r in report.cannot[0])
+    assert_no_repeat(report)
+
+
+def test_the_leaning_block_is_taken_before_the_block_it_leans_on() -> None:
+    f, _ = setup(prefill=PICK_AREA_FULL - 1)
+    lower = f.world.pick_area()[0]
+    leaning_on(f, lower)
+    report = build(f)
+    assert_built(f)
+    picked = [t.key for t in report.tried if t.key.startswith("pick:") and t.ok]
+    # 장면 번호: 처음 본 차례대로 0부터 (가짜 인식은 블록을 놓은 차례로 낸다), 기댄 블록이 맨 뒤
+    assert picked.index("pick:4") < picked.index("pick:0")
+    assert_no_repeat(report)
+
+
+def test_fifteen_blocks_of_mixed_shapes_are_stacked_by_the_judge() -> None:
+    """5층 15개: 뒤집힌 블록, 기댄 블록과 그 받침, 붙은 둘(틈 0.5 mm)이 섞인 집는 자리에서 쌓는다."""
+    five = replace(P, tower=replace(P.tower, layers=5))
+    f, human = setup(prefill=3, params=five)
+    f.world.blocks[f.world.pick_area()[1]][0, 3] -= 0.0015  # 0번 칸 블록에 붙인다
+    flipped_at(f, 3)
+    leaning_on(f, f.world.pick_area()[0])
+    human.supply = 15 - 5
+    report = run_five(f, five)
+    assert report.placed == 15
+    assert report.locks.count(CANNOT_PICK) == 1
+    assert_no_repeat(report)
+
+
+def run_five(f: Fakes, params: JengaParams) -> StackReport:
+    report = build(f, params)
+    slots = f.world.tower_slots()
+    assert set(slots) == {(layer, index) for layer in range(1, 6) for index in (-1, 0, 1)}
+    return report

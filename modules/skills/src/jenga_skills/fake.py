@@ -140,6 +140,19 @@ class FakeWorld:
             raise ValueError(f"집는 자리에 {count}개를 놓을 빈 곳이 없다 ({len(free)}곳)")
         return [self.add(T) for T in free[:count]]
 
+    def lay_flat_pick_area(self) -> list[int]:
+        """사람이 집는 자리의 뒤집히거나 서거나 기댄 블록을 그 자리에 홈이 위로 눕힌다 (블록을 집지 못했다는 잠금 뒤).
+        눕힌 블록 번호를 낸다."""
+        out = []
+        for i in self.pick_area():
+            T = self.blocks[i]
+            if T[2, 2] > 0.999:
+                continue
+            yaw = float(np.arctan2(T[1, 0], T[0, 0]))
+            self.blocks[i] = self._flat(float(T[0, 3]), float(T[1, 3]), yaw)
+            out.append(i)
+        return out
+
     def around_tower(self) -> list[int]:
         """탑 가운데에서 정한 거리 안의 블록 (든 블록은 빼고)."""
         center = self.geom.center[:2]

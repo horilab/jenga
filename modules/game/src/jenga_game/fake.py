@@ -16,7 +16,7 @@ from horilab_msgs import Ask, Pose
 from horilab_policy import Decision, Policy, PolicySpec, decide, make_policy, seeded
 from horilab_robot import Lock, Named, PathTo
 from jenga_game.game import HUMAN_TURN, TAKE_BLOCK
-from jenga_game.stacking import BUILT, REFILL, SIDE_FIRST, STRAIGHTEN, TIDY
+from jenga_game.stacking import BUILT, CANNOT_PICK, REFILL, SIDE_FIRST, STRAIGHTEN, TIDY
 from jenga_msgs import (
     Block,
     CheckCollapse,
@@ -25,6 +25,7 @@ from jenga_msgs import (
     ConfirmMove,
     FallenConfirmed,
     GameStart,
+    JudgeRequest,
     MoveConfirmed,
     SelectRequest,
     Side,
@@ -87,6 +88,8 @@ class FakeHuman:
             self.supply -= n
             if self.refills in self.topple_on_refill:
                 world.topple(self.topple_on_refill[self.refills])
+        elif reason == CANNOT_PICK:
+            world.lay_flat_pick_area()
         elif reason == TIDY:
             slots = set(world.tower_slots().values())
             loose = [i for i in world.tower_view() if i not in slots]
@@ -213,7 +216,7 @@ class FakePolicies:
 
 
 SCREEN_ASKS = (StartGame, ConfirmMove, ConfirmFallen, CheckCollapse)
-POLICY_ASKS = (SelectRequest, SkillRequest)
+POLICY_ASKS = (SelectRequest, SkillRequest, JudgeRequest)
 
 
 class GameFakes:
