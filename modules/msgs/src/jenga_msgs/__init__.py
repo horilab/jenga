@@ -30,12 +30,27 @@ from jenga_msgs.policy import (
     SkillRequest,
 )
 from jenga_msgs.poses import PoseTable
+from jenga_msgs.scene import (
+    Attempt,
+    Choice,
+    ChoiceKind,
+    JudgeAnswer,
+    JudgeRequest,
+    SceneBlock,
+    SceneState,
+    Shape,
+    ShapeFrom,
+    Tried,
+)
 from jenga_msgs.tower import Axis, Block, Face, Slot, TowerState
 
 __all__ = [
+    "Attempt",
     "Axis",
     "Block",
     "CheckCollapse",
+    "Choice",
+    "ChoiceKind",
     "Collapse",
     "ConfirmFallen",
     "ConfirmMove",
@@ -44,6 +59,8 @@ __all__ = [
     "GameInfo",
     "GameResult",
     "GameStart",
+    "JudgeAnswer",
+    "JudgeRequest",
     "Look",
     "LookWhat",
     "LossReason",
@@ -52,11 +69,15 @@ __all__ = [
     "PoseTable",
     "Probe",
     "RulesUsed",
+    "SceneBlock",
+    "SceneState",
     "Scored",
     "Seen",
     "SeenWarning",
     "SelectAnswer",
     "SelectRequest",
+    "Shape",
+    "ShapeFrom",
     "Side",
     "SkillAction",
     "SkillAnswer",
@@ -64,4 +85,5 @@ __all__ = [
     "Slot",
     "StartGame",
     "TowerState",
+    "Tried",
 ]

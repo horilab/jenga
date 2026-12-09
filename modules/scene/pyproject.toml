@@ -1,0 +1,23 @@
+[project]
+name = "jenga-scene"
+version = "0.1.0"
+description = "장면: 본 것과 한 일을 모아 블록마다 자세·흩어짐·꼴·관계를 든다. 계산만 한다 (docs/decisions/0003-run-side-structure.md의 1, 걸음 2)"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "horilab-msgs",
+    "jenga-msgs",
+    "jenga-tower",
+    "numpy>=2.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+horilab-msgs = { workspace = true }
+jenga-msgs = { workspace = true }
+jenga-tower = { workspace = true }
+
+[tool.ruff]
+extend = "../../pyproject.toml"

@@ -10,6 +10,7 @@ dependencies = [
     "horilab-runner",
     "horilab-runtime",
     "jenga-msgs",
+    "jenga-scene",
     "jenga-skills",
     "jenga-tower",
     "numpy>=2.5",
@@ -27,6 +28,7 @@ horilab-robot = { workspace = true }
 horilab-runner = { workspace = true }
 horilab-runtime = { workspace = true }
 jenga-msgs = { workspace = true }
+jenga-scene = { workspace = true }
 jenga-skills = { workspace = true }
 jenga-tower = { workspace = true }
 

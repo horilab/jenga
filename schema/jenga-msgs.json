@@ -1,5 +1,94 @@
 {
   "$defs": {
+    "Attempt": {
+      "additionalProperties": false,
+      "description": "시도 기록 하나 (0003의 6).",
+      "properties": {
+        "n": {
+          "minimum": 1,
+          "title": "N",
+          "type": "integer"
+        },
+        "t_ms": {
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scene": {
+          "$ref": "#/$defs/SceneState"
+        },
+        "choice": {
+          "$ref": "#/$defs/Choice"
+        },
+        "ranked": {
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "title": "Ranked",
+          "type": "array"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "outcome": {
+          "title": "Outcome",
+          "type": "string"
+        },
+        "measured": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "한 사진 안에서 잰 값 [mm, °] (가까운 보기 홈 차, 놓인 어긋남 …)",
+          "title": "Measured",
+          "type": "object"
+        },
+        "seconds": {
+          "minimum": 0.0,
+          "title": "Seconds",
+          "type": "number"
+        },
+        "human": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "사람이 끼어든 때의 까닭",
+          "title": "Human"
+        }
+      },
+      "required": [
+        "n",
+        "t_ms",
+        "goal",
+        "scene",
+        "choice",
+        "ranked",
+        "ok",
+        "outcome",
+        "measured",
+        "seconds",
+        "human"
+      ],
+      "title": "Attempt",
+      "type": "object"
+    },
     "Block": {
       "additionalProperties": false,
       "description": "본 블록 하나.",
@@ -84,6 +173,116 @@
       "description": "판 시작 뒤 \"무너졌다\" 알림이 있었는지 묻는다. 게임이 모아 둔 알림으로 바로 답한다. 답은 `Collapse`다.",
       "properties": {},
       "title": "CheckCollapse",
+      "type": "object"
+    },
+    "Choice": {
+      "additionalProperties": false,
+      "description": "판단이 늘어놓은 시도 하나와 그 값.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "pick_place",
+            "view",
+            "hand_over"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "block": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Block"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "view": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "View"
+        },
+        "situation": {
+          "default": "",
+          "title": "Situation",
+          "type": "string"
+        },
+        "fingerprint": {
+          "default": "",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "p": {
+          "description": "뽑은 성공 어림",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "P",
+          "type": "number"
+        },
+        "p_upper": {
+          "description": "성공 어림의 위 한계 (그만두기 기준에 쓴다)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "P Upper",
+          "type": "number"
+        },
+        "score": {
+          "title": "Score",
+          "type": "number"
+        },
+        "blocked": {
+          "default": false,
+          "description": "같은 장면에서 이미 실패했거나 앞 조건이 안 맞아 고르지 않는다",
+          "title": "Blocked",
+          "type": "boolean"
+        },
+        "why": {
+          "default": "",
+          "description": "막힌 까닭이나 값의 풀이 (한 줄)",
+          "title": "Why",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "key",
+        "block",
+        "slot",
+        "view",
+        "situation",
+        "fingerprint",
+        "p",
+        "p_upper",
+        "score",
+        "blocked",
+        "why"
+      ],
+      "title": "Choice",
       "type": "object"
     },
     "Collapse": {
@@ -452,6 +651,86 @@
       "type": "object"
     },
     "JsonValue": {},
+    "JudgeAnswer": {
+      "additionalProperties": false,
+      "description": "늘어놓은 시도 전부를 고를 차례대로 (막힌 것은 뒤). cannot이면 지금 방법으로는 못 한다.",
+      "properties": {
+        "ranked": {
+          "items": {
+            "$ref": "#/$defs/Choice"
+          },
+          "minItems": 1,
+          "title": "Ranked",
+          "type": "array"
+        },
+        "cannot": {
+          "default": false,
+          "title": "Cannot",
+          "type": "boolean"
+        },
+        "reasons": {
+          "description": "못 할 때 블록마다 막힌 까닭 한 줄",
+          "items": {
+            "type": "string"
+          },
+          "title": "Reasons",
+          "type": "array"
+        }
+      },
+      "required": [
+        "ranked",
+        "cannot",
+        "reasons"
+      ],
+      "title": "JudgeAnswer",
+      "type": "object"
+    },
+    "JudgeRequest": {
+      "additionalProperties": false,
+      "description": "판단에 묻는 것: 목표 자리를 채우려면 지금 무엇을 할지. 답은 `JudgeAnswer`다.",
+      "properties": {
+        "goal": {
+          "$ref": "#/$defs/Slot",
+          "description": "채울 자리"
+        },
+        "scene": {
+          "$ref": "#/$defs/SceneState"
+        },
+        "tried": {
+          "description": "이 판에서 앞선 시도 (차례대로)",
+          "items": {
+            "$ref": "#/$defs/Tried"
+          },
+          "title": "Tried",
+          "type": "array"
+        },
+        "pickable": {
+          "description": "집기 길이가 있는 블록 번호 (흐름이 솜씨의 자세와 길 검사로 낸다: 판단은 솜씨를 부르지 않는다)",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Pickable",
+          "type": "array"
+        },
+        "views": {
+          "description": "갈 수 있는 보는 자세 이름",
+          "items": {
+            "type": "string"
+          },
+          "title": "Views",
+          "type": "array"
+        }
+      },
+      "required": [
+        "goal",
+        "scene",
+        "tried",
+        "pickable",
+        "views"
+      ],
+      "title": "JudgeRequest",
+      "type": "object"
+    },
     "Look": {
       "additionalProperties": false,
       "description": "보라: 팔이 보는 자세에 선 뒤 한 장으로 본다. 답은 `Seen`이다.",
@@ -787,6 +1066,165 @@
         "ended"
       ],
       "title": "RunInfo",
+      "type": "object"
+    },
+    "SceneBlock": {
+      "additionalProperties": false,
+      "description": "장면의 블록 하나.",
+      "properties": {
+        "id": {
+          "description": "장면이 매긴 번호 (인식은 블록 정체를 모른다)",
+          "minimum": 0,
+          "title": "Id",
+          "type": "integer"
+        },
+        "pose": {
+          "$ref": "#/$defs/Pose",
+          "description": "블록 가운데의 자세 (셀 좌표계, 블록 x 길이, y 폭, z 두께)"
+        },
+        "sigma_mm": {
+          "description": "옆 자리의 흩어짐 (한 축 표준편차) [mm]",
+          "exclusiveMinimum": 0.0,
+          "title": "Sigma Mm",
+          "type": "number"
+        },
+        "sigma_deg": {
+          "description": "길이 방향의 흩어짐 [°]",
+          "exclusiveMinimum": 0.0,
+          "title": "Sigma Deg",
+          "type": "number"
+        },
+        "shape": {
+          "enum": [
+            "up",
+            "flipped",
+            "side",
+            "end",
+            "leaning",
+            "unknown"
+          ],
+          "title": "Shape",
+          "type": "string"
+        },
+        "shape_from": {
+          "enum": [
+            "pose",
+            "near",
+            "none"
+          ],
+          "title": "Shape From",
+          "type": "string"
+        },
+        "seen": {
+          "description": "본 횟수",
+          "minimum": 0,
+          "title": "Seen",
+          "type": "integer"
+        },
+        "last_seen_ms": {
+          "minimum": 0,
+          "title": "Last Seen Ms",
+          "type": "integer"
+        },
+        "touched": {
+          "default": false,
+          "description": "마지막으로 본 뒤 시도가 닿았다 (자세가 낡았을 수 있다)",
+          "title": "Touched",
+          "type": "boolean"
+        },
+        "exist": {
+          "default": 1.0,
+          "description": "있음 믿음: 보여야 할 곳에서 안 보이면 줄어든다",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Exist",
+          "type": "number"
+        },
+        "group": {
+          "description": "붙은 무리의 다른 블록 번호 (둘레 사이 1.5 mm 안)",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Group",
+          "type": "array"
+        },
+        "on": {
+          "description": "이 블록을 받치는 블록 번호 (이 블록이 그 위에 얹히거나 기댔다)",
+          "items": {
+            "type": "integer"
+          },
+          "title": "On",
+          "type": "array"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "처음 쌓은 탑의 자리에 있으면 그 자리"
+        }
+      },
+      "required": [
+        "id",
+        "pose",
+        "sigma_mm",
+        "sigma_deg",
+        "shape",
+        "shape_from",
+        "seen",
+        "last_seen_ms",
+        "touched",
+        "exist",
+        "group",
+        "on",
+        "slot"
+      ],
+      "title": "SceneBlock",
+      "type": "object"
+    },
+    "SceneState": {
+      "additionalProperties": false,
+      "description": "장면 한 장.",
+      "properties": {
+        "t_ms": {
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        },
+        "blocks": {
+          "items": {
+            "$ref": "#/$defs/SceneBlock"
+          },
+          "title": "Blocks",
+          "type": "array"
+        },
+        "views": {
+          "default": 0,
+          "description": "넣은 보기 수",
+          "minimum": 0,
+          "title": "Views",
+          "type": "integer"
+        },
+        "fixed": {
+          "default": 0,
+          "description": "3자유도 고침(블록 짝으로 푼 책상 위 옮김·돌림)이 풀린 보기 수",
+          "minimum": 0,
+          "title": "Fixed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "t_ms",
+        "blocks",
+        "views",
+        "fixed"
+      ],
+      "title": "SceneState",
       "type": "object"
     },
     "Scored": {
@@ -1205,6 +1643,51 @@
         "off_tower"
       ],
       "title": "TowerState",
+      "type": "object"
+    },
+    "Tried": {
+      "additionalProperties": false,
+      "description": "앞선 시도 하나: 판단이 받는 실패 기억과 성공 어림의 바탕.",
+      "properties": {
+        "key": {
+          "description": "시도 열쇠 (`pick:3`, `view:<자세>:3`)",
+          "title": "Key",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "그때 과녁 둘레의 장면 지문",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "situation": {
+          "description": "상황 칸: 같은 칸의 시도끼리 성공 어림을 모은다",
+          "title": "Situation",
+          "type": "string"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "outcome": {
+          "description": "결과 이름 (held, missed, placed, high, no_contact, no_groove, found …)",
+          "title": "Outcome",
+          "type": "string"
+        },
+        "t_ms": {
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "key",
+        "fingerprint",
+        "situation",
+        "ok",
+        "outcome",
+        "t_ms"
+      ],
+      "title": "Tried",
       "type": "object"
     }
   },

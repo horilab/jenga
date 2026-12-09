@@ -6,16 +6,26 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     # 책상 평면 고침 (horibot 0054의 5의 도우미): 판 중과 같은 셈
     "horibot-bus",
+    "horilab-msgs",
+    "horilab-policy",
     "horilab-vision",
+    "jenga-msgs",
     "jenga-perception",
+    "jenga-policy",
+    "jenga-scene",
     "jenga-tower",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
 ]
 
 [tool.uv.sources]
+horilab-msgs = { workspace = true }
+horilab-policy = { workspace = true }
 horilab-vision = { workspace = true }
+jenga-msgs = { workspace = true }
 jenga-perception = { workspace = true }
+jenga-policy = { workspace = true }
+jenga-scene = { workspace = true }
 jenga-tower = { workspace = true }
 
 [build-system]

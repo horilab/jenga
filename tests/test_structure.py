@@ -52,7 +52,9 @@ ALLOWED = {
     "horilab_gateway": {"horilab_msgs", "horilab_runtime"},
     "jenga_msgs": {"horilab_msgs"},
     "jenga_tower": {"horilab_msgs", "jenga_msgs"},
-    "jenga_policy": {"horilab_msgs", "horilab_policy", "jenga_msgs", "jenga_tower"},
+    # 장면: 본 것과 한 일을 모아 블록마다 자세·꼴·관계를 든다. 계산만 한다 (0003의 1, 걸음 2)
+    "jenga_scene": {"horilab_msgs", "jenga_msgs", "jenga_tower"},
+    "jenga_policy": {"horilab_msgs", "horilab_policy", "jenga_msgs", "jenga_scene", "jenga_tower"},
     "jenga_skills": {"horilab_msgs", "horilab_robot", "jenga_msgs", "jenga_tower"},
     "jenga_perception": {
         "horibot_bus",
@@ -70,19 +72,37 @@ ALLOWED = {
         "horilab_runner",
         "horilab_runtime",
         "jenga_msgs",
+        "jenga_scene",
         "jenga_skills",
         "jenga_tower",
     },
     "jenga_sim": {"horibot_sim", "horilab_msgs", "horilab_runtime", "jenga_msgs", "jenga_tower"},
     # 재생 벤치: 지난 판의 기록을 보기에 다시 넣는다. 대결 밖에서 돈다 (0003의 9의 걸음 0)
-    "jenga_replay": {"horibot_bus", "horilab_vision", "jenga_perception", "jenga_tower"},
+    "jenga_replay": {
+        "horibot_bus",
+        "horilab_msgs",
+        "horilab_policy",
+        "horilab_vision",
+        "jenga_msgs",
+        "jenga_perception",
+        "jenga_policy",
+        "jenga_scene",
+        "jenga_tower",
+    },
     # 탑 모양으로 정답 그리기. 파이프라인에는 entry points로 이름만 걸린다 (바탕은 젠가를 부르지 않는다)
     "jenga_learn": {"horilab_archive", "horilab_learn", "horilab_pipeline", "horilab_vision"},
     "jenga_backend": {"horilab_gateway", "horilab_msgs", "horilab_runtime", "jenga_msgs"},
 }
 
 # 계산만 하는 패키지: 통신(Zenoh, 버스, 모듈 틀, 로봇, 실행기, 출입구)을 부르지 않는다 (0003의 1).
-PURE_PACKAGES = {"horilab_msgs", "horilab_policy", "jenga_msgs", "jenga_tower", "jenga_policy"}
+PURE_PACKAGES = {
+    "horilab_msgs",
+    "horilab_policy",
+    "jenga_msgs",
+    "jenga_tower",
+    "jenga_scene",
+    "jenga_policy",
+}
 COMMUNICATION = {
     "zenoh",
     "horibot_bus",
@@ -110,6 +130,7 @@ LIVE_PACKAGES = {
     "jenga_msgs",
     "jenga_perception",
     "jenga_policy",
+    "jenga_scene",
     "jenga_skills",
     "jenga_tower",
 }

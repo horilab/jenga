@@ -7,6 +7,7 @@ dependencies = [
     "horilab-msgs",
     "horilab-policy",
     "jenga-msgs",
+    "jenga-scene",
     "numpy>=2.5",
 ]
 
@@ -18,6 +19,7 @@ build-backend = "uv_build"
 horilab-msgs = { workspace = true }
 horilab-policy = { workspace = true }
 jenga-msgs = { workspace = true }
+jenga-scene = { workspace = true }
 
 [tool.ruff]
 extend = "../../pyproject.toml"

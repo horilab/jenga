@@ -713,7 +713,7 @@ def run_views(rec: Records, out: Path, model_dir: Path) -> dict[str, Any]:
 
     from horilab_vision.models import load_seg
     from jenga_perception.far import pick_region, see_far
-    from jenga_replay.landmarks import Mark, cluster, solve, spread
+    from jenga_scene.landmarks import Mark, cluster, solve, spread
     from jenga_tower import load_params
 
     params = load_params(Path("params") / "jenga.toml")

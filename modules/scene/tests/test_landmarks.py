@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from jenga_replay.landmarks import Mark, cluster, rigid2d, solve, spread, turn_deg
+from jenga_scene.landmarks import Mark, cluster, rigid2d, solve, spread, turn_deg
 
 RNG = np.random.default_rng(3)
 SCENE = [
