@@ -1,12 +1,13 @@
 """밀기, 빼기, 탑 위에 놓기를 가짜 셋으로 돌린다 (0003의 3): 끝면까지 다가가 밀기, 빡빡하면 지킴이에 서기, 나온 끝을
-옆에서 물어 빼기, 못 물면 벌려 나오기, 탑 위에 눕혀 놓기, 높이 닿으면 든 채 나오기."""
+옆에서 물어 빼기, 못 물면 벌려 나오기, 탑 위에 눕혀 놓기, 높이 닿으면 든 채 나오기. 2026-12-09 리허설에서 찾은 것:
+출발 자세의 도구 x가 아래면 그쪽으로 물고 놓기, 밀기·놓기 동안 탑 묶음 여유, 정밀하게 서기가 막히면 그냥 가기."""
 
 from pathlib import Path
 
 import pytest
 
-from horilab_msgs import run
-from horilab_robot import Attach, Grip, GuardedLine, Line, Named, PathTo
+from horilab_msgs import Ask, Pose, run
+from horilab_robot import Attach, Blocked, Grip, GuardedLine, Line, Margin, Named, PathTo
 from jenga_skills import (
     TOWER,
     Pusher,
@@ -19,6 +20,7 @@ from jenga_skills import (
 )
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import (
+    TOOL_TURN,
     T_block_side,
     TopSpot,
     TowerGeometry,
@@ -35,9 +37,13 @@ LAYER, INDEX, SIGN, ETA = 6, 0, 1, 1
 NAME = slot_name(LAYER, INDEX)
 
 
-def built() -> tuple[Fakes, int]:
+PUSH_MARGIN = [Margin(other=TOWER, mm=P.push.tower_margin * 1e3)]
+TOP_MARGIN = [Margin(other=TOWER, mm=P.top.tower_margin * 1e3)]
+
+
+def built(poses: dict[str, Pose] = POSES) -> tuple[Fakes, int]:
     """다 쌓은 탑과, 밀 블록의 번호."""
-    f = Fakes(P, poses=POSES)
+    f = Fakes(P, poses=poses)
     for layer, index in GEOM.slots():
         f.world.add(place_target(GEOM, P, layer, index))
     i = f.world.block_at(LAYER, INDEX)
@@ -80,6 +86,34 @@ def test_the_push_opens_wide_comes_to_the_end_face_and_pushes_the_depth() -> Non
     assert pusher.pushed_mm == pytest.approx(38.0)
     out = (f.world.blocks[i][:3, 3] - before) @ GEOM.axis(LAYER)
     assert out == pytest.approx(P.push.depth)
+    # 끝면에 닿은 뒤로만 탑 묶음 여유를 줄인다 (깊이 밀면 그리퍼가 위아래 층에 2.0 mm까지 온다)
+    push, retract = f.robot.log[4:6]
+    assert isinstance(push, GuardedLine) and isinstance(retract, Line)
+    assert [q.margins for q in (path, standoff, contact, push, retract)] == [
+        [],
+        [],
+        PUSH_MARGIN,
+        PUSH_MARGIN,
+        PUSH_MARGIN,
+    ]
+
+
+def test_a_blocked_precise_start_goes_there_plainly() -> None:
+    """정밀하게 서기가 막히면(움직이기 전에 답이 온다) 그냥 가서 곧게 고쳐 선다 (2026-12-09 리허설, 4층)."""
+    f, i = built()
+    blocked: list[PathTo] = []
+
+    def answer(q: Ask) -> object:
+        if isinstance(q, PathTo) and q.precise:
+            blocked.append(q)
+            raise Blocked(q, "다가가는 몫이 책상 안전 평면에 걸린다")
+        return f.answer(q)
+
+    pusher = Pusher(P, GEOM, LAYER, INDEX, SIGN, NAME)
+    run(pusher.approach(f.world.blocks[i].copy(), 5.0), answer)
+    path = next(q for q in f.robot.log if isinstance(q, PathTo))
+    assert len(blocked) == 1 and not path.precise and path.to == blocked[0].to
+    assert run(pusher.push(P.push.depth, 5.0, 4.0), answer).tripped is False
 
 
 def test_a_tight_block_stops_the_guard_and_moves_after_backing_off() -> None:
@@ -137,6 +171,31 @@ def test_the_held_block_is_laid_on_top_of_the_tower() -> None:
     T_place = target.T_block @ T_block_side(P, ETA)
     behind = T_place[:3, 3] - T_place[:3, 2] * P.top.retreat
     assert isinstance(back, Line) and back.to.xyz_mm == pytest.approx(behind * 1e3, abs=1e-3)
+    # 출발 자세 뒤의 직선만 탑 묶음 여유를 줄인다 (든 블록과 그리퍼가 탑에 2.6 mm까지 온다). 출발 자세까지의 관절
+    # 이동은 지킴이가 없어 장면의 여유 그대로다
+    placing = f.robot.log[f.robot.log.index(path) :]
+    moves = [q for q in placing if isinstance(q, PathTo | Line | GuardedLine)]
+    assert [q.margins for q in moves] == [[], TOP_MARGIN, TOP_MARGIN, TOP_MARGIN]
+
+
+def test_a_start_pose_with_the_tool_x_down_grabs_and_places_turned_on_the_tool_axis() -> None:
+    """설계 자세 표의 옆 잡기·놓기 출발 자세는 도구 x가 아래다 (2026-12-09 리허설): 반 바퀴 돌린 같은 잡기로 물고
+    놓아, 출발 자세에서 무는 자리까지 손목(J6)을 돌리지 않는다."""
+    target = spot()
+    turned = dict(POSES)
+    for name in (
+        grab_start(LAYER, INDEX, SIGN, ETA),
+        place_start(target.layer, target.index, target.sign, ETA),
+    ):
+        turned[name] = Pose.from_matrix(POSES[name].to_matrix() @ TOOL_TURN)
+    f, i = built(turned)
+    held(f, i)
+    into = [q for q in f.robot.log if isinstance(q, Line)][-1]
+    assert into.to.to_matrix()[2, 0] < -0.99, "무는 자리로 들어가는 직선도 도구 x가 아래"
+    assert run(place_top(P, target, ETA, NAME), f.answer) == "placed"
+    assert f.world.blocks[i][:3, 3] == pytest.approx(target.T_block[:3, 3], abs=1e-6)
+    lines = [q for q in f.robot.log if isinstance(q, Line | GuardedLine)]
+    assert all(q.to.to_matrix()[2, 0] < -0.99 for q in lines[-3:]), "놓는 직선도 도구 x가 아래"
 
 
 def test_touching_high_on_top_keeps_the_block() -> None:

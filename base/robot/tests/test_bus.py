@@ -25,6 +25,7 @@ from horilab_robot import (
     GuardedLine,
     Joints,
     Line,
+    Margin,
     Moved,
     Named,
     PathTo,
@@ -51,6 +52,8 @@ def state(
     leased: bool = True,
     width_mm: float = 20.0,
     held: bool = False,
+    motion: bus.Motion = bus.Motion.still,
+    queued: int = 0,
 ) -> bus.RobotState:
     """검사 없이 어댑터가 읽는 칸만 채운 상태."""
     gripper = bus.GripperState.model_construct(
@@ -66,6 +69,9 @@ def state(
         tcp=TCP,
         gripper=gripper,
         temp_c=[30, 31, 32, 33, 34, 35],
+        motion=motion,
+        running=None,
+        queued=queued,
     )
     lease = bus.LeaseHolder.model_construct(module="시험", app="jenga") if leased else None
     return bus.RobotState.model_construct(
@@ -107,6 +113,8 @@ class FakeBus:
         self.chained = bus.ChainAnswer(passed=True, steps=[])
         self.objects: list[bus.SceneObject] = []
         self.next_id = 1
+        self.later: list[bus.RobotState] = []
+        """기다리는 동안 차례로 올 상태 (`wait_state`가 맞는 것까지 넘긴다)"""
 
     def _note(self, call: str, /, **fields: Any) -> None:
         self.calls.append((call, fields))
@@ -133,7 +141,9 @@ class FakeBus:
         return bus.RobotInfo.model_construct(controller=controller)
 
     def wait_state(self, match: Callable[[bus.RobotState], bool], timeout: float) -> bus.RobotState:
-        assert match(self.now), "가짜 버스의 상태가 기다리는 것과 다르다"
+        while not match(self.now):
+            assert self.later, "가짜 버스의 상태가 기다리는 것과 다르다"
+            self.now = self.later.pop(0)
         return self.now
 
     def take_control(self, app: str) -> None:
@@ -150,7 +160,9 @@ class FakeBus:
         margins: list[bus.MarginOverride] | None = None,
         precise: bool = False,
     ) -> tuple[int, bus.MovePlan]:
-        request_id = self._request("move", motion=motion, touch=touch, precise=precise)
+        request_id = self._request(
+            "move", motion=motion, touch=touch, margins=margins, precise=precise
+        )
         return request_id, bus.MovePlan.model_construct()
 
     def wait_done(self, request_id: int, timeout: float) -> bus.RequestDoneEvent:
@@ -176,7 +188,7 @@ class FakeBus:
         precise: bool = False,
         fingers_mm: float | None = None,
     ) -> tuple[bus.PathAnswer, str | None]:
-        self._note("path", to=to, touch=touch, precise=precise)
+        self._note("path", to=to, touch=touch, margins=margins, precise=precise)
         return self.found, self.why
 
     def chain(
@@ -352,6 +364,32 @@ def test_attach_and_detach_keep_the_group() -> None:
     readded = fake.named("scene_add")[-1]["objects"][0]
     assert readded.name == "블록-3" and readded.group == "집는 자리"
     assert robot.held is None
+
+
+def test_a_margin_for_one_move_goes_with_its_path_and_move() -> None:
+    fake = FakeBus()
+    robot = adapter(fake)
+    tower = [Margin(other="탑", mm=0.5)]
+    robot.answer(PathTo(to=Named(name="jenga/대기"), margins=tower))
+    robot.answer(GuardedLine(to=pose(300, 0, 150), speed_mm_s=3.0, load_change_percent=10.0))
+    override = [bus.MarginOverride(object="탑", margin_mm=0.5)]
+    assert [c["margins"] for c in fake.named("path")] == [override]
+    # 여유는 그 이동에만: 다음 이동은 장면의 여유 그대로다
+    assert [c["margins"] for c in fake.named("move")] == [override, None]
+
+
+def test_attach_and_detach_wait_until_the_arm_stands_still() -> None:
+    fake = FakeBus()
+    robot = adapter(fake)
+    fake.now = state(motion=bus.Motion.moving, queued=1)
+    fake.later = [state(queued=1), state()]
+    box = Box(pose=pose(250, -150, 9), size_mm=[75.0, 25.0, 15.0])
+    robot.answer(Attach(name="블록-3", box=box, mass_g=20.0))
+    assert fake.named("scene_attach") and not fake.later
+    fake.now = state(motion=bus.Motion.moving)
+    with pytest.raises(AssertionError, match="기다리는 것과 다르다"):
+        robot.answer(Detach(name="블록-3", group="탑"))
+    assert not fake.named("scene_detach")
 
 
 def test_a_chain_carries_the_steps_and_says_where_it_stops() -> None:

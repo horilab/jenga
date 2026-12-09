@@ -24,7 +24,7 @@ from jenga_msgs import (
     Side,
     SkillRequest,
 )
-from jenga_skills import WAIT
+from jenga_skills import WAIT, slot_name
 from jenga_tower import RuleSet, load_params, load_rules
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -84,6 +84,12 @@ def test_a_whole_game_alternates_turns_until_someone_loses(rules: RuleSet, first
     assert len(g.policies.decisions) == len(asked(g, SelectRequest)) + len(asked(g, SkillRequest))
     if report.result.reason == "no_place":
         assert TAKE_BLOCK in [r for r, _ in g.robot.locks], "든 블록은 사람에게 건넨다"
+    # 빼는 동안 쥔 블록은 같은 층 이웃에도 닿아도 된다 (틈 1 mm로 붙어 있어 미끄러져 나온다, 2026-12-09)
+    layer, index = placed[0].extracted or (0, 0)
+    pulls = [q for q in asked(g, GuardedLine) if q.allowed and q.allowed[0].part == "held"]
+    allowed = {c.other for c in pulls[0].allowed}
+    same = {slot_name(layer, k) for k in (-1, 0, 1) if k != index}
+    assert same <= allowed and slot_name(layer, index) not in allowed
 
 
 def test_the_human_loses_when_no_block_is_left_to_touch() -> None:

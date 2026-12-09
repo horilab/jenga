@@ -7,7 +7,9 @@ top_place_poses, 커밋 4ce4602)와 같은 셈을, 본 블록 자세에서 한�
   side는 그리퍼 가운데가 미는 손가락의 어느 옆에 있는지다 (+1이면 z × 미는 방향 쪽). 다른 손가락은 탑 옆 밖에 있어야
   해서, 양옆 자리는 side가 정해진다.
 - 옆에서 물기: 블록 틀의 +x 쪽 끝을 문다. 도구 축은 eta × (z × x)이고 손가락이 위아래로 벌어진다. 문 블록과 도구의
-  관계는 놓을 때까지 그대로라, 탑 위에 놓을 때도 같은 eta로 놓는다 (손목을 돌리면 블록도 같이 돈다).
+  관계는 놓을 때까지 그대로라, 탑 위에 놓을 때도 같은 eta로 놓는다 (손목을 돌리면 블록도 같이 돈다). 평행 그리퍼라
+  도구 축 둘레로 반 바퀴 돌린 자세도 같은 물기다: 솜씨는 출발 자세에 선 도구 x에 가까운 쪽을 고른다 (`facing`. 설계 자세
+  표의 출발 자세는 도구 x가 아래다, 2026-12-09 리허설).
 - 탑 위에 놓기: 놓을 블록 틀(x가 문 끝 쪽)에 옆에서 문 자세를 곱한다.
 """
 
@@ -68,6 +70,18 @@ def T_block_side(params: JengaParams, eta: int) -> NDArray[np.float64]:
         0.0,
     ]
     return T
+
+
+TOOL_TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
+"""도구 축 둘레 반 바퀴 (도구 끝점 자세의 오른쪽에 곱한다)"""
+
+
+def facing(T: NDArray[np.float64], tool_x: NDArray[np.float64] | None) -> NDArray[np.float64]:
+    """도구 끝점 자세 T와 도구 축 둘레로 반 바퀴 돌린 것 가운데 도구 x가 tool_x에 가까운 것 (평행 그리퍼의 같은 잡기를
+    손목을 덜 돌리는 쪽으로). tool_x를 모르면 T 그대로다."""
+    if tool_x is None or float(T[:3, 0] @ tool_x) >= 0.0:
+        return T
+    return T @ TOOL_TURN
 
 
 def default_side(index: int, sign: int) -> int:

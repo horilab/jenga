@@ -5,6 +5,11 @@
 더듬기 길이, 지킴이 기준과 계속·그만은 게임이 2층 정책에 묻는다. 나가는 직선은 늘 끝면 앞으로 거꾸로다 (0002의 3).
 
 미는 손가락이 어느 쪽에 올지(side)는 출발 자세에 선 도구 x로 정한다: 표의 출발 자세가 설계 검토에서 고른 손목이다.
+
+- 출발 자세에 정밀하게 서기가 막히면(움직이기 전에 답이 온다) 그냥 간다: 정밀하게 서기는 곧게 다가가는 몫을 붙여, 낮은
+  층은 그 몫에서 손목 몸통이 책상 안전 평면에 걸린다 (2026-12-09 리허설, 4층). 뒤의 곧은 고쳐 서기가 자리를 맞춘다.
+- 끝면에 닿은 뒤로는 탑 묶음의 여유를 줄인다 (`[push]`의 tower_margin_mm): 깊이 밀면 그리퍼가 위아래 층에 장면의
+  여유보다 가까이 온다. 닿으면 지킴이가 세운다.
 """
 
 from dataclasses import dataclass, field
@@ -13,8 +18,20 @@ import numpy as np
 from numpy.typing import NDArray
 
 from horilab_msgs import Pose, Steps, ask
-from horilab_robot import Contact, Grip, Gripped, Guarded, GuardedLine, Line, Moved, Named, PathTo
-from jenga_skills.names import push_start
+from horilab_robot import (
+    Blocked,
+    Contact,
+    Grip,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Margin,
+    Moved,
+    Named,
+    PathTo,
+)
+from jenga_skills.names import TOWER, push_start
 from jenga_tower import (
     JengaParams,
     T_block_push,
@@ -56,14 +73,20 @@ class Pusher:
     def fingers(self) -> list[Contact]:
         return [Contact(part="fingers", other=self.name)]
 
+    @property
+    def tower(self) -> list[Margin]:
+        """끝면에 닿은 뒤의 탑 묶음 여유."""
+        return [Margin(other=TOWER, mm=self.params.push.tower_margin / MM)]
+
     def approach(self, T_block: NDArray[np.float64], speed_mm_s: float) -> Steps[None]:
         """본 블록(T_block)의 끝면까지 다가간다. 끝나면 손가락이 끝면에 닿아 있다."""
         self.frame = push_frame(self.geom, self.layer, self.sign, T_block)
         yield from ask(Grip(action="move", width_mm=self.params.push.open / MM), Gripped)
-        moved = yield from ask(
-            PathTo(to=Named(name=push_start(self.layer, self.index, self.sign)), precise=True),
-            Moved,
-        )
+        start = Named(name=push_start(self.layer, self.index, self.sign))
+        try:
+            moved = yield from ask(PathTo(to=start, precise=True), Moved)
+        except Blocked:
+            moved = yield from ask(PathTo(to=start), Moved)
         if moved.tcp is None:
             self.side = default_side(self.index, self.sign)
         else:
@@ -71,7 +94,13 @@ class Pusher:
         standoff = self.standoff
         yield from ask(Line(to=standoff, allowed=self.fingers, exit_to=standoff), Moved)
         yield from ask(
-            Line(to=self.tcp(0.0), speed_mm_s=speed_mm_s, allowed=self.fingers, exit_to=standoff),
+            Line(
+                to=self.tcp(0.0),
+                speed_mm_s=speed_mm_s,
+                allowed=self.fingers,
+                margins=self.tower,
+                exit_to=standoff,
+            ),
             Moved,
         )
         self.at = 0.0
@@ -84,6 +113,7 @@ class Pusher:
                 speed_mm_s=speed_mm_s,
                 load_change_percent=guard_percent,
                 allowed=self.fingers,
+                margins=self.tower,
                 exit_to=self.standoff,
             ),
             Guarded,
@@ -96,12 +126,16 @@ class Pusher:
     def back_off(self) -> Steps[None]:
         """지킴이에 선 뒤 손가락의 힘을 푼다: 조금 물러난다."""
         back = self.tcp(max(0.0, self.at - self.params.push.back_off))
-        yield from ask(Line(to=back, allowed=self.fingers, exit_to=self.standoff), Moved)
+        yield from ask(
+            Line(to=back, allowed=self.fingers, margins=self.tower, exit_to=self.standoff), Moved
+        )
 
     def retract(self) -> Steps[None]:
         """끝면 앞으로 곧게 나온다."""
         standoff = self.standoff
-        yield from ask(Line(to=standoff, allowed=self.fingers, exit_to=standoff), Moved)
+        yield from ask(
+            Line(to=standoff, allowed=self.fingers, margins=self.tower, exit_to=standoff), Moved
+        )
 
     @property
     def pushed_mm(self) -> float:

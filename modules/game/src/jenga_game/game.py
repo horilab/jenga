@@ -488,10 +488,13 @@ class _Game:
         etas = [eta for s, eta in self.reach.ways(layer, index) if s == sign]
         self.eta = next((e for e in etas if any(self.spots(e))), etas[0])
         name = slot_name(layer, index)
+        # 빼는 동안 쥔 블록이 닿아도 되는 블록: 위아래 층과 같은 층 이웃 (틈 1 mm로 붙어 있어 미끄러져 나온다, 2026-12-09)
         neighbours = [
             slot_name(*b.slot.key())
             for b in self.state.slots
-            if b.slot is not None and abs(b.slot.layer - layer) == 1
+            if b.slot is not None
+            and abs(b.slot.layer - layer) <= 1
+            and b.slot.key() != (layer, index)
         ]
         for _ in range(self.p.extract.retries + 1):
             T = yield from self.block_pose(key, sign, "out_end")

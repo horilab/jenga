@@ -68,6 +68,16 @@ class Contact(Message):
         return self
 
 
+class Margin(Message):
+    """이 이동에서만 바꾸는 물체의 여유 (horibot 0050의 5): 장면의 물체나 묶음 하나. 장면에 넣을 때의 여유(어댑터의
+    값)로는 막히는데 닿으면 지킴이가 세우는 이동에 쓴다. 겹침은 여유와 상관없이 늘 막힌다."""
+
+    other: str
+    """장면의 물체 이름이나 묶음 이름"""
+    mm: Annotated[float, Field(ge=0.0, le=200.0)]
+    """여유 [mm]"""
+
+
 class PathTo(Ask):
     """길 찾아 가기: 로봇 모듈이 장면을 피하는 길을 찾아 관절 이동으로 간다. 답은 `Moved`다."""
 
@@ -75,6 +85,7 @@ class PathTo(Ask):
     precise: bool = False
     """정밀하게 서기: 늘 같은 마지막 움직임으로 다가간다 (보는 자세, 미는 자세)"""
     allowed: list[Contact] = Field(default_factory=list)
+    margins: list[Margin] = Field(default_factory=list)
 
 
 class Go(Ask):
@@ -84,6 +95,7 @@ class Go(Ask):
     precise: bool = False
     """정밀하게 서기 (`PathTo`와 같다)"""
     allowed: list[Contact] = Field(default_factory=list)
+    margins: list[Margin] = Field(default_factory=list)
     speed_percent: float | None = None
     """빠르기 [%] (1 ~ 100). 없으면 100"""
 
@@ -95,6 +107,7 @@ class Line(Ask):
     speed_mm_s: float | None = None
     """끝점의 빠르기 [mm/s]. 없으면 로봇 설정의 값"""
     allowed: list[Contact] = Field(default_factory=list)
+    margins: list[Margin] = Field(default_factory=list)
     exit_to: Pose | None = None
     """나가는 직선: 이 물음 도중에 서면, 이어 갈 때 이 자세로 곧게 나온다. 없으면 나가는 직선이 없다"""
 
@@ -109,6 +122,7 @@ class GuardedLine(Ask):
     load_change_percent: float
     """서는 기준: 팔 관절 하나라도 서보 부하가 출발 때보다 이만큼 넘게 바뀌면(어느 쪽이든) 선다 [%] (horibot 0050의 9)"""
     allowed: list[Contact] = Field(default_factory=list)
+    margins: list[Margin] = Field(default_factory=list)
     exit_to: Pose | None = None
     """나가는 직선 (`Line`과 같다)"""
 

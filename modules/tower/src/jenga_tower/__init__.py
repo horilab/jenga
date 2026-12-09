@@ -7,11 +7,13 @@
 from jenga_tower.build import build_order
 from jenga_tower.diff import compare
 from jenga_tower.extract import (
+    TOOL_TURN,
     T_block_push,
     T_block_side,
     block_frame,
     default_side,
     eta_toward,
+    facing,
     out_length,
     push_frame,
     side_toward,
@@ -48,6 +50,7 @@ from jenga_tower.top import Box3, TopSpot, box_of, overlap, spot_block, top_spot
 __all__ = [
     "INDICES",
     "PICK_PITCH",
+    "TOOL_TURN",
     "Box3",
     "JengaParams",
     "Loss",
@@ -71,6 +74,7 @@ __all__ = [
     "compare",
     "default_side",
     "eta_toward",
+    "facing",
     "fit_block",
     "groove_grasp",
     "height_layers",

@@ -8,7 +8,10 @@
   잡았는지의 판단은 흐름이 사진으로 한다 (컨트롤러의 "못 잡았다"만으로 손가락을 모으지 않는다).
 - 길 찾아 가기는 길 물음의 경유 자세를 그대로 간다. 정밀하게 서기면 길 물음의 답에 다가가는 자리가 이미 들어 있어
   이동에는 다시 붙이지 않는다.
-- 장면의 물체는 이 어댑터가 받은 여유(`margin_mm`)로 넣는다: 포트의 상자에는 여유가 없다.
+- 장면의 물체는 이 어댑터가 받은 여유(`margin_mm`)로 넣는다: 포트의 상자에는 여유가 없다. 이동 하나만 다른 여유가
+  필요하면 물음에 싣는다 (`Margin`, 버스의 MarginOverride).
+- 붙이기·떼기는 로봇 모듈이 팔이 다 선 뒤(도는 명령과 줄에 선 명령이 없을 때)에만 받아서, 상태가 그렇게 보일 때까지
+  기다렸다 보낸다.
 - 기다리는 상한은 벽시계다 (`horibot_bus`와 같다): 멈춘 것을 알아채는 마지막 상한이다. 기다림(`Wait`)은 버스 시각으로
   잰다 (시뮬레이션은 시뮬레이션 시각).
 - 젠가를 모른다.
@@ -42,6 +45,7 @@ from horilab_robot.asks import (
     Line,
     Lock,
     Locked,
+    Margin,
     Moved,
     Named,
     PathTo,
@@ -206,10 +210,10 @@ class BusRobot:
             return self._path_to(q)
         if isinstance(q, Go):
             motion = bus.JointMove(to=to_bus_goal(q.to), speed_percent=q.speed_percent)
-            return self._moved(q, motion, q.allowed, precise=q.precise)
+            return self._moved(q, motion, q.allowed, q.margins, precise=q.precise)
         if isinstance(q, Line):
             motion = bus.LineMove(to=self._pose_goal(q.to), speed_mm_s=q.speed_mm_s)
-            return self._moved(q, motion, q.allowed)
+            return self._moved(q, motion, q.allowed, q.margins)
         if isinstance(q, GuardedLine):
             return self._guarded(q)
         if isinstance(q, Grip):
@@ -223,6 +227,7 @@ class BusRobot:
             self._call(q, lambda: self.robot.scene_group(q.group, objects))
             return Done()
         if isinstance(q, Attach):
+            self._wait_still()
             # 붙인 물체는 묶음에 남으면 묶음을 바꿀 때 같이 빠진다: 묶음 없이 다시 넣고 붙인다
             obj = self._object(q.name, q.box.pose, q.box.size_mm, None)
             self._call(q, lambda: self.robot.scene_add([obj]))
@@ -269,32 +274,39 @@ class BusRobot:
 
     def _path_to(self, q: PathTo) -> Moved:
         touch = self._touch(q.allowed, self.held)
+        margins = self._margins(q.margins)
         found, why = self._call(
-            q, lambda: self.robot.path(to_bus_goal(q.to), touch=touch, precise=q.precise)
+            q,
+            lambda: self.robot.path(
+                to_bus_goal(q.to), touch=touch, margins=margins, precise=q.precise
+            ),
         )
         if not found.found:
             raise self._blocked(q, why or "길이 없다", found.blocked)
         motion = bus.WaypointsMove(q_deg=[list(p) for p in found.waypoints_deg])
         # 정밀하게 서기의 다가가는 자리는 경유 자세에 이미 들어 있다
-        return self._moved(q, motion, q.allowed)
+        return self._moved(q, motion, q.allowed, q.margins)
 
     def _moved(
         self,
         q: Ask,
         motion: bus.JointMove | bus.LineMove | bus.WaypointsMove,
         allowed: list[Contact],
+        margins: list[Margin],
         *,
         precise: bool = False,
     ) -> Moved:
         touch = self._touch(allowed, self.held)
-        self._run(q, lambda: self._send_move(q, motion, touch, precise))
+        over = self._margins(margins)
+        self._run(q, lambda: self._send_move(q, motion, touch, precise, over))
         return Moved(tcp=self._tcp())
 
     def _guarded(self, q: GuardedLine) -> Guarded:
         guard = bus.Guard(load_change_percent=q.load_change_percent, then=bus.GuardHold())
         motion = bus.LineMove(to=self._pose_goal(q.to), speed_mm_s=q.speed_mm_s, guard=guard)
         touch = self._touch(q.allowed, self.held)
-        done = self._run(q, lambda: self._send_move(q, motion, touch, False))
+        over = self._margins(q.margins)
+        done = self._run(q, lambda: self._send_move(q, motion, touch, False, over))
         tcp = self._tcp()
         assert tcp is not None, "지킴이 직선 뒤 끝점을 모른다 (관절을 다 읽지 못했다)"
         trip = done.guard
@@ -327,6 +339,7 @@ class BusRobot:
         return Gripped(holding=holding, width_mm=width)
 
     def _detach(self, q: Detach) -> Done:
+        self._wait_still()
         self._call(q, lambda: self.robot.scene_detach(q.name))
         self.held = None
         # 뗀 자리에 같은 이름으로 묶음에 다시 넣는다 (버스의 떼기는 묶음을 받지 않는다)
@@ -378,7 +391,8 @@ class BusRobot:
         else:
             motion = bus.LineMove(to=self._pose_goal(step.to), speed_mm_s=step.speed_mm_s)
         touch = self._touch(step.allowed, held)
-        return bus.ChainMoveStep(motion=motion, touch=touch, margins=[], precise=precise), held
+        margins = self._margins(step.margins)
+        return bus.ChainMoveStep(motion=motion, touch=touch, margins=margins, precise=precise), held
 
     @staticmethod
     def _step_checked(step: bus.ChainStepAnswer) -> StepChecked:
@@ -409,9 +423,25 @@ class BusRobot:
         motion: bus.JointMove | bus.LineMove | bus.WaypointsMove,
         touch: list[bus.TouchPair],
         precise: bool,
+        margins: list[bus.MarginOverride],
     ) -> int:
-        request_id, _ = self._call(q, lambda: self.robot.move(motion, touch=touch, precise=precise))
+        request_id, _ = self._call(
+            q,
+            lambda: self.robot.move(motion, touch=touch, margins=margins or None, precise=precise),
+        )
         return request_id
+
+    def _wait_still(self) -> None:
+        """팔이 다 설 때까지 기다린다: 서 있고, 도는 명령과 줄에 선 명령이 없다 (붙이기·떼기의 앞 조건)."""
+        self.robot.wait_state(
+            lambda s: (
+                s.controller is not None
+                and s.controller.motion == bus.Motion.still
+                and s.controller.running is None
+                and s.controller.queued == 0
+            ),
+            STATE_TIMEOUT_S,
+        )
 
     def _run(self, q: Ask, send: Callable[[], int]) -> bus.RequestDoneEvent:
         """보내고 끝을 기다린다. 끝내지 못하면 `Stopped`."""
@@ -505,6 +535,10 @@ class BusRobot:
             time.sleep(0.02)
 
     # 읽기
+
+    @staticmethod
+    def _margins(margins: list[Margin]) -> list[bus.MarginOverride]:
+        return [bus.MarginOverride(object=m.other, margin_mm=m.mm) for m in margins]
 
     def _touch(self, allowed: list[Contact], held: str | None) -> list[bus.TouchPair]:
         pairs: list[bus.TouchPair] = []

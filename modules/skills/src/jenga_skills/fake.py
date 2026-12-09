@@ -234,10 +234,11 @@ class FakeWorld:
                     else:
                         G = (T @ TURN if k else T) @ T_block_side(self.params, x)
                         reach, gripped = SIDE_REACH, t
+                    # 평행 그리퍼라 도구 축 둘레 반 바퀴 돌린 자세(손가락 방향의 앞뒤)도 같은 잡기다
                     if (
                         np.linalg.norm(G[:3, 3] - tcp[:3, 3]) <= reach
                         and G[:3, 2] @ tcp[:3, 2] >= GRASP_ALIGN
-                        and G[:3, 0] @ tcp[:3, 0] >= GRASP_ALIGN
+                        and abs(G[:3, 0] @ tcp[:3, 0]) >= GRASP_ALIGN
                     ):
                         self.held, self._tool_block = i, np.linalg.inv(tcp) @ T
                         return gripped

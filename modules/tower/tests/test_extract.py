@@ -7,11 +7,13 @@ import pytest
 
 from jenga_tower import (
     INDICES,
+    TOOL_TURN,
     T_block_push,
     T_block_side,
     TowerGeometry,
     default_side,
     eta_toward,
+    facing,
     load_params,
     push_frame,
     side_toward,
@@ -66,3 +68,13 @@ def test_side_and_eta_follow_the_start_pose() -> None:
     for eta in (1, -1):
         T = frame @ T_block_side(P, eta)
         assert eta_toward(frame, T[:3, 2]) == eta
+
+
+def test_the_side_grab_turns_on_the_tool_axis_toward_the_start_pose() -> None:
+    """평행 그리퍼라 도구 축 둘레 반 바퀴도 같은 물기다: 출발 자세의 도구 x 쪽을 고르고, 끝점 자리와 도구 축은 같다."""
+    T = push_frame(GEOM, 5, 1, GEOM.T_cell_slot(5, 0)) @ T_block_side(P, 1)
+    assert facing(T, None) is T and facing(T, np.array([0.0, 0.0, 1.0])) is T
+    down = facing(T, np.array([0.1, 0.0, -1.0]))
+    assert down == pytest.approx(T @ TOOL_TURN)
+    assert down[:3, 0] == pytest.approx(-T[:3, 0]) and down[:3, 2] == pytest.approx(T[:3, 2])
+    assert down[:3, 3] == pytest.approx(T[:3, 3])

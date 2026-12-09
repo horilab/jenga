@@ -162,6 +162,8 @@ class PushValues:
     """꼭 빼야 하는 블록을 더 천천히 다시 미는 횟수의 상한 (0003의 2)"""
     back_off: float
     """지킴이에 선 뒤 다시 밀기 전에 물러나는 길이"""
+    tower_margin: float
+    """끝면에 닿아 밀고 물러나는 동안 장면의 탑 묶음 여유: 그리퍼가 위아래 층에 장면의 여유보다 가까이 온다"""
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,8 @@ class TopValues:
     """탑 위에 놓는 자세가 있는 가장 높은 층"""
     retreat: float
     """쥔 것을 푼 뒤 도구 축 뒤로 물러나는 거리"""
+    tower_margin: float
+    """탑 위에 놓는 동안 장면의 탑 묶음 여유: 든 블록과 그리퍼가 탑에 장면의 여유보다 가까이 온다"""
 
 
 @dataclass(frozen=True)
@@ -439,6 +443,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "guard_cap_percent",
             "max_retries",
             "back_off_mm",
+            "tower_margin_mm",
         },
     )
     ex = _table(
@@ -458,7 +463,15 @@ def parse(data: dict[str, Any]) -> JengaParams:
     tp = _table(
         data,
         "top",
-        {"overhang_mm", "lift_mm", "margin_mm", "support_mm", "max_layer", "retreat_mm"},
+        {
+            "overhang_mm",
+            "lift_mm",
+            "margin_mm",
+            "support_mm",
+            "max_layer",
+            "retreat_mm",
+            "tower_margin_mm",
+        },
     )
     s = _table(
         data,
@@ -615,6 +628,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
         guard_cap_percent=float(pu["guard_cap_percent"]),
         max_retries=int(pu["max_retries"]),
         back_off=float(pu["back_off_mm"]) * MM,
+        tower_margin=float(pu["tower_margin_mm"]) * MM,
     )
     _positive(
         "push",
@@ -625,6 +639,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "max_speed_mm_s": push.max_speed,
             "guard_cap_percent": push.guard_cap_percent,
             "back_off_mm": push.back_off,
+            "tower_margin_mm": push.tower_margin,
         },
     )
     if push.depth >= block.length:
@@ -667,10 +682,16 @@ def parse(data: dict[str, Any]) -> JengaParams:
         support=float(tp["support_mm"]) * MM,
         max_layer=int(tp["max_layer"]),
         retreat=float(tp["retreat_mm"]) * MM,
+        tower_margin=float(tp["tower_margin_mm"]) * MM,
     )
     _positive(
         "top",
-        {"lift_mm": top.lift, "support_mm": top.support, "retreat_mm": top.retreat},
+        {
+            "lift_mm": top.lift,
+            "support_mm": top.support,
+            "retreat_mm": top.retreat,
+            "tower_margin_mm": top.tower_margin,
+        },
     )
     if not 0.0 <= top.overhang < block.length / 2:
         raise ValueError("[top]의 overhang_mm는 0 이상, 블록 반길이보다 짧아야 한다")
