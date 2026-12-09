@@ -21,11 +21,14 @@ from jenga_skills import (
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import (
     TOOL_TURN,
+    T_block_push,
     T_block_side,
     TopSpot,
     TowerGeometry,
+    default_side,
     load_params,
     place_target,
+    push_frame,
     top_spots,
 )
 
@@ -96,6 +99,25 @@ def test_the_push_opens_wide_comes_to_the_end_face_and_pushes_the_depth() -> Non
         PUSH_MARGIN,
         PUSH_MARGIN,
     ]
+
+
+def test_a_start_pose_with_the_other_finger_pushes_with_it() -> None:
+    """자세 표가 −x 손가락 줄을 내면(horibot 설계 검토는 카메라 쪽 손가락으로 끝면을 보며 미는 줄을 먼저 고른다) 그
+    손가락으로 민다: 끝면 앞부터 도구 x가 출발 자세 그대로이고(손목을 돌리지 않는다), 블록이 깊이만큼 나온다."""
+    f, i = built()
+    frame = push_frame(GEOM, LAYER, SIGN, f.world.blocks[i])
+    side = default_side(INDEX, SIGN)
+    start = frame @ T_block_push(P, -P.push.standoff, side, -1)
+    f, i = built({**POSES, push_start(LAYER, INDEX, SIGN): Pose.from_matrix(start)})
+    before = f.world.blocks[i][:3, 3].copy()
+    pusher = pushed(f, i)
+    assert (pusher.side, pusher.finger) == (side, -1)
+    standoff, contact = f.robot.log[2:4]
+    assert isinstance(standoff, Line) and isinstance(contact, Line)
+    for line in (standoff, contact):
+        assert line.to.to_matrix()[:3, 0] == pytest.approx(start[:3, 0], abs=1e-9)
+    out = (f.world.blocks[i][:3, 3] - before) @ GEOM.axis(LAYER)
+    assert out == pytest.approx(P.push.depth)
 
 
 def test_a_blocked_precise_start_goes_there_plainly() -> None:

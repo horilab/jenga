@@ -3,9 +3,11 @@ top_place_poses, 커밋 4ce4602)와 같은 셈을, 본 블록 자세에서 한�
 
 - 밀기 틀: 블록 가운데가 원점이고, x가 미는 방향(층의 길이 방향 × sign), z가 위다. 손가락은 −x 쪽 끝면으로 들어가고
   블록은 +x 쪽으로 나온다.
-- 밀기: 도구 축이 미는 방향이고 수평이다. 손가락은 수평으로 다 벌리고, 미는 손가락(도구 +x 쪽)만 블록 자리로 들어간다.
-  side는 그리퍼 가운데가 미는 손가락의 어느 옆에 있는지다 (+1이면 z × 미는 방향 쪽). 다른 손가락은 탑 옆 밖에 있어야
-  해서, 양옆 자리는 side가 정해진다.
+- 밀기: 도구 축이 미는 방향이고 수평이다. 손가락은 수평으로 다 벌리고, 미는 손가락만 블록 자리로 들어간다. side는
+  그리퍼 가운데가 미는 손가락의 어느 옆에 있는지다 (+1이면 z × 미는 방향 쪽). 다른 손가락은 탑 옆 밖에 있어야 해서,
+  양옆 자리는 side가 정해진다. 미는 손가락은 도구의 +x 쪽(finger 1)이나 −x 쪽(−1)이다: 평행 그리퍼라 끝점 자리는 같고
+  도구 축 둘레로 반 바퀴 돈 자세다. 어느 쪽인지는 자세 표의 출발 자세가 정한다 (`push_hand`. horibot 설계 검토는 카메라
+  쪽 손가락으로 끝면을 보며 미는 줄을 먼저 고른다).
 - 옆에서 물기: 블록 틀의 +x 쪽 끝을 문다. 도구 축은 eta × (z × x)이고 손가락이 위아래로 벌어진다. 문 블록과 도구의
   관계는 놓을 때까지 그대로라, 탑 위에 놓을 때도 같은 eta로 놓는다 (손목을 돌리면 블록도 같이 돈다). 평행 그리퍼라
   도구 축 둘레로 반 바퀴 돌린 자세도 같은 물기다: 솜씨는 출발 자세에 선 도구 x에 가까운 쪽을 고른다 (`facing`. 설계 자세
@@ -41,17 +43,21 @@ def push_frame(
     return block_frame(T_block[:3, 3], geom.axis(layer) * sign)
 
 
-def T_block_push(params: JengaParams, s: float, side: int) -> NDArray[np.float64]:
-    """미는 손가락 끝(가운데)이 끝면 가운데에서 s [m] 들어간 도구 끝점을 밀기 틀에서 본 자세."""
+def T_block_push(params: JengaParams, s: float, side: int, finger: int = 1) -> NDArray[np.float64]:
+    """미는 손가락 끝(가운데)이 끝면 가운데에서 s [m] 들어간 도구 끝점을 밀기 틀에서 본 자세. finger는 미는 손가락이
+    도구의 +x 쪽(1)인지 −x 쪽(−1)인지다 (horibot studies/jenga.py의 push_poses와 같다)."""
     if side not in (-1, 1):
         raise ValueError(f"side는 -1이나 1이다: {side}")
+    if finger not in (-1, 1):
+        raise ValueError(f"finger는 -1이나 1이다: {finger}")
     g = params.grip
-    finger = params.push.open / 2 + g.shank / 2
+    offset = params.push.open / 2 + g.shank / 2
+    x = -side * finger  # 도구 x의 밀기 틀 y 성분: 미는 손가락이 블록 가운데 줄에 온다
     T = np.eye(4)
-    T[:3, 0] = [0.0, -side, 0.0]
-    T[:3, 1] = [0.0, 0.0, -side]
+    T[:3, 0] = [0.0, x, 0.0]
+    T[:3, 1] = [0.0, 0.0, x]
     T[:3, 2] = [1.0, 0.0, 0.0]
-    T[:3, 3] = [-params.block.length / 2 + s - g.tip_beyond_tcp, side * finger, 0.0]
+    T[:3, 3] = [-params.block.length / 2 + s - g.tip_beyond_tcp, side * offset, 0.0]
     return T
 
 
@@ -89,9 +95,14 @@ def default_side(index: int, sign: int) -> int:
     return sign * index if index else 1
 
 
-def side_toward(frame: NDArray[np.float64], tool_x: NDArray[np.float64]) -> int:
-    """도구 x가 tool_x에 가까운 side (출발 자세에 선 팔의 손목을 돌리지 않는다)."""
-    return -1 if float(frame[:3, 1] @ tool_x) > 0.0 else 1
+def push_hand(frame: NDArray[np.float64], T: NDArray[np.float64]) -> tuple[int, int]:
+    """출발 자세에 선 도구 끝점 T의 (side, finger) (손목을 돌리지 않는다): 그리퍼 가운데가 블록 가운데 줄의 어느 옆에
+    있는지가 side이고, 그 옆에서 도구 x가 어느 쪽인지로 미는 손가락을 안다. 도구 x만으로는 손가락을 모르면 옆을 반대로
+    셈한다 (2026-12-09 리허설: −x 손가락 줄에서 끝면 앞 고쳐 서기가 "팔이 닿지 않는다"로 막힘)."""
+    y = frame[:3, 1]
+    side = 1 if float((T[:3, 3] - frame[:3, 3]) @ y) >= 0.0 else -1
+    finger = -side if float(T[:3, 0] @ y) > 0.0 else side
+    return side, finger
 
 
 def eta_toward(frame: NDArray[np.float64], tool_z: NDArray[np.float64]) -> int:

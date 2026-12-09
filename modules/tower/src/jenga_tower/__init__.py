@@ -17,7 +17,7 @@ from jenga_tower.extract import (
     facing,
     out_length,
     push_frame,
-    side_toward,
+    push_hand,
 )
 from jenga_tower.geometry import INDICES, TowerGeometry, Z
 from jenga_tower.grasp import T_block_tool, groove_grasp, moved
@@ -93,8 +93,8 @@ __all__ = [
     "pick_spots",
     "place_target",
     "push_frame",
+    "push_hand",
     "side_blocked",
-    "side_toward",
     "slot_fit",
     "spot_block",
     "top_layer",

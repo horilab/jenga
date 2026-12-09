@@ -38,7 +38,7 @@ from jenga_tower import (
     TowerGeometry,
     default_side,
     push_frame,
-    side_toward,
+    push_hand,
 )
 
 MM = 1e-3
@@ -58,12 +58,14 @@ class Pusher:
     """장면에서 미는 블록의 이름"""
     frame: NDArray[np.float64] = field(default_factory=lambda: np.eye(4))
     side: int = 1
+    finger: int = 1
+    """미는 손가락: 도구의 +x 쪽(1)이나 −x 쪽(−1). 출발 자세에서 안다"""
     at: float = 0.0
     """손가락 끝이 처음 끝면에서 들어간 깊이 [m]"""
 
     def tcp(self, s: float) -> Pose:
         """손가락 끝이 처음 끝면에서 s [m] 들어간 도구 끝점 자세."""
-        return Pose.from_matrix(self.frame @ T_block_push(self.params, s, self.side))
+        return Pose.from_matrix(self.frame @ T_block_push(self.params, s, self.side, self.finger))
 
     @property
     def standoff(self) -> Pose:
@@ -88,9 +90,9 @@ class Pusher:
         except Blocked:
             moved = yield from ask(PathTo(to=start), Moved)
         if moved.tcp is None:
-            self.side = default_side(self.index, self.sign)
+            self.side, self.finger = default_side(self.index, self.sign), 1
         else:
-            self.side = side_toward(self.frame, moved.tcp.to_matrix()[:3, 0])
+            self.side, self.finger = push_hand(self.frame, moved.tcp.to_matrix())
         standoff = self.standoff
         yield from ask(Line(to=standoff, allowed=self.fingers, exit_to=standoff), Moved)
         yield from ask(
@@ -118,7 +120,7 @@ class Pusher:
             ),
             Guarded,
         )
-        start = self.frame @ T_block_push(self.params, 0.0, self.side)
+        start = self.frame @ T_block_push(self.params, 0.0, self.side, self.finger)
         reached = float((done.tcp.to_matrix()[:3, 3] - start[:3, 3]) @ self.frame[:3, 0])
         self.at = max(self.at, reached)
         return done

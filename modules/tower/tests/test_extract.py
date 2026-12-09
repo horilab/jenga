@@ -16,7 +16,7 @@ from jenga_tower import (
     facing,
     load_params,
     push_frame,
-    side_toward,
+    push_hand,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -31,13 +31,16 @@ def tip(T: np.ndarray, finger: float) -> np.ndarray:
     return (T @ np.array([finger, 0.0, P.grip.tip_beyond_tcp, 1.0]))[:3]
 
 
+@pytest.mark.parametrize("finger", [1, -1])
 @pytest.mark.parametrize("side", [1, -1])
-def test_the_pushing_fingertip_starts_on_the_middle_of_the_end_face(side: int) -> None:
+def test_the_pushing_fingertip_starts_on_the_middle_of_the_end_face(side: int, finger: int) -> None:
+    """미는 손가락이 도구 +x 쪽이든 −x 쪽이든 그 끝이 끝면 가운데에 오고, 끝점 자리는 같다 (도구 축 둘레 반 바퀴)."""
     for s in (0.0, 0.010):
-        T = T_block_push(P, s, side)
-        assert tip(T, FINGER) == pytest.approx([-P.block.length / 2 + s, 0.0, 0.0])
+        T = T_block_push(P, s, side, finger)
+        assert tip(T, finger * FINGER) == pytest.approx([-P.block.length / 2 + s, 0.0, 0.0])
         assert T[:3, 2] == pytest.approx([1.0, 0.0, 0.0])  # 도구 축이 미는 방향
         assert abs(T[2, 0]) < 1e-12  # 손가락이 수평으로 벌어진다
+        assert T == pytest.approx(T_block_push(P, s, side, -finger) @ TOOL_TURN)
 
 
 @pytest.mark.parametrize("index", INDICES)
@@ -60,11 +63,13 @@ def test_the_side_grab_holds_the_end_from_above_and_below() -> None:
         assert T[:3, 2] == pytest.approx([0.0, eta, 0.0])
 
 
-def test_side_and_eta_follow_the_start_pose() -> None:
+def test_side_finger_and_eta_follow_the_start_pose() -> None:
+    """자세 표의 출발 자세(끝면 앞)에서 옆과 미는 손가락을 함께 안다: 도구 x만 보면 −x 손가락 줄의 옆을 반대로 셈한다."""
     frame = push_frame(GEOM, 5, 1, GEOM.T_cell_slot(5, 0))
     for side in (1, -1):
-        T = frame @ T_block_push(P, 0.0, side)
-        assert side_toward(frame, T[:3, 0]) == side
+        for finger in (1, -1):
+            T = frame @ T_block_push(P, -P.push.standoff, side, finger)
+            assert push_hand(frame, T) == (side, finger)
     for eta in (1, -1):
         T = frame @ T_block_side(P, eta)
         assert eta_toward(frame, T[:3, 2]) == eta
