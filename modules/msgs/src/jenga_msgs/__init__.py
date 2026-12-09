@@ -18,7 +18,7 @@ from jenga_msgs.game import (
     Side,
     StartGame,
 )
-from jenga_msgs.look import Look, LookWhat, Seen, SeenWarning
+from jenga_msgs.look import Look, LookWhat, NearFound, PlacedFound, Seen, SeenWarning, Vec2
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import (
     Probe,
@@ -31,6 +31,7 @@ from jenga_msgs.policy import (
 )
 from jenga_msgs.poses import PoseTable
 from jenga_msgs.scene import (
+    NEAR_HIGH,
     Attempt,
     Choice,
     ChoiceKind,
@@ -45,6 +46,7 @@ from jenga_msgs.scene import (
 from jenga_msgs.tower import Axis, Block, Face, Slot, TowerState
 
 __all__ = [
+    "NEAR_HIGH",
     "Attempt",
     "Axis",
     "Block",
@@ -66,6 +68,8 @@ __all__ = [
     "LossReason",
     "MoveConfirmed",
     "MoveSeen",
+    "NearFound",
+    "PlacedFound",
     "PoseTable",
     "Probe",
     "RulesUsed",
@@ -86,4 +90,5 @@ __all__ = [
     "StartGame",
     "TowerState",
     "Tried",
+    "Vec2",
 ]

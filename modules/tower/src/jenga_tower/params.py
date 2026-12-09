@@ -71,6 +71,19 @@ class LookValues:
     """가까운 보기: 한 끝면을 두 읽기가 이만큼 넘게 다르게 내면 경고 [m]"""
     same_end: float
     """먼 보기: 두 읽기가 이 안이면 같은 끝면을 낸 것이다 [m]"""
+    far_exposure_us: float
+    """먼 보기 노출 [µs]"""
+    near_exposure_us: float
+    """가까운 보기·놓은 뒤 위 보기 노출 [µs]"""
+    gain: float
+    near_frames: int
+    """가까운 보기와 놓은 블록 재기의 장 수"""
+    settle: float
+    """가라앉은 창 [s]: 이 동안 관절마다 `settle_deg` 안이면 팔이 선 것이다"""
+    settle_deg: float
+    """가라앉은 창의 관절마다 움직임 한계 [°]"""
+    settle_timeout: float
+    """가라앉기를 기다리는 상한 [s]"""
 
 
 @dataclass(frozen=True)
@@ -85,6 +98,16 @@ class SimValues:
     """탑만 환경의 한 걸음 [s]"""
     contact_time: float
     """탑만 환경에서 블록 닿음의 시간 상수 [s]: 작을수록 덜 파고든다"""
+    far_bias: float
+    """시뮬레이션 길의 참값 인식: 먼 보기의 치우침 [m] (방향은 판마다 씨앗으로)"""
+    far_sigma: float
+    """먼 보기의 장마다 흩어짐, 한 축 [m]"""
+    far_yaw_sigma: float
+    """먼 보기의 방향 흩어짐 [rad]"""
+    near_sigma: float
+    """가까운 보기·놓은 블록 재기의 흩어짐, 한 축 [m]"""
+    near_yaw_sigma: float
+    """가까운 보기·놓은 블록 재기의 방향 흩어짐 [rad]"""
 
 
 @dataclass(frozen=True)
@@ -220,9 +243,27 @@ class PickValues:
     lift: float
     """잡은 뒤 들어 올리는 높이 [m]"""
     speed: float
-    """홈에 넣고 들어 올리는 직선의 빠르기 [m/s]"""
+    """홈 위로 고쳐 서고 들어 올리는 직선의 빠르기 [m/s]"""
     retries: int
     """잡기에 잇따라 이만큼 더 실패하면 사람에게 맡긴다"""
+    near: float
+    """가까운 보기: 손끝이 블록 윗면 위 이만큼 [m]"""
+    near_high: float
+    """판단이 고른 다시 보기는 이만큼 더 위 [m]"""
+    slow_from: float
+    """손끝이 윗면 위 이 높이부터 느리게 [m]"""
+    fast_speed: float
+    """그 위로 내려가는 빠르기 [m/s]"""
+    slow_speed: float
+    """홈에 넣는 빠르기 [m/s]"""
+    guard_load_change_percent: float
+    """홈에 넣는 두 단의 지킴이 [%]"""
+    extra: float
+    """손가락 어깨가 윗면에 얹히는 깊이보다 더 겨누는 길이 [m]"""
+    groove_min: float
+    """선 손끝이 윗면 아래 이만큼에 못 미치면 홈을 놓친 것이다 [m]"""
+    blend: float
+    """블록 위로 가는 길의 경유 자세 사이를 서지 않고 잇는 겹침 상한 [m]"""
 
 
 @dataclass(frozen=True)
@@ -241,6 +282,24 @@ class StackValues:
     tolerance: float
     tolerance_yaw: float
     retries: int
+    clear: float
+    """놓을 자리 위로 가는 높이: 든 블록 밑이 놓을 면보다 이만큼 위"""
+    fast_speed: float
+    """빈 공중 빠른 단의 빠르기"""
+    slow_from: float
+    """든 블록 밑이 놓을 면 위 이 높이부터 닿는 단"""
+    mid_above: float
+    """옆 자리: 빠른 단을 이웃 윗면보다 이만큼 위에서 끝낸다"""
+    mid_speed: float
+    """옆 자리의 가운데 단 빠르기"""
+    mid_guard_percent: float
+    """그 지킴이 [%]"""
+    hop: float
+    """옆 자리에서 이웃 모서리에 얹히면 탑 바깥으로 비키는 길이"""
+    keep: float
+    """든 블록 윗면 법선이 위에서 넘지 않을 각"""
+    blend: float
+    """놓을 자리 위로 가는 길의 경유 자세 사이를 서지 않고 잇는 겹침 상한"""
 
 
 @dataclass(frozen=True)
@@ -356,7 +415,21 @@ def _groove(table: dict[str, Any], block: BlockSize) -> GrooveShape:
 
 
 MARK_KEYS = {"lateral_mm", "width_mm", "length_mm", "length_tolerance_mm"}
-LOOK_KEYS = {"frames", "crop_margin_px", "min_score", "table_warn_mm", "differ_mm", "same_end_mm"}
+LOOK_KEYS = {
+    "frames",
+    "crop_margin_px",
+    "min_score",
+    "table_warn_mm",
+    "differ_mm",
+    "same_end_mm",
+    "far_exposure_us",
+    "near_exposure_us",
+    "gain",
+    "near_frames",
+    "settle_ms",
+    "settle_deg",
+    "settle_timeout_s",
+}
 
 
 def _marks(table: dict[str, Any], block: BlockSize) -> EndMarks:
@@ -391,12 +464,31 @@ def _look(table: dict[str, Any]) -> LookValues:
         table_warn=float(table["table_warn_mm"]) * MM,
         differ=float(table["differ_mm"]) * MM,
         same_end=float(table["same_end_mm"]) * MM,
+        far_exposure_us=float(table["far_exposure_us"]),
+        near_exposure_us=float(table["near_exposure_us"]),
+        gain=float(table["gain"]),
+        near_frames=int(table["near_frames"]),
+        settle=float(table["settle_ms"]) * 1e-3,
+        settle_deg=float(table["settle_deg"]),
+        settle_timeout=float(table["settle_timeout_s"]),
     )
     if look.frames < 1 or look.crop_margin_px < 0 or not 0.0 < look.min_score < 1.0:
         raise ValueError("[look]은 frames ≥ 1, crop_margin_px ≥ 0, 0 < min_score < 1이어야 한다")
+    if look.near_frames < 1:
+        raise ValueError("[look]의 near_frames는 1 이상이어야 한다")
     _positive(
         "look",
-        {"table_warn_mm": look.table_warn, "differ_mm": look.differ, "same_end_mm": look.same_end},
+        {
+            "table_warn_mm": look.table_warn,
+            "differ_mm": look.differ,
+            "same_end_mm": look.same_end,
+            "far_exposure_us": look.far_exposure_us,
+            "near_exposure_us": look.near_exposure_us,
+            "gain": look.gain,
+            "settle_ms": look.settle,
+            "settle_deg": look.settle_deg,
+            "settle_timeout_s": look.settle_timeout,
+        },
     )
     return look
 
@@ -411,7 +503,21 @@ def parse(data: dict[str, Any]) -> JengaParams:
         "groove",
         {"half_length_mm", "half_width_mm", "lip_mm", "undercut_mm", "depth_mm", "chamfer_mm"},
     )
-    m = _table(data, "sim", {"friction", "desk_friction", "timestep_ms", "contact_time_ms"})
+    m = _table(
+        data,
+        "sim",
+        {
+            "friction",
+            "desk_friction",
+            "timestep_ms",
+            "contact_time_ms",
+            "far_bias_mm",
+            "far_sigma_mm",
+            "far_yaw_sigma_deg",
+            "near_sigma_mm",
+            "near_yaw_sigma_deg",
+        },
+    )
     t = _table(data, "tower", {"center_mm", "yaw_deg", "layers"})
     u = _table(data, "build", {"layer_order", "side_approach"})
     d = _table(data, "diff", {"shift_mm", "match_mm"})
@@ -431,7 +537,27 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "tip_beyond_tcp_mm",
         },
     )
-    k = _table(data, "pick", {"x_mm", "y_mm", "approach_mm", "lift_mm", "speed_mm_s", "retries"})
+    k = _table(
+        data,
+        "pick",
+        {
+            "x_mm",
+            "y_mm",
+            "approach_mm",
+            "lift_mm",
+            "speed_mm_s",
+            "retries",
+            "near_mm",
+            "near_high_mm",
+            "slow_from_mm",
+            "fast_mm_s",
+            "slow_mm_s",
+            "guard_load_change_percent",
+            "extra_mm",
+            "groove_min_mm",
+            "blend_mm",
+        },
+    )
     pu = _table(
         data,
         "push",
@@ -489,6 +615,15 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "tolerance_mm",
             "tolerance_deg",
             "retries",
+            "clear_mm",
+            "fast_mm_s",
+            "slow_from_mm",
+            "mid_above_mm",
+            "mid_mm_s",
+            "mid_guard_percent",
+            "hop_mm",
+            "keep_deg",
+            "blend_mm",
         },
     )
     c = _table(data, "scene", {"stale_margin_mm", "stale_above_mm"})
@@ -508,6 +643,11 @@ def parse(data: dict[str, Any]) -> JengaParams:
         desk_friction=float(m["desk_friction"]),
         timestep=float(m["timestep_ms"]) * 1e-3,
         contact_time=float(m["contact_time_ms"]) * 1e-3,
+        far_bias=float(m["far_bias_mm"]) * MM,
+        far_sigma=float(m["far_sigma_mm"]) * MM,
+        far_yaw_sigma=math.radians(float(m["far_yaw_sigma_deg"])),
+        near_sigma=float(m["near_sigma_mm"]) * MM,
+        near_yaw_sigma=math.radians(float(m["near_yaw_sigma_deg"])),
     )
     _positive(
         "sim",
@@ -518,6 +658,8 @@ def parse(data: dict[str, Any]) -> JengaParams:
             "contact_time_ms": sim.contact_time,
         },
     )
+    if min(sim.far_bias, sim.far_sigma, sim.far_yaw_sigma, sim.near_sigma, sim.near_yaw_sigma) < 0:
+        raise ValueError("[sim]의 인식 치우침과 흩어짐은 0 이상이어야 한다")
     if sim.contact_time < 2 * sim.timestep:
         raise ValueError("[sim]의 contact_time_ms는 timestep_ms의 두 배 이상이어야 한다 (MuJoCo)")
 
@@ -581,10 +723,34 @@ def parse(data: dict[str, Any]) -> JengaParams:
         lift=float(k["lift_mm"]) * MM,
         speed=float(k["speed_mm_s"]) * MM,
         retries=int(k["retries"]),
+        near=float(k["near_mm"]) * MM,
+        near_high=float(k["near_high_mm"]) * MM,
+        slow_from=float(k["slow_from_mm"]) * MM,
+        fast_speed=float(k["fast_mm_s"]) * MM,
+        slow_speed=float(k["slow_mm_s"]) * MM,
+        guard_load_change_percent=float(k["guard_load_change_percent"]),
+        extra=float(k["extra_mm"]) * MM,
+        groove_min=float(k["groove_min_mm"]) * MM,
+        blend=float(k["blend_mm"]) * MM,
     )
     _positive(
-        "pick", {"approach_mm": pick.approach, "lift_mm": pick.lift, "speed_mm_s": pick.speed}
+        "pick",
+        {
+            "approach_mm": pick.approach,
+            "lift_mm": pick.lift,
+            "speed_mm_s": pick.speed,
+            "near_mm": pick.near,
+            "near_high_mm": pick.near_high,
+            "slow_from_mm": pick.slow_from,
+            "fast_mm_s": pick.fast_speed,
+            "slow_mm_s": pick.slow_speed,
+            "guard_load_change_percent": pick.guard_load_change_percent,
+            "extra_mm": pick.extra,
+            "groove_min_mm": pick.groove_min,
+        },
     )
+    if not 0.0 <= pick.blend <= 0.1:
+        raise ValueError("[pick]의 blend_mm는 0 ~ 100이어야 한다 (horibot 0033)")
 
     stack = StackValues(
         lift=float(s["lift_mm"]) * MM,
@@ -599,10 +765,27 @@ def parse(data: dict[str, Any]) -> JengaParams:
         tolerance=float(s["tolerance_mm"]) * MM,
         tolerance_yaw=math.radians(float(s["tolerance_deg"])),
         retries=int(s["retries"]),
+        clear=float(s["clear_mm"]) * MM,
+        fast_speed=float(s["fast_mm_s"]) * MM,
+        slow_from=float(s["slow_from_mm"]) * MM,
+        mid_above=float(s["mid_above_mm"]) * MM,
+        mid_speed=float(s["mid_mm_s"]) * MM,
+        mid_guard_percent=float(s["mid_guard_percent"]),
+        hop=float(s["hop_mm"]) * MM,
+        keep=math.radians(float(s["keep_deg"])),
+        blend=float(s["blend_mm"]) * MM,
     )
     _positive(
         "stack",
         {
+            "clear_mm": stack.clear,
+            "fast_mm_s": stack.fast_speed,
+            "slow_from_mm": stack.slow_from,
+            "mid_above_mm": stack.mid_above,
+            "mid_mm_s": stack.mid_speed,
+            "mid_guard_percent": stack.mid_guard_percent,
+            "hop_mm": stack.hop,
+            "keep_deg": stack.keep,
             "lift_mm": stack.lift,
             "side_mm": stack.side,
             "side_lift_mm": stack.side_lift,
@@ -617,6 +800,8 @@ def parse(data: dict[str, Any]) -> JengaParams:
     )
     if stack.gap < 0.0:
         raise ValueError("[stack]의 gap_mm는 0 이상이다")
+    if not 0.0 <= stack.blend <= 0.1:
+        raise ValueError("[stack]의 blend_mm는 0 ~ 100이어야 한다 (horibot 0033)")
     if stack.retreat <= grip.tcp_below_top:
         raise ValueError("[stack]의 retreat_mm는 손가락이 홈에서 나올 만큼 커야 한다")
 

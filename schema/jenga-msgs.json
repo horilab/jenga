@@ -729,7 +729,7 @@
       "description": "보라: 팔이 보는 자세에 선 뒤 한 장으로 본다. 답은 `Seen`이다.",
       "properties": {
         "view": {
-          "description": "팔이 선 보는 자세의 이름 (응용 자세)",
+          "description": "팔이 선 보는 자세의 이름 (응용 자세). 셈한 자세(가까운 보기)면 그 자세를 가리키는 이름",
           "title": "View",
           "type": "string"
         },
@@ -739,7 +739,9 @@
             "tower",
             "whole",
             "end_face",
-            "out_end"
+            "out_end",
+            "near",
+            "placed"
           ],
           "title": "What",
           "type": "string"
@@ -755,12 +757,34 @@
           ],
           "default": null,
           "description": "end_face와 out_end에서 볼 블록의 자리"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "near와 placed: 장면이 아는 과녁 블록의 자세 (placed는 겨눈 자세). 윗면 높이도 이것으로 안다"
+        },
+        "neighbours": {
+          "description": "placed: 같은 층에 먼저 놓인 이웃 블록의 자세 (장면이 아는 것)",
+          "items": {
+            "$ref": "#/$defs/Pose"
+          },
+          "title": "Neighbours",
+          "type": "array"
         }
       },
       "required": [
         "view",
         "what",
-        "slot"
+        "slot",
+        "target",
+        "neighbours"
       ],
       "title": "Look",
       "type": "object"
@@ -863,6 +887,211 @@
         "unseen"
       ],
       "title": "MoveSeen",
+      "type": "object"
+    },
+    "NearFound": {
+      "additionalProperties": false,
+      "description": "가까운 보기의 답 (0006의 1): 과녁 블록의 홈 가운데와 길이 방향 (셀 좌표).",
+      "properties": {
+        "found": {
+          "title": "Found",
+          "type": "boolean"
+        },
+        "why": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "못 찾은 까닭: no_block(과녁 둘레에 블록이 없다), groove_weak(홈 가장자리가 한쪽으로 약하다: 홈이 없거나 가렸다),\nouter_few(둘레 가장자리 점이 적다), off_center(홈과 둘레 가운데가 어긋난다), far_from_target(받았지만 과녁 창 밖:\n다른 블록), 그 밖은 맞춤의 까닭 (outside, outer_edges, groove_edges …)",
+          "title": "Why"
+        },
+        "groove_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "홈 가운데 (셀 x, y) [mm]",
+          "title": "Groove Mm"
+        },
+        "block_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "블록 윗면 가운데 (셀 x, y) [mm]",
+          "title": "Block Mm"
+        },
+        "yaw_deg": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "블록 길이 방향 (셀 x에서 z 둘레) [°]",
+          "title": "Yaw Deg"
+        },
+        "first": {
+          "default": "",
+          "description": "답을 낸 첫 걸음: seg(분할 조각), depth(깊이 상자). 못 찾았으면 빈 글",
+          "title": "First",
+          "type": "string"
+        },
+        "face_vis": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "블록 윗면 둘레가 보인 몫 (가리지 않은 몫): 둘레가 다 보이는데 홈 가장자리가 없으면 뒤집힘이다 (2026-12-08 뒤집힌\n블록 세 장). 맞춤까지 가지 못했으면 없다",
+          "title": "Face Vis"
+        }
+      },
+      "required": [
+        "found",
+        "why",
+        "groove_mm",
+        "block_mm",
+        "yaw_deg",
+        "first",
+        "face_vis"
+      ],
+      "title": "NearFound",
+      "type": "object"
+    },
+    "PlacedFound": {
+      "additionalProperties": false,
+      "description": "놓은 블록 재기의 답 (0006의 1의 확인 보기): 놓은 블록의 겨눈 자세와의 어긋남. 길이 쪽·가로 쪽은 겨눈 블록의 길이\n방향과 그 직각 쪽이다.",
+      "properties": {
+        "found": {
+          "title": "Found",
+          "type": "boolean"
+        },
+        "why": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "재지 못한 까닭 (맞춤의 까닭이나 outer_few)",
+          "title": "Why"
+        },
+        "to_aim_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "셀 좌표의 겨눈 자리와의 차 (길이 쪽, 가로 쪽) [mm]: 카메라 자리 오차가 든다",
+          "title": "To Aim Mm"
+        },
+        "to_aim_deg": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "To Aim Deg"
+        },
+        "in_photo_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "같은 사진의 이웃들에 대어 낸 어긋남의 가운데 값 (길이 쪽, 가로 쪽) [mm]: 카메라 자리 오차가 거의 빠진다. 믿을 만한\n이웃이 없으면 없다",
+          "title": "In Photo Mm"
+        },
+        "in_photo_deg": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "In Photo Deg"
+        },
+        "neighbours": {
+          "default": 0,
+          "description": "대어 잰 믿을 만한 이웃 수",
+          "minimum": 0,
+          "title": "Neighbours",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "found",
+        "why",
+        "to_aim_mm",
+        "to_aim_deg",
+        "in_photo_mm",
+        "in_photo_deg",
+        "neighbours"
+      ],
+      "title": "PlacedFound",
       "type": "object"
     },
     "Pose": {
@@ -1285,7 +1514,8 @@
           "items": {
             "enum": [
               "table_height",
-              "readings_differ"
+              "readings_differ",
+              "camera_fix"
             ],
             "type": "string"
           },
@@ -1312,6 +1542,30 @@
           },
           "title": "Frames",
           "type": "array"
+        },
+        "near": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NearFound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "near 보기의 답"
+        },
+        "placed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacedFound"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "placed 보기의 답"
         }
       },
       "required": [
@@ -1321,7 +1575,9 @@
         "table_z_mm",
         "warnings",
         "model",
-        "frames"
+        "frames",
+        "near",
+        "placed"
       ],
       "title": "Seen",
       "type": "object"

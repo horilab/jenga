@@ -8,16 +8,24 @@
   합침)과 이 판의 시도를 주면 집기, 다시 보기, 사람에게 맡기기 가운데 하나를 고른다. 같은 장면에서 실패한 시도는 다시
   하지 않고, 남은 길이 없으면 "못 한다"와 블록마다 까닭을 낸다 (그때 사람에게 맡긴다). 사람에게 맡긴 뒤로는 앞 실패의
   장면을 잊는다 (사람이 집는 자리를 만졌을 수 있다). 성공 어림의 바탕으로는 남는다.
+- 집기 v2(걸음 3)는 가까운 보기 한 장으로 홈을 찾는다: 그 답은 늘 장면에 넣는다(`Scene.add_near`). 홈을 못 찾으면 그
+  까닭이 시도의 결과가 되고, 판단은 그 블록을 더 위에서 다시 보는 후보(`near-high:<블록>`)를 고를 수 있다. 더 위에서 찾은
+  블록은 그 높이에서 다시 보고 집는다.
+- 놓을 자리는 놓은 블록의 잰 자세에서 셈한다(`jenga_tower.aim_for`): 놓은 뒤 위 보기로 잰 어긋남을 그 블록의 자세로
+  든다. 처음 쌓기 전 탑이나 잰 블록이 없으면 설계 자리다.
 - 판단이 고른 시도마다 결과가 나면 시도 기록(`Attempt`, 0003의 6)을 낸다: 집어 놓기는 놓기의 결과나 놓친 때, 보기는 본
   뒤, 맡기기는 사람이 마친 뒤, 멈추면 그때.
 - 사람에게 맡기기: 대기 자세로 가서 잠금을 걸고, 풀리면 탑 묶음을 덩어리로 덮은 뒤 다시 본다 (사람이 탑을 만졌을 수
-  있어서다). 집는 자리가 비었을 때, 탑 둘레에 블록이 흩어졌을 때(쌓다 무너짐)도 같다.
+  있어서다). 집는 자리가 비었을 때, 탑 둘레에 블록이 흩어졌을 때(쌓다 무너짐)도 같다. 덩어리는 탑 맨 위보다 블록을 세운
+  높이만큼 높아, 덮은 뒤의 맨 위 보기는 그만큼 높은 층의 보는 자세에서 한다 (2026-12-09 시뮬레이션 판: 지금 층의 보는
+  자세는 손가락이 덩어리 여유 안이다).
 - 블록마다 집기 전에 열을 거른다 (0002의 3).
 - 멈추면 사람이 할 일을 마친 뒤 조종권을 다시 받아 나가는 직선으로 나오고, 다시 본다. 도중이던 솜씨는 이어 하지
   않는다 (0003의 2의 표).
 - 다 쌓으면 대기 자세에서 잠금을 걸고 끝난다. 이 잠금은 "판 시작"이 푼다 (0004의 1, 0003의 9의 단계 8).
 """
 
+import math
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -25,6 +33,7 @@ import numpy as np
 
 from horilab_msgs import Noted, Steps, ask
 from horilab_robot import (
+    Blocked,
     Done,
     GuardedLine,
     HeatGate,
@@ -44,12 +53,16 @@ from horilab_robot import (
     heat_gate,
 )
 from jenga_msgs import (
+    NEAR_HIGH,
     Attempt,
     Block,
+    Choice,
     JudgeAnswer,
     JudgeRequest,
+    NearFound,
     SceneBlock,
     SceneState,
+    Seen,
     Slot,
     Tried,
 )
@@ -59,8 +72,11 @@ from jenga_skills import (
     PICK_VIEW,
     TOWER,
     WAIT,
+    Picked,
+    Placed,
     go_wait,
     look,
+    look_near,
     pick,
     pick_area_scene,
     pick_name,
@@ -74,7 +90,9 @@ from jenga_tower import (
     JengaParams,
     TopLayer,
     TowerGeometry,
+    aim_for,
     build_order,
+    corrected,
     is_side,
     misplaced,
     next_slots,
@@ -89,6 +107,8 @@ STRAIGHTEN = "{layer}층의 블록을 반듯하게 놓아 주세요"
 CANNOT_PLACE = "{layer}층에 블록을 놓지 못했습니다. 탑을 살펴 주세요"
 SIDE_FIRST = "{layer}층의 가운데 블록을 집는 자리로 옮겨 주세요 (끝 블록을 먼저 놓아야 합니다)"
 BUILT = "탑을 다 쌓았습니다. 반듯하게 모은 뒤 '판 시작'을 눌러 주세요"
+TOP_VIEW_TRIES = 3
+"""맨 위 보기가 막히면 이만큼 높은 층의 보는 자세까지 해 본다"""
 
 
 @dataclass
@@ -127,6 +147,8 @@ class _Hand:
     name: str | None = None
     """들었거나 잡으려던 블록의 장면 이름"""
     holding: bool = False
+    picked: Picked | None = None
+    """그 블록을 집은 결과 (시도 기록의 잰 값)"""
 
 
 class _Stacking:
@@ -152,6 +174,14 @@ class _Stacking:
             np.array([params.pick.x[0], params.pick.y[0]]),
             np.array([params.pick.x[1], params.pick.y[1]]),
         )
+        self.placed_T: dict[tuple[int, int], np.ndarray] = {}
+        """놓은 블록의 잰 자세 (층, 자리) → 4 × 4: 다음 놓을 자리를 셈한다"""
+        self.high_ok: set[int] = set()
+        """더 위에서 본 가까운 보기가 홈을 찾은 장면 블록 (그 높이에서 다시 보고 집는다)"""
+        self.stale = False
+        """탑 묶음을 덩어리로 덮었다 (다음 맨 위 보기 전까지)"""
+        self.stale_up = math.ceil(params.scene.stale_above / params.block.thickness - 1e-9)
+        """덩어리로 덮은 뒤 맨 위를 볼 때 올리는 층 수: 덩어리가 탑 맨 위보다 높은 만큼"""
 
     def run(self) -> Steps[StackReport]:
         while True:
@@ -184,10 +214,23 @@ class _Stacking:
         return True
 
     def look_top(self) -> Steps[TopLayer]:
-        """탑 맨 위를 보고 장면의 탑 묶음을 바꾼다."""
-        seen = yield from look(top_view(self.layer), "tower")
+        """탑 맨 위를 보고 장면의 탑 묶음을 바꾼다. 덩어리로 덮었으면 그 높이 위의 보는 자세에서 본다. 보는 자세가 장면에
+        막히면(움직이기 전에 답한다) 한 층 높은 보는 자세로 다시 간다: 자세 표는 설계 탑 상자로 검사해, 틈과 놓은 어긋남,
+        인식 흩어짐만큼 넓은 실제 탑에는 여유가 모자랄 수 있다 (2026-12-09 시뮬레이션 판: 3층 보기의 아래팔이 3층 블록에
+        3 mm 안)."""
+        up = self.stale_up if self.stale else 0
+        seen: Seen | None = None
+        for k in range(TOP_VIEW_TRIES):
+            try:
+                seen = yield from look(top_view(self.layer + up + k), "tower")
+                break
+            except Blocked:
+                if k == TOP_VIEW_TRIES - 1:
+                    raise
+        assert seen is not None
         top = top_layer(self.geom, self.p, seen.blocks)
         yield from ask(tower_scene(self.geom, self.p, top), Done)
+        self.stale = False
         return top
 
     def fill(self, todo: list[tuple[int, int]]) -> Steps[None]:
@@ -221,14 +264,17 @@ class _Stacking:
                     scene=state,
                     tried=list(self.tried),
                     pickable=[b.id for b in pool],
-                    views=[PICK_VIEW],
+                    views=[PICK_VIEW, *(f"{NEAR_HIGH}{b.id}" for b in pool)],
                 ),
                 JudgeAnswer,
             )
             choice = answer.ranked[0]
             self.trying = _Trying(goal, state, answer)
             if choice.kind == "view" and not answer.cannot:
-                yield from self.look_pick()
+                if choice.block is not None:
+                    yield from self.look_high(choice, state)
+                else:
+                    yield from self.look_pick()
                 yield from self.note(True, "seen")
                 continue
             if answer.cannot or choice.kind != "pick_place" or choice.block is None:
@@ -237,23 +283,27 @@ class _Stacking:
                 return False
             ids = [b.id for b in pool]
             i = ids.index(choice.block)
-            yield from ask(pick_area_scene([Block(pose=b.pose) for b in pool], self.p), Done)
-            held = yield from self.grab(Block(pose=pool[i].pose), pick_name(i), PICK_AREA)
+            yield from ask(pick_area_scene({b.id: Block(pose=b.pose) for b in pool}, self.p), Done)
+            high = choice.block in self.high_ok
+            name = pick_name(choice.block)
+            picked = yield from self.grab(Block(pose=pool[i].pose), name, PICK_AREA, high)
+            self.add_near(choice.block, picked.near, picked.t_ms)
             self.tried.append(
                 Tried(
                     key=choice.key,
                     fingerprint=choice.fingerprint,
                     situation=choice.situation,
-                    ok=held,
-                    outcome="held" if held else "missed",
+                    ok=picked.held,
+                    outcome=picked.outcome,
                     t_ms=self.scene.t_ms,
                 )
             )
-            if held:
+            if picked.held:
                 self.scene.remove(choice.block)
                 return True  # 시도 기록은 놓은 뒤에
-            yield from self.note(False, "missed")
-            self.scene.touch([choice.block])
+            yield from self.note(False, picked.outcome, measured=picked.measured)
+            if picked.outcome == "missed":
+                self.scene.touch([choice.block])
 
     def look_pick(self) -> Steps[None]:
         """집는 자리를 보고 장면에 넣는다. 본 것도 시도로 남긴다 (같은 장면을 같은 자리에서 다시 보지 않게)."""
@@ -261,7 +311,8 @@ class _Stacking:
         self.scene.add_view(seen, self.pick_region)
         state = self.scene.state()
         yield from ask(
-            pick_area_scene([Block(pose=b.pose) for b in self.pool(state.blocks)], self.p), Done
+            pick_area_scene({b.id: Block(pose=b.pose) for b in self.pool(state.blocks)}, self.p),
+            Done,
         )
         self.tried.append(
             Tried(
@@ -274,7 +325,58 @@ class _Stacking:
             )
         )
 
-    def note(self, ok: bool, outcome: str, human: str | None = None) -> Steps[None]:
+    def look_high(self, choice: Choice, state: SceneState) -> Steps[None]:
+        """판단이 고른 블록마다의 다시 보기: 그 블록의 홈 위 더 높이 서서 가까운 보기 한 장을 장면에 넣는다."""
+        assert choice.block is not None
+        block = next(b for b in state.blocks if b.id == choice.block)
+        try:
+            looked = yield from look_near(
+                Block(pose=block.pose), pick_name(choice.block), self.p, high=True
+            )
+        except Blocked:
+            looked = None
+        outcome = "blocked"
+        if looked is not None:
+            seen, _ = looked
+            self.add_near(choice.block, seen.near, seen.t_ms)
+            found = seen.near is not None and seen.near.found
+            if found:
+                self.high_ok.add(choice.block)
+                outcome = "found"
+            else:
+                outcome = (seen.near.why if seen.near else None) or "not_found"
+        self.tried.append(
+            Tried(
+                key=choice.key,
+                fingerprint=choice.fingerprint,
+                situation="",
+                ok=True,
+                outcome=outcome,
+                t_ms=self.scene.t_ms,
+            )
+        )
+
+    def add_near(self, block: int, near: NearFound | None, t_ms: int) -> None:
+        """가까운 보기의 답을 장면에 넣는다."""
+        if near is None:
+            return
+        self.scene.add_near(
+            block,
+            found=near.found,
+            t_ms=t_ms,
+            block_xy_mm=None if near.block_mm is None else (near.block_mm[0], near.block_mm[1]),
+            yaw_deg=near.yaw_deg,
+            why=near.why,
+            face_vis=near.face_vis or 0.0,
+        )
+
+    def note(
+        self,
+        ok: bool,
+        outcome: str,
+        human: str | None = None,
+        measured: dict[str, float] | None = None,
+    ) -> Steps[None]:
         """결과를 기다리던 시도가 있으면 시도 기록으로 남긴다 (0003의 6)."""
         trying, self.trying = self.trying, None
         if trying is None:
@@ -289,6 +391,7 @@ class _Stacking:
                 ranked=trying.answer.ranked,
                 ok=ok,
                 outcome=outcome,
+                measured=dict(measured or {}),
                 human=human,
             ),
             Noted,
@@ -299,17 +402,45 @@ class _Stacking:
         """집는 자리에 있는 듯한 블록 (번호 차례)."""
         return [b for b in blocks if b.slot is None and b.exist >= 0.5]
 
-    def grab(self, block: Block, name: str, group: str) -> Steps[bool]:
+    def grab(self, block: Block, name: str, group: str, high: bool = False) -> Steps[Picked]:
         self.hand.name = name
-        self.hand.holding = yield from pick(block, name, group, self.p)
-        return self.hand.holding
+        picked = yield from pick(block, name, group, self.p, high=high)
+        self.hand.holding = picked.held
+        self.hand.picked = picked
+        return picked
+
+    def put(self, layer: int, index: int) -> Steps[Placed]:
+        """든 블록을 셈한 자리에 놓고, 놓았으면 잰 자세를 다음 자리 셈에 든다."""
+        assert self.hand.name is not None
+        aim, _ = aim_for(self.geom, self.p, layer, index, self.placed_T)
+        neighbours = [T for (lay, i), T in self.placed_T.items() if lay == layer and i != index]
+        placed = yield from stack(
+            aim,
+            self.hand.name,
+            self.geom,
+            self.p,
+            layer=layer,
+            side=index != 0,
+            neighbours=neighbours,
+        )
+        if placed.outcome == "placed":
+            self.placed_T[(layer, index)] = placed.aim
+            seen = placed.seen
+            off = None if seen is None else (seen.in_photo_mm or seen.to_aim_mm)
+            if seen is not None and seen.found and off is not None:
+                turn = seen.in_photo_deg if seen.in_photo_mm is not None else seen.to_aim_deg
+                self.placed_T[(layer, index)] = corrected(
+                    placed.aim, off[0] * 1e-3, off[1] * 1e-3, math.radians(turn or 0.0)
+                )
+        return placed
 
     def place(self, layer: int, index: int) -> Steps[bool]:
         """든 블록을 자리에 놓는다. 놓았으면 참이다. 놓지 못하면 든 채 나오고, 여러 번 못 놓았으면 사람에게 맡긴다."""
-        assert self.hand.name is not None
-        outcome = yield from stack(layer, index, self.hand.name, self.geom, self.p)
-        yield from self.note(outcome == "placed", outcome)
-        if outcome == "placed":
+        placed = yield from self.put(layer, index)
+        picked = self.hand.picked
+        measured = (picked.measured if picked is not None else {}) | placed.measured
+        yield from self.note(placed.outcome == "placed", placed.outcome, measured=measured)
+        if placed.outcome == "placed":
             self.hand = _Hand()
             self.tries[(layer, index)] = 0
             return True
@@ -334,10 +465,11 @@ class _Stacking:
             return
         self.tries[key] += 1
         self.layer = layer
-        if not (yield from self.grab(block, slot_name(layer, index), TOWER)):
+        picked = yield from self.grab(block, slot_name(layer, index), TOWER)
+        if not picked.held:
             return
-        outcome = yield from stack(layer, index, slot_name(layer, index), self.geom, self.p)
-        if outcome == "placed":
+        placed = yield from self.put(layer, index)
+        if placed.outcome == "placed":
             self.hand = _Hand()
             self.report.replaced += 1
 
@@ -349,6 +481,7 @@ class _Stacking:
         yield from ask(WaitUnlock(), Unlocked)
         yield from self.note(True, "handed_over", reason)
         yield from ask(stale_tower(self.geom, self.p, self.layer), Done)
+        self.stale = True
         # 사람이 손댄 뒤로는 앞 실패의 장면을 잊는다 (성공 어림의 바탕으로는 남긴다)
         self.tried[:] = [
             t if t.ok else t.model_copy(update={"fingerprint": ""}) for t in self.tried
@@ -375,6 +508,7 @@ class _Stacking:
             except Stopped as again:
                 cause = again.cause
         yield from ask(stale_tower(self.geom, self.p, self.layer), Done)
+        self.stale = True
         state = yield from ask(ReadState(), RobotState)
         self.hand.holding = state.holding
         if not state.holding:

@@ -4,6 +4,7 @@
 차이, 규칙 엔진(0004), 솜씨의 끝점 자세(집기·쌓기, 밀기·빼기·탑 위에 놓기), 탑 위에 놓을 자리.
 """
 
+from jenga_tower.aim import aim_for, corrected
 from jenga_tower.build import build_order
 from jenga_tower.diff import compare
 from jenga_tower.extract import (
@@ -67,11 +68,13 @@ __all__ = [
     "TowerGeometry",
     "Turn",
     "Z",
+    "aim_for",
     "approach_offsets",
     "block_frame",
     "box_of",
     "build_order",
     "compare",
+    "corrected",
     "default_side",
     "eta_toward",
     "facing",

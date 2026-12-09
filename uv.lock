@@ -1477,6 +1477,7 @@ name = "jenga-game"
 version = "0.1.0"
 source = { editable = "modules/game" }
 dependencies = [
+    { name = "horibot-bus" },
     { name = "horilab-msgs" },
     { name = "horilab-policy" },
     { name = "horilab-robot" },
@@ -1492,6 +1493,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "horibot-bus", git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=97811d765e446276dc0ac13d6de2c35c7ad99077" },
     { name = "horilab-msgs", editable = "base/msgs" },
     { name = "horilab-policy", editable = "base/policy" },
     { name = "horilab-robot", editable = "base/robot" },
@@ -1548,24 +1550,30 @@ name = "jenga-perception"
 version = "0.1.0"
 source = { editable = "modules/perception" }
 dependencies = [
+    { name = "eclipse-zenoh" },
     { name = "horibot-bus" },
     { name = "horilab-msgs" },
+    { name = "horilab-runtime" },
     { name = "horilab-vision" },
     { name = "jenga-msgs" },
     { name = "jenga-tower" },
     { name = "numpy" },
     { name = "opencv-python" },
+    { name = "pydantic" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "eclipse-zenoh", specifier = "==1.10.2" },
     { name = "horibot-bus", git = "https://github.com/horilab/horibot?subdirectory=packages%2Fbus&rev=97811d765e446276dc0ac13d6de2c35c7ad99077" },
     { name = "horilab-msgs", editable = "base/msgs" },
+    { name = "horilab-runtime", editable = "base/runtime" },
     { name = "horilab-vision", editable = "base/vision" },
     { name = "jenga-msgs", editable = "modules/msgs" },
     { name = "jenga-tower", editable = "modules/tower" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "opencv-python", specifier = "==5.1.0.95" },
+    { name = "pydantic", specifier = ">=2.14" },
 ]
 
 [[package]]

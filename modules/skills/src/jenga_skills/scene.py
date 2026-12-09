@@ -8,6 +8,7 @@
 """
 
 import math
+from collections.abc import Mapping
 
 import numpy as np
 from numpy.typing import NDArray
@@ -77,9 +78,11 @@ def stale_tower(geom: TowerGeometry, params: JengaParams, layers: int) -> SceneS
     return SceneSet(group=TOWER, boxes={f"{TOWER}/덩어리": box})
 
 
-def pick_area_scene(blocks: list[Block], params: JengaParams) -> SceneSet:
-    """집는 자리를 본 뒤의 집는 자리 묶음. 이름은 본 차례다."""
+def pick_area_scene(blocks: Mapping[int, Block], params: JengaParams) -> SceneSet:
+    """집는 자리를 본 뒤의 집는 자리 묶음 (장면 블록 번호 → 블록). 이름은 장면 블록 번호다: 한 판에서 다시 쓰지 않아,
+    놓은 블록이 다음 탑 보기 전까지 탑 묶음에 그 이름으로 남아도 로봇 모듈의 장면에서 겹치지 않는다 (2026-12-09
+    시뮬레이션 판: 본 차례로 이름을 매기자 겹쳐 받지 않았다)."""
     return SceneSet(
         group=PICK_AREA,
-        boxes={pick_name(i): block_box(b.pose.to_matrix(), params) for i, b in enumerate(blocks)},
+        boxes={pick_name(i): block_box(b.pose.to_matrix(), params) for i, b in blocks.items()},
     )

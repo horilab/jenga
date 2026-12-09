@@ -10,7 +10,9 @@
 - 점수 = 성공 어림 × 얻는 것 − 드는 시간 − 딸린 피해. 다른 블록이 얹히거나 기댄 블록을 집으면 위 블록이 떨어지는 피해를
   얹는다: 기댄 블록부터 집고, 받침밖에 없으면 사람에게 맡긴다.
 - 다시 보기: 집기가 장면을 잘 몰라서 실패해 막힌 블록이 있거나 흩어짐이 큰 블록이 있을 때 얻을 것이 있다. 같은 장면을
-  그 자세에서 이미 봤으면 얻을 것이 없다.
+  그 자세에서 이미 봤으면 얻을 것이 없다. 블록마다의 보기 후보(`near-high:<블록>`, 걸음 3)는 그 블록의 집기가 장면을 몰라서
+  막혔을 때만 얻을 것이 있다 (과녁 둘레 지문으로 같은 장면인지 본다).
+- 장면을 몰라서 난 실패는 그 뒤 가까운 보기가 그 블록을 쟀으면 막지 않는다: 장면이 더 알게 됐다.
 - 그만두기: 막히지 않은 집기 후보가 없거나 가장 나은 것의 위 한계가 p_min 아래이고, 얻을 것 있는 보기도 없으면 "못
   한다"와 블록마다 막힌 까닭 한 줄을 낸다.
 
@@ -20,13 +22,25 @@
 import numpy as np
 
 from horilab_policy import PolicySpec, value
-from jenga_msgs import Choice, JudgeAnswer, JudgeRequest, SceneBlock, Tried
+from jenga_msgs import NEAR_HIGH, Choice, JudgeAnswer, JudgeRequest, SceneBlock, Tried
 from jenga_scene import fingerprint, same_scene
 
 PICKABLE = ("up", "leaning")
 """집기 후보가 되는 꼴"""
-UNCERTAIN = {"not_found", "no_block", "groove_weak", "outer_few", "off_center", "far_from_target"}
-"""장면을 잘 몰라서 난 실패 (다른 곳에서 보면 풀릴 수 있다)"""
+UNCERTAIN = {
+    "not_found",
+    "no_block",
+    "groove_weak",
+    "groove_edges",
+    "outer_edges",
+    "outside",
+    "fit",
+    "outer_few",
+    "off_center",
+    "far_from_target",
+}
+"""장면을 잘 몰라서 난 실패 (다른 곳에서 보면 풀릴 수 있다): 가까운 보기가 홈을 찾지 못한 까닭들
+(`jenga_perception.near`). 둘레가 다 보이는데 홈이 없으면 장면이 뒤집힘으로 두어 꼴로 막힌다"""
 NOT_PICKABLE = {
     "flipped": "뒤집혀 있어(홈이 아래) 집지 않는다",
     "side": "옆으로 서 있어 집지 않는다",
@@ -79,6 +93,8 @@ class JudgePolicy:
             return "집기 길이가 없다", False
         for t in reversed(req.tried):
             if t.key == key and not t.ok and same_scene(t.fingerprint, fp):
+                if t.outcome in UNCERTAIN and b.shape_from == "near" and b.last_seen_ms > t.t_ms:
+                    break  # 몰라서 난 실패 뒤에 가까운 보기가 그 블록을 쟀다
                 return f"같은 장면에서 이미 실패 ({t.outcome})", t.outcome in UNCERTAIN
         return "", False
 
@@ -87,12 +103,16 @@ class JudgePolicy:
         above = {b.id: [o.id for o in state.blocks if b.id in o.on] for b in state.blocks}
         picks: list[Choice] = []
         unsure = False
+        unsure_ids: set[int] = set()
+        """집기가 장면을 몰라서 막힌 블록"""
         for b in state.blocks:
             if b.slot is not None or b.exist < 0.5:
                 continue
             key, fp, sit = f"pick:{b.id}", fingerprint(state, b.id), situation(b)
             why, from_unknown = self.pick_blocked(b, key, fp, request)
             unsure |= from_unknown or b.shape == "unknown"
+            if from_unknown:
+                unsure_ids.add(b.id)
             p, upper = self.belief(request.tried, "pick", sit, rng)
             falls = len(above[b.id])
             score = p * self.gain_s - self.pick_s - falls * self.fall_s
@@ -119,8 +139,16 @@ class JudgePolicy:
         views: list[Choice] = []
         for name in request.views:
             key = f"view:{name}"
-            seen_here = any(t.key == key and same_scene(t.fingerprint, wide) for t in request.tried)
-            useful = (unsure or fuzzy) and not seen_here
+            block: int | None = None
+            view_fp = wide
+            if name.startswith(NEAR_HIGH):
+                block = int(name.removeprefix(NEAR_HIGH))
+                view_fp = fingerprint(state, block)
+            seen_here = any(
+                t.key == key and same_scene(t.fingerprint, view_fp) for t in request.tried
+            )
+            wanted = block in unsure_ids if block is not None else (unsure or fuzzy)
+            useful = wanted and not seen_here
             why = (
                 "이 자세에서 같은 장면을 이미 봤다"
                 if seen_here
@@ -130,8 +158,9 @@ class JudgePolicy:
                 Choice(
                     kind="view",
                     key=key,
+                    block=block,
                     view=name,
-                    fingerprint=wide,
+                    fingerprint=view_fp,
                     p=1.0,
                     p_upper=1.0,
                     score=(self.view_p * self.gain_s if useful else 0.0) - self.view_s,

@@ -59,6 +59,11 @@ def yaw_deg_of(T: np.ndarray) -> float:
     return math.degrees(math.atan2(T[1, 0], T[0, 0]))
 
 
+def yaw_gap_signed(a: float, b: float) -> float:
+    """길이 방향(앞뒤 같음) a에서 b를 뺀 차 [°] (−90 ~ 90)."""
+    return (a - b + 90.0) % 180.0 - 90.0
+
+
 def shape_of(T: np.ndarray) -> Shape:
     """자세로 본 꼴. 가장 곧게 선 블록 축과 그 기울기로 가른다: 두께 축이 위면 누움(위·아래로 홈이 위·뒤집힘), 폭
     축이면 옆으로 섬, 길이 축이면 끝으로 섬, 그 축이 5° 넘게 기울면 기댐."""
@@ -172,19 +177,25 @@ class Scene:
         face_vis: float = 0.0,
     ) -> None:
         """가까운 보기 하나의 답 (`jenga_perception.near.see_near`). 홈을 찾았으면 그 블록의 자리·방향을 가까운 보기
-        값으로 두고 꼴을 "홈이 위"로 둔다. 둘레가 다 보이는데(가린 몫 10 % 안) 홈 가장자리가 없으면 뒤집힘으로 둔다
-        (2026-12-08 뒤집힌 블록 세 장 모두 그랬다). 그 밖의 실패는 꼴을 바꾸지 않는다 (가림일 수 있다)."""
+        값으로 두고, 꼴은 홈이 위다: 앞 자세가 위를 보는 쪽이면 그 기울기는 두고(기댄 블록) 길이 방향만 돌리며, 아니면 눕힌
+        자세로 둔다. 둘레가 다 보이는데(가린 몫 10 % 안) 홈 가장자리가 없으면 뒤집힘으로 둔다 (2026-12-08 뒤집힌 블록 세 장
+        모두 그랬다). 그 밖의 실패는 꼴을 바꾸지 않는다 (가림일 수 있다)."""
         blk = self.blocks.get(block)
         if blk is None:
             return
         if found and block_xy_mm is not None and yaw_deg is not None:
             T = blk.T.copy()
-            c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
-            T[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            if T[2, 2] > 0.0:
+                turn = math.radians(yaw_gap_signed(yaw_deg, yaw_deg_of(T)))
+                c, s = math.cos(turn), math.sin(turn)
+                T[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ T[:3, :3]
+            else:
+                c, s = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+                T[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
             T[:2, 3] = np.asarray(block_xy_mm, float) / 1000.0
             blk.T = T
             blk.sigma_mm, blk.sigma_deg = SIGMA_NEAR_MM, SIGMA_NEAR_DEG
-            blk.shape, blk.shape_from = "up", "near"
+            blk.shape, blk.shape_from = shape_of(T), "near"
             blk.seen += 1
             blk.last_seen_ms = t_ms
             blk.touched = False
@@ -194,13 +205,16 @@ class Scene:
         self._relate()
 
     def touch(self, ids: list[int]) -> None:
-        """시도가 닿은 블록: 자세가 낡았을 수 있어 흩어짐을 키운다."""
+        """시도나 사람이 닿은 블록: 자세가 낡았을 수 있어 흩어짐을 키우고, 가까운 보기로 정한 꼴은 다음 보기의 자세에
+        맡긴다 (사람이 뒤집힌 블록을 눕혔을 수 있다)."""
         for i in ids:
             blk = self.blocks.get(i)
             if blk is not None and not blk.touched:
                 blk.touched = True
                 blk.sigma_mm *= TOUCHED_GROW
                 blk.sigma_deg *= TOUCHED_GROW
+                if blk.shape_from == "near":
+                    blk.shape, blk.shape_from = shape_of(blk.T), "pose"
 
     def remove(self, block: int) -> None:
         self.blocks.pop(block, None)

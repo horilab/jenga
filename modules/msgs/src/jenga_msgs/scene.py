@@ -19,6 +19,9 @@ ShapeFrom = Literal["pose", "near", "none"]
 """꼴의 근거: 먼 보기 자세, 가까운 보기(홈을 찾았거나 둘레는 맞는데 홈이 없음), 없음"""
 ChoiceKind = Literal["pick_place", "view", "hand_over"]
 """시도의 꼴: 집어 놓기, 다른 곳에서 보기, 사람에게 맡기기"""
+NEAR_HIGH = "near-high:"
+"""블록마다의 보기 후보 이름의 앞머리 (`near-high:<블록 번호>`): 그 블록의 홈 위에서 가까운 보기보다 더 높이 서서 다시 본다
+(0003의 9의 걸음 3). 집기가 장면을 몰라서 실패했을 때만 얻을 것이 있다"""
 
 
 class SceneBlock(Message):

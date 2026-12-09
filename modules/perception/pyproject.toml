@@ -1,21 +1,25 @@
 [project]
 name = "jenga-perception"
 version = "0.1.0"
-description = "실물 인식: 보라(Look)에 답한다. 먼 보기(블록마다 자세), 끝면 줄 읽기 (jenga docs/decisions/0006-block-recognition.md). 대결 중에 돌아 NAS를 부르지 않고, 모델은 models/의 파일로만 읽는다"
+description = "실물 인식 모듈: 보라(Look)에 버스로 답한다. 먼 보기(블록마다 자세), 끝면 줄 읽기, 가까운 보기, 놓은 블록 재기 (jenga docs/decisions/0006-block-recognition.md). 대결 중에 돌아 NAS를 부르지 않고, 모델은 models/의 파일로만 읽는다"
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    "eclipse-zenoh==1.10.2",
     # 버스의 장과 카메라 자리 (horibot 0053, 0054): 카메라·캘리브레이션 도우미
     "horibot-bus",
     "horilab-msgs",
+    "horilab-runtime",
     "horilab-vision",
     "jenga-msgs",
     "jenga-tower",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
+    "pydantic>=2.14",
 ]
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
+horilab-runtime = { workspace = true }
 horilab-vision = { workspace = true }
 jenga-msgs = { workspace = true }
 jenga-tower = { workspace = true }

@@ -8,7 +8,7 @@ import numpy as np
 
 from horilab_msgs import Pose
 from horilab_policy import decide, load_spec, make_policy, replay, seeded
-from jenga_msgs import Block, JudgeAnswer, JudgeRequest, Seen, Slot, Tried
+from jenga_msgs import NEAR_HIGH, Block, JudgeAnswer, JudgeRequest, Seen, Slot, Tried
 from jenga_policy.judge import situation
 from jenga_scene import Scene, fingerprint
 from jenga_tower.params import load_params
@@ -146,3 +146,34 @@ def test_a_block_of_unknown_shape_is_looked_at_again_before_handing_over() -> No
     answer = ask(scene, views=["jenga/보기/집는자리"])
     assert scene.state().blocks[0].shape == "unknown"
     assert not answer.cannot and answer.ranked[0].kind == "view"
+
+
+def test_a_block_not_found_up_close_is_looked_at_from_higher_only_for_that_block() -> None:
+    """블록마다의 보기 후보 (걸음 3): 가까운 보기가 홈을 못 찾아 막힌 블록에만 얻을 것이 있고, 그 블록 둘레 장면에서
+    한 번만 본다."""
+    scene = scene_of([lying(200, -150), lying(200, -60)])
+    tried = [failed(scene, 0, outcome="groove_weak")]
+    views = [f"{NEAR_HIGH}0", f"{NEAR_HIGH}1"]
+    answer = ask(scene, tried, views=views)
+    high = {c.view: c for c in answer.ranked if c.kind == "view"}
+    assert not high[f"{NEAR_HIGH}0"].blocked and high[f"{NEAR_HIGH}0"].block == 0
+    assert high[f"{NEAR_HIGH}1"].blocked, "집기가 막히지 않은 블록은 다시 볼 까닭이 없다"
+    looked = Tried(
+        key=f"view:{NEAR_HIGH}0",
+        fingerprint=fingerprint(scene.state(), 0),
+        situation="",
+        ok=True,
+        outcome="groove_weak",
+        t_ms=3000,
+    )
+    again = ask(scene, [*tried, looked], views=views)
+    assert next(c for c in again.ranked if c.view == f"{NEAR_HIGH}0").blocked
+
+
+def test_a_pick_that_failed_for_lack_of_view_reopens_after_a_near_view_measured_the_block() -> None:
+    """장면을 몰라서 난 실패 뒤에 더 위에서 본 가까운 보기가 블록을 쟀으면 같은 장면이어도 다시 집는다."""
+    scene = scene_of([lying(200, -150)])
+    tried = [failed(scene, 0, outcome="groove_weak")]
+    assert next(c for c in ask(scene, tried).ranked if c.key == "pick:0").blocked
+    scene.add_near(0, found=True, t_ms=4000, block_xy_mm=(200.3, -150.2), yaw_deg=0.4)
+    assert not next(c for c in ask(scene, tried).ranked if c.key == "pick:0").blocked

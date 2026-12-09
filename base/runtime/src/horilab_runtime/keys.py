@@ -58,6 +58,11 @@ def decisions(app: str, name: str) -> str:
     return f"{app}/decisions/{name}"
 
 
+def perception(app: str) -> str:
+    """인식에 묻기 (묻고 답): 인식 모듈이 받는다. 물음과 답은 묻는 쪽의 실행기가 수 기록에 남긴다."""
+    return f"{app}/perception/look"
+
+
 def press(app: str) -> str:
     """화면의 누름 기록 (`horilab_gateway.Press`): 백엔드가 받은 누름마다 낸다 (jenga 0005의 3)."""
     return f"{app}/screen/press"

@@ -21,7 +21,7 @@ from numpy.typing import NDArray
 from horilab_msgs import Ask, Pose
 from horilab_robot import GripAction
 from horilab_robot.fake import FakeRobot
-from jenga_msgs import Block, Look, Seen
+from jenga_msgs import Block, Look, NearFound, PlacedFound, Seen
 from jenga_skills.names import (
     PICK_VIEW,
     WAIT,
@@ -52,11 +52,15 @@ from jenga_tower import (
     slot_fit,
     spot_block,
 )
+from jenga_tower.params import SimValues
 
 GRASP_REACH = 2.0e-3
 """끝점이 홈 잡기 자세에서 이만큼 안이면 잡힌다 (0001의 블록: 닫은 손가락 끝이 2.1~2.3 mm 어긋나도 들어간다)."""
 GRASP_ALIGN = math.cos(math.radians(3.0))
 """도구 축과 손가락 방향이 홈 잡기 자세에서 이 각 안이면 잡힌다."""
+LAND_ALIGN = math.cos(math.radians(10.0))
+"""직선이 도구 축과 이 각 안으로 가면 블록 쪽으로 넣는 직선이다: 시뮬레이션 팔의 선 자리는 명령한 줄에서 1 mm쯤 비켜,
+14 mm 내려가는 직선이 도구 축과 4°쯤 어긋났다 (2026-12-09 시뮬레이션 판)"""
 SIDE_REACH = 3.0e-3
 """끝점이 나온 끝을 옆에서 무는 자세에서 이만큼 안이면 물린다."""
 PUSH_ALIGN = math.cos(math.radians(5.0))
@@ -73,6 +77,18 @@ HIGH = 6e-3
 """`high_contacts` 동안 내려놓을 때 닿는 곳이 이만큼 높다 [m]."""
 TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
 """블록 틀을 z 둘레로 180° 돌린다 (블록은 같은 모양이다)."""
+MODEL = "참값"
+"""가짜·참값 인식이 답에 적는 모델 판"""
+MATCH_MM = 15.0
+MATCH_DEG = 10.0
+"""가까운 보기의 과녁 창 (`jenga_perception.near`와 같은 값): 블록이 과녁에서 이 안, 방향이 이 안이어야 그 블록이다"""
+PLACED_WITHIN = 0.012
+"""놓은 블록을 겨눈 자리에서 이만큼 [m] 안에서 찾는다 (이웃은 가운데 사이 26 mm)"""
+NEIGHBOUR_WITHIN = 0.010
+"""이웃 자세에서 이만큼 [m] 안에 블록이 있으면 그 이웃에 대어 잰 것이다"""
+GROOVE_SEEN = math.cos(math.radians(30.0))
+"""가짜 가까운 보기: 블록 z가 위에서 이 각 안이면 홈을 찾는다(기댄 블록 포함). 아래로 이 각 안이면 뒤집혀 둘레만 보이고,
+그 사이(선 블록)는 둘레 맞춤이 안 된다 (가정)"""
 
 
 def _rot_z(a: float) -> NDArray[np.float64]:
@@ -270,7 +286,44 @@ class FakeWorld:
     ) -> tuple[float | None, float | None]:
         if self.held is not None:
             return self.contact(start, end), None
+        landed = self._land(start, end)
+        if landed is not None:
+            return landed, None
         return self._push(start, end, width, limit_percent)
+
+    def _land(self, start: NDArray[np.float64], end: NDArray[np.float64]) -> float | None:
+        """도구 축을 따라 블록 쪽으로 들어가는 직선 (집기의 홈 넣기, 기댄 블록은 그 기울기대로): 홈을 잡는 자리 가까이면
+        손가락 어깨가 윗면에 얹히는 곳(잡는 깊이)에서, 홈을 비키거나 홈이 마주 보지 않으면(뒤집힘) 손가락 끝이 마주 보는
+        면에 닿는 곳에서 선다. 닿는 곳이 없으면 None."""
+        d = end[:3, 3] - start[:3, 3]
+        run = float(np.linalg.norm(d))
+        if run < 1e-9 or float(d @ start[:3, 2]) / run < LAND_ALIGN:
+            return None
+        u = d / run
+        grip, size = self.params.grip, self.params.block
+        tip0 = start[:3, 3] + start[:3, 2] * grip.tip_beyond_tcp
+        hits: list[float] = []
+        for i, T in self.blocks.items():
+            if i == self.held:
+                continue
+            n = T[:3, 2]
+            face = n if float(n @ -u) > 0.0 else -n
+            if float(face @ -u) < GROOVE_SEEN:
+                continue  # 선 블록의 옆면 쪽: 넣는 길이 아니다
+            G = T @ T_block_tool(grip, size.thickness)
+            off = G[:3, 3] - start[:3, 3]
+            lateral = off - (off @ u) * u
+            if face is n and np.linalg.norm(lateral) <= GRASP_REACH:
+                f = float(off @ u) / run
+            else:
+                surface = T[:3, 3] + face * size.thickness / 2
+                f = float((surface - tip0) @ face) / float(d @ face)
+                local = T[:3, :3].T @ (tip0 + f * d - T[:3, 3])
+                if abs(local[0]) > size.length / 2 or abs(local[1]) > size.width / 2:
+                    continue
+            if -1e-9 <= f <= 1.0 + 1e-9:
+                hits.append(max(0.0, f))
+        return min(hits) if hits else None
 
     def _push(
         self,
@@ -363,25 +416,140 @@ class FakeWorld:
         )
 
 
-class FakePerception:
-    """가짜 인식: 보라는 물음에 가짜 세상의 블록을 답한다."""
+def _yaw(T: NDArray[np.float64]) -> float:
+    return math.atan2(float(T[1, 0]), float(T[0, 0]))
 
-    def __init__(self, world: FakeWorld, clock: Callable[[], float] = lambda: 0.0) -> None:
+
+def _half_turn_deg(a: float) -> float:
+    """블록은 반 바퀴 돌려도 같은 모양이다: 각 [°]을 −90 ~ 90으로."""
+    return (a + 90.0) % 180.0 - 90.0
+
+
+def _turned(T: NDArray[np.float64], shift: NDArray[np.float64], turn: float) -> NDArray[np.float64]:
+    """블록을 셀 xy로 shift만큼 옮기고 제 가운데에서 z 둘레로 turn [rad] 돌린다."""
+    out = T.copy()
+    out[:3, :3] = _rot_z(turn)[:3, :3] @ T[:3, :3]
+    out[:2, 3] = T[:2, 3] + shift
+    return out
+
+
+class FakePerception:
+    """가짜 인식 (참값): 보라는 물음에 가짜 세상의 블록을 답한다. 흩어짐(`noise`, 값 파일 [sim])을 주면 시뮬레이션 길의
+    참값 인식이다 (0003의 4).
+
+    - 먼 보기: 집는 자리는 치우침(12-08 pick-9에서 잰 크기, 방향은 씨앗으로) + 장마다 흩어짐, 탑은 흩어짐만 (탑 보기의
+      치우침은 아직 재지 않았다).
+    - 가까운 보기: 과녁 창 안 블록의 홈(윗면 가운데). 창 안에 블록이 없으면 no_block, 방향이 창 밖이면 far_from_target,
+      홈이 위가 아니면 groove_edges(둘레는 다 보인다: 12-08 뒤집힌 블록 세 장과 같다).
+    - 놓은 블록 재기: 겨눈 자세와 참 자세의 차. 카메라 오차가 없어 같은 사진의 이웃과의 차도 같다.
+    """
+
+    def __init__(
+        self,
+        world: FakeWorld,
+        clock: Callable[[], float] = lambda: 0.0,
+        *,
+        noise: SimValues | None = None,
+        seed: int = 0,
+    ) -> None:
         self.world = world
         self.clock = clock
+        """시각 [s]"""
+        self.noise = noise
+        self.rng = np.random.default_rng(seed)
+        self.bias = np.zeros(2)
+        """집는 자리 먼 보기의 치우침 [m]"""
+        if noise is not None:
+            angle = float(self.rng.uniform(0.0, 2 * math.pi))
+            self.bias = noise.far_bias * np.array([math.cos(angle), math.sin(angle)])
         self.looks: list[Look] = []
 
     def answer(self, q: Look) -> Seen:
         self.looks.append(q)
+        t_ms = round(self.clock() * 1000)
+        if q.what == "near":
+            assert q.target is not None
+            return Seen(t_ms=t_ms, model=MODEL, near=self._near(q.target.to_matrix()))
+        if q.what == "placed":
+            assert q.target is not None
+            others = [n.to_matrix() for n in q.neighbours]
+            return Seen(t_ms=t_ms, model=MODEL, placed=self._placed(q.target.to_matrix(), others))
+        w = self.world
         if q.what == "pick_area":
-            ids = self.world.pick_area()
+            ids, bias = w.pick_area(), self.bias
         elif q.what == "tower":
-            ids = self.world.tower_view()
+            ids, bias = w.tower_view(), np.zeros(2)
         else:
-            ids = self.world.around_tower()
-        return Seen(
-            t_ms=round(self.clock() * 1000),
-            blocks=[Block(pose=Pose.from_matrix(self.world.blocks[i])) for i in ids],
+            ids, bias = w.around_tower(), np.zeros(2)
+        blocks = [Block(pose=Pose.from_matrix(self._far(w.blocks[i], bias))) for i in ids]
+        return Seen(t_ms=t_ms, blocks=blocks, model=MODEL)
+
+    def _normal(self, sigma: float, n: int | None = None) -> Any:
+        if self.noise is None or sigma == 0.0:
+            return np.zeros(n) if n is not None else 0.0
+        return (
+            self.rng.normal(0.0, sigma, n) if n is not None else float(self.rng.normal(0.0, sigma))
+        )
+
+    def _far(self, T: NDArray[np.float64], bias: NDArray[np.float64]) -> NDArray[np.float64]:
+        if self.noise is None:
+            return T.copy()
+        shift = bias + self._normal(self.noise.far_sigma, 2)
+        return _turned(T, shift, self._normal(self.noise.far_yaw_sigma))
+
+    def _nearest(self, xyz: NDArray[np.float64], within: float) -> int | None:
+        """xyz(셀, m)에서 within 안의 가장 가까운 블록 (높이도 본다: 탑 가운데 자리는 아래층 가운데 블록과 xy가 같다,
+        2026-12-09 시뮬레이션 판)."""
+        w = self.world
+        found = [
+            (float(np.linalg.norm(T[:3, 3] - xyz)), i)
+            for i, T in w.blocks.items()
+            if i != w.held and np.linalg.norm(T[:3, 3] - xyz) <= within
+        ]
+        return min(found)[1] if found else None
+
+    def _near(self, target: NDArray[np.float64]) -> NearFound:
+        i = self._nearest(target[:3, 3], MATCH_MM * 1e-3)
+        if i is None:
+            return NearFound(found=False, why="no_block")
+        B = self.world.blocks[i]
+        if abs(_half_turn_deg(math.degrees(_yaw(B) - _yaw(target)))) > MATCH_DEG:
+            return NearFound(found=False, why="far_from_target")
+        if B[2, 2] <= -GROOVE_SEEN:
+            return NearFound(found=False, why="groove_edges", face_vis=1.0)
+        if B[2, 2] < GROOVE_SEEN:
+            return NearFound(found=False, why="outer_edges")
+        sigma = 0.0 if self.noise is None else self.noise.near_sigma
+        yaw_sigma = 0.0 if self.noise is None else self.noise.near_yaw_sigma
+        groove = B[:2, 3] + self._normal(sigma, 2)
+        yaw = math.degrees(_yaw(B) + self._normal(yaw_sigma))
+        mm = [round(float(v) * 1000, 3) for v in groove]
+        return NearFound(
+            found=True, groove_mm=mm, block_mm=mm, yaw_deg=round(yaw, 3), first="seg", face_vis=1.0
+        )
+
+    def _placed(
+        self, aim: NDArray[np.float64], neighbours: list[NDArray[np.float64]]
+    ) -> PlacedFound:
+        i = self._nearest(aim[:3, 3], PLACED_WITHIN)
+        if i is None:
+            return PlacedFound(found=False, why="no_block")
+        B = self.world.blocks[i]
+        sigma = 0.0 if self.noise is None else self.noise.near_sigma
+        yaw_sigma = 0.0 if self.noise is None else self.noise.near_yaw_sigma
+        axis = aim[:2, 0] / np.linalg.norm(aim[:2, 0])
+        across = np.array([-axis[1], axis[0]])
+        d = B[:2, 3] - aim[:2, 3] + self._normal(sigma, 2)
+        off = [round(float(d @ axis) * 1000, 3), round(float(d @ across) * 1000, 3)]
+        turn = _half_turn_deg(math.degrees(_yaw(B) - _yaw(aim) + self._normal(yaw_sigma)))
+        seen = sum(1 for N in neighbours if self._nearest(N[:3, 3], NEIGHBOUR_WITHIN) is not None)
+        return PlacedFound(
+            found=True,
+            to_aim_mm=off,
+            to_aim_deg=round(turn, 3),
+            in_photo_mm=off if seen else None,
+            in_photo_deg=round(turn, 3) if seen else None,
+            neighbours=seen,
         )
 
 

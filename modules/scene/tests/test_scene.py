@@ -167,3 +167,34 @@ def test_a_lean_without_support_or_a_lying_shape_at_a_wrong_height_is_unknown() 
     scene = Scene(PARAMS)
     scene.add_view(view([tilted, high], 1000))
     assert [b.shape for b in scene.state().blocks] == ["unknown", "unknown"]
+
+
+def test_a_near_view_of_a_leaning_block_keeps_its_tilt() -> None:
+    """기댄 블록의 홈을 찾으면 자리와 길이 방향만 고치고 기울기는 둔다 (걸음 3의 집기는 그 기울기대로 다가간다)."""
+    th = math.radians(20.0)
+    T = np.eye(4)
+    T[:3, :3] = [
+        [1.0, 0.0, 0.0],
+        [0.0, math.cos(th), -math.sin(th)],
+        [0.0, math.sin(th), math.cos(th)],
+    ]
+    T[:3, 3] = [0.15, -0.15, 0.02]
+    scene = Scene(PARAMS)
+    scene.add_view(Seen(t_ms=1000, blocks=[Block(pose=Pose.from_matrix(T))]))
+    scene.add_near(0, found=True, t_ms=1500, block_xy_mm=(151.0, -150.5), yaw_deg=2.0)
+    (b,) = scene.state().blocks
+    R = b.pose.to_matrix()
+    assert b.shape == "leaning" and b.shape_from == "near"
+    assert math.degrees(math.acos(R[2, 2])) == pytest.approx(20.0, abs=1e-6)
+    assert b.pose.xyz_mm[:2] == pytest.approx([151.0, -150.5])
+
+
+def test_a_touched_block_forgets_the_shape_the_near_view_gave() -> None:
+    """가까운 보기로 뒤집힘이라 둔 블록도 사람이 만진 뒤에는 다음 보기의 자세로 꼴을 본다 (사람이 눕혔을 수 있다)."""
+    scene = Scene(PARAMS)
+    scene.add_view(Seen(t_ms=1000, blocks=[Block(pose=Pose.from_matrix(np.eye(4)))]))
+    scene.add_near(0, found=False, t_ms=1500, why="groove_edges", face_vis=1.0)
+    assert scene.state().blocks[0].shape == "flipped"
+    scene.touch([0])
+    (b,) = scene.state().blocks
+    assert b.shape == "up" and b.shape_from == "pose"

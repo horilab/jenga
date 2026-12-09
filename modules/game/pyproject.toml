@@ -1,9 +1,11 @@
 [project]
 name = "jenga-game"
 version = "0.1.0"
-description = "게임 모듈: 처음 쌓기와 판의 흐름(지금은 로봇·세상·인식·사람·화면을 가짜 셋으로, 정책은 정책 실행기에 버스로 묻는다) (docs/decisions/0003-run-side-structure.md)"
+description = "게임 모듈: 처음 쌓기와 판의 흐름. 로봇 길은 가짜 셋, 시뮬레이션 길(시뮬레이션 로봇 모듈 + 블록 세상), 실물(버스 어댑터와 인식 모듈)이고 정책은 정책 실행기에 버스로 묻는다 (docs/decisions/0003-run-side-structure.md)"
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    # 로봇 모듈에 붙어 조종권을 받고 자세 표를 넣는다 (horibot 0050)
+    "horibot-bus",
     "horilab-msgs",
     "horilab-policy",
     "horilab-robot",

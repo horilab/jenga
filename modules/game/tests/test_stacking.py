@@ -12,7 +12,7 @@ import pytest
 
 from horilab_msgs import run
 from horilab_policy import load_spec
-from horilab_robot import GuardedLine, Line, Named, PathTo, Resume, StopCause, TakeControl
+from horilab_robot import GuardedLine, Line, PathTo, Resume, StopCause, TakeControl, ToPose
 from jenga_game import (
     BUILT,
     CANNOT_PICK,
@@ -25,7 +25,7 @@ from jenga_game import (
     build_tower,
 )
 from jenga_game.fake import PICK_AREA_FULL, FakeHuman, FakePolicies
-from jenga_msgs import Attempt, JudgeRequest
+from jenga_msgs import NEAR_HIGH, Attempt, JudgeRequest, Look, NearFound
 from jenga_scene import same_scene
 from jenga_skills import WAIT
 from jenga_skills.fake import Fakes
@@ -38,6 +38,9 @@ GEOM = TowerGeometry(P)
 # 옆으로 들어와 놓는 자리가 있는 탑 (15층 탑의 15층 왼쪽 끝처럼). 13층 탑에는 없다
 SIDE = replace(P, build=replace(P.build, side_approach=frozenset({(13, 1)})))
 JUDGE = load_spec(ROOT / "params" / "policies" / "judge-0.toml")
+MM = 1e-3
+TOP_TCP_MM = 18.0 - 4.5
+"""책상에 누운 블록의 홈을 잡은 도구 끝점 높이"""
 
 
 def setup(
@@ -73,8 +76,17 @@ def assert_no_repeat(report: StackReport) -> None:
             failed.append((t.key, t.fingerprint))
 
 
+NEAR_WHY = {
+    "no_block",
+    "groove_weak",
+    "groove_edges",
+    "outer_edges",
+    "far_from_target",
+    "not_found",
+}
+"""집기 v2: 가까운 보기가 홈을 못 찾은 까닭이 시도의 결과다"""
 OUTCOMES = {
-    "pick_place": {"placed", "missed", "high", "no_contact", "stopped"},
+    "pick_place": {"placed", "missed", "high", "no_contact", "blocked", "stopped"} | NEAR_WHY,
     "view": {"seen", "stopped"},
     "hand_over": {"handed_over", "stopped"},
 }
@@ -105,14 +117,6 @@ def assert_built(f: Fakes) -> None:
     assert all(at == WAIT for _, at in f.robot.locks), "잠금은 늘 대기 자세에서 건다"
 
 
-def stack_starts(f: Fakes) -> list[str]:
-    return [
-        q.to.name
-        for q in f.robot.log
-        if isinstance(q, PathTo) and isinstance(q.to, Named) and q.to.name.startswith("jenga/쌓기/")
-    ]
-
-
 def test_builds_all_39_blocks_refilling_the_pick_area() -> None:
     f, human = setup()
     report = build(f)
@@ -120,11 +124,13 @@ def test_builds_all_39_blocks_refilling_the_pick_area() -> None:
     assert report.placed == 39 and report.replaced == 0
     assert report.locks == [REFILL] * 7 + [BUILT]
     assert human.supply == 0
-    assert stack_starts(f)[:3] == ["jenga/쌓기/01/0", "jenga/쌓기/01/-1", "jenga/쌓기/01/+1"]
-    assert stack_starts(f)[-3:] == ["jenga/쌓기/13/0", "jenga/쌓기/13/-1", "jenga/쌓기/13/+1"]
     picks = [a for a in assert_attempts(f, report) if a.choice.kind == "pick_place"]
     assert [a.outcome for a in picks] == ["placed"] * 39
     assert all(a.goal is not None and a.choice.slot == a.goal for a in picks)
+    goals = [a.goal.key() for a in picks if a.goal is not None]
+    assert goals[:3] == [(1, 0), (1, -1), (1, 1)] and goals[-3:] == [(13, 0), (13, -1), (13, 1)]
+    # 놓은 뒤 위 보기로 잰 어긋남이 시도 기록에 든다 (가짜 세상은 겨눈 자리에 놓는다)
+    assert all(a.measured["placed_along_mm"] == 0.0 for a in picks[1:])
 
 
 def test_continues_a_tower_that_is_partly_built() -> None:
@@ -298,3 +304,39 @@ def run_five(f: Fakes, params: JengaParams) -> StackReport:
     slots = f.world.tower_slots()
     assert set(slots) == {(layer, index) for layer in range(1, 6) for index in (-1, 0, 1)}
     return report
+
+
+def test_a_block_not_found_up_close_is_seen_from_higher_and_then_picked() -> None:
+    """가까운 보기가 첫 블록의 홈을 한 번 못 찾는다 (가림): 판단이 다른 블록이 없어 그 블록을 더 위에서 다시 보는 후보를
+    고르고, 거기서 찾은 블록은 그 높이에서 다시 보고 집는다 (걸음 3)."""
+    one = replace(P, tower=replace(P.tower, layers=1))
+    f, _ = setup(prefill=1, params=one, motion_s=1.0)
+    f.robot.human = FakeHuman(f, supply=2)
+    hidden = [True]
+
+    def answer(q: object) -> object:
+        reply = f.answer(q)  # type: ignore[arg-type]
+        if isinstance(q, Look) and q.what == "near" and hidden[0]:
+            hidden[0] = False
+            return reply.model_copy(update={"near": NearFound(found=False, why="groove_weak")})  # type: ignore[union-attr]
+        return reply
+
+    policies = FakePolicies([JUDGE], 0)
+    report = run(
+        build_tower(one),
+        lambda q: policies.answer(q) if isinstance(q, JudgeRequest) else answer(q),  # type: ignore[arg-type]
+    )
+    assert report.placed == 3
+    keys = [(t.key, t.outcome) for t in report.tried]
+    assert ("pick:0", "groove_weak") in keys and (f"view:{NEAR_HIGH}0", "found") in keys
+    assert keys.index(("pick:0", "groove_weak")) < keys.index((f"view:{NEAR_HIGH}0", "found"))
+    assert ("pick:0", "held") in keys
+    near_views = [
+        q.to.pose.xyz_mm[2]  # type: ignore[union-attr]
+        for q in f.robot.log
+        if isinstance(q, PathTo) and isinstance(q.to, ToPose)
+    ]
+    high = TOP_TCP_MM + 9.5 + P.pick.near / MM + P.pick.near_high / MM
+    assert near_views[:3] == pytest.approx([high - 30.0, high, high]), (
+        "첫 보기, 더 위에서 보기, 그 높이에서 집기"
+    )

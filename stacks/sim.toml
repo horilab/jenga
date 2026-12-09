@@ -1,0 +1,38 @@
+# 걸음 3의 시뮬레이션 판 (docs/decisions/0003-run-side-structure.md의 9의 걸음 3): 시뮬레이션 로봇 모듈과 블록 세상으로
+# 처음 쌓기를 끝까지 돈다 (jenga_game의 --robot sim). 블록과 닿음, 인식(참값 + [sim]의 흩어짐), 사람은 게임 모듈 안의
+# 블록 세상이 흉내 낸다.
+#
+# 라우터와 horibot 쪽은 먼저 따로 띄운다 (게임 모듈이 뜰 때 로봇 모듈에 붙는다):
+#   (jenga)   .tools/zenohd/bin/zenohd --listen tcp/127.0.0.1:7448 --no-multicast-scouting
+#   (horibot) uv run python -m horibot_sim --port 5600
+#   (horibot) target/release/horibot-controller serve --sim 127.0.0.1:5600 --auto --pace fast
+#   (horibot) target/release/horibot-robot-module serve --robot horibot --router tcp/127.0.0.1:7448 --controller ws://127.0.0.1:5700/api
+# 자세 표는 horibot에서 낸다 (대기, 집는 자리 보기, 맨 위 보기. 덩어리로 덮은 뒤의 맨 위 보기가 5층 더 높고 막히면 두 층 더 올라가 12층까지):
+#   (horibot) uv run python -m horibot_design.studies.jenga poses 5 ../jenga/build/sim5/poses.json 1 170 180 0 tops=1-12
+# 그 뒤:
+#   uv run horilab-launch stacks/sim.toml
+
+app = "jenga"
+name = "stack-sim"
+kind = "sim"
+router = "tcp/127.0.0.1:7448"
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "runner"
+cmd = [
+    "python", "-m", "horilab_runner",
+    "--policy", "params/policies/select-0.toml",
+    "--policy", "params/policies/skill-0.toml",
+    "--policy", "params/policies/judge-0.toml",
+]
+
+[[process]]
+name = "game"
+cmd = [
+    "python", "-m", "jenga_game",
+    "--robot", "sim", "--poses", "build/sim5/poses.json", "--layers", "5", "--until", "built",
+]

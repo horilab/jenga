@@ -1,0 +1,39 @@
+# 판 A의 묶음 (docs/decisions/0009-real-data-plan.md, 0003의 9의 걸음 3): 실물 팔로 보며 쌓기. 로봇은 버스 어댑터, 인식은
+# 인식 모듈(jenga_perception)에 버스로 묻는다. 사람은 실물이다.
+#
+# 실물 팔이 움직인다: 사람이 곁에 있고 확인한 뒤에만 띄운다 (CLAUDE.md의 실물 로봇을 움직이는 날). 판 A의 첫 걸음은
+# 사진만 찍는다 (든 블록을 놓을 자리 위에서 찍은 장이 아직 없다). 이 묶음은 그 뒤다.
+#
+# 라우터와 horibot 쪽은 먼저 따로 띄운다: 라우터(7447), 로봇 모듈(→ hori1 컨트롤러), 손목 카메라 모듈, 캘리브레이션 모듈.
+# 자세 표(params/poses.json)는 그 판의 탑 자리로 horibot에서 낸다 (studies/jenga.py poses).
+#   uv run horilab-launch stacks/real.toml
+
+app = "jenga"
+name = "stack-real"
+kind = "real"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "runner"
+cmd = [
+    "python", "-m", "horilab_runner",
+    "--policy", "params/policies/select-0.toml",
+    "--policy", "params/policies/skill-0.toml",
+    "--policy", "params/policies/judge-0.toml",
+]
+
+[[process]]
+name = "perception"
+cmd = ["python", "-m", "jenga_perception"]
+start_timeout_s = 120.0
+
+[[process]]
+name = "game"
+cmd = [
+    "python", "-m", "jenga_game",
+    "--robot", "bus", "--poses", "params/poses.json", "--layers", "5", "--until", "built",
+]
