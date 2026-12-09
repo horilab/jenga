@@ -56,6 +56,20 @@ def test_only_living_holders_hold_the_card() -> None:
     assert sorted(p.name for p in root.iterdir()) == ["a.json"]
 
 
+def test_a_hold_being_written_is_not_taken_for_a_dead_one() -> None:
+    """쓰는 중인 붙잡기(이름을 바꿔 달기 전)는 읽지도 지우지도 않고, 남이 쥔 죽은 붙잡기는 다음에 지운다."""
+    root = holds_dir()
+    root.mkdir(parents=True)
+    writing = root / f"{os.getpid()}.writing"
+    writing.write_text('{"pid": ', encoding="utf-8")
+    dead = root / "b.json"
+    dead.write_text(json.dumps({"pid": dead_pid(), "reason": "옛 판"}), encoding="utf-8")
+    with dead.open(encoding="utf-8"):  # 다른 프로세스가 읽는 중 (윈도에서는 지울 수 없다)
+        assert active_holds() == []
+    assert active_holds() == []
+    assert [p.name for p in root.iterdir()] == [writing.name]
+
+
 def test_holding_lasts_until_asked_to_stop() -> None:
     done = threading.Event()
     thread = threading.Thread(

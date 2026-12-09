@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -72,7 +73,7 @@ def pid_alive(pid: int) -> bool:
 
 
 def active_holds() -> list[str]:
-    """살아 있는 실물 판 붙잡기의 까닭. 죽은 프로세스의 파일은 지운다."""
+    """살아 있는 실물 판 붙잡기의 까닭. 죽은 프로세스의 파일은 지운다 (다른 프로세스가 쥐고 있으면 다음에)."""
     root = holds_dir()
     found = []
     for path in sorted(root.glob("*.json")) if root.exists() else []:
@@ -84,8 +85,13 @@ def active_holds() -> list[str]:
         if alive:
             found.append(str(info.get("reason") or "실물 판"))
         else:
-            path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
     return found
+
+
+UNLINK_TRIES = 50
+"""붙잡기를 풀 때 지우기를 해 보는 수 (0.02 s 사이): 윈도에서는 일꾼이 읽는 동안 지울 수 없다"""
 
 
 def hold_gpu(reason: str, *, stop: Callable[[], bool] = lambda: False, poll_s: float = 1.0) -> None:
@@ -93,18 +99,26 @@ def hold_gpu(reason: str, *, stop: Callable[[], bool] = lambda: False, poll_s: f
     root = holds_dir()
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"{os.getpid()}.json"
-    path.write_text(
+    # 다 쓴 뒤 이름을 바꿔 단다: 읽는 쪽이 반쯤 쓴 파일을 죽은 붙잡기로 보고 지우지 않게
+    writing = path.with_suffix(".writing")
+    writing.write_text(
         json.dumps(
             {"pid": os.getpid(), "reason": reason, "since": datetime.now(UTC).isoformat()},
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
+    os.replace(writing, path)
     try:
         while not stop():
             time.sleep(poll_s)
     finally:
-        path.unlink(missing_ok=True)
+        for _ in range(UNLINK_TRIES):
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.02)
 
 
 def is_gpu_job(needs: dict[str, Any]) -> bool:
