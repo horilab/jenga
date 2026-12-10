@@ -20,6 +20,7 @@ from jenga_skills.names import (
     push_start,
     slot_name,
     stack_start,
+    tap_view,
     top_name,
     top_view,
     tour_view,
@@ -29,6 +30,7 @@ from jenga_skills.pull import Pulled, pull_out
 from jenga_skills.push import Pusher
 from jenga_skills.scene import block_box, game_scene, pick_area_scene, stale_tower, tower_scene
 from jenga_skills.stack import Stacked, stack
+from jenga_skills.tap import tap_arm, tap_gripper
 from jenga_skills.top import place_top
 
 __all__ = [
@@ -60,6 +62,9 @@ __all__ = [
     "stack",
     "stack_start",
     "stale_tower",
+    "tap_arm",
+    "tap_gripper",
+    "tap_view",
     "top_name",
     "top_view",
     "tour_view",

@@ -21,7 +21,7 @@ from numpy.typing import NDArray
 from horilab_msgs import Ask, Pose
 from horilab_robot import GripAction
 from horilab_robot.fake import FakeRobot
-from jenga_msgs import Block, Look, Seen
+from jenga_msgs import Block, BlockMove, Look, Seen
 from jenga_skills.names import (
     PICK_VIEW,
     WAIT,
@@ -370,9 +370,28 @@ class FakePerception:
         self.world = world
         self.clock = clock
         self.looks: list[Look] = []
+        self.before: dict[str, dict[int, NDArray[np.float64]]] = {}
+        """view → 잡아 둔 앞 장의 블록 자세 (톡 치고 보기)"""
 
     def answer(self, q: Look) -> Seen:
         self.looks.append(q)
+        t_ms = round(self.clock() * 1000)
+        if q.what == "before":
+            self.before[q.view] = {i: T.copy() for i, T in self.world.blocks.items()}
+            return Seen(t_ms=t_ms, still=True)
+        if q.what == "change":
+            # 가짜 인식에는 카메라가 없어 움직임을 셀 x·y [mm]로 답한다. 블록 번호는 가짜 세상의 번호다
+            ref = self.before.get(q.view, {})
+            moves = []
+            for i, T in self.world.blocks.items():
+                if i in ref:
+                    d = (T[:3, 3] - ref[i][:3, 3]) * 1000.0
+                    moves.append(
+                        BlockMove(
+                            block=i, u_mm=float(d[0]), v_mm=float(d[1]), spread_mm=0.0, pixels=1000
+                        )
+                    )
+            return Seen(t_ms=t_ms, moves=moves)
         if q.what == "pick_area":
             ids = self.world.pick_area()
         elif q.what == "tower":

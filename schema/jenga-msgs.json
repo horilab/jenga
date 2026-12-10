@@ -161,6 +161,46 @@
       "title": "Block",
       "type": "object"
     },
+    "BlockMove": {
+      "additionalProperties": false,
+      "description": "블록 하나가 같은 자세 두 장 사이에 장 가로·세로로 움직인 양 (보이는 면 영역의 가운데 값).",
+      "properties": {
+        "block": {
+          "description": "장면의 블록 번호",
+          "minimum": 0,
+          "title": "Block",
+          "type": "integer"
+        },
+        "u_mm": {
+          "title": "U Mm",
+          "type": "number"
+        },
+        "v_mm": {
+          "title": "V Mm",
+          "type": "number"
+        },
+        "spread_mm": {
+          "description": "영역 안 화소 움직임의 p90 − p10: 작으면 한 덩어리로 움직였다",
+          "minimum": 0.0,
+          "title": "Spread Mm",
+          "type": "number"
+        },
+        "pixels": {
+          "minimum": 0,
+          "title": "Pixels",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "block",
+        "u_mm",
+        "v_mm",
+        "spread_mm",
+        "pixels"
+      ],
+      "title": "BlockMove",
+      "type": "object"
+    },
     "CheckCollapse": {
       "additionalProperties": false,
       "description": "판 시작 뒤 \"무너졌다\" 알림이 있었는지 묻는다. 게임이 모아 둔 알림으로 바로 답한다. 답은 `Collapse`다.",
@@ -739,7 +779,9 @@
             "tower",
             "whole",
             "end_face",
-            "out_end"
+            "out_end",
+            "before",
+            "change"
           ],
           "title": "What",
           "type": "string"
@@ -755,12 +797,25 @@
           ],
           "default": null,
           "description": "end_face와 out_end에서 볼 블록의 자리"
+        },
+        "scene": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SceneState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "change에서 블록 영역을 그릴 장면 (답의 블록 번호가 이 장면의 번호다)"
         }
       },
       "required": [
         "view",
         "what",
-        "slot"
+        "slot",
+        "scene"
       ],
       "title": "Look",
       "type": "object"
@@ -1285,7 +1340,9 @@
           "items": {
             "enum": [
               "table_height",
-              "readings_differ"
+              "readings_differ",
+              "unaligned",
+              "moving"
             ],
             "type": "string"
           },
@@ -1312,6 +1369,27 @@
           },
           "title": "Frames",
           "type": "array"
+        },
+        "moves": {
+          "description": "change의 답: 블록마다 앞 장 대비 움직인 양",
+          "items": {
+            "$ref": "#/$defs/BlockMove"
+          },
+          "title": "Moves",
+          "type": "array"
+        },
+        "still": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "before의 답: 카메라가 멈춘 장을 잡았나",
+          "title": "Still"
         }
       },
       "required": [
@@ -1321,7 +1399,9 @@
         "table_z_mm",
         "warnings",
         "model",
-        "frames"
+        "frames",
+        "moves",
+        "still"
       ],
       "title": "Seen",
       "type": "object"
@@ -1583,6 +1663,179 @@
         "t"
       ],
       "title": "StepRecord",
+      "type": "object"
+    },
+    "TapRecord": {
+      "additionalProperties": false,
+      "description": "톡 하나의 기록. 흐름이 톡을 마치고 내고, 실행기가 수 기록에 남긴다. 장 자체는 판 폴더의 카메라 기록에 있고,\n장면 시각(t_before, 걸음의 t_ms, t_after)으로 찾는다.",
+      "properties": {
+        "n": {
+          "description": "이 판의 톡 차례",
+          "minimum": 1,
+          "title": "N",
+          "type": "integer"
+        },
+        "block": {
+          "minimum": 0,
+          "title": "Block",
+          "type": "integer"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Slot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sign": {
+          "description": "블록이 밀려 가는 쪽 (탑의 그 층 길이 방향의 +/−)",
+          "enum": [
+            1,
+            -1
+          ],
+          "title": "Sign",
+          "type": "integer"
+        },
+        "method": {
+          "enum": [
+            "gripper",
+            "arm"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "command_mm": {
+          "description": "과녁이 이만큼 움직이면 그친다",
+          "exclusiveMinimum": 0.0,
+          "title": "Command Mm",
+          "type": "number"
+        },
+        "gap_mm": {
+          "description": "출발 자리에서 손가락과 (트윈의) 끝면 사이",
+          "minimum": 0.0,
+          "title": "Gap Mm",
+          "type": "number"
+        },
+        "finger_mm": {
+          "description": "손가락이 출발 자리에서 간 가장 긴 거리",
+          "minimum": 0.0,
+          "title": "Finger Mm",
+          "type": "number"
+        },
+        "camera": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pose"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "장을 찍은 카메라 자세 (셀). 참값과 가짜 인식은 없다"
+        },
+        "still": {
+          "description": "앞 장을 찍을 때 카메라가 멈춰 있었나 (horilab_vision.motion.still)",
+          "title": "Still",
+          "type": "boolean"
+        },
+        "t_before": {
+          "minimum": 0,
+          "title": "T Before",
+          "type": "integer"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TapStep"
+          },
+          "title": "Steps",
+          "type": "array"
+        },
+        "t_after": {
+          "minimum": 0,
+          "title": "T After",
+          "type": "integer"
+        },
+        "after": {
+          "description": "손가락을 출발 자리로 되돌린 뒤의 움직임 (팔 톡은 마지막 걸음과 같다)",
+          "items": {
+            "$ref": "#/$defs/BlockMove"
+          },
+          "title": "After",
+          "type": "array"
+        },
+        "scene": {
+          "$ref": "#/$defs/SceneState",
+          "description": "톡 앞의 장면 (블록 번호의 뜻)"
+        }
+      },
+      "required": [
+        "n",
+        "block",
+        "slot",
+        "sign",
+        "method",
+        "command_mm",
+        "gap_mm",
+        "finger_mm",
+        "camera",
+        "still",
+        "t_before",
+        "steps",
+        "t_after",
+        "after",
+        "scene"
+      ],
+      "title": "TapRecord",
+      "type": "object"
+    },
+    "TapStep": {
+      "additionalProperties": false,
+      "description": "톡의 한 걸음: 손가락을 출발 자리에서 finger_mm까지 보낸 뒤 본 움직임 (앞 장 대비). 그리퍼 톡은 손가락이 민 채로,\n팔 톡은 팔이 출발 자리로 돌아온 뒤에 본다 (밀 때는 카메라가 팔과 같이 움직인다).",
+      "properties": {
+        "finger_mm": {
+          "description": "손가락이 출발 자리에서 간 거리 (그리퍼는 잰 폭의 반, 팔은 지킴이 직선의 끝점)",
+          "minimum": 0.0,
+          "title": "Finger Mm",
+          "type": "number"
+        },
+        "blocked": {
+          "description": "그리퍼가 그 폭 전에 막혀 섰다 / 팔의 지킴이가 걸렸다",
+          "title": "Blocked",
+          "type": "boolean"
+        },
+        "t_ms": {
+          "description": "본 장면 시각",
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        },
+        "aligned": {
+          "default": true,
+          "description": "앞 장과 맞췄다. 아니면 움직임을 몰라 톡을 그친다",
+          "title": "Aligned",
+          "type": "boolean"
+        },
+        "moves": {
+          "items": {
+            "$ref": "#/$defs/BlockMove"
+          },
+          "title": "Moves",
+          "type": "array"
+        }
+      },
+      "required": [
+        "finger_mm",
+        "blocked",
+        "t_ms",
+        "aligned",
+        "moves"
+      ],
+      "title": "TapStep",
       "type": "object"
     },
     "TowerState": {

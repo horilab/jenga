@@ -78,8 +78,11 @@ class Pusher:
         """끝면에 닿은 뒤의 탑 묶음 여유."""
         return [Margin(other=TOWER, mm=self.params.push.tower_margin / MM)]
 
-    def approach(self, T_block: NDArray[np.float64], speed_mm_s: float) -> Steps[None]:
-        """본 블록(T_block)의 끝면까지 다가간다. 끝나면 손가락이 끝면에 닿아 있다."""
+    def approach(
+        self, T_block: NDArray[np.float64], speed_mm_s: float, until: float = 0.0
+    ) -> Steps[None]:
+        """본 블록(T_block)의 끝면까지 다가간다. 끝나면 손가락이 끝면에 닿아 있다. until [m] < 0이면 끝면 그만큼 앞에
+        선다 (톡: 본 자세가 틀려도 닿지 않게)."""
         self.frame = push_frame(self.geom, self.layer, self.sign, T_block)
         yield from ask(Grip(action="move", width_mm=self.params.push.open / MM), Gripped)
         start = Named(name=push_start(self.layer, self.index, self.sign))
@@ -95,7 +98,7 @@ class Pusher:
         yield from ask(Line(to=standoff, allowed=self.fingers, exit_to=standoff), Moved)
         yield from ask(
             Line(
-                to=self.tcp(0.0),
+                to=self.tcp(until),
                 speed_mm_s=speed_mm_s,
                 allowed=self.fingers,
                 margins=self.tower,
@@ -103,7 +106,7 @@ class Pusher:
             ),
             Moved,
         )
-        self.at = 0.0
+        self.at = until
 
     def push(self, depth: float, speed_mm_s: float, guard_percent: float) -> Steps[Guarded]:
         """지킴이 있는 직선으로 손가락 끝을 처음 끝면에서 depth [m]까지 민다."""
@@ -118,10 +121,28 @@ class Pusher:
             ),
             Guarded,
         )
-        start = self.frame @ T_block_push(self.params, 0.0, self.side)
-        reached = float((done.tcp.to_matrix()[:3, 3] - start[:3, 3]) @ self.frame[:3, 0])
-        self.at = max(self.at, reached)
+        self.at = max(self.at, self._depth(done.tcp))
         return done
+
+    def go(self, depth: float, speed_mm_s: float) -> Steps[None]:
+        """지킴이 없는 직선으로 손가락 끝을 처음 끝면에서 depth [m]까지 보낸다. 끝면에 닿지 않을 거리나 이미 가 본
+        깊이에만 쓴다 (톡)."""
+        moved = yield from ask(
+            Line(
+                to=self.tcp(depth),
+                speed_mm_s=speed_mm_s,
+                allowed=self.fingers,
+                margins=self.tower,
+                exit_to=self.standoff,
+            ),
+            Moved,
+        )
+        self.at = max(self.at, depth if moved.tcp is None else self._depth(moved.tcp))
+
+    def _depth(self, tcp: Pose) -> float:
+        """도구 끝점 자세 tcp일 때 손가락 끝이 처음 끝면에서 들어간 깊이 [m]."""
+        start = self.frame @ T_block_push(self.params, 0.0, self.side)
+        return float((tcp.to_matrix()[:3, 3] - start[:3, 3]) @ self.frame[:3, 0])
 
     def back_off(self) -> Steps[None]:
         """지킴이에 선 뒤 손가락의 힘을 푼다: 조금 물러난다."""

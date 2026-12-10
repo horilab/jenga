@@ -110,6 +110,19 @@ max_retries = 3 # 꼭 빼야 하는 블록을 더 천천히 다시 미는 횟수
 back_off_mm = 2.0 # 지킴이에 선 뒤 다시 밀기 전에 물러나 손가락의 힘을 푸는 길이. 가정이다
 tower_margin_mm = 0.5 # 끝면에 닿아 밀고 물러나는 동안 장면의 탑 묶음 여유: 38 mm를 밀면 그리퍼 랙 집이 위아래 층 블록에서 2.0 mm까지 와 장면의 여유(3 mm)로는 막힌다 (horibot 재기 2 build/jenga/bench.json의 passes_margin_mm). 닿으면 부하 지킴이가 세운다 (2026-12-09 리허설)
 
+# 톡 치고 보기 (jenga_skills.tap, build/push-2026-12-09/analysis-2026-12-10.md의 "톡 치고 보기"): 끝면 gap 앞에서 떠나
+# 처음에 free, 그 뒤 step씩 가며 카메라로 과녁을 보고, 과녁이 command만큼 움직이면 그친다
+[tap]
+command_mm = 1.5 # 과녁이 이만큼 움직이면 그친다: 설계안의 "1 ~ 2 mm" 가운데
+open_mm = 32.0 # 그리퍼 톡 출발 자세의 열림 폭 (horibot studies/jenga.py TAP_OPEN과 같아야 한다)
+max_open_mm = 50.0 # 벌릴 수 있는 끝 폭: 손가락 9 mm = gap 6 + 3 (TAP_OPEN_MAX)
+gap_mm = 6.0 # 출발 자리에서 손가락과 트윈 끝면 사이: 여러 각도 탑 재기 ±1.4 mm(12-09)와 기구학 오차를 덮는다 (TAP_GAP)
+free_mm = 3.0 # 첫 걸음: gap에서 3 mm가 남아 탑 재기 오차의 두 배다
+step_mm = 0.5 # 그 뒤 걸음: 닿은 때를 이만큼으로 안다
+reach_mm = 4.0 # 팔 톡이 트윈 끝면 너머 갈 수 있는 끝: 탑 재기 오차 1.4 + command 1.5에 1 mm쯤
+push_speed_mm_s = 3.0 # 팔 톡의 미는 빠르기: 12-09 밀기와 같다
+guard_percent = 15.0 # 팔 톡의 지킴이 기준 (안전 그물): 12-09 밀기와 같다. 12-09에 3 mm/s 지킴이 직선 150개 가운데 셋이 다가가기 1.0 ~ 1.2초 뒤 J2·J3 15.6 %로 헛걸렸고 끝면에서 민 0.85초 토막은 10.4 % 안이라, 팔 톡의 지킴이 직선은 걸음마다 새 step만 간다 (기준을 움직인 뒤 잡는 고침 전)
+
 # 빼기: 반대편으로 나온 끝을 옆에서 위아래로 물어 뺀다 (studies/jenga.py의 side_grab_poses)
 [extract]
 open_mm = 30.0 # 물러 갈 때의 열림 폭: 두께 18 mm에 6 mm씩 (OPEN_SIDE)

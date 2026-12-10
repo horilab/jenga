@@ -16,6 +16,7 @@
 | `jenga/밀기/{층}/{자리}/{sign}` | 그 자리 블록을 층의 길이 방향 × sign 쪽으로 밀기 시작하는 곳 (끝면 앞 30 mm) |
 | `jenga/잡기/{층}/{자리}/{sign}/옆{eta}` | sign 쪽으로 나온 끝을 옆에서 물러 가기 시작하는 곳 (도구 축 eta) |
 | `jenga/놓기/{층}/{자리}/{sign}/{eta}` | 옆에서 문 블록을 그 층의 자리에 sign 쪽으로 내밀어 놓기 시작하는 곳 (도구 축 eta) |
+| `jenga/톡/{층}/{자리}/{sign}` | 그 자리 블록을 sign 쪽으로 그리퍼 톡 하는 자세: 손가락 바깥 면이 끝면 6 mm 앞, 열림 32 mm (2026-12-10) |
 """
 
 import re
@@ -51,6 +52,12 @@ def tour_view(n: int) -> str:
 def end_view(layer: int, index: int, face: int) -> str:
     """자리 (layer, index) 블록의 face 쪽 끝면을 보는 자세."""
     return f"jenga/보기/끝면/{layer:02d}/{_INDEX[index]}/{_SIGN[face]}"
+
+
+def tap_view(layer: int, index: int, sign: int) -> str:
+    """그리퍼 톡 자세의 이름이자, 톡의 앞 장과 뒤 장을 잇는 보기 이름. 팔 톡은 끝면에 닿은 자세에서 보므로 이 이름이
+    자세 표에 없어도 보기 이름으로 쓴다."""
+    return f"jenga/톡/{layer:02d}/{_INDEX[index]}/{_SIGN[sign]}"
 
 
 def stack_start(layer: int, index: int) -> str:
@@ -105,6 +112,7 @@ _PATTERNS = {
     "push": re.compile(rf"jenga/밀기/{_L}/{_I}/{_S}"),
     "grab": re.compile(rf"jenga/잡기/{_L}/{_I}/{_S}/옆{_S}"),
     "place": re.compile(rf"jenga/놓기/{_L}/{_I}/{_S}/{_S}"),
+    "tap": re.compile(rf"jenga/톡/{_L}/{_I}/{_S}"),
 }
 
 
@@ -124,6 +132,8 @@ class Reach:
     """맨 위를 보는 자세의 층"""
     tour: tuple[str, ...]
     """다시 보기의 보는 자세, 도는 차례대로"""
+    taps: frozenset[tuple[int, int, int]] = frozenset()
+    """그리퍼 톡 자세 (층, 자리, sign). 없는 블록은 팔 톡(밀기 자세)으로 친다"""
 
     @classmethod
     def from_names(cls, names: Iterable[str]) -> "Reach":
@@ -134,6 +144,7 @@ class Reach:
         ends: set[tuple[int, int, int]] = set()
         tops: set[int] = set()
         tour: list[tuple[int, str]] = []
+        taps: set[tuple[int, int, int]] = set()
         for name in names:
             kind, m = next(
                 ((k, m) for k, p in _PATTERNS.items() if (m := p.fullmatch(name)) is not None),
@@ -154,6 +165,8 @@ class Reach:
                 grab.add((int(g[0]), _INDEX_OF[g[1]], _SIGN_OF[g[2]], _SIGN_OF[g[3]]))
             elif kind == "place":
                 place.add((int(g[0]), _INDEX_OF[g[1]], _SIGN_OF[g[2]], _SIGN_OF[g[3]]))
+            elif kind == "tap":
+                taps.add((int(g[0]), _INDEX_OF[g[1]], _SIGN_OF[g[2]]))
         return cls(
             push=frozenset(push),
             grab=frozenset(grab),
@@ -161,6 +174,7 @@ class Reach:
             ends=frozenset(ends),
             tops=frozenset(tops),
             tour=tuple(name for _, name in sorted(tour)),
+            taps=frozenset(taps),
         )
 
     def ways(self, layer: int, index: int) -> list[tuple[int, int]]:

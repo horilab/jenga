@@ -26,6 +26,7 @@ from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import SelectAnswer, SelectRequest, SkillAnswer, SkillRequest
 from jenga_msgs.poses import PoseTable
 from jenga_msgs.scene import Attempt, JudgeAnswer, JudgeRequest
+from jenga_msgs.tap import TapRecord
 from jenga_msgs.tower import TowerState
 
 MODELS: tuple[type[BaseModel], ...] = (
@@ -40,6 +41,7 @@ MODELS: tuple[type[BaseModel], ...] = (
     JudgeRequest,
     JudgeAnswer,
     Attempt,
+    TapRecord,
     StartGame,
     GameStart,
     ConfirmMove,

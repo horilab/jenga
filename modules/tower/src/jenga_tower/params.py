@@ -167,6 +167,31 @@ class PushValues:
 
 
 @dataclass(frozen=True)
+class TapValues:
+    """톡 치고 보기 (`jenga_skills.tap`). 손가락은 끝면 gap 앞에서 떠나 처음에 free, 그 뒤 step씩 가며 카메라로
+    과녁을 보고, 과녁이 command만큼 움직이면 그친다. 길이는 m, 빠르기는 m/s다."""
+
+    command: float
+    """과녁이 이만큼 움직이면 그친다"""
+    open: float
+    """그리퍼 톡 출발 자세의 열림 폭 (horibot studies/jenga.py의 TAP_OPEN과 같아야 한다)"""
+    max_open: float
+    """그리퍼 톡에서 벌릴 수 있는 끝 폭 (TAP_OPEN_MAX)"""
+    gap: float
+    """출발 자리에서 손가락과 (트윈의) 끝면 사이 (그리퍼 톡은 TAP_GAP과 같아야 한다)"""
+    free: float
+    """첫 걸음: 끝면에 닿지 않을 만큼 한 번에 간다"""
+    step: float
+    """그 뒤 걸음"""
+    reach: float
+    """팔 톡이 (트윈의) 끝면 너머 갈 수 있는 끝"""
+    push_speed: float
+    """팔 톡의 미는 빠르기"""
+    guard_percent: float
+    """팔 톡의 지킴이 기준 [%] (안전 그물. 멈춤은 카메라로 한다)"""
+
+
+@dataclass(frozen=True)
 class ExtractValues:
     """빼기: 반대편으로 나온 끝을 옆에서 물어 뺀다 (0001, 0003의 3). 길이는 m, 빠르기는 m/s다."""
 
@@ -283,6 +308,7 @@ class JengaParams:
     top: TopValues
     scene: SceneValues
     heat: HeatValues
+    tap: TapValues
 
 
 def _table(data: dict[str, Any], name: str, keys: set[str]) -> dict[str, Any]:
@@ -326,7 +352,55 @@ TABLES = {
     "top",
     "scene",
     "heat",
+    "tap",
 }
+
+TAP_KEYS = {
+    "command_mm",
+    "open_mm",
+    "max_open_mm",
+    "gap_mm",
+    "free_mm",
+    "step_mm",
+    "reach_mm",
+    "push_speed_mm_s",
+    "guard_percent",
+}
+
+
+def _tap(table: dict[str, Any]) -> TapValues:
+    tap = TapValues(
+        command=float(table["command_mm"]) * MM,
+        open=float(table["open_mm"]) * MM,
+        max_open=float(table["max_open_mm"]) * MM,
+        gap=float(table["gap_mm"]) * MM,
+        free=float(table["free_mm"]) * MM,
+        step=float(table["step_mm"]) * MM,
+        reach=float(table["reach_mm"]) * MM,
+        push_speed=float(table["push_speed_mm_s"]) * MM,
+        guard_percent=float(table["guard_percent"]),
+    )
+    _positive(
+        "tap",
+        {
+            "command_mm": tap.command,
+            "open_mm": tap.open,
+            "max_open_mm": tap.max_open,
+            "gap_mm": tap.gap,
+            "free_mm": tap.free,
+            "step_mm": tap.step,
+            "reach_mm": tap.reach,
+            "push_speed_mm_s": tap.push_speed,
+            "guard_percent": tap.guard_percent,
+        },
+    )
+    if tap.free >= tap.gap:
+        raise ValueError("[tap]의 free_mm는 gap_mm보다 짧아야 한다 (첫 걸음은 끝면에 닿지 않는다)")
+    if (tap.max_open - tap.open) / 2 < tap.gap + tap.command:
+        raise ValueError("[tap]의 그리퍼는 손가락이 gap_mm + command_mm를 갈 만큼 벌려야 한다")
+    if tap.reach < tap.command:
+        raise ValueError("[tap]의 reach_mm는 command_mm보다 길어야 한다")
+    return tap
 
 
 def _groove(table: dict[str, Any], block: BlockSize) -> GrooveShape:
@@ -737,6 +811,7 @@ def parse(data: dict[str, Any]) -> JengaParams:
         top=top,
         scene=scene,
         heat=heat,
+        tap=_tap(_table(data, "tap", TAP_KEYS)),
     )
 
 

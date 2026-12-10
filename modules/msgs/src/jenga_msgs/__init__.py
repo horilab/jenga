@@ -42,12 +42,14 @@ from jenga_msgs.scene import (
     ShapeFrom,
     Tried,
 )
+from jenga_msgs.tap import BlockMove, TapMethod, TapRecord, TapStep
 from jenga_msgs.tower import Axis, Block, Face, Slot, TowerState
 
 __all__ = [
     "Attempt",
     "Axis",
     "Block",
+    "BlockMove",
     "CheckCollapse",
     "Choice",
     "ChoiceKind",
@@ -84,6 +86,9 @@ __all__ = [
     "SkillRequest",
     "Slot",
     "StartGame",
+    "TapMethod",
+    "TapRecord",
+    "TapStep",
     "TowerState",
     "Tried",
 ]
