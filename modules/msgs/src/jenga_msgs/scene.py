@@ -17,8 +17,8 @@ Shape = Literal["up", "flipped", "side", "end", "leaning", "unknown"]
 """블록 꼴: 홈이 위로 누움, 뒤집혀 누움(점 없는 밑면이 위), 긴 옆면으로 섬, 끝면으로 섬, 기댐, 모름"""
 ShapeFrom = Literal["pose", "near", "none"]
 """꼴의 근거: 먼 보기 자세, 가까운 보기(홈을 찾았거나 둘레는 맞는데 홈이 없음), 없음"""
-ChoiceKind = Literal["pick_place", "view", "hand_over"]
-"""시도의 꼴: 집어 놓기, 다른 곳에서 보기, 사람에게 맡기기"""
+ChoiceKind = Literal["pick_place", "view", "hand_over", "tap", "skip"]
+"""시도의 꼴: 집어 놓기, 다른 곳에서 보기, 사람에게 맡기기, 톡 치기, 과녁 넘기기 (톡 판단)"""
 
 
 class SceneBlock(Message):

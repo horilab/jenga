@@ -216,7 +216,9 @@
           "enum": [
             "pick_place",
             "view",
-            "hand_over"
+            "hand_over",
+            "tap",
+            "skip"
           ],
           "title": "Kind",
           "type": "string"
@@ -781,7 +783,8 @@
             "end_face",
             "out_end",
             "before",
-            "change"
+            "change",
+            "twin"
           ],
           "title": "What",
           "type": "string"
@@ -808,14 +811,30 @@
             }
           ],
           "default": null,
-          "description": "change에서 블록 영역을 그릴 장면 (답의 블록 번호가 이 장면의 번호다)"
+          "description": "before·change·twin에서 블록 영역을 그릴 장면 (답의 블록 번호가 이 장면의 번호다)"
+        },
+        "frames": {
+          "anyOf": [
+            {
+              "maximum": 30,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "before·twin에서 받아 깊이를 겹칠 장 수 (없으면 인식의 기본): 다시 보기의 \"장 수\"다",
+          "title": "Frames"
         }
       },
       "required": [
         "view",
         "what",
         "slot",
-        "scene"
+        "scene",
+        "frames"
       ],
       "title": "Look",
       "type": "object"
@@ -1342,7 +1361,8 @@
               "table_height",
               "readings_differ",
               "unaligned",
-              "moving"
+              "moving",
+              "depth_sparse"
             ],
             "type": "string"
           },
@@ -1390,6 +1410,30 @@
           "default": null,
           "description": "before의 답: 카메라가 멈춘 장을 잡았나",
           "title": "Still"
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeenQuality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "이 장이 잘 보였나 (재지 않았으면 없다)"
+        },
+        "fix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TwinFix"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "이 장으로 맞춘 트윈 옮김 (장면이 있고 맞출 점이 있을 때만)"
         }
       },
       "required": [
@@ -1401,9 +1445,86 @@
         "model",
         "frames",
         "moves",
-        "still"
+        "still",
+        "quality",
+        "fix"
       ],
       "title": "Seen",
+      "type": "object"
+    },
+    "SeenQuality": {
+      "additionalProperties": false,
+      "description": "장이 잘 보였나 (2026-12-11, jenga CLAUDE.md \"큰 방향\" 2번): 판단이 다시 보기와 그 방식(거리·각도·노출·장 수)을\n고르는 재료다. 장면(트윈) 블록이 장에 그려진 화소에서 잰다. 장면이 없으면 인식이 블록으로 본 화소에서 잰다.",
+      "properties": {
+        "pixels": {
+          "description": "잰 화소 수",
+          "minimum": 0,
+          "title": "Pixels",
+          "type": "integer"
+        },
+        "depth_read": {
+          "description": "깊이가 읽힌 몫",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Depth Read",
+          "type": "number"
+        },
+        "depth_match": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "깊이가 트윈 면에서 `[look] match_mm` 안인 몫 (장면이 없으면 없다)",
+          "title": "Depth Match"
+        },
+        "depth_offset_mm": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "맞는 화소에서 잰 깊이 − 트윈 깊이의 가운데 값: +면 실제가 트윈보다 카메라에서 멀다",
+          "title": "Depth Offset Mm"
+        },
+        "washed": {
+          "description": "왼쪽 눈 영상이 하얗게 날아간(250 이상) 몫",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Washed",
+          "type": "number"
+        },
+        "distance_mm": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "잰 화소까지 카메라 z의 가운데 값 (트윈 깊이, 장면이 없으면 잰 깊이)",
+          "title": "Distance Mm"
+        }
+      },
+      "required": [
+        "pixels",
+        "depth_read",
+        "depth_match",
+        "depth_offset_mm",
+        "washed",
+        "distance_mm"
+      ],
+      "title": "SeenQuality",
       "type": "object"
     },
     "SelectAnswer": {
@@ -1771,6 +1892,24 @@
         "scene": {
           "$ref": "#/$defs/SceneState",
           "description": "톡 앞의 장면 (블록 번호의 뜻)"
+        },
+        "shift_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "그리퍼 톡 출발 자세를 자세 표의 자세에서 옮긴 양 (셀) [mm]: 자세 표를 셈한 뒤 다시 본 장들로 고친 과녁 자리의\n차다 (트윈 옮김, 2026-12-11). 없으면 자세 표 그대로",
+          "title": "Shift Mm"
         }
       },
       "required": [
@@ -1788,7 +1927,8 @@
         "steps",
         "t_after",
         "after",
-        "scene"
+        "scene",
+        "shift_mm"
       ],
       "title": "TapRecord",
       "type": "object"
@@ -1934,6 +2074,57 @@
         "t_ms"
       ],
       "title": "Tried",
+      "type": "object"
+    },
+    "TwinFix": {
+      "additionalProperties": false,
+      "description": "장 하나로 맞춘 트윈 옮김 (2026-12-11): 장면 블록을 다 같이 shift_mm만큼 옮기면 잰 깊이 점이 트윈 면에 가장 잘\n맞는다 (점-면 거리, 옮김 3자유도). 장이 잡아 주는 쪽은 본 면의 법선이 펼치는 쪽뿐이다: 탑 옆면 하나만 보면 그 법선\n쪽만 잡히고, 나머지 쪽은 0에 둔다. 팔 셈 카메라 자세가 틀어진 만큼(12-10 톡 자세에서 10 mm쯤 가설)을 이것으로 본다.",
+      "properties": {
+        "shift_mm": {
+          "description": "옮김 (셀 좌표) [mm]",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "title": "Shift Mm",
+          "type": "array"
+        },
+        "normals": {
+          "description": "맞춘 점의 면 법선 n의 n nᵀ 평균 (3×3, 대각합 1): 쪽 d가 잡힌 정도는 dᵀ·normals·d다 (0이면 안 잡힘)",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "title": "Normals",
+          "type": "array"
+        },
+        "rms_mm": {
+          "description": "맞춘 뒤 남은 점-면 거리의 rms",
+          "minimum": 0.0,
+          "title": "Rms Mm",
+          "type": "number"
+        },
+        "points": {
+          "description": "맞춘 점 수",
+          "minimum": 0,
+          "title": "Points",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shift_mm",
+        "normals",
+        "rms_mm",
+        "points"
+      ],
+      "title": "TwinFix",
       "type": "object"
     }
   },

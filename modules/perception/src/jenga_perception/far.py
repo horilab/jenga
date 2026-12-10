@@ -11,6 +11,8 @@
    params의 same_end 안): 같으면 믿음을 그대로 두고, 줄을 못 읽으면 NO_LINE배, 다르면 DIFFER배에 경고를 낸다.
 6. 믿음 = 모델 점수 × 나온 장의 몫 × 평면이 고른 정도 × 크기가 맞는 정도 × 5의 몫.
 7. 볼 곳 둘레의 책상 높이를 잰다 (0006의 5).
+8. 잘 보였나 (`jenga_perception.quality`, 2026-12-11): 모델이 블록 면으로 본 화소(3의 묶음)에서 깊이가 읽힌 몫,
+   하얗게 날아간 몫, 잰 거리. 조각이 없으면 화소 0이다.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from horilab_vision.depth import fit_plane, in_box, median_depth, moved, points_
 from horilab_vision.models import Piece
 from jenga_msgs import Axis, Block, Face, Seen, SeenWarning
 from jenga_perception.hold import Hold
+from jenga_perception.quality import measure
 from jenga_perception.stripes import EndRead, read_end
 from jenga_tower.geometry import TowerGeometry
 from jenga_tower.params import JengaParams
@@ -314,6 +317,12 @@ def see_far(
             fits.append(fit)
             reads.append(read)
             agreement.append(agree)
+    pieces = np.zeros(depth.shape, bool)
+    if crop is not None:
+        x0, y0, x1, y1 = crop
+        for v in voted:
+            pieces[y0:y1, x0:x1] |= v.mask
+    middle = hold.images[len(hold.images) // 2]
     seen = Seen(
         t_ms=hold.t_ms,
         blocks=blocks,
@@ -322,5 +331,6 @@ def see_far(
         warnings=warnings,
         model=model,
         frames=list(hold.frames),
+        quality=measure(middle[:, :, 0] if middle.ndim == 3 else middle, depth, pieces),
     )
     return FarSeen(seen=seen, fits=fits, reads=reads, agreement=agreement, voted=voted, crop=crop)

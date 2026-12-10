@@ -22,8 +22,8 @@
 
 import math
 
-from horilab_msgs import Noted, Steps, ask
-from horilab_robot import Grip, Gripped, Line, Moved, Named, PathTo
+from horilab_msgs import Noted, Pose, Steps, ask
+from horilab_robot import Grip, Gripped, Line, Moved, Named, PathTo, ToPose
 from jenga_msgs import BlockMove, Look, SceneState, Seen, Slot, TapRecord, TapStep
 from jenga_skills.names import tap_view
 from jenga_skills.push import MM, Pusher
@@ -58,13 +58,25 @@ def tap_gripper(
     max_open_mm: float,
     free_mm: float,
     step_mm: float,
+    shift_mm: tuple[float, float, float] | None = None,
 ) -> Steps[TapRecord]:
     """옆 블록(장면 번호 block)을 그리퍼로 톡 치고 응답을 기록한다. 톡 자세의 손가락은 끝면 gap_mm 앞이고, 그리퍼는
-    open_mm에서 max_open_mm까지 넓힌다: 미는 손가락이 처음에 free_mm, 그 뒤 step_mm씩 간다 (폭은 그 두 배)."""
+    open_mm에서 max_open_mm까지 넓힌다: 미는 손가락이 처음에 free_mm, 그 뒤 step_mm씩 간다 (폭은 그 두 배).
+    shift_mm이 있으면 자세 표의 톡 자세에 선 뒤 끝점을 그만큼(셀) 더 옮겨 선다: 자세 표를 셈한 뒤 다시 본 장들로 고친
+    과녁 자리의 차다 (트윈 옮김, 2026-12-11). 장면(scene)은 이미 고친 것이다."""
     view = tap_view(layer, index, sign)
     yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
-    yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
-    before = yield from ask(Look(view=view, what="before"), Seen)
+    moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
+    if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
+        if moved.tcp is None:
+            raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
+        x, y, z = moved.tcp.xyz_mm
+        to = Pose(
+            xyz_mm=[x + shift_mm[0], y + shift_mm[1], z + shift_mm[2]],
+            quat_xyzw=moved.tcp.quat_xyzw,
+        )
+        yield from ask(PathTo(to=ToPose(pose=to), precise=True), Moved)
+    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
     steps: list[TapStep] = []
     held = False
     for width in _ladder(open_mm, max_open_mm, 2 * free_mm, 2 * step_mm):
@@ -101,6 +113,7 @@ def tap_gripper(
         t_after=after.t_ms,
         after=after.moves,
         scene=scene,
+        shift_mm=None if shift_mm is None else list(shift_mm),
     )
     yield from ask(record, Noted)
     return record
@@ -131,7 +144,7 @@ def tap_arm(
     start = -gap_mm * MM
     yield from pusher.approach(T_block, approach_speed_mm_s, until=start)
     home = pusher.tcp(start)
-    before = yield from ask(Look(view=view, what="before"), Seen)
+    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
     steps: list[TapStep] = []
     after = before
     for k, depth in enumerate(_ladder(start, reach_mm * MM, free_mm * MM, step_mm * MM)):

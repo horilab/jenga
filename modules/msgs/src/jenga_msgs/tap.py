@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from horilab_msgs import Message, Note, Pose
+from horilab_msgs import Message, Note, Pose, Vec3
 from jenga_msgs.scene import SceneState
 from jenga_msgs.tower import Slot
 
@@ -75,3 +75,6 @@ class TapRecord(Note):
     """손가락을 출발 자리로 되돌린 뒤의 움직임 (팔 톡은 마지막 걸음과 같다)"""
     scene: SceneState
     """톡 앞의 장면 (블록 번호의 뜻)"""
+    shift_mm: Vec3 | None = None
+    """그리퍼 톡 출발 자세를 자세 표의 자세에서 옮긴 양 (셀) [mm]: 자세 표를 셈한 뒤 다시 본 장들로 고친 과녁 자리의
+    차다 (트윈 옮김, 2026-12-11). 없으면 자세 표 그대로"""

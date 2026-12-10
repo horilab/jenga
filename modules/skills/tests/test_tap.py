@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from horilab_msgs import run
-from horilab_robot import Grip, GuardedLine, Line, Named, PathTo
+from horilab_robot import Grip, GuardedLine, Line, Named, PathTo, ToPose
 from jenga_msgs import Look, SceneState, TapRecord
 from jenga_skills import Pusher, Reach, slot_name, tap_arm, tap_gripper, tap_view
 from jenga_skills.fake import Fakes, fake_table
@@ -43,6 +43,29 @@ def test_a_gripper_tap_widens_by_expanding_watching_then_moves_back() -> None:
     assert record.method == "gripper" and record.gap_mm == 6.0
     assert [s.finger_mm for s in record.steps] == [1.0 * k for k in range(1, 10)]
     assert record.finger_mm == 9.0 and not any(s.blocked for s in record.steps)
+
+
+def test_a_gripper_tap_stands_off_by_the_twin_fix() -> None:
+    """다시 본 장들로 과녁 자리를 6 mm 고쳤으면, 자세 표의 톡 자세에 선 뒤 끝점을 그만큼 옮겨 서고 기록에 남긴다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = SceneState(t_ms=0, blocks=[])
+    shift = (6.0, -1.0, 0.5)
+    record = run(
+        tap_gripper(8, -1, 1, 1, 5, scene, 1.5, 6.0, 32.0, 50.0, 0.0, 1.0, shift_mm=shift),
+        f.answer,
+    )
+    paths = [q for q in f.robot.log if isinstance(q, PathTo)]
+    assert paths[0].to == Named(name=view)
+    assert isinstance(paths[1].to, ToPose) and paths[1].precise
+    named = poses[view].xyz_mm
+    assert paths[1].to.pose.xyz_mm == pytest.approx(
+        [a + b for a, b in zip(named, shift, strict=True)]
+    )
+    assert paths[1].to.pose.quat_xyzw == poses[view].quat_xyzw
+    assert record.shift_mm == list(shift)
 
 
 def test_a_gripper_tap_that_gets_blocked_stops_and_releases() -> None:

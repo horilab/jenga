@@ -108,7 +108,7 @@ def test_change_answers_against_the_held_before_shot() -> None:
     a = texture()
     b = moved_right(a)
     shots = FakeShots([shot(a, a, a), shot(b, b, t_ms=2000)])
-    looks = ChangeLooks(shots, HALF)
+    looks = ChangeLooks(shots, HALF, match=0.03, match_min=0.5)
     before = looks.answer(Look(view="v", what="before"))
     assert before.still and before.t_ms == 1000 and not before.warnings
     seen = looks.answer(Look(view="v", what="change", scene=scene()))
@@ -122,15 +122,66 @@ def test_before_waits_until_the_shots_stop_moving() -> None:
     a = texture()
     shifted = np.roll(a, 40, axis=1)  # 카메라가 아직 흔들린다
     shots = FakeShots([shot(a, shifted, a), shot(a, a, a)])
-    seen = ChangeLooks(shots, HALF).answer(Look(view="v", what="before"))
+    seen = ChangeLooks(shots, HALF, match=0.03, match_min=0.5).answer(Look(view="v", what="before"))
     assert seen.still and len(shots.tags) == 2
 
 
 def test_a_flat_change_is_unaligned_and_a_change_needs_a_before() -> None:
     flat = np.full((360, 640), 128, np.uint8)
-    looks = ChangeLooks(FakeShots([shot(flat, flat, flat), shot(flat, flat)]), HALF)
+    looks = ChangeLooks(
+        FakeShots([shot(flat, flat, flat), shot(flat, flat)]), HALF, match=0.03, match_min=0.5
+    )
     with pytest.raises(ValueError):
         looks.answer(Look(view="v", what="change", scene=scene()))
     looks.answer(Look(view="v", what="before"))
     seen = looks.answer(Look(view="v", what="change", scene=scene()))
     assert "unaligned" in seen.warnings and seen.moves == []
+
+
+def depth_shot(depth: float, t_ms: int = 1000) -> Shot:
+    """끝면까지 깊이가 depth [m]인 (0이면 깊이가 없는) 장 셋."""
+    a = texture()
+    d = np.full(a.shape, depth, np.float32)
+    return Shot(
+        grays=(a, a, a),
+        depths=(d, d, d),
+        K=K,
+        T_cam=np.eye(4),
+        t_ms=t_ms,
+        frames=("1", "2", "3"),
+    )
+
+
+def test_before_with_a_scene_says_how_well_the_twin_was_seen() -> None:
+    """장면이 있으면 앞 장도 잘 보였나를 잰다: 깊이가 트윈 끝면과 맞으면 맞는 몫 1이고, 실제가 4 mm 멀면 그 차가
+    나온다. 깊이가 없으면(12-10 그리퍼 톡 자세처럼) depth_sparse다."""
+    looks = ChangeLooks(
+        FakeShots([depth_shot(Z), depth_shot(Z + 0.004), depth_shot(0.0)]),
+        HALF,
+        match=0.03,
+        match_min=0.5,
+    )
+    good = looks.answer(Look(view="v", what="before", scene=scene()))
+    q = good.quality
+    assert q is not None and q.pixels > 1000 and q.depth_read == 1.0 and q.depth_match == 1.0
+    assert q.depth_offset_mm is not None and abs(q.depth_offset_mm) < 0.01
+    assert q.distance_mm is not None and abs(q.distance_mm - Z * 1000) < 0.01
+    assert "depth_sparse" not in good.warnings
+    assert good.fix is not None and np.allclose(good.fix.shift_mm, 0.0, atol=0.01)
+    far = looks.answer(Look(view="v", what="twin", scene=scene()))
+    assert far.quality is not None and far.quality.depth_offset_mm is not None
+    assert abs(far.quality.depth_offset_mm - 4.0) < 0.01
+    # 끝면이 카메라를 본다 (블록 x = 카메라 z): 트윈을 카메라에서 4 mm 멀리 옮기면 맞는다
+    assert far.fix is not None and abs(far.fix.shift_mm[2] - 4.0) < 0.05
+    assert far.fix.held([0.0, 0.0, 1.0]) > 0.99
+    blind = looks.answer(Look(view="v", what="before", scene=scene()))
+    assert blind.quality is not None and blind.quality.depth_read == 0.0
+    assert blind.quality.depth_match == 0.0 and "depth_sparse" in blind.warnings
+    assert blind.fix is None
+    assert "v" in looks.before
+
+
+def test_without_a_scene_there_is_no_quality() -> None:
+    looks = ChangeLooks(FakeShots([depth_shot(0.0)]), HALF, match=0.03, match_min=0.5)
+    seen = looks.answer(Look(view="v", what="before"))
+    assert seen.quality is None and not seen.warnings

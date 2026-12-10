@@ -13,7 +13,9 @@
 `ChangeLooks`가 `Look` before·change에 답한다: before는 잇단 장이 멈출 때까지 받아 view 이름으로 잡아 두고, change는
 지금 장을 그 앞 장과 견준다. 장은 `Shots`(실물은 `bus_shots`: horibot 카메라 모듈의 장 묻기와 찍은 때의 팔 셈 카메라
 자리, horibot 0053·0054)에서 온다. 톡 자세에서는 책상이 장에 없을 수 있어 책상 평면 고침을 하지 않는다: 움직임 셈은
-같은 자세 두 장이라 카메라 자리가 들지 않고, 카메라 자리는 블록 영역을 그리는 데만 쓴다.
+같은 자세 두 장이라 카메라 자리가 들지 않고, 카메라 자리는 블록 영역을 그리는 데만 쓴다. 물음에 장면이 있으면
+before·change 모두 그 장이 잘 보였나(`jenga_perception.quality`)를 재어 답에 싣고, 트윈과 맞는 몫이 match_min 아래면
+`depth_sparse`를 단다: 판단이 그것을 보고 다른 방식으로 다시 본다 (2026-12-11).
 """
 
 from __future__ import annotations
@@ -28,11 +30,14 @@ from horibot_bus.calibration import Calibration
 from horibot_bus.camera import Camera
 
 from horilab_msgs import Pose
+from horilab_vision.depth import median_depth
 from horilab_vision.motion import Motion, same_pose_motion, still
 from horilab_vision.render import Block, Drawn, render
 from horilab_vision.render import Camera as RenderCamera
-from jenga_msgs import BlockMove, Look, Seen, SeenWarning
+from jenga_msgs import BlockMove, Look, SceneState, Seen, SeenQuality, SeenWarning, TwinFix
 from jenga_perception.hold import HoldError, depth_of, image_of, lens_matrix
+from jenga_perception.quality import twin_quality
+from jenga_perception.twin import twin_fix
 
 
 def block_motions(
@@ -157,23 +162,48 @@ class ChangeLooks:
       그래도 아니면 마지막 것을 잡아 두고 `moving`을 단다.
     - change: 장 count_change개를 받아 마지막 장을 그 view의 앞 장과 견준다 (`moves_between`, 장면은 `Look.scene`).
       맞추지 못하면 `unaligned`를 단다.
+    - twin: before처럼 받되 잡아 두지 않는다 (다시 보기).
+    - 장면이 있으면 셋 다 잘 보였나를 잰다 (받은 장들의 깊이를 겹쳐서, match는 params `[look] match_mm`). 맞는 몫이
+      match_min(`[look] depth_match_min`) 아래면 `depth_sparse`를 달고, 아니면 before·twin은 그 장으로 트윈 옮김
+      (`jenga_perception.twin`)도 낸다. 장 수는 물음의 frames가 있으면 그것이다.
     """
 
     def __init__(
         self,
         shots: Shots,
         half: np.ndarray,
+        *,
+        match: float,
+        match_min: float,
         count_before: int = 3,
         count_change: int = 2,
         tries: int = 4,
     ) -> None:
         self.shots = shots
         self.half = np.asarray(half, float)
+        self.match = match
+        self.match_min = match_min
         self.count_before = count_before
         self.count_change = count_change
         self.tries = tries
         self.before: dict[str, Shot] = {}
         """view → 잡아 둔 앞 장"""
+
+    def judged(
+        self, shot: Shot, scene: SceneState | None, fit: bool
+    ) -> tuple[SeenQuality | None, TwinFix | None, list[SeenWarning]]:
+        """장면이 있으면 그 장의 잘 보였나와, fit이면 트윈 옮김 (맞는 몫이 match_min 넘을 때만). 장면이 없으면 None."""
+        if scene is None:
+            return None, None, []
+        blocks = [b.pose.to_matrix() for b in scene.blocks]
+        depth = median_depth(shot.depths)
+        quality = twin_quality(
+            shot.grays[-1], depth, shot.K, shot.T_cam, blocks, self.half, self.match
+        )
+        if quality.depth_match is not None and quality.depth_match < self.match_min:
+            return quality, None, ["depth_sparse"]
+        fix = twin_fix(depth, shot.K, shot.T_cam, blocks, self.half, self.match) if fit else None
+        return quality, fix, []
 
     def _settled(self, count: int, tag: str) -> tuple[Shot, bool]:
         shot = self.shots(count, tag)
@@ -184,15 +214,21 @@ class ChangeLooks:
         return shot, all(still(a, b) for a, b in zip(shot.grays, shot.grays[1:], strict=False))
 
     def answer(self, q: Look) -> Seen:
-        if q.what == "before":
-            shot, ok = self._settled(self.count_before, f"{q.view}/before")
-            self.before[q.view] = shot
+        if q.what in ("before", "twin"):
+            shot, ok = self._settled(q.frames or self.count_before, f"{q.view}/{q.what}")
+            if q.what == "before":
+                self.before[q.view] = shot
+            quality, fix, warned = self.judged(shot, q.scene, fit=True)
+            warnings: list[SeenWarning] = [] if ok else ["moving"]
+            warnings += warned
             return Seen(
                 t_ms=shot.t_ms,
                 camera=Pose.from_matrix(shot.T_cam),
                 frames=list(shot.frames),
                 still=ok,
-                warnings=[] if ok else ["moving"],
+                warnings=warnings,
+                quality=quality,
+                fix=fix,
             )
         if q.what == "change":
             ref = self.before.get(q.view)
@@ -203,15 +239,18 @@ class ChangeLooks:
             moves = moves_between(
                 ref.grays[-1], shot.grays[-1], ref.depths[-1], ref.K, ref.T_cam, blocks, self.half
             )
-            warnings: list[SeenWarning] = [] if ok else ["moving"]
+            quality, _, sparse = self.judged(shot, q.scene, fit=False)
+            warned: list[SeenWarning] = [] if ok else ["moving"]
             if moves is None:
-                warnings.append("unaligned")
+                warned.append("unaligned")
+            warned += sparse
             return Seen(
                 t_ms=shot.t_ms,
                 camera=Pose.from_matrix(shot.T_cam),
                 frames=list(shot.frames),
                 moves=moves or [],
                 still=ok,
-                warnings=warnings,
+                warnings=warned,
+                quality=quality,
             )
-        raise ValueError(f"이 보기는 before와 change만 답한다: {q.what}")
+        raise ValueError(f"이 보기는 before, change, twin만 답한다: {q.what}")

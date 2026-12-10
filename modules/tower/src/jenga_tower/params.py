@@ -71,6 +71,12 @@ class LookValues:
     """가까운 보기: 한 끝면을 두 읽기가 이만큼 넘게 다르게 내면 경고 [m]"""
     same_end: float
     """먼 보기: 두 읽기가 이 안이면 같은 끝면을 낸 것이다 [m]"""
+    match: float
+    """잘 보였나: 잰 깊이가 트윈 면에서 이 안인 화소를 맞는다로 센다 [m]"""
+    depth_match_min: float
+    """잘 보였나: 트윈 블록 화소에서 맞는 몫이 이 아래면 depth_sparse 경고"""
+    fix_support_min: float
+    """트윈 옮김을 장면에 더할 때 그 쪽을 잡아 준 점이 이 넘는 쪽만 고친다"""
 
 
 @dataclass(frozen=True)
@@ -430,7 +436,17 @@ def _groove(table: dict[str, Any], block: BlockSize) -> GrooveShape:
 
 
 MARK_KEYS = {"lateral_mm", "width_mm", "length_mm", "length_tolerance_mm"}
-LOOK_KEYS = {"frames", "crop_margin_px", "min_score", "table_warn_mm", "differ_mm", "same_end_mm"}
+LOOK_KEYS = {
+    "frames",
+    "crop_margin_px",
+    "min_score",
+    "table_warn_mm",
+    "differ_mm",
+    "same_end_mm",
+    "match_mm",
+    "depth_match_min",
+    "fix_support_min",
+}
 
 
 def _marks(table: dict[str, Any], block: BlockSize) -> EndMarks:
@@ -465,12 +481,23 @@ def _look(table: dict[str, Any]) -> LookValues:
         table_warn=float(table["table_warn_mm"]) * MM,
         differ=float(table["differ_mm"]) * MM,
         same_end=float(table["same_end_mm"]) * MM,
+        match=float(table["match_mm"]) * MM,
+        depth_match_min=float(table["depth_match_min"]),
+        fix_support_min=float(table["fix_support_min"]),
     )
     if look.frames < 1 or look.crop_margin_px < 0 or not 0.0 < look.min_score < 1.0:
         raise ValueError("[look]은 frames ≥ 1, crop_margin_px ≥ 0, 0 < min_score < 1이어야 한다")
+    if not 0.0 < look.depth_match_min < 1.0:
+        raise ValueError("[look]의 depth_match_min은 0과 1 사이여야 한다")
     _positive(
         "look",
-        {"table_warn_mm": look.table_warn, "differ_mm": look.differ, "same_end_mm": look.same_end},
+        {
+            "table_warn_mm": look.table_warn,
+            "differ_mm": look.differ,
+            "same_end_mm": look.same_end,
+            "match_mm": look.match,
+            "fix_support_min": look.fix_support_min,
+        },
     )
     return look
 

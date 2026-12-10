@@ -18,7 +18,7 @@ from jenga_msgs.game import (
     Side,
     StartGame,
 )
-from jenga_msgs.look import Look, LookWhat, Seen, SeenWarning
+from jenga_msgs.look import Look, LookWhat, Seen, SeenQuality, SeenWarning, TwinFix
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import (
     Probe,
@@ -43,6 +43,7 @@ from jenga_msgs.scene import (
     Tried,
 )
 from jenga_msgs.tap import BlockMove, TapMethod, TapRecord, TapStep
+from jenga_msgs.tapjudge import TapJudgeRequest, ViewKind, ViewOption
 from jenga_msgs.tower import Axis, Block, Face, Slot, TowerState
 
 __all__ = [
@@ -75,6 +76,7 @@ __all__ = [
     "SceneState",
     "Scored",
     "Seen",
+    "SeenQuality",
     "SeenWarning",
     "SelectAnswer",
     "SelectRequest",
@@ -86,9 +88,13 @@ __all__ = [
     "SkillRequest",
     "Slot",
     "StartGame",
+    "TapJudgeRequest",
     "TapMethod",
     "TapRecord",
     "TapStep",
     "TowerState",
     "Tried",
+    "TwinFix",
+    "ViewKind",
+    "ViewOption",
 ]

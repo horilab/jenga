@@ -70,6 +70,10 @@ def test_tower_blocks_come_back_from_depth_and_pieces() -> None:
     ends = [a for a, b in zip(far.agreement, seen.blocks, strict=True) if "end" in b.faces]
     assert ends.count("agree") >= 4 and "differ" not in ends
     assert "readings_differ" not in seen.warnings
+    # 잘 보였나: 모델이 본 블록 면의 깊이가 다 읽혔고, 거리는 카메라에서 탑까지다
+    q = seen.quality
+    assert q is not None and q.pixels > 1000 and q.depth_read > 0.99 and q.depth_match is None
+    assert q.distance_mm is not None and 150 < q.distance_mm < 260
 
 
 def test_pieces_must_show_in_more_than_half_the_frames() -> None:
