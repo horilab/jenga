@@ -174,6 +174,12 @@ def to_bus_start(start: Joints | Named | None) -> bus.JointsGoal | bus.NamedGoal
     return bus.JointsGoal(q_deg=list(start.q_deg))
 
 
+def _still(s: bus.RobotState) -> bool:
+    """다 섰다: 서 있고, 도는 명령과 줄에 선 명령이 없다."""
+    c = s.controller
+    return c is not None and c.motion == bus.Motion.still and c.running is None and c.queued == 0
+
+
 def describe_blocked(blocked: bus.Blocked) -> str:
     """막힌 곳을 사람이 읽는 글로."""
     return (
@@ -283,6 +289,10 @@ class BusRobot:
         )
         if not found.found:
             raise self._blocked(q, why or "길이 없다", found.blocked)
+        if not found.waypoints_deg:
+            # 이미 그 자리다 (길의 시작이 끝): 보낼 움직임이 없다. 컨트롤러는 경유 자세 0개를 받지 않는다
+            # (2026-12-10 톡 리허설: 대기 자세에서 대기 자세로)
+            return Moved(tcp=self._tcp())
         motion = bus.WaypointsMove(q_deg=[list(p) for p in found.waypoints_deg])
         # 정밀하게 서기의 다가가는 자리는 경유 자세에 이미 들어 있다
         return self._moved(q, motion, q.allowed, q.margins)
@@ -299,6 +309,7 @@ class BusRobot:
         touch = self._touch(allowed, self.held)
         over = self._margins(margins)
         self._run(q, lambda: self._send_move(q, motion, touch, precise, over))
+        self._settled()
         return Moved(tcp=self._tcp())
 
     def _guarded(self, q: GuardedLine) -> Guarded:
@@ -307,6 +318,7 @@ class BusRobot:
         touch = self._touch(q.allowed, self.held)
         over = self._margins(q.margins)
         done = self._run(q, lambda: self._send_move(q, motion, touch, False, over))
+        self._settled()
         tcp = self._tcp()
         assert tcp is not None, "지킴이 직선 뒤 끝점을 모른다 (관절을 다 읽지 못했다)"
         trip = done.guard
@@ -433,15 +445,14 @@ class BusRobot:
 
     def _wait_still(self) -> None:
         """팔이 다 설 때까지 기다린다: 서 있고, 도는 명령과 줄에 선 명령이 없다 (붙이기·떼기의 앞 조건)."""
-        self.robot.wait_state(
-            lambda s: (
-                s.controller is not None
-                and s.controller.motion == bus.Motion.still
-                and s.controller.running is None
-                and s.controller.queued == 0
-            ),
-            STATE_TIMEOUT_S,
-        )
+        self.robot.wait_state(_still, STATE_TIMEOUT_S)
+
+    def _settled(self) -> None:
+        """움직임의 끝 이벤트 뒤에 새로 온 상태 가운데 다 선 것을 기다린다: 끝점(`Moved`·`Guarded`의 tcp)을 그것으로
+        읽는다. 끝 이벤트 직후의 마지막 상태는 움직이던 때의 것일 수 있고 (2026-12-10 톡 리허설에서 끝점이 한
+        움직임씩 늦었다), 움직이기 전의 선 상태도 "다 섰다"라 새 상태인지를 따로 본다."""
+        seen = self.robot.state
+        self.robot.wait_state(lambda s: s is not seen and _still(s), STATE_TIMEOUT_S)
 
     def _run(self, q: Ask, send: Callable[[], int]) -> bus.RequestDoneEvent:
         """보내고 끝을 기다린다. 끝내지 못하면 `Stopped`."""

@@ -141,9 +141,16 @@ class FakeBus:
         return bus.RobotInfo.model_construct(controller=controller)
 
     def wait_state(self, match: Callable[[bus.RobotState], bool], timeout: float) -> bus.RobotState:
+        fresh = False
         while not match(self.now):
-            assert self.later, "가짜 버스의 상태가 기다리는 것과 다르다"
-            self.now = self.later.pop(0)
+            if self.later:
+                self.now = self.later.pop(0)
+            elif not fresh:
+                # 진짜 버스는 상태를 늘 새로 보낸다: 같은 내용의 새 상태가 하나 온다
+                self.now = self.now.model_copy()
+                fresh = True
+            else:
+                raise AssertionError("가짜 버스의 상태가 기다리는 것과 다르다")
         return self.now
 
     def take_control(self, app: str) -> None:
@@ -260,6 +267,30 @@ def test_path_to_goes_by_the_found_waypoints() -> None:
     # 다가가는 자리는 경유 자세에 이미 들어 있어 정밀하게 서기를 다시 붙이지 않는다
     assert moved["motion"] == bus.WaypointsMove(q_deg=fake.found.waypoints_deg)
     assert not moved["precise"]
+
+
+def test_the_end_point_of_a_move_is_read_from_a_new_settled_state() -> None:
+    """끝 이벤트 직후의 마지막 상태는 움직이던 때의 것일 수 있다: 그 뒤에 새로 온 다 선 상태의 끝점을 낸다."""
+    fake = FakeBus()
+    moving = state(motion=bus.Motion.moving)
+    assert moving.controller is not None
+    moving.controller.tcp = bus.Pose(xyz_mm=[1.0, 2.0, 3.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
+    fake.now = moving
+    fake.later = [state()]
+    reply = adapter(fake).answer(Line(to=Pose(xyz_mm=[0.0, 0.0, 0.0], quat_xyzw=[0, 0, 0, 1])))
+    assert isinstance(reply, Moved) and reply.tcp == Pose(
+        xyz_mm=TCP.xyz_mm, quat_xyzw=TCP.quat_xyzw
+    )
+    assert not fake.later
+
+
+def test_a_path_to_where_the_arm_already_is_moves_nothing() -> None:
+    """길의 시작이 끝이면 로봇 모듈은 경유 자세 없이 찾았다고 답한다: 빈 움직임을 보내지 않는다."""
+    fake = FakeBus()
+    fake.found = bus.PathAnswer(found=True, direct=True, waypoints_deg=[], bands=[])
+    reply = adapter(fake).answer(PathTo(to=Joints(q_deg=HOME)))
+    assert isinstance(reply, Moved) and reply.tcp is not None
+    assert not fake.named("move")
 
 
 def test_no_path_is_a_block() -> None:
