@@ -3,7 +3,8 @@
 손가락을 끝면 gap 앞에 두고 앞 장을 찍은 뒤, 손가락을 걸음마다 조금 더 보내며 카메라가 같은 자세로 찍은 장을 앞
 장과 견줘(`Look` before·change) 블록마다 움직인 양을 받는다. 과녁이 처음 움직인 걸음이 닿은 때다: 트윈의 끝면은
 1 ~ 3 mm 틀리고(트윈 점검), 부하로는 닿음을 모른다 (2026-12-07·12-09). 과녁이 command만큼 움직였거나, 막혔거나, 갈 수
-있는 데까지 갔으면 그친다. 문턱으로 가르지 않고 걸음마다 `TapRecord`로 남긴다: 판단이 응답과 결과를 짝지어 배우는
+있는 데까지 갔으면 그친다. 과녁이 아닌 블록이 command만큼 움직여도 그친다: 손가락이 과녁 대신 이웃을 미는 중이다
+(2026-12-11, 더듬어 치기로 손가락이 셈보다 깊이 들어갈 때의 안전). 문턱으로 가르지 않고 걸음마다 `TapRecord`로 남긴다: 판단이 응답과 결과를 짝지어 배우는
 재료다.
 
 그리퍼 톡 (`tap_gripper`): 자세 표의 톡 자세(`tap_view`: 손가락 바깥 면이 설계 끝면 6 mm 앞, 열림 32 mm)로 가서 앞
@@ -32,6 +33,11 @@ from jenga_skills.push import MM, Pusher
 def _moved(moves: list[BlockMove], block: int) -> float:
     """장면 번호 block이 움직인 양 [mm] (보이지 않았으면 0)."""
     return next((math.hypot(m.u_mm, m.v_mm) for m in moves if m.block == block), 0.0)
+
+
+def _others(moves: list[BlockMove], block: int) -> float:
+    """과녁이 아닌 블록 가운데 가장 많이 움직인 양 [mm]."""
+    return max((math.hypot(m.u_mm, m.v_mm) for m in moves if m.block != block), default=0.0)
 
 
 def _ladder(start: float, end: float, free: float, step: float) -> list[float]:
@@ -93,8 +99,13 @@ def tap_gripper(
                 moves=seen.moves,
             )
         )
-        if held or not aligned or _moved(seen.moves, block) >= command_mm:
-            break  # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 또는 과녁이 정한 만큼 갔다
+        if (
+            held
+            or not aligned
+            or _moved(seen.moves, block) >= command_mm
+            or _others(seen.moves, block) >= command_mm
+        ):
+            break  # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다
     yield from ask(Grip(action="release" if held else "move", width_mm=open_mm), Gripped)
     after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
     record = TapRecord(
@@ -171,8 +182,13 @@ def tap_arm(
                 moves=after.moves,
             )
         )
-        if tripped or not aligned or _moved(after.moves, block) >= command_mm:
-            break  # 지킴이가 걸렸다, 움직임을 모른다, 또는 과녁이 정한 만큼 갔다
+        if (
+            tripped
+            or not aligned
+            or _moved(after.moves, block) >= command_mm
+            or _others(after.moves, block) >= command_mm
+        ):
+            break  # 지킴이가 걸렸다, 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다
     yield from pusher.retract()
     record = TapRecord(
         n=n,

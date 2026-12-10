@@ -14,6 +14,9 @@
   Thompson 뽑기라 덜 해 본 보기 방식을 가끔 해 본다. 톡은 뽑지 않고 평균으로 견준다: 처음에는 톡도 뽑았는데, 시뮬레이션
   리허설(12-11)에서 끝면 자리를 모르는 톡이 다섯 번에 한 번꼴로 다시 보기를 이겼다. 모르고 친 톡은 12-09·12-10에 두 번
   다 못 닿았다 ("같은 실패가 두 번이면 같은 방식으로 다시 하지 않는다"): 그 톡은 볼 길이 다 막혔을 때 마지막으로 한다.
+- 더듬어 치기 (흐름이 probe_mm을 낼 때만): 앞 톡이 손가락을 끝까지 보내도 못 닿았으면 끝면이 셈보다 멀다는 재기다. 톡
+  출발을 미는 쪽으로 더 보내 친다. 보는 자세와 톡 자세의 팔 틀어짐이 달라 고친 트윈으로도 못 닿을 때의 다른 길이다
+  (12-10 가설: 톡 자세에서 10 mm쯤). 성공 어림은 probe 칸이다.
 - 못 한다: 막히지 않은 톡의 위 한계가 p_min 아래이고 얻을 것이 있는 보기도 없으면, 넘기기를 맨 앞에 두고 까닭을 낸다.
 """
 
@@ -170,6 +173,9 @@ class TapJudgePolicy:
                     ),
                 )
             )
+        taps = [tap]
+        if request.probe_mm is not None:
+            taps.append(self.probe(request, fp, rng))
         skip = Choice(
             kind="skip",
             key=f"skip:{request.target}",
@@ -180,22 +186,51 @@ class TapJudgePolicy:
             why="과녁을 넘긴다",
         )
         open_views = [c for c in views if not c.blocked]
-        tap_open = not tap.blocked and tap.p_upper >= self.p_min
-        cannot = not tap_open and not open_views
+        open_taps = [c for c in taps if not c.blocked and c.p_upper >= self.p_min]
+        cannot = not open_taps and not open_views
         reasons: list[str] = []
         if cannot:
-            reasons.append(f"톡: {tap.why}")
-            if not tap.blocked and tap.p_upper < self.p_min:
-                reasons.append(f"톡 성공 어림 위 한계 {tap.p_upper:.2f}가 {self.p_min:.2f} 아래")
+            for c in taps:
+                reasons.append(f"{c.key}: {c.why}")
+                if not c.blocked and c.p_upper < self.p_min:
+                    reasons.append(
+                        f"{c.key}: 성공 어림 위 한계 {c.p_upper:.2f}가 {self.p_min:.2f} 아래"
+                    )
             reasons += [f"{c.view}: {c.why}" for c in views]
             if not views:
                 reasons.append("갈 수 있는 다시 보기가 없다")
-            ranked = [skip, tap, *views]
+            ranked = [skip, *taps, *views]
         else:
-            opened = [*([tap] if tap_open else []), *open_views, skip]
+            opened = [*open_taps, *open_views, skip]
             ranked = sorted(opened, key=lambda c: -c.score)
-            ranked += [c for c in [tap, *views] if c not in opened]
+            ranked += [c for c in [*taps, *views] if c not in opened]
         return JudgeAnswer(ranked=ranked, cannot=cannot, reasons=reasons)
+
+    def probe(self, request: TapJudgeRequest, fp: str, rng: np.random.Generator) -> Choice:
+        """더듬어 치기 후보: 톡 출발을 미는 쪽으로 모두 probe_mm 더 보내 친다. 깊이마다 열쇠가 달라, 같은 장면에서 같은
+        깊이로 실패했으면 막는다. 성공 어림은 probe 칸이다."""
+        assert request.probe_mm is not None
+        key = f"tap:{request.target}:더듬기{request.probe_mm:.0f}"
+        why = ""
+        for t in reversed(request.tried):
+            if t.key == key and not t.ok and same_scene(t.fingerprint, fp):
+                why = f"같은 장면에서 이미 실패 ({t.outcome})"
+                break
+        _, upper, mean = self.tap_belief("probe", request.tried, rng)
+        return Choice(
+            kind="tap",
+            key=key,
+            block=request.target,
+            slot=request.slot,
+            situation="probe",
+            fingerprint=fp,
+            p=mean,
+            p_upper=upper,
+            score=mean * self.gain_s - self.tap_s,
+            blocked=bool(why),
+            why=why
+            or f"앞 톡이 끝까지 가도 못 닿았다: 출발을 미는 쪽으로 {request.probe_mm:.0f} mm 더 보내 친다",
+        )
 
 
 def make(spec: PolicySpec) -> TapJudgePolicy:

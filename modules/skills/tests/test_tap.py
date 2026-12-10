@@ -8,7 +8,7 @@ import pytest
 
 from horilab_msgs import run
 from horilab_robot import Grip, GuardedLine, Line, Named, PathTo, ToPose
-from jenga_msgs import Look, SceneState, TapRecord
+from jenga_msgs import BlockMove, Look, SceneState, Seen, TapRecord
 from jenga_skills import Pusher, Reach, slot_name, tap_arm, tap_gripper, tap_view
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import TowerGeometry, load_params, place_target
@@ -147,3 +147,26 @@ def test_an_arm_tap_steps_in_from_the_gap_until_the_target_moves() -> None:
     moved = {m.block: math.hypot(m.u_mm, m.v_mm) for m in record.after}
     assert moved[i] == pytest.approx(1.5, abs=0.05)
     assert max(v for b, v in moved.items() if b != i) < 1e-6
+
+
+def test_a_gripper_tap_stops_when_a_neighbor_moves_instead_of_the_target() -> None:
+    """첫 넓히기에서 과녁(5)이 아니라 이웃(7)이 2 mm 밀렸다: 손가락이 이웃을 미는 중이라 그 걸음에서 그친다 (2026-12-11,
+    더듬어 치기의 안전)."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+
+    def answer(q: object) -> object:
+        if isinstance(q, Look) and q.what == "change":
+            f.robot.log.append(q)
+            return Seen(
+                t_ms=2,
+                still=True,
+                moves=[BlockMove(block=7, u_mm=2.0, v_mm=0.0, spread_mm=0.1, pixels=500)],
+            )
+        return f.answer(q)  # type: ignore[arg-type]
+
+    scene = SceneState(t_ms=0, blocks=[])
+    record = run(tap_gripper(8, -1, 1, 1, 5, scene, 1.5, 6.0, 32.0, 50.0, 0.0, 1.0), answer)
+    assert len(record.steps) == 1

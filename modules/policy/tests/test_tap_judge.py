@@ -73,6 +73,7 @@ def ask(
     tried: list[Tried] | None = None,
     views: list[ViewOption] | None = None,
     seed: int = 0,
+    probe: float | None = None,
 ) -> JudgeAnswer:
     request = TapJudgeRequest(
         target=0,
@@ -83,6 +84,7 @@ def ask(
         fix_kind=kind,  # type: ignore[arg-type]
         views=VIEWS if views is None else views,
         tried=tried or [],
+        probe_mm=probe,
     )
     answer, _ = decide(JUDGE, request, seeded(seed, "tap-judge"), n=1)
     assert isinstance(answer, JudgeAnswer)
@@ -206,3 +208,42 @@ def test_nothing_left_skips_with_reasons() -> None:
     assert answer.cannot and answer.ranked[0].kind == "skip"
     assert any("이미 실패" in r for r in answer.reasons)
     assert any("다시 보기가 없다" in r for r in answer.reasons)
+
+
+def no_contact(state: SceneState, key: str = "tap:0", situation: str = "end") -> Tried:
+    return Tried(
+        key=key,
+        fingerprint=fingerprint(state, 0),
+        situation=situation,
+        ok=False,
+        outcome="no_contact",
+        t_ms=5,
+    )
+
+
+def test_after_a_no_contact_tap_probing_deeper_is_offered() -> None:
+    """고친 트윈으로 쳤는데 손가락이 끝까지 가도 못 닿았다: 같은 톡은 막고, 출발을 더 보내 치는 더듬기 후보가 열린다.
+    볼 길이 없으면 더듬기를 고른다."""
+    state = scene(6.0)
+    answer = ask(state, twin=fix(0.9), kind="end", tried=[no_contact(state)], views=[], probe=6.0)
+    assert not answer.cannot
+    first = answer.ranked[0]
+    assert first.kind == "tap" and first.situation == "probe" and first.key == "tap:0:더듬기6"
+    plain = next(c for c in answer.ranked if c.key == "tap:0")
+    assert plain.blocked
+
+
+def test_a_failed_probe_depth_is_not_repeated_but_a_deeper_one_is_open() -> None:
+    state = scene(6.0)
+    tried = [no_contact(state), no_contact(state, "tap:0:더듬기6", "probe")]
+    again = ask(state, twin=fix(0.9), kind="end", tried=tried, views=[], probe=6.0)
+    assert again.cannot  # 같은 깊이는 막혔고 볼 길도 없다
+    deeper = ask(state, twin=fix(0.9), kind="end", tried=tried, views=[], probe=12.0)
+    assert deeper.ranked[0].key == "tap:0:더듬기12"
+
+
+def test_no_probe_without_the_flow_offering_it() -> None:
+    state = scene(6.0)
+    answer = ask(state, twin=fix(0.9), kind="end", tried=[no_contact(state)], views=[])
+    assert all(c.situation != "probe" for c in answer.ranked)
+    assert answer.cannot

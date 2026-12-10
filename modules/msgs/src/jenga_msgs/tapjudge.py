@@ -45,4 +45,7 @@ class TapJudgeRequest(Ask):
     """fix를 낸 보기의 방식 (톡 자세에서 본 앞 장이면 tap_view)"""
     views: list[ViewOption] = Field(default_factory=list)
     tried: list[Tried] = Field(default_factory=list)
-    """이 판에서 앞선 시도 (차례대로): 톡은 `tap:<번호>`, 보기는 `view:<이름>`"""
+    """이 판에서 앞선 시도 (차례대로): 톡은 `tap:<번호>`, 더듬어 치기는 `tap:<번호>:더듬기<mm>`, 보기는 `view:<이름>`"""
+    probe_mm: Annotated[float, Field(gt=0.0)] | None = None
+    """더듬어 치기 (2026-12-11): 앞 톡이 손가락을 끝까지 보내도 과녁이 움직이지 않았으면(끝면이 셈보다 멀다), 톡 출발을
+    고친 트윈 자리에서 미는 쪽으로 모두 이만큼 더 보내 다시 칠 수 있다. 흐름이 내고, 없으면 그 후보가 없다"""

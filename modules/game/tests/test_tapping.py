@@ -66,11 +66,16 @@ class World:
     """가짜 세상: 로봇 물음은 가짜 로봇이, 보기는 실제 탑(트윈 + E)대로, 판단은 톡 판단 0판이 답한다."""
 
     def __init__(
-        self, blocked: Callable[[str], bool] = lambda name: False, sparse_all: bool = False
+        self,
+        blocked: Callable[[str], bool] = lambda name: False,
+        sparse_all: bool = False,
+        tap_bias: float = 0.0,
     ):
         self.robot = FakeRobot(poses=POSES)
         self.blocked = blocked
         self.sparse_all = sparse_all
+        self.tap_bias = tap_bias
+        """톡 자세에서만 끝면이 미는 쪽으로 더 먼 양 [mm]: 보는 자세와 톡 자세의 팔 틀어짐이 다를 때 (12-10 가설)"""
         self.asks: list[Ask] = []
         self.judged = 0
         self.records: list[TapRecord] = []
@@ -122,14 +127,21 @@ class World:
         return Seen(t_ms=1, quality=good, fix=fix)
 
     def moves(self) -> list[BlockMove]:
-        """지금 톡 자세에서 손가락이 실제 끝면 자리에 맞게 섰으면(미는 쪽으로 2 mm 안) 과녁이 1.6 mm 움직인다."""
+        """손가락이 실제 끝면에 닿았으면 과녁이 1.6 mm 움직인다. 손가락은 고친 트윈 끝면 gap(6 mm) 앞에서 출발해 벌린
+        만큼 가고, 실제 끝면은 트윈(자세 표의 탑)에서 미는 쪽으로 E + tap_bias에 있다."""
         view = self.taps[-1]
         layer, index, sign = parse(view)
         assert self.robot.tcp is not None
         shift = (self.robot.tcp[:3, 3] - POSES[view].to_matrix()[:3, 3]) * 1000
         push = GEOM.axis(layer) * sign
         target = NAMES.index(slot_name(layer, index))
-        if abs(float((shift - E) @ push)) > 2.0:
+        face = (
+            float(E @ push) + self.tap_bias - float(shift @ push)
+        )  # 손가락이 셈한 끝면에서 실제 끝면까지
+        finger = (
+            self.robot.width_mm - P.tap.open / 1e-3
+        ) / 2 - P.tap.gap / 1e-3  # 셈한 끝면에서 손가락까지
+        if finger < face - 0.25 or face < -P.tap.gap / 1e-3:
             return []
         return [BlockMove(block=target, u_mm=1.6, v_mm=0.0, spread_mm=0.1, pixels=500)]
 
@@ -187,11 +199,31 @@ def test_a_blocked_view_is_recorded_and_another_way_is_tried() -> None:
 
 
 def test_when_nothing_can_be_seen_it_ends_with_reasons_instead_of_looping() -> None:
-    """어디서도 깊이가 안 읽히면 끝면 자리를 모르는 톡을 해 보고, 그것도 안 되면 과녁마다 까닭을 남기고 넘긴다."""
-    world = World(sparse_all=True)
+    """어디서도 깊이가 안 읽히고 끝면이 더듬기로도 닿지 않는 곳(30 mm 더 멀리)에 있으면, 볼 길·모르는 톡·더듬기를 다
+    해 보고 과녁마다 까닭을 남기고 넘긴다."""
+    world = World(sparse_all=True, tap_bias=30.0)
     flow = loop()
     report = run(world, flow)
     assert report.touched == []
     assert set(report.skipped) == {slot_name(8, -1), slot_name(7, 1)}
     assert all(report.reasons[n] for n in report.skipped)
     assert len(world.asks) < 2000
+    probes = [t.key for t in flow.tried if ":더듬기" in t.key]
+    assert probes and all(t.endswith(("더듬기6", "더듬기12")) for t in probes)
+
+
+def test_when_the_fixed_twin_still_misses_it_probes_deeper_and_touches() -> None:
+    """보는 자세들은 실제 탑 자리(E)를 보지만 톡 자세에서는 끝면이 미는 쪽으로 6 mm 더 멀다 (팔 틀어짐이 자세마다 다름).
+    고친 트윈으로 친 톡은 손가락이 끝까지 가도 못 닿고, 그다음 출발을 6 mm 더 보내 친 더듬기로 닿는다."""
+    world = World(tap_bias=6.0)
+    flow = loop(goal=1)
+    report = run(world, flow)
+    assert report.touched == [slot_name(8, -1)]
+    taps = [t for t in flow.tried if t.key.startswith("tap:")]
+    assert [t.outcome for t in taps] == ["no_contact", "touched"]
+    assert taps[-1].key.endswith(":더듬기6") and taps[-1].situation == "probe"
+    push = GEOM.axis(8) * 1
+    first, last = world.records[0], world.records[-1]
+    assert first.shift_mm is not None and last.shift_mm is not None
+    deeper = float((np.asarray(last.shift_mm) - np.asarray(first.shift_mm)) @ push)
+    assert abs(deeper - 6.0) < 0.01

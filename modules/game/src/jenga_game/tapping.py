@@ -11,7 +11,11 @@
 - 다시 본 장마다 시도로 남긴다 (잘 보였나 = depth_sparse가 아니고 트윈 옮김이 났다). 잘 보였으면 트윈 옮김을 장면에
   더하고(params `[look] fix_support_min`), 로봇 모듈의 탑 묶음도 고친 자리로 바꾼다.
 - 톡: 그리퍼 톡을 자세 표의 톡 자세에서 고친 트윈만큼 옮겨 선 채 친다 (`tap_gripper`의 shift_mm). 과녁이 TOUCH_MM 넘게
-  움직였으면 닿았다. 닿으면 과녁의 트윈 옮김 기억을 지운다 (자리가 바뀌었다).
+  움직였으면 닿았다.
+- 더듬어 치기: 톡이 손가락을 끝까지 보내도(막히지 않고, 이웃도 안 밀리고) 과녁이 움직이지 않았으면 끝면이 셈보다 멀다는
+  재기다. 판단에 출발을 미는 쪽으로 PROBE_STEP_MM씩, 모두 PROBE_MAX_MM까지 더 보내 치는 후보를 낸다 (`probe_mm`). 보는
+  자세와 톡 자세의 팔 틀어짐이 달라 고친 트윈으로도 못 닿을 때의 다른 길이다 (12-10 가설: 톡 자세에서 10 mm쯤). 다시 본
+  장으로 트윈을 고치면 더듬기는 처음부터다.
 - 길이 막히면(`Blocked`) 그 시도를 남겨 같은 장면에서 되풀이하지 않고 이어 간다. 막힌 것은 잘 보였나·톡 성공 어림에는
   넣지 않는다 (닿을 수 없는 것과 잘 보이는지는 다른 일이다). 보호 정지(`Stopped`)는 흐름 밖으로 올린다: 판 도구가 쉬는
   자세로 보내고 토크를 끈다 (멈추는 것은 위험할 때뿐이다).
@@ -28,6 +32,7 @@ import numpy as np
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import Blocked, Done, Grip, Gripped, Moved, Named, PathTo, SceneSet, ToPose
 from jenga_msgs import (
+    Choice,
     JudgeAnswer,
     Look,
     SceneBlock,
@@ -59,6 +64,14 @@ DECISIONS = 8
 """과녁 하나에서 판단에 묻는 수의 끝 (같은 과녁에서 돌기만 하지 않게)"""
 SIGMA_MM = 1.4
 """장면 블록 자리의 흩어짐 (12-09 여러 각도 탑 재기 셋이 ±1.4 mm)"""
+PROBE_STEP_MM = 6.0
+"""더듬어 치기 한 번에 출발을 미는 쪽으로 더 보내는 양: 톡 출발의 틈(params [tap] gap_mm)과 같아, 앞 톡이 가 본 끝(셈한
+끝면 너머 3 mm)보다 3 mm 앞에서 다시 출발한다"""
+PROBE_RESET_MM = 1.0
+"""다시 본 장이 과녁 자리를 미는 쪽으로 이만큼 넘게 고쳤을 때만 더듬기를 처음부터 한다 (자리만 확인한 보기는 더듬기를
+되돌리지 않는다)"""
+PROBE_MAX_MM = 12.0
+"""더듬어 치기로 더 보내는 양의 끝: 셈한 끝면 너머 15 mm까지 닿는다 (12-10 가설 10 mm를 덮는다)"""
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,8 @@ class TapLoop:
         self.tried: list[Tried] = []
         self.report = TapReport()
         self.t_ms = 0
+        self.probe_base: dict[str, np.ndarray] = {}
+        """더듬어 치기 앞의 과녁 블록 자리 (더듬기 깊이는 여기서 잰다)"""
         self.tcp: dict[str, Pose] = {}
         """톡 자세 이름 → 그 자세에 섰을 때의 끝점 (물러나 보기에 쓴다)"""
 
@@ -233,6 +248,8 @@ class TapLoop:
             good = yield from self.take(seen)
             self.remember(f"view:{view}", "tap_view", good, seen)
             best = self.better(best, seen, "tap_view", push)
+        probe: float | None = None
+        """다음 더듬어 치기에서 출발을 미는 쪽으로 모두 더 보낼 양 (없으면 그 후보가 없다)"""
         for _ in range(DECISIONS):
             plans = self.plans(layer, index, sign)
             answer = yield from ask(
@@ -245,6 +262,7 @@ class TapLoop:
                     fix_kind=None if best is None else best[1],  # type: ignore[arg-type]
                     views=[p.option for p in plans],
                     tried=list(self.tried),
+                    probe_mm=probe,
                 ),
                 JudgeAnswer,
             )
@@ -260,15 +278,25 @@ class TapLoop:
                     # 길이 막혔다: 같은 장면에서 다시 가지 않게 남기되, 잘 보였나의 어림(상황 칸)에는 넣지 않는다
                     self.remember(f"view:{plan.option.name}", "", False, None)
                     continue
+                before = float(self.tower[name][:3, 3] @ push)
                 good = yield from self.take(seen)
                 self.remember(f"view:{plan.option.name}", choice.situation, good, seen)
                 best = self.better(best, seen, plan.option.kind, push)
+                if abs(float(self.tower[name][:3, 3] @ push) - before) / MM > PROBE_RESET_MM:
+                    probe = None  # 과녁 자리를 미는 쪽으로 고쳤으니 더듬기는 고친 자리에서 처음부터
+                    self.probe_base.pop(name, None)
                 continue
             if choice.kind == "tap":
-                touched = yield from self.tap(layer, index, sign, choice.situation)
-                if touched:
+                extra = probe if choice.situation == "probe" and probe is not None else 0.0
+                result = yield from self.tap(layer, index, sign, choice, extra)
+                if result == "touched":
                     self.report.touched.append(name)
                     return
+                probe = (
+                    extra + PROBE_STEP_MM
+                    if result == "no_contact" and extra + PROBE_STEP_MM <= PROBE_MAX_MM
+                    else None
+                )
                 continue
         self.report.skipped.append(name)
         self.report.reasons[name] = [f"판단을 {DECISIONS}번 물어도 닿지 못했다"]
@@ -334,14 +362,21 @@ class TapLoop:
             self.cameras[look_name] = seen.camera.to_matrix()
         return seen
 
-    def tap(self, layer: int, index: int, sign: int, situation: str) -> Steps[bool]:
-        """고친 트윈으로 그리퍼 톡을 친다. 닿았나를 낸다."""
+    def tap(self, layer: int, index: int, sign: int, choice: Choice, extra_mm: float) -> Steps[str]:
+        """고친 트윈으로 그리퍼 톡을 친다. extra_mm은 더듬어 치기에서 출발을 미는 쪽으로 더 보내는 양이다. 결과를 낸다:
+        touched(과녁이 움직였다), no_contact(손가락이 끝까지 가도 아무것도 안 움직였다), neighbor(이웃이 밀렸다),
+        stopped(막혀 섰거나 움직임을 모른다), blocked(길이 막혔다)."""
         name = slot_name(layer, index)
+        push = self.push(layer, sign)
+        if extra_mm > 0.0:
+            # 더듬어 치기: 끝면이 셈보다 멀다는 재기를 트윈에 넣는다. 과녁 블록만 미는 쪽으로 옮긴다 (로봇 모듈이 손가락과
+            # 과녁 사이 여유로 막지 않게, 이웃은 그대로 두어 이웃에 닿는 자세는 계속 막게)
+            base = self.probe_base.setdefault(name, self.tower[name][:3, 3].copy())
+            self.tower[name][:3, 3] = base + push * extra_mm * MM
         shift = (self.tower[name][:3, 3] - self.table[name][:3, 3]) / MM
         state = self.state()
         tp = self.p.tap
-        key = f"tap:{self.ids[name]}"
-        fp = fingerprint(state, self.ids[name])
+        fp = choice.fingerprint or fingerprint(state, self.ids[name])
         yield from ask(self.tower_boxes(), Done)
         try:
             record: TapRecord = yield from tap_gripper(
@@ -363,7 +398,7 @@ class TapLoop:
             # 길이 막혔다: 같은 장면에서 다시 치지 않게 남기되, 톡 성공 어림(상황 칸)에는 넣지 않는다
             self.tried.append(
                 Tried(
-                    key=key,
+                    key=choice.key,
                     fingerprint=fp,
                     situation="",
                     ok=False,
@@ -371,33 +406,48 @@ class TapLoop:
                     t_ms=self.t_ms,
                 )
             )
-            return False
+            return "blocked"
         self.report.taps += 1
         self.t_ms = max(self.t_ms, record.t_after)
-        moved = max(
-            (
-                math.hypot(m.u_mm, m.v_mm)
-                for s in record.steps
-                for m in s.moves
-                if m.block == record.block
-            ),
-            default=0.0,
-        )
-        touched = moved >= TOUCH_MM
+        target = [
+            math.hypot(m.u_mm, m.v_mm)
+            for s in record.steps
+            for m in s.moves
+            if m.block == record.block
+        ]
+        others = [
+            math.hypot(m.u_mm, m.v_mm)
+            for s in record.steps
+            for m in s.moves
+            if m.block != record.block
+        ]
+        travel = (tp.max_open - tp.open) / 2 / MM
+        if max(target, default=0.0) >= TOUCH_MM:
+            result = "touched"
+        elif max(others, default=0.0) >= tp.command / MM:
+            result = "neighbor"
+        elif (
+            record.finger_mm >= travel - 0.25
+            and not any(s.blocked for s in record.steps)
+            and all(s.aligned for s in record.steps)
+        ):
+            result = "no_contact"
+        else:
+            result = "stopped"
         after = next(
             (math.hypot(m.u_mm, m.v_mm) for m in record.after if m.block == record.block), 0.0
         )
         if after > 0.0:
             # 장에서 잰 과녁 움직임(뗀 뒤)을 미는 쪽으로 장면에 옮긴다 (12-10 판 도구와 같다)
-            self.tower[name][:3, 3] += self.push(layer, sign) * after * MM
+            self.tower[name][:3, 3] += push * after * MM
         self.tried.append(
             Tried(
-                key=key,
+                key=choice.key,
                 fingerprint=fp,
-                situation=situation,
-                ok=touched,
-                outcome="touched" if touched else "no_contact",
+                situation=choice.situation,
+                ok=result == "touched",
+                outcome=result,
                 t_ms=self.t_ms,
             )
         )
-        return touched
+        return result
