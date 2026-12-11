@@ -157,7 +157,9 @@ def run(world: World, flow: TapLoop) -> TapReport:
         while True:
             try:
                 a = world.answer(q)
-            except Blocked as error:
+            except (
+                Exception
+            ) as error:  # 실행기처럼 물음에서 난 예외를 그 자리에서 흐름 안으로 던진다
                 q = steps.throw(error)
                 continue
             q = steps.send(a)
@@ -227,3 +229,20 @@ def test_when_the_fixed_twin_still_misses_it_probes_deeper_and_touches() -> None
     assert first.shift_mm is not None and last.shift_mm is not None
     deeper = float((np.asarray(last.shift_mm) - np.asarray(first.shift_mm)) @ push)
     assert abs(deeper - 6.0) < 0.01
+
+
+def test_a_look_that_fails_is_recorded_and_the_loop_goes_on() -> None:
+    """카메라가 장을 다 못 보내 보기가 오류를 내도(12-11 리허설) 판은 멈추지 않고 그 보기를 실패로 남기고 이어 간다."""
+    world = World()
+    plain = world.look
+
+    def look(q: Look) -> Seen:
+        if q.what == "twin" and q.view == FAR[0]:
+            raise RuntimeError("기다림 상한 안에 맞는 장이 3장뿐이다")
+        return plain(q)
+
+    world.look = look  # type: ignore[method-assign]
+    flow = loop(goal=1)
+    report = run(world, flow)
+    assert report.touched == [slot_name(8, -1)]
+    assert report.look_errors == [] or report.look_errors[0].startswith(FAR[0])

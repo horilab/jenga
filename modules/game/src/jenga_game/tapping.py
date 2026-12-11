@@ -30,7 +30,18 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from horilab_msgs import Pose, Steps, ask
-from horilab_robot import Blocked, Done, Grip, Gripped, Moved, Named, PathTo, SceneSet, ToPose
+from horilab_robot import (
+    Blocked,
+    Done,
+    Grip,
+    Gripped,
+    Moved,
+    Named,
+    PathTo,
+    SceneSet,
+    Stopped,
+    ToPose,
+)
 from jenga_msgs import (
     Choice,
     JudgeAnswer,
@@ -67,6 +78,10 @@ SIGMA_MM = 1.4
 PROBE_STEP_MM = 6.0
 """더듬어 치기 한 번에 출발을 미는 쪽으로 더 보내는 양: 톡 출발의 틈(params [tap] gap_mm)과 같아, 앞 톡이 가 본 끝(셈한
 끝면 너머 3 mm)보다 3 mm 앞에서 다시 출발한다"""
+FULL_SHORT_MM = 1.0
+"""손가락이 갈 수 있는 끝(그리퍼 끝 폭)에서 이만큼 안이면 끝까지 간 것이다: 그리퍼를 끝까지 벌려도 손가락은 9 mm가 아니라
+8.5 mm 갔다 (12-10 실물 톡, 12-11 시뮬레이션 리허설). 처음 0.25 mm로 두어 리허설에서 못 닿은 톡을 "섰다"로 갈라 더듬기가
+나오지 않았다"""
 PROBE_RESET_MM = 1.0
 """다시 본 장이 과녁 자리를 미는 쪽으로 이만큼 넘게 고쳤을 때만 더듬기를 처음부터 한다 (자리만 확인한 보기는 더듬기를
 되돌리지 않는다)"""
@@ -95,6 +110,8 @@ class TapReport:
     views: int = 0
     reasons: dict[str, list[str]] = field(default_factory=dict)
     """넘긴 블록마다 판단의 까닭"""
+    look_errors: list[str] = field(default_factory=list)
+    """장을 못 받은 보기 (카메라·인식 오류): 실패한 보기로 남기고 이어 갔다"""
 
 
 class TapLoop:
@@ -349,15 +366,22 @@ class TapLoop:
                     look_name = f"{view}#뒤{back_mm:.0f}"
         except Blocked:
             return None
-        seen = yield from ask(
-            Look(
-                view=look_name,
-                what="twin",
-                scene=self.state(),
-                frames=None if plan is None else plan.frames,
-            ),
-            Seen,
-        )
+        try:
+            seen = yield from ask(
+                Look(
+                    view=look_name,
+                    what="twin",
+                    scene=self.state(),
+                    frames=None if plan is None else plan.frames,
+                ),
+                Seen,
+            )
+        except Stopped:
+            raise
+        except Exception as error:
+            # 장을 못 받은 보기는 위험이 아니다: 실패로 남기고 이어 간다. 12-11 리허설: 장 10장 겹치기에서 카메라가 기다림 상한 안에 3장만 보내 판 도구가 죽었다
+            self.report.look_errors.append(f"{look_name}: {type(error).__name__}: {error}")
+            return None
         if seen.camera is not None:
             self.cameras[look_name] = seen.camera.to_matrix()
         return seen
@@ -427,7 +451,7 @@ class TapLoop:
         elif max(others, default=0.0) >= tp.command / MM:
             result = "neighbor"
         elif (
-            record.finger_mm >= travel - 0.25
+            record.finger_mm >= travel - FULL_SHORT_MM
             and not any(s.blocked for s in record.steps)
             and all(s.aligned for s in record.steps)
         ):
