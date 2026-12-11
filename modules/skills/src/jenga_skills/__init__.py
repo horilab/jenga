@@ -30,7 +30,15 @@ from jenga_skills.pull import Pulled, pull_out
 from jenga_skills.push import Pusher
 from jenga_skills.scene import block_box, game_scene, pick_area_scene, stale_tower, tower_scene
 from jenga_skills.stack import Stacked, stack
-from jenga_skills.tap import tap_arm, tap_gripper
+from jenga_skills.tap import (
+    Watch,
+    push_watched,
+    scene_layers,
+    tap_arm,
+    tap_gripper,
+    watch,
+    watch_stop,
+)
 from jenga_skills.top import place_top
 
 __all__ = [
@@ -42,6 +50,7 @@ __all__ = [
     "Pusher",
     "Reach",
     "Stacked",
+    "Watch",
     "block_box",
     "end_view",
     "fallen_name",
@@ -57,7 +66,9 @@ __all__ = [
     "place_top",
     "pull_out",
     "push_start",
+    "push_watched",
     "relook",
+    "scene_layers",
     "slot_name",
     "stack",
     "stack_start",
@@ -69,4 +80,6 @@ __all__ = [
     "top_view",
     "tour_view",
     "tower_scene",
+    "watch",
+    "watch_stop",
 ]

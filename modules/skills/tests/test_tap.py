@@ -6,10 +6,21 @@ from pathlib import Path
 
 import pytest
 
-from horilab_msgs import run
+from horilab_msgs import Pose, run
 from horilab_robot import Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
-from jenga_msgs import BlockMove, Look, SceneState, Seen, TapRecord
-from jenga_skills import TOWER, Pusher, Reach, slot_name, tap_arm, tap_gripper, tap_view
+from jenga_msgs import BlockMove, Look, SceneBlock, SceneState, Seen, TapRecord
+from jenga_skills import (
+    TOWER,
+    Pusher,
+    Reach,
+    scene_layers,
+    slot_name,
+    tap_arm,
+    tap_gripper,
+    tap_view,
+    watch,
+    watch_stop,
+)
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import TowerGeometry, load_params, place_target
 
@@ -258,10 +269,95 @@ def test_a_gripper_tap_stops_when_a_neighbor_moves_instead_of_the_target() -> No
             return Seen(
                 t_ms=2,
                 still=True,
-                moves=[BlockMove(block=7, u_mm=2.0, v_mm=0.0, spread_mm=0.1, pixels=500)],
+                moves=[BlockMove(block=7, u_mm=2.0, v_mm=0.0, spread_mm=0.1, pixels=5000)],
             )
         return f.answer(q)  # type: ignore[arg-type]
 
     scene = SceneState(t_ms=0, blocks=[])
-    record = run(tap_gripper(8, -1, 1, 1, 5, scene, 1.5, 6.0, 32.0, 50.0, 0.0, 1.0), answer)
+    # 첫 걸음에 손가락 3 mm (free 3): 이웃 2 mm는 손가락이 간 거리 안이라 믿는다
+    record = run(tap_gripper(8, -1, 1, 1, 5, scene, 1.5, 6.0, 32.0, 50.0, 3.0, 1.0), answer)
     assert len(record.steps) == 1
+
+
+def test_a_gripper_tap_stops_after_a_step_it_cannot_see() -> None:
+    """못 본 걸음(장을 못 맞춤) 뒤에는 더 가지 않는다 (걸음 0 검토: 12-11 판 중에 "못 맞춰도 끝까지"로 바꿨는데, 못 맞춘
+    까닭이 실제로는 팔이 밀려 카메라가 돈 것, 곧 닿음이었다)."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    looks = iter(
+        [
+            Seen(t_ms=2, still=True, warnings=["unaligned"]),
+            Seen(
+                t_ms=2,
+                still=True,
+                moves=[BlockMove(block=5, u_mm=2.5, v_mm=0.0, spread_mm=1.3, pixels=255)],
+            ),
+            Seen(
+                t_ms=2,
+                still=True,
+                moves=[BlockMove(block=7, u_mm=9.0, v_mm=0.0, spread_mm=0.1, pixels=5000)],
+            ),
+        ]
+    )
+
+    def answer(q: object) -> object:
+        if isinstance(q, Look) and q.what == "change":
+            f.robot.log.append(q)
+            return next(looks, Seen(t_ms=2, still=True))
+        return f.answer(q)  # type: ignore[arg-type]
+
+    scene = SceneState(t_ms=0, blocks=[])
+    record = run(tap_gripper(8, -1, 1, 1, 5, scene, 1.5, 6.0, 32.0, 50.0, 3.0, 0.5), answer)
+    assert record.finger_mm == pytest.approx(3.0)  # 첫 걸음(free)에서 그쳤다
+    assert len(record.steps) == 1
+    assert not record.steps[0].aligned
+
+
+def _scene_of_layers(layers: dict[int, int]) -> SceneState:
+    return SceneState(
+        t_ms=0,
+        blocks=[
+            SceneBlock(
+                id=i,
+                pose=Pose(xyz_mm=[0.0, 0.0, 9.0 + 18.17 * (L - 1)], quat_xyzw=[0, 0, 0, 1]),
+                sigma_mm=1.0,
+                sigma_deg=1.0,
+                shape="up",
+                shape_from="pose",
+                seen=1,
+                last_seen_ms=0,
+            )
+            for i, L in layers.items()
+        ],
+    )
+
+
+def test_watch_reads_the_push_against_far_layers() -> None:
+    """출발 자리로 돌아와 본 장: 기준 층(과녁에서 두 층 넘게)은 팔이 돌아온 흔들림만큼(0.1 mm) 움직였고, 과녁은 1.6 mm
+    밀렸다. 기준을 빼면 과녁 1.5, 이웃 0이고, 그칠 까닭은 pushed다."""
+    layers = scene_layers(_scene_of_layers({1: 4, 2: 5, 3: 6, 4: 7, 5: 8}))
+    assert layers == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+    moves = [BlockMove(block=3, u_mm=1.6, v_mm=0.0, spread_mm=0.1, pixels=5000)] + [
+        BlockMove(block=b, u_mm=0.1, v_mm=0.0, spread_mm=0.1, pixels=5000) for b in (1, 2, 4, 5)
+    ]
+    w = watch(moves, layers, 3)
+    assert w is not None
+    assert w.target == pytest.approx(1.5) and w.neighbor == pytest.approx(0.0)
+    assert w.reference == pytest.approx(0.1) and w.references == 2
+    assert watch_stop(w, 1.5) == "pushed"
+    assert watch_stop(w, 2.0) == ""
+
+
+def test_watch_stop_says_resisted_when_the_far_layers_moved_too() -> None:
+    """기준 층까지 2 mm 움직였으면(탑이 통째로 밀림) resisted다. 과녁이나 기준을 못 보면 unseen, 이웃이 끌리면 dragged다."""
+    layers = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
+    moves = [
+        BlockMove(block=b, u_mm=2.0, v_mm=0.0, spread_mm=0.1, pixels=5000) for b in (1, 2, 3, 4, 5)
+    ]
+    assert watch_stop(watch(moves, layers, 3), 1.5) == "resisted"
+    assert watch_stop(watch(moves[:1], layers, 3), 1.5) == "unseen"
+    still = [m.model_copy(update={"u_mm": 0.0}) for m in moves]
+    dragged = [m if m.block != 4 else m.model_copy(update={"u_mm": 1.0}) for m in still]
+    assert watch_stop(watch(dragged, layers, 3), 1.5) == "dragged"

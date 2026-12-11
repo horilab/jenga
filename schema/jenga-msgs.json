@@ -2135,13 +2135,24 @@
           "minimum": 0,
           "title": "Points",
           "type": "integer"
+        },
+        "source": {
+          "default": "depth",
+          "description": "depth: 잰 깊이 점을 트윈 면에 맞춤. bands: 장에서 찾은 층 띠를 그린 트윈의 층에 맞춤 (높이 쪽만 잡힌다, 깊이가 없는\n가까운 장에서도 난다: 2026-12-11 걸음 0. 카메라와 손가락이 같은 팔에 있어 이만큼 트윈 높이를 고치면 손가락이 과녁 층\n가운데로 간다)",
+          "enum": [
+            "depth",
+            "bands"
+          ],
+          "title": "Source",
+          "type": "string"
         }
       },
       "required": [
         "shift_mm",
         "normals",
         "rms_mm",
-        "points"
+        "points",
+        "source"
       ],
       "title": "TwinFix",
       "type": "object"

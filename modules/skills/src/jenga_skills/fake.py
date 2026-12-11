@@ -388,7 +388,7 @@ class FakePerception:
                     d = (T[:3, 3] - ref[i][:3, 3]) * 1000.0
                     moves.append(
                         BlockMove(
-                            block=i, u_mm=float(d[0]), v_mm=float(d[1]), spread_mm=0.0, pixels=1000
+                            block=i, u_mm=float(d[0]), v_mm=float(d[1]), spread_mm=0.0, pixels=5000
                         )
                     )
             return Seen(t_ms=t_ms, moves=moves)

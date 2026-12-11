@@ -76,6 +76,10 @@ class TwinFix(Message):
     """맞춘 뒤 남은 점-면 거리의 rms"""
     points: Annotated[int, Field(ge=0)]
     """맞춘 점 수"""
+    source: Literal["depth", "bands"] = "depth"
+    """depth: 잰 깊이 점을 트윈 면에 맞춤. bands: 장에서 찾은 층 띠를 그린 트윈의 층에 맞춤 (높이 쪽만 잡힌다, 깊이가 없는
+    가까운 장에서도 난다: 2026-12-11 걸음 0. 카메라와 손가락이 같은 팔에 있어 이만큼 트윈 높이를 고치면 손가락이 과녁 층
+    가운데로 간다)"""
 
     def held(self, direction: Vec3) -> float:
         """쪽 direction(단위 벡터)이 잡힌 정도: 맞춘 점의 법선이 그 쪽과 이루는 cos²의 평균."""

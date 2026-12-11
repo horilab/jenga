@@ -1,4 +1,5 @@
-"""바뀜 보고: 나란히 선 두 블록의 끝면 가운데 하나만 옮기면 그 블록만 그 양으로 나온다. Look before·change 답하기."""
+"""바뀜 보고의 Look before·change 답하기: 가짜 탑 장에서 과녁만 민 것이 그 블록의 움직임으로 나온다 (셈 자체의 시험은
+`test_side.py`)."""
 
 from collections.abc import Iterator
 
@@ -7,9 +8,9 @@ import numpy as np
 import pytest
 
 from horilab_msgs import Pose
-from horilab_vision.render import Block, Camera, render
 from jenga_msgs import Look, SceneBlock, SceneState
-from jenga_perception.change import ChangeLooks, Shot, moves_between
+from jenga_perception.change import ChangeLooks, Shot
+from jenga_perception.synth import look_at, stripes_for, tower, tower_image
 
 FX = 650.0
 K = np.array([[FX, 0.0, 320.0], [0.0, FX, 180.0], [0.0, 0.0, 1.0]])
@@ -33,32 +34,6 @@ def pose(x: float) -> np.ndarray:
 
 
 BLOCKS = [(7, pose(-0.0125)), (9, pose(0.0125))]
-
-
-def moved_right(before: np.ndarray) -> np.ndarray:
-    """오른쪽 블록(장면 번호 9)의 면만 PX 옮긴 장 (움직인 곳이 장의 작은 몫이어야 카메라 맞춤이 가만있는 곳을 따른다)."""
-    moved = cv2.warpAffine(
-        before,
-        np.array([[1, 0, PX], [0, 1, 0]], np.float32),
-        (640, 360),
-        borderMode=cv2.BORDER_REFLECT,
-    )
-    drawn = render(
-        [Block(T[:3, 3], T[:3, :3]) for _, T in BLOCKS], HALF, Camera(np.eye(4), K), (360, 640)
-    )
-    right = np.isin(drawn.ids, [k for k, f in enumerate(drawn.faces, start=1) if f["block"] == 1])
-    return np.where(right, moved, before).astype(np.uint8)
-
-
-def test_only_the_moved_block_comes_out() -> None:
-    before = texture()
-    depth = np.zeros(before.shape, np.float32)  # 깊이가 없어도 그린 면까지의 거리로 mm를 낸다
-    got = moves_between(before, moved_right(before), depth, K, np.eye(4), BLOCKS, HALF)
-    assert got is not None
-    by = {m.block: m for m in got}
-    assert set(by) == {7, 9}
-    assert abs(by[9].u_mm - PX * Z / FX * 1000) < 0.03
-    assert abs(by[7].u_mm) < 0.02 and abs(by[7].v_mm) < 0.02
 
 
 def shot(*grays: np.ndarray, t_ms: int = 1000) -> Shot:
@@ -104,17 +79,67 @@ def scene() -> SceneState:
     )
 
 
+TOWER = tower(8)
+TK = np.array([[650.0, 0.0, 640.0], [0.0, 650.0, 360.0], [0.0, 0.0, 1.0]])
+CAM = look_at((0, -160, 4.5 * 18.17), (0, 0, 4.5 * 18.17))
+TARGET = 12  # 5층 −1
+
+
+def tower_shot(pushed_mm: float, t_ms: int, count: int) -> Shot:
+    blocks = [(i, T.copy()) for i, T in TOWER]
+    for i, T in blocks:
+        if i == TARGET:
+            T[0, 3] += pushed_mm / 1000.0
+    stripes = stripes_for([i for i, _ in TOWER], HALF)
+    grays = tuple(
+        tower_image(
+            blocks, HALF, TK, CAM, (720, 1280), stripes, gripper=(0, 0, 360, 720), seed=t_ms + k
+        )
+        for k in range(count)
+    )
+    depth = np.zeros(grays[0].shape, np.float32)
+    return Shot(
+        grays,
+        tuple(depth for _ in grays),
+        TK,
+        CAM,
+        t_ms,
+        tuple(str(t_ms + k) for k in range(count)),
+    )
+
+
+def tower_scene() -> SceneState:
+    return SceneState(
+        t_ms=0,
+        blocks=[
+            SceneBlock(
+                id=i,
+                pose=Pose.from_matrix(T),
+                sigma_mm=1.0,
+                sigma_deg=1.0,
+                shape="up",
+                shape_from="pose",
+                seen=1,
+                last_seen_ms=0,
+            )
+            for i, T in TOWER
+        ],
+    )
+
+
 def test_change_answers_against_the_held_before_shot() -> None:
-    a = texture()
-    b = moved_right(a)
-    shots = FakeShots([shot(a, a, a), shot(b, b, t_ms=2000)])
+    """앞 장을 잡아 둘 때 옆 보기로 읽고, 과녁을 2.5 mm 민 뒤 장에서 그 블록만 2.5 mm로 나온다."""
+    shots = FakeShots([tower_shot(0.0, 1000, 3), tower_shot(2.5, 2000, 2)])
     looks = ChangeLooks(shots, HALF, match=0.03, match_min=0.5)
-    before = looks.answer(Look(view="v", what="before"))
-    assert before.still and before.t_ms == 1000 and not before.warnings
-    seen = looks.answer(Look(view="v", what="change", scene=scene()))
-    assert seen.t_ms == 2000 and seen.still and not seen.warnings
+    before = looks.answer(Look(view="v", what="before", scene=tower_scene()))
+    assert before.still and before.t_ms == 1000 and "moving" not in before.warnings
+    assert looks.sides["v"] is not None
+    seen = looks.answer(Look(view="v", what="change", scene=tower_scene()))
+    assert seen.t_ms == 2000 and seen.still and "unaligned" not in seen.warnings
     by = {m.block: m for m in seen.moves}
-    assert abs(by[9].u_mm - PX * Z / FX * 1000) < 0.03 and abs(by[7].u_mm) < 0.02
+    assert abs(np.hypot(by[TARGET].u_mm, by[TARGET].v_mm) - 2.5) < 0.1
+    others = [np.hypot(m.u_mm, m.v_mm) for m in seen.moves if m.block != TARGET]
+    assert others and max(others) < 0.1
     assert shots.tags == ["v/before", "v/change"]
 
 

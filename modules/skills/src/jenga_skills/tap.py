@@ -25,13 +25,46 @@
 2 mm씩 민 0.85초 토막 125개는 10.4 %를 넘지 않았다. 가운데 블록과 그리퍼 톡 자세가 없는 블록에 쓴다.
 """
 
+import itertools
 import math
+import statistics
+from dataclasses import dataclass
 
 from horilab_msgs import Noted, Pose, Steps, ask
-from horilab_robot import Grip, Gripped, Line, Margin, Moved, Named, PathTo, Stopped, ToPose
+from horilab_robot import (
+    Contact,
+    Grip,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Margin,
+    Moved,
+    Named,
+    PathTo,
+    Stopped,
+    ToPose,
+)
 from jenga_msgs import BlockMove, Look, SceneState, Seen, Slot, TapRecord, TapStep
-from jenga_skills.names import tap_view
+from jenga_skills.names import slot_name, tap_view
 from jenga_skills.push import MM, Pusher
+
+MIN_PIXELS = 300
+"""걸음 장에서 블록이 이만큼 넘는 화소로 보여야 그 움직임을 믿는다: 12-11 실물 첫 톡에서 255화소 조각이 손가락이 간 거리
+안으로 2.5 mm 움직였다고 잘못 잡혔고, 사용자가 본 실제 밀기(11층 −1)는 390 ~ 640화소 조각에 잡혔다 (가정: 판 기록으로
+고친다)"""
+SLACK_MM = 0.5
+"""블록은 손가락이 출발에서 간 거리보다 더 밀릴 수 없다: 그보다 이만큼 넘게 움직였다고 본 것은 잘못 본 것이다 (12-11 실물
+첫 톡: 손가락 2.5 mm에 과녁 3.6 mm)"""
+
+
+def trusted_moves(moves: list[BlockMove], finger_mm: float) -> list[BlockMove]:
+    """믿을 만한 움직임: 충분히 보였고(MIN_PIXELS) 손가락이 간 거리(finger_mm) 안인 것 (2026-12-11 실물 톡)."""
+    return [
+        m
+        for m in moves
+        if m.pixels >= MIN_PIXELS and math.hypot(m.u_mm, m.v_mm) <= finger_mm + SLACK_MM
+    ]
 
 
 def _moved(moves: list[BlockMove], block: int) -> float:
@@ -109,22 +142,27 @@ def tap_gripper(
             held = gripped.holding
             seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
             aligned = "unaligned" not in seen.warnings
+            finger = max(0.0, (gripped.width_mm - open_mm) / 2)
             steps.append(
                 TapStep(
-                    finger_mm=max(0.0, (gripped.width_mm - open_mm) / 2),
+                    finger_mm=finger,
                     blocked=held,
                     t_ms=seen.t_ms,
                     aligned=aligned,
                     moves=seen.moves,
                 )
             )
+            good = trusted_moves(seen.moves, finger) if aligned else []
             if (
                 held
                 or not aligned
-                or _moved(seen.moves, block) >= command_mm
-                or _others(seen.moves, block) >= command_mm
+                or _moved(good, block) >= command_mm
+                or _others(good, block) >= command_mm
             ):
-                break  # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다
+                # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다. 못 본
+                # 걸음 뒤에는 더 가지 않는다: 12-11 판 중에 "못 맞춰도 끝까지"로 바꿨다가, 못 맞춘 까닭이 실제로는 팔이
+                # 밀려 카메라가 돈 것(닿음)이었다 (걸음 0 검토 2.5의 4)
+                break
         yield from ask(Grip(action="release" if held else "move", width_mm=open_mm), Gripped)
         after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
     except Stopped:
@@ -156,6 +194,202 @@ def tap_gripper(
         scene=scene,
         shift_mm=None if shift_mm is None else list(shift_mm),
         probe_mm=None if deep is None or probe_mm is None else list(probe_mm),
+    )
+    yield from ask(record, Noted)
+    return record
+
+
+TOWER_MOVE_MM = 0.5
+"""보며 밀기에서 출발 자리로 돌아와 본 장의 기준 층(과녁에서 두 층 넘게 떨어진 층)이 이만큼 넘게 움직였으면 탑이 통째로
+밀렸다: 그친다 (12-11 9층 −1). 팔이 같은 자세로 돌아오는 흔들림(0.1 ~ 0.3 mm 어림)보다 크게 둔다. 가정이다: 판 1에서 잰다"""
+
+
+def scene_layers(scene: SceneState) -> dict[int, int]:
+    """장면 블록 번호 → 층 (1부터, 블록 높이로 센다)."""
+    zs = sorted(b.pose.xyz_mm[2] for b in scene.blocks)
+    gaps = [b - a for a, b in itertools.pairwise(zs) if b - a > 5.0]
+    pitch = statistics.median(gaps) if gaps else 18.0
+    base = zs[0] if zs else 0.0
+    return {b.id: round((b.pose.xyz_mm[2] - base) / pitch) + 1 for b in scene.blocks}
+
+
+@dataclass(frozen=True)
+class Watch:
+    """보며 밀기 한 걸음의 읽기 [mm]: 기준 층(과녁에서 두 층 넘게 떨어진 층, 없으면 한 층)의 옮김을 뺀 과녁과 이웃의
+    움직임, 그리고 기준 층 자체의 옮김 (출발 자리로 돌아와 본 장이라 탑이 가만있으면 0 언저리다)."""
+
+    target: float
+    neighbor: float
+    neighbor_block: int | None
+    reference: float
+    references: int
+
+
+def watch(moves: list[BlockMove], layers: dict[int, int], block: int) -> Watch | None:
+    """걸음 장의 블록 움직임(앞 장 대비)에서 기준 층을 뺀 읽기. 과녁이나 기준 층이 안 보이면 None (모름)."""
+    if block not in layers:
+        return None
+    home = layers[block]
+    target = next((m for m in moves if m.block == block), None)
+    far = [m for m in moves if m.block != block and abs(layers.get(m.block, home + 99) - home) >= 2]
+    near = [
+        m for m in moves if m.block != block and abs(layers.get(m.block, home + 99) - home) == 1
+    ]
+    ref = far or near
+    if target is None or not ref:
+        return None
+    ru = statistics.median(m.u_mm for m in ref)
+    rv = statistics.median(m.v_mm for m in ref)
+    others = [
+        (math.hypot(m.u_mm - ru, m.v_mm - rv), m.block)
+        for m in moves
+        if m.block != block and m not in ref
+    ]
+    neighbor, which = max(others, default=(0.0, None))
+    return Watch(
+        math.hypot(target.u_mm - ru, target.v_mm - rv),
+        neighbor,
+        which,
+        math.hypot(ru, rv),
+        len(ref),
+    )
+
+
+def watch_stop(w: Watch | None, command_mm: float) -> str:
+    """보며 밀기의 걸음 뒤(출발 자리로 돌아와 본 장)에 그칠 까닭 (없으면 ""): unseen(과녁이나 기준을 못 봄),
+    resisted(기준 층이 TOWER_MOVE_MM 넘게 움직임: 탑이 통째로 밀렸다), pushed(과녁이 command만큼 감), dragged(이웃이
+    command의 반 넘게 끌림)."""
+    if w is None:
+        return "unseen"
+    if w.reference > TOWER_MOVE_MM:
+        return "resisted"
+    if w.target >= command_mm:
+        return "pushed"
+    if w.neighbor >= 0.5 * command_mm:
+        return "dragged"
+    return ""
+
+
+def push_watched(
+    layer: int,
+    index: int,
+    sign: int,
+    n: int,
+    block: int,
+    scene: SceneState,
+    push_mm: tuple[float, float, float],
+    command_mm: float,
+    gap_mm: float,
+    reach_mm: float,
+    open_mm: float,
+    free_mm: float,
+    step_mm: float,
+    speed_mm_s: float,
+    guard_percent: float,
+    margins: list[Margin],
+    shift_mm: tuple[float, float, float] | None = None,
+) -> Steps[TapRecord]:
+    """보며 밀기 (2026-12-11 사용자: 톡을 따로 완성하지 않고 밀기의 처음 1 ~ 2 mm로 합친다). 옆 블록(장면 번호 block)의
+    그리퍼 톡 자세(손가락이 트윈 끝면 gap_mm 앞, 카메라가 탑 옆면을 본다)에 서서 앞 장을 찍고, 그리퍼는 open_mm 그대로 팔을
+    미는 쪽(push_mm, 셀 단위 벡터)으로 처음 free_mm, 그 뒤 step_mm씩 트윈 끝면 너머 reach_mm까지 보낸다. 걸음마다 출발
+    자리로 곧게 돌아와 앞 장과 같은 카메라 자리에서 장을 보고(`watch`: 기준 층을 빼면 과녁·이웃이 민 양이 나온다)
+    `watch_stop`의 까닭이 있으면 그친다. 못 본 걸음 뒤에는 더 가지 않는다. 첫 걸음 뒤는 앞 걸음까지 간 깊이를 지킴이 없이,
+    새로 미는 step만 지킴이 직선(안전 그물)으로 간다. 마지막 걸음 장이 뗀 뒤 장이다. shift_mm은 톡 자세에 선 뒤 더 옮겨 설
+    트윈 고침이다."""
+    view = tap_view(layer, index, sign)
+    yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
+    moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
+    start = moved.tcp
+    if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
+        if start is None:
+            raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
+        start = _offset(start, shift_mm)
+        yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
+    if start is None:
+        raise ValueError(f"{view}의 끝점을 모른다: 미는 쪽으로 곧게 갈 수 없다")
+    layers = scene_layers(scene)
+    allowed = [Contact(part="fingers", other=slot_name(layer, index))]
+    back = Line(to=start, margins=margins, allowed=allowed, exit_to=start)
+
+    def at(depth: float) -> Pose:
+        return _offset(start, (push_mm[0] * depth, push_mm[1] * depth, push_mm[2] * depth))
+
+    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+    steps: list[TapStep] = []
+    try:
+        reached = 0.0
+        for k, depth in enumerate(_ladder(0.0, gap_mm + reach_mm, free_mm, step_mm)):
+            tripped = False
+            if k == 0:  # 끝면에 닿지 않을 거리
+                yield from ask(
+                    Line(to=at(depth), speed_mm_s=speed_mm_s, margins=margins, exit_to=start), Moved
+                )
+            else:
+                if reached > 0.0:  # 앞 걸음까지 이미 가 본 깊이는 지킴이 없이
+                    yield from ask(
+                        Line(
+                            to=at(reached),
+                            speed_mm_s=speed_mm_s,
+                            allowed=allowed,
+                            margins=margins,
+                            exit_to=start,
+                        ),
+                        Moved,
+                    )
+                done = yield from ask(
+                    GuardedLine(
+                        to=at(depth),
+                        speed_mm_s=speed_mm_s,
+                        load_change_percent=guard_percent,
+                        allowed=allowed,
+                        margins=margins,
+                        exit_to=start,
+                    ),
+                    Guarded,
+                )
+                tripped = done.tripped
+            reached = depth
+            # 출발 자리로 돌아와 앞 장과 같은 카메라 자리에서 본다: 민 채로 보면 카메라가 탑 옆면을 비스듬히 보며 같이
+            # 움직여 장 안의 자리마다 옮김이 달라, 가만있는 과녁도 움직인 것으로 읽혔다 (C7 가짜 리허설, 10 mm 갈 때 0.9 mm)
+            yield from ask(back, Moved)
+            seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+            aligned = "unaligned" not in seen.warnings
+            steps.append(
+                TapStep(
+                    finger_mm=depth,
+                    blocked=tripped,
+                    t_ms=seen.t_ms,
+                    aligned=aligned,
+                    moves=seen.moves,
+                )
+            )
+            w = watch(seen.moves, layers, block) if aligned else None
+            if tripped or watch_stop(w, command_mm):
+                break
+    except Stopped:
+        raise  # 보호 정지: 판 도구가 쉬는 자세로 보내고 토크를 끈다
+    except Exception:
+        # 길이 막혔거나 장을 못 받았다: 출발 자리로 곧게 나온 뒤 올린다 (흐름이 실패한 시도로 남기고 이어 간다)
+        yield from ask(back, Moved)
+        raise
+    after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+    record = TapRecord(
+        n=n,
+        block=block,
+        slot=Slot.model_validate({"layer": layer, "index": index}),
+        sign=1 if sign > 0 else -1,
+        method="arm",
+        command_mm=command_mm,
+        gap_mm=gap_mm,
+        finger_mm=max((s.finger_mm for s in steps), default=0.0),
+        camera=after.camera,
+        still=bool(before.still),
+        t_before=before.t_ms,
+        steps=steps,
+        t_after=after.t_ms,
+        after=after.moves,
+        scene=scene,
+        shift_mm=None if shift_mm is None else list(shift_mm),
     )
     yield from ask(record, Noted)
     return record

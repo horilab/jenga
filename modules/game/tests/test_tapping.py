@@ -1,6 +1,7 @@
 """톡 고리 흐름을 가짜 셋으로 돌린다. 실제 탑은 트윈에서 E만큼 비켜 있고(12-10의 7 ~ 10 mm 가설처럼), 톡 자세에서는
-깊이가 안 읽힌다(12-10 그리퍼 톡 자세 1 ~ 2 %). 끝면 앞과 먼 보기는 잘 보여 트윈 옮김이 나온다. 손가락이 실제 끝면
-자리에 맞게(미는 쪽으로 2 mm 안) 서야 과녁이 움직인다."""
+깊이가 안 읽힌다(12-10 그리퍼 톡 자세 1 ~ 2 %). 끝면 앞과 먼 보기는 잘 보여 트윈 옮김이 나온다. 톡은 보며 밀기다: 팔이
+미는 쪽으로 가며 카메라도 같이 가서, 가만있는 블록은 팔이 간 만큼 반대로 옮겨 보이고, 손가락이 실제 끝면을 지나면 과녁이
+손가락과 같이 간다."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from horilab_msgs import Ask, Noted, Pose
 from horilab_policy import decide, load_spec, make_policy, seeded
-from horilab_robot import Blocked, Line, Margin, Named, PathTo, ToPose
+from horilab_robot import Blocked, GuardedLine, Line, Margin, Named, PathTo, ToPose
 from horilab_robot.fake import FakeRobot
 from jenga_game.tapping import LOOK_FAILS_END, TapLoop, TapReport
 from jenga_msgs import (
@@ -83,6 +84,17 @@ class World:
         self.records: list[TapRecord] = []
         self.taps: list[str] = []
         """서 본 톡 자세 이름 (마지막 것이 지금 톡)"""
+        self.start: np.ndarray | None = None
+        """지금 톡의 앞 장을 찍은 끝점 자세"""
+        self.pushed = 0.0
+        """지금 톡에서 과녁이 밀린 양 [mm]"""
+        self.rigid = False
+        """참이면 손가락에 닿은 뒤 보이는 탑이 통째로 같이 밀린다 (12-11 9층 −1)"""
+        self.blind_after: int | None = None
+        """참이면 이 걸음(1부터) 뒤의 장은 맞추지 못한다 (unaligned)"""
+        self.changes = 0
+        self.reached = 0.0
+        """지금 톡에서 손가락이 출발에서 가장 멀리 간 거리 [mm] (팔이 미는 쪽으로 간 만큼)"""
 
     def answer(self, q: Ask) -> object:
         self.asks.append(q)
@@ -101,7 +113,16 @@ class World:
                 raise Blocked(q, "가짜: 길이 없다")
             if q.to.name.startswith("jenga/톡/"):
                 self.taps.append(q.to.name)
-        return self.robot.answer(q)
+        answer = self.robot.answer(q)
+        if isinstance(q, (Line, GuardedLine)) and self.start is not None and self.taps:
+            layer, _, sign = parse(self.taps[-1])
+            assert self.robot.tcp is not None
+            depth = (
+                float((self.robot.tcp[:3, 3] - self.start[:3, 3]) @ (GEOM.axis(layer) * sign))
+                * 1000
+            )
+            self.reached = max(self.reached, depth)
+        return answer
 
     def offset(self, q: Look) -> np.ndarray:
         """물음의 장면이 트윈에서 옮겨진 양 [mm] (흐름이 더한 트윈 옮김)."""
@@ -111,8 +132,13 @@ class World:
 
     def look(self, q: Look) -> Seen:
         if q.what == "before":
+            assert self.robot.tcp is not None
+            self.start, self.pushed, self.changes, self.reached = self.robot.tcp.copy(), 0.0, 0, 0.0
             return Seen(t_ms=1, still=True)
         if q.what == "change":
+            self.changes += 1
+            if self.blind_after is not None and self.changes > self.blind_after:
+                return Seen(t_ms=2, still=True, warnings=["unaligned"])
             return Seen(t_ms=2, still=True, moves=self.moves())
         assert q.what == "twin" and q.scene is not None
         sparse = SeenQuality(pixels=40000, depth_read=0.1, depth_match=0.01, washed=0.2)
@@ -129,23 +155,31 @@ class World:
         return Seen(t_ms=1, quality=good, fix=fix)
 
     def moves(self) -> list[BlockMove]:
-        """손가락이 실제 끝면에 닿았으면 과녁이 1.6 mm 움직인다. 손가락은 고친 트윈 끝면 gap(6 mm) 앞에서 출발해 벌린
-        만큼 가고, 실제 끝면은 트윈(자세 표의 탑)에서 미는 쪽으로 E + tap_bias에 있다."""
+        """앞 장 대비 블록 움직임 (장 가로 = 미는 쪽 [mm]). 손가락은 고친 트윈 끝면 gap(6 mm) 앞에서 출발해 가장 멀리 reached
+        갔고, 실제 끝면은 셈한 끝면에서 미는 쪽으로 face에 있다 (트윈 + E + tap_bias). 장은 팔(카메라)이 지금 자리(보며
+        밀기는 출발 자리로 돌아와 본다)에서 본 것이다."""
         view = self.taps[-1]
         layer, index, sign = parse(view)
-        assert self.robot.tcp is not None
-        shift = (self.robot.tcp[:3, 3] - POSES[view].to_matrix()[:3, 3]) * 1000
+        assert self.robot.tcp is not None and self.start is not None
         push = GEOM.axis(layer) * sign
+        depth = float((self.robot.tcp[:3, 3] - self.start[:3, 3]) @ push) * 1000
+        shift = (self.start[:3, 3] - POSES[view].to_matrix()[:3, 3]) * 1000
+        face = float(E @ push) + self.tap_bias - float(shift @ push)
+        self.pushed = max(self.pushed, self.reached - P.tap.gap / 1e-3 - face)
         target = NAMES.index(slot_name(layer, index))
-        face = (
-            float(E @ push) + self.tap_bias - float(shift @ push)
-        )  # 손가락이 셈한 끝면에서 실제 끝면까지
-        finger = (
-            self.robot.width_mm - P.tap.open / 1e-3
-        ) / 2 - P.tap.gap / 1e-3  # 셈한 끝면에서 손가락까지
-        if finger < face - 0.25 or face < -P.tap.gap / 1e-3:
-            return []
-        return [BlockMove(block=target, u_mm=1.6, v_mm=0.0, spread_mm=0.1, pixels=500)]
+        out = [
+            BlockMove(block=target, u_mm=-depth + self.pushed, v_mm=0.0, spread_mm=0.1, pixels=5000)
+        ]
+        for k in (-2, -1, 1, 2):
+            if 1 <= layer + k <= 9:
+                moved = self.pushed if self.rigid else 0.0
+                block = NAMES.index(slot_name(layer + k, 0))
+                out.append(
+                    BlockMove(
+                        block=block, u_mm=-depth + moved, v_mm=0.0, spread_mm=0.1, pixels=5000
+                    )
+                )
+        return out
 
 
 def loop(goal: int = 2) -> TapLoop:
@@ -212,30 +246,56 @@ def test_when_nothing_can_be_seen_it_ends_with_reasons_instead_of_looping() -> N
     assert set(report.skipped) == {slot_name(8, -1), slot_name(7, 1)}
     assert all(report.reasons[n] for n in report.skipped)
     assert len(world.asks) < 2000
-    probes = [t.key for t in flow.tried if ":더듬기" in t.key]
-    assert probes and all(t.endswith(("더듬기6", "더듬기12")) for t in probes)
+    assert not any(":더듬기" in t.key for t in flow.tried)  # 지킴이 없는 더듬기는 쓰지 않는다
 
 
-def test_when_the_fixed_twin_still_misses_it_probes_deeper_and_touches() -> None:
+def test_when_the_fixed_twin_still_misses_the_watched_push_reaches_on_by_itself() -> None:
     """보는 자세들은 실제 탑 자리(E)를 보지만 톡 자세에서는 끝면이 미는 쪽으로 6 mm 더 멀다 (팔 틀어짐이 자세마다 다름).
-    고친 트윈으로 친 톡은 손가락이 끝까지 가도 못 닿고, 그다음 출발을 6 mm 더 보내 친 더듬기로 닿는다."""
+    보며 밀기는 걸음마다 민 채로 보며 트윈 끝면 너머 reach까지 가므로 더듬기 없이 첫 톡에서 닿는다. 첫 걸음 뒤는 지킴이
+    직선이고, 탑 묶음 여유는 0.5 mm다."""
     world = World(tap_bias=6.0)
     flow = loop(goal=1)
     report = run(world, flow)
     assert report.touched == [slot_name(8, -1)]
     taps = [t for t in flow.tried if t.key.startswith("tap:")]
-    assert [t.outcome for t in taps] == ["no_contact", "touched"]
-    assert taps[-1].key.endswith(":더듬기6") and taps[-1].situation == "probe"
-    push = GEOM.axis(8) * 1
-    first, last = world.records[0], world.records[-1]
-    assert first.shift_mm is not None and last.shift_mm is not None
-    assert np.allclose(first.shift_mm, last.shift_mm, atol=0.01)  # 같은 고친 톡 자세에서
-    assert first.probe_mm is None and last.probe_mm is not None
-    assert np.allclose(last.probe_mm, push * 6.0, atol=0.01)  # 미는 쪽으로 6 mm 곧게 더 들어갔다
-    lines = [q for q in world.asks if isinstance(q, Line)]
-    assert len(lines) == 2  # 들어가고 나오는 두 직선만 탑 여유를 줄인다
+    assert [t.outcome for t in taps] == ["touched"]
+    assert not any(":더듬기" in t.key for t in flow.tried)
+    record = world.records[-1]
+    assert record.method == "arm" and record.probe_mm is None
+    assert record.finger_mm >= P.tap.gap / 1e-3 + 6.0  # 셈한 끝면보다 6 mm 먼 실제 끝면까지 갔다
+    guarded = [q for q in world.asks if isinstance(q, GuardedLine)]
+    assert guarded and all(q.load_change_percent == P.tap.guard_percent for q in guarded)
     want = Margin(other=SCENE_TOWER, mm=P.tap.probe_tower_margin / 1e-3)
-    assert want.mm == pytest.approx(0.5) and all(q.margins == [want] for q in lines)
+    assert want.mm == pytest.approx(0.5) and all(q.margins == [want] for q in guarded)
+
+
+def test_when_the_whole_tower_comes_along_it_stops_as_resisted() -> None:
+    """닿은 뒤 보이는 탑이 통째로 손가락과 같이 밀리면(12-11 9층 −1) 기준 층이 팔만큼 안 움직여 resisted로 바로 그치고,
+    닿음으로 세지 않는다."""
+    world = World()
+    world.rigid = True
+    flow = loop(goal=1)
+    run(world, flow)
+    taps = [t for t in flow.tried if t.key.startswith("tap:")]
+    assert taps and all(t.outcome == "resisted" for t in taps)
+    assert len({t.key for t in taps}) == len(taps)  # 같은 과녁을 다시 치지 않는다
+    assert flow.report.skipped[0] == slot_name(8, -1)
+    assert "통째로" in flow.report.reasons[slot_name(8, -1)][0]
+    first = world.records[0]
+    contact = P.tap.gap / 1e-3  # 이 세상에서 실제 끝면은 고친 트윈 끝면 자리다
+    assert first.finger_mm <= contact + 1.0 + 0.2 * contact + 2 * P.tap.step / 1e-3
+
+
+def test_after_a_step_it_cannot_see_it_goes_no_further() -> None:
+    """걸음 장을 못 맞추면(unaligned) 그 걸음 뒤로는 더 가지 않고 출발 자리로 나온다 (12-11: 못 보면 더 갔다)."""
+    world = World(tap_bias=6.0)
+    world.blind_after = 2
+    flow = loop(goal=1)
+    run(world, flow)
+    first = world.records[0]
+    assert len(first.steps) == 3 and not first.steps[-1].aligned
+    taps = [t for t in flow.tried if t.key.startswith("tap:")]
+    assert taps[0].outcome == "stopped"
 
 
 def test_a_look_that_fails_is_recorded_and_the_loop_goes_on() -> None:
