@@ -15,10 +15,14 @@
 - 더듬어 치기: 톡이 손가락을 끝까지 보내도(막히지 않고, 이웃도 안 밀리고) 과녁이 움직이지 않았으면 끝면이 셈보다 멀다는
   재기다. 판단에 출발을 미는 쪽으로 PROBE_STEP_MM씩, 모두 PROBE_MAX_MM까지 더 보내 치는 후보를 낸다 (`probe_mm`). 보는
   자세와 톡 자세의 팔 틀어짐이 달라 고친 트윈으로도 못 닿을 때의 다른 길이다 (12-10 가설: 톡 자세에서 10 mm쯤). 다시 본
-  장으로 트윈을 고치면 더듬기는 처음부터다.
+  장으로 트윈을 고치면 더듬기는 처음부터다. 더듬기는 고친 톡 자세에서 곧게 들어가고 나오며, 그 두 직선만 탑 묶음 여유를
+  `[tap] probe_tower_margin_mm`로 줄인다 (`tap_gripper`의 probe_mm).
 - 길이 막히면(`Blocked`) 그 시도를 남겨 같은 장면에서 되풀이하지 않고 이어 간다. 막힌 것은 잘 보였나·톡 성공 어림에는
   넣지 않는다 (닿을 수 없는 것과 잘 보이는지는 다른 일이다). 보호 정지(`Stopped`)는 흐름 밖으로 올린다: 판 도구가 쉬는
   자세로 보내고 토크를 끈다 (멈추는 것은 위험할 때뿐이다).
+- 장을 못 받은 보기와 톡(카메라·인식 오류)은 위험이 아니다: 실패로 남기고 다른 길로 이어 간다. 보기가 LOOK_FAILS_END번
+  잇달아 장을 못 받으면 카메라가 장을 보내지 않는 것이라 어느 길로도 볼 수 없다: 까닭(`TapReport.ended`)을 남기고 판을
+  끝낸다 (사람 손이 필요하다).
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from horilab_robot import (
     Done,
     Grip,
     Gripped,
+    Margin,
     Moved,
     Named,
     PathTo,
@@ -87,6 +92,13 @@ PROBE_RESET_MM = 1.0
 되돌리지 않는다)"""
 PROBE_MAX_MM = 12.0
 """더듬어 치기로 더 보내는 양의 끝: 셈한 끝면 너머 15 mm까지 닿는다 (12-10 가설 10 mm를 덮는다)"""
+LOOK_FAILS_END = 5
+"""보기(톡 안의 장 포함)가 이만큼 잇달아 장을 못 받으면 판을 끝낸다: 12-11 리허설에서 카메라가 장을 안 보내게 되자
+자리를 바꾼 보기 다섯이 다 0장이었다. 한 번씩 모자란 것(장 10장 가운데 3장)은 잇달지 않았다 (가정: 판 기록으로 고친다)"""
+
+
+class CameraGone(Exception):
+    """보기가 LOOK_FAILS_END번 잇달아 장을 못 받았다: 카메라가 장을 보내지 않는다."""
 
 
 @dataclass(frozen=True)
@@ -111,7 +123,9 @@ class TapReport:
     reasons: dict[str, list[str]] = field(default_factory=dict)
     """넘긴 블록마다 판단의 까닭"""
     look_errors: list[str] = field(default_factory=list)
-    """장을 못 받은 보기 (카메라·인식 오류): 실패한 보기로 남기고 이어 갔다"""
+    """장을 못 받은 보기와 톡 (카메라·인식 오류): 실패로 남기고 이어 갔다"""
+    ended: str | None = None
+    """판을 일찍 끝낸 까닭 (없으면 과녁을 다 돌았거나 목표에 닿았다)"""
 
 
 class TapLoop:
@@ -148,6 +162,8 @@ class TapLoop:
         """더듬어 치기 앞의 과녁 블록 자리 (더듬기 깊이는 여기서 잰다)"""
         self.tcp: dict[str, Pose] = {}
         """톡 자세 이름 → 그 자세에 섰을 때의 끝점 (물러나 보기에 쓴다)"""
+        self.look_fails = 0
+        """잇달아 장을 못 받은 보기 수 (장을 받으면 0)"""
 
     # ---- 장면 --------------------------------------------------------------------------------------
 
@@ -247,14 +263,27 @@ class TapLoop:
     # ---- 흐름 --------------------------------------------------------------------------------------
 
     def run(self) -> Steps[TapReport]:
-        for layer, index, sign in self.taps:
-            if len(self.report.touched) >= self.goal:
-                break
-            name = slot_name(layer, index)
-            if name not in self.tower or name in self.report.touched:
-                continue
-            yield from self.target(layer, index, sign)
+        try:
+            for layer, index, sign in self.taps:
+                if len(self.report.touched) >= self.goal:
+                    break
+                name = slot_name(layer, index)
+                if name not in self.tower or name in self.report.touched:
+                    continue
+                yield from self.target(layer, index, sign)
+        except CameraGone as gone:
+            self.report.ended = str(gone)
         return self.report
+
+    def look_failed(self, what: str, error: Exception) -> None:
+        """장을 못 받은 보기·톡을 남긴다. LOOK_FAILS_END번 잇달면 `CameraGone`을 올린다."""
+        self.report.look_errors.append(f"{what}: {type(error).__name__}: {error}")
+        self.look_fails += 1
+        if self.look_fails >= LOOK_FAILS_END:
+            raise CameraGone(
+                f"보기가 {self.look_fails}번 잇달아 장을 못 받았다: 카메라가 장을 보내지 않는다"
+                f" (마지막: {what}: {error})"
+            )
 
     def target(self, layer: int, index: int, sign: int) -> Steps[None]:
         name, push = slot_name(layer, index), self.push(layer, sign)
@@ -380,8 +409,9 @@ class TapLoop:
             raise
         except Exception as error:
             # 장을 못 받은 보기는 위험이 아니다: 실패로 남기고 이어 간다. 12-11 리허설: 장 10장 겹치기에서 카메라가 기다림 상한 안에 3장만 보내 판 도구가 죽었다
-            self.report.look_errors.append(f"{look_name}: {type(error).__name__}: {error}")
+            self.look_failed(look_name, error)
             return None
+        self.look_fails = 0
         if seen.camera is not None:
             self.cameras[look_name] = seen.camera.to_matrix()
         return seen
@@ -389,15 +419,23 @@ class TapLoop:
     def tap(self, layer: int, index: int, sign: int, choice: Choice, extra_mm: float) -> Steps[str]:
         """고친 트윈으로 그리퍼 톡을 친다. extra_mm은 더듬어 치기에서 출발을 미는 쪽으로 더 보내는 양이다. 결과를 낸다:
         touched(과녁이 움직였다), no_contact(손가락이 끝까지 가도 아무것도 안 움직였다), neighbor(이웃이 밀렸다),
-        stopped(막혀 섰거나 움직임을 모른다), blocked(길이 막혔다)."""
+        stopped(막혀 섰거나 움직임을 모른다), blocked(길이 막혔다), look_error(톡 중에 장을 못 받았다)."""
         name = slot_name(layer, index)
         push = self.push(layer, sign)
+        here = self.tower[name][:3, 3].copy()
+        probe: tuple[float, float, float] | None = None
         if extra_mm > 0.0:
             # 더듬어 치기: 끝면이 셈보다 멀다는 재기를 트윈에 넣는다. 과녁 블록만 미는 쪽으로 옮긴다 (로봇 모듈이 손가락과
-            # 과녁 사이 여유로 막지 않게, 이웃은 그대로 두어 이웃에 닿는 자세는 계속 막게)
-            base = self.probe_base.setdefault(name, self.tower[name][:3, 3].copy())
-            self.tower[name][:3, 3] = base + push * extra_mm * MM
-        shift = (self.tower[name][:3, 3] - self.table[name][:3, 3]) / MM
+            # 과녁 사이 여유로 막지 않게, 이웃은 그대로 두어 이웃에 닿는 자세는 계속 막게). 톡 자세는 옮기기 앞 자리로
+            # 고치고, 거기서 곧게 더 들어간다
+            here = self.probe_base.setdefault(name, here)
+            self.tower[name][:3, 3] = here + push * extra_mm * MM
+            probe = (
+                float(push[0] * extra_mm),
+                float(push[1] * extra_mm),
+                float(push[2] * extra_mm),
+            )
+        shift = (here - self.table[name][:3, 3]) / MM
         state = self.state()
         tp = self.p.tap
         fp = choice.fingerprint or fingerprint(state, self.ids[name])
@@ -417,6 +455,8 @@ class TapLoop:
                 tp.free / MM,
                 tp.step / MM,
                 shift_mm=(float(shift[0]), float(shift[1]), float(shift[2])),
+                probe_mm=probe,
+                probe_margins=[Margin(other=TOWER, mm=tp.probe_tower_margin / MM)],
             )
         except Blocked:
             # 길이 막혔다: 같은 장면에서 다시 치지 않게 남기되, 톡 성공 어림(상황 칸)에는 넣지 않는다
@@ -431,6 +471,15 @@ class TapLoop:
                 )
             )
             return "blocked"
+        except Stopped:
+            raise
+        except Exception as error:
+            # 톡 중에 장을 못 받았다 (카메라·인식 오류): 위험이 아니다. 솜씨가 손가락을 되돌리고 나왔다. 보기 오류로만
+            # 남기고 시도에는 넣지 않는다: 한 번 끊긴 카메라 때문에 같은 장면에서 그 톡을 다시 못 치면 과녁을 잃는다
+            # (가짜 셋에서 그렇게 넘겼다). 계속 안 되면 LOOK_FAILS_END와 과녁마다 DECISIONS가 끝낸다
+            self.look_failed(f"{tap_view(layer, index, sign)} 톡", error)
+            return "look_error"
+        self.look_fails = 0
         self.report.taps += 1
         self.t_ms = max(self.t_ms, record.t_after)
         target = [

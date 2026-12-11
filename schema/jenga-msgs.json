@@ -1908,8 +1908,26 @@
             }
           ],
           "default": null,
-          "description": "그리퍼 톡 출발 자세를 자세 표의 자세에서 옮긴 양 (셀) [mm]: 자세 표를 셈한 뒤 다시 본 장들로 고친 과녁 자리의\n차다 (트윈 옮김, 2026-12-11). 없으면 자세 표 그대로",
+          "description": "그리퍼 톡 자세를 자세 표의 자세에서 옮긴 양 (셀) [mm]: 자세 표를 셈한 뒤 다시 본 장들로 고친 과녁 자리의 차다\n(트윈 옮김, 2026-12-11). 없으면 자세 표 그대로",
           "title": "Shift Mm"
+        },
+        "probe_mm": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "더듬어 치기 (2026-12-11): 고친 톡 자세에서 미는 쪽으로 곧게 더 들어가 친 양 (셀) [mm]. 출발은 shift_mm에 이것을\n더한 자리다. 없으면 더듬기가 아니다",
+          "title": "Probe Mm"
         }
       },
       "required": [
@@ -1928,7 +1946,8 @@
         "t_after",
         "after",
         "scene",
-        "shift_mm"
+        "shift_mm",
+        "probe_mm"
       ],
       "title": "TapRecord",
       "type": "object"

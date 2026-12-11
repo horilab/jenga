@@ -6,12 +6,13 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from horilab_msgs import Ask, Noted, Pose
 from horilab_policy import decide, load_spec, make_policy, seeded
-from horilab_robot import Blocked, Named, PathTo, ToPose
+from horilab_robot import Blocked, Line, Margin, Named, PathTo, ToPose
 from horilab_robot.fake import FakeRobot
-from jenga_game.tapping import TapLoop, TapReport
+from jenga_game.tapping import LOOK_FAILS_END, TapLoop, TapReport
 from jenga_msgs import (
     BlockMove,
     Look,
@@ -21,6 +22,7 @@ from jenga_msgs import (
     TapRecord,
     TwinFix,
 )
+from jenga_skills import TOWER as SCENE_TOWER
 from jenga_skills import push_start, slot_name, tap_view
 from jenga_tower import TowerGeometry, load_params, place_target
 
@@ -227,8 +229,13 @@ def test_when_the_fixed_twin_still_misses_it_probes_deeper_and_touches() -> None
     push = GEOM.axis(8) * 1
     first, last = world.records[0], world.records[-1]
     assert first.shift_mm is not None and last.shift_mm is not None
-    deeper = float((np.asarray(last.shift_mm) - np.asarray(first.shift_mm)) @ push)
-    assert abs(deeper - 6.0) < 0.01
+    assert np.allclose(first.shift_mm, last.shift_mm, atol=0.01)  # 같은 고친 톡 자세에서
+    assert first.probe_mm is None and last.probe_mm is not None
+    assert np.allclose(last.probe_mm, push * 6.0, atol=0.01)  # 미는 쪽으로 6 mm 곧게 더 들어갔다
+    lines = [q for q in world.asks if isinstance(q, Line)]
+    assert len(lines) == 2  # 들어가고 나오는 두 직선만 탑 여유를 줄인다
+    want = Margin(other=SCENE_TOWER, mm=P.tap.probe_tower_margin / 1e-3)
+    assert want.mm == pytest.approx(0.5) and all(q.margins == [want] for q in lines)
 
 
 def test_a_look_that_fails_is_recorded_and_the_loop_goes_on() -> None:
@@ -246,3 +253,42 @@ def test_a_look_that_fails_is_recorded_and_the_loop_goes_on() -> None:
     report = run(world, flow)
     assert report.touched == [slot_name(8, -1)]
     assert report.look_errors == [] or report.look_errors[0].startswith(FAR[0])
+
+
+def test_a_tap_whose_look_fails_is_recorded_and_the_loop_goes_on() -> None:
+    """첫 톡의 앞 장에서 카메라가 장을 못 보내도(12-11 리허설) 판은 멈추지 않는다: 보기 오류로 남기고, 시도로는 남기지
+    않아 같은 톡을 다시 쳐 닿는다 (한 번 끊긴 카메라 때문에 과녁을 잃지 않는다)."""
+    world = World()
+    plain = world.look
+    failed: list[str] = []
+
+    def look(q: Look) -> Seen:
+        if q.what == "before" and not failed:
+            failed.append(q.view)
+            raise RuntimeError("기다림 상한 안에 맞는 장이 0장뿐이다")
+        return plain(q)
+
+    world.look = look  # type: ignore[method-assign]
+    flow = loop(goal=1)
+    report = run(world, flow)
+    assert report.touched == [slot_name(8, -1)] and report.ended is None
+    assert failed == [tap_view(8, -1, 1)]
+    assert len(report.look_errors) == 1 and " 톡: RuntimeError" in report.look_errors[0]
+    assert not any(t.outcome == "look_error" for t in flow.tried)
+
+
+def test_when_the_camera_sends_nothing_the_run_ends_with_the_reason() -> None:
+    """카메라가 아무 장도 안 보내면(12-11 리허설: 다시 트는 기록이 바닥남) 자리를 바꿔 다시 보다가, 잇달아
+    LOOK_FAILS_END번 못 받으면 까닭을 남기고 판을 끝낸다 (흐름이 예외로 죽지 않는다)."""
+    world = World()
+
+    def look(q: Look) -> Seen:
+        raise RuntimeError("기다림 상한 안에 맞는 장이 0장뿐이다")
+
+    world.look = look  # type: ignore[method-assign]
+    flow = loop()
+    report = run(world, flow)
+    assert report.touched == []
+    assert report.ended is not None and "카메라가 장을 보내지 않는다" in report.ended
+    assert len(report.look_errors) == LOOK_FAILS_END
+    assert len({e.split(":")[0] for e in report.look_errors}) > 1  # 한 자리만 되풀이하지 않았다

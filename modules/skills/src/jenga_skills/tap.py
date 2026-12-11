@@ -11,7 +11,11 @@
 장 → 그리퍼를 step씩 벌려 잡기(`expand`)로 넓히며 손가락이 민 채로 장 → 처음 폭으로 되돌려 뗀 뒤 장. 넓히기는 벌려
 잡기라 손가락이 막혀 서면 그 폭으로 답한다 (그냥 옮기기 `move`는 막히면 실패다, horibot 컨트롤러). 막혀 섰으면 쥔 것
 풀기(`release`)로, 아니면 옮기기로 되돌린다. 카메라는 링크 5에 있어 팔이 선 동안 같은 자리다. 과녁의 긴 옆면이 보이는
-옆 블록만 한다 (가운데 블록은 옆 블록 뒤에 가린다).
+옆 블록만 한다 (가운데 블록은 옆 블록 뒤에 가린다). 더듬어 치기(2026-12-11)는 고친 톡 자세에서 미는 쪽으로 곧게 더
+들어가 같은 톡을 치고 곧게 나온다. 그 두 직선만 탑 묶음 여유를 줄인다: 6 mm 더 들어가면 손가락이 끝면 줄을 지나 아래층
+블록과 2.9 mm라 장면의 여유(3 mm)로는 막힌다 (12-11 시뮬레이션 리허설, 줄이기는 사용자). 톡 중에 장을 못 받으면
+(카메라·인식 오류) 손가락을 처음 폭으로 되돌리고, 더듬기면 곧게 나온 뒤 오류를 올린다: 벌린 손가락이 블록을 누른 채나
+깊은 자리에 남은 채로 다음 길을 떠나지 않게 한다.
 
 팔 톡 (`tap_arm`): 밀기와 같은 길로 끝면 gap 앞에 선다(`Pusher.approach`) → 앞 장 → 걸음마다 그 걸음의 깊이까지
 갔다가 곧장 출발 자리로 돌아와 장 (같은 카메라 자세) → 끝면 앞으로 나온다. 밀 때는 카메라가 팔과 같이 움직여, 장은
@@ -24,7 +28,7 @@
 import math
 
 from horilab_msgs import Noted, Pose, Steps, ask
-from horilab_robot import Grip, Gripped, Line, Moved, Named, PathTo, ToPose
+from horilab_robot import Grip, Gripped, Line, Margin, Moved, Named, PathTo, Stopped, ToPose
 from jenga_msgs import BlockMove, Look, SceneState, Seen, Slot, TapRecord, TapStep
 from jenga_skills.names import tap_view
 from jenga_skills.push import MM, Pusher
@@ -38,6 +42,12 @@ def _moved(moves: list[BlockMove], block: int) -> float:
 def _others(moves: list[BlockMove], block: int) -> float:
     """과녁이 아닌 블록 가운데 가장 많이 움직인 양 [mm]."""
     return max((math.hypot(m.u_mm, m.v_mm) for m in moves if m.block != block), default=0.0)
+
+
+def _offset(tcp: Pose, mm: tuple[float, float, float]) -> Pose:
+    """끝점 자세 tcp를 자세 그대로 mm(셀)만큼 옮긴 자세."""
+    x, y, z = tcp.xyz_mm
+    return Pose(xyz_mm=[x + mm[0], y + mm[1], z + mm[2]], quat_xyzw=tcp.quat_xyzw)
 
 
 def _ladder(start: float, end: float, free: float, step: float) -> list[float]:
@@ -65,49 +75,69 @@ def tap_gripper(
     free_mm: float,
     step_mm: float,
     shift_mm: tuple[float, float, float] | None = None,
+    probe_mm: tuple[float, float, float] | None = None,
+    probe_margins: list[Margin] | None = None,
 ) -> Steps[TapRecord]:
     """옆 블록(장면 번호 block)을 그리퍼로 톡 치고 응답을 기록한다. 톡 자세의 손가락은 끝면 gap_mm 앞이고, 그리퍼는
     open_mm에서 max_open_mm까지 넓힌다: 미는 손가락이 처음에 free_mm, 그 뒤 step_mm씩 간다 (폭은 그 두 배).
     shift_mm이 있으면 자세 표의 톡 자세에 선 뒤 끝점을 그만큼(셀) 더 옮겨 선다: 자세 표를 셈한 뒤 다시 본 장들로 고친
-    과녁 자리의 차다 (트윈 옮김, 2026-12-11). 장면(scene)은 이미 고친 것이다."""
+    과녁 자리의 차다 (트윈 옮김, 2026-12-11). probe_mm이 있으면(더듬어 치기) 거기서 그만큼(셀, 미는 쪽) 곧게 더
+    들어가 치고, 뗀 뒤 장까지 찍고 곧게 나온다. 그 두 직선은 probe_margins(탑 묶음 여유)로 간다. 장면(scene)은 이미
+    고친 것이다 (더듬기면 과녁 블록도 그만큼 옮긴 것)."""
     view = tap_view(layer, index, sign)
     yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
     moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
+    start = moved.tcp
     if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
-        if moved.tcp is None:
+        if start is None:
             raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
-        x, y, z = moved.tcp.xyz_mm
-        to = Pose(
-            xyz_mm=[x + shift_mm[0], y + shift_mm[1], z + shift_mm[2]],
-            quat_xyzw=moved.tcp.quat_xyzw,
-        )
-        yield from ask(PathTo(to=ToPose(pose=to), precise=True), Moved)
-    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+        start = _offset(start, shift_mm)
+        yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
+    deep: Pose | None = None
+    margins = list(probe_margins or [])
+    if probe_mm is not None and math.hypot(*probe_mm) > 0.05:
+        if start is None:
+            raise ValueError(f"{view}의 끝점을 모른다: 더듬어 칠 만큼 곧게 들어갈 수 없다")
+        deep = _offset(start, probe_mm)
+        yield from ask(Line(to=deep, margins=margins, exit_to=start), Moved)
     steps: list[TapStep] = []
     held = False
-    for width in _ladder(open_mm, max_open_mm, 2 * free_mm, 2 * step_mm):
-        gripped = yield from ask(Grip(action="expand", width_mm=width), Gripped)
-        held = gripped.holding
-        seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
-        aligned = "unaligned" not in seen.warnings
-        steps.append(
-            TapStep(
-                finger_mm=max(0.0, (gripped.width_mm - open_mm) / 2),
-                blocked=held,
-                t_ms=seen.t_ms,
-                aligned=aligned,
-                moves=seen.moves,
+    try:
+        before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+        for width in _ladder(open_mm, max_open_mm, 2 * free_mm, 2 * step_mm):
+            gripped = yield from ask(Grip(action="expand", width_mm=width), Gripped)
+            held = gripped.holding
+            seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+            aligned = "unaligned" not in seen.warnings
+            steps.append(
+                TapStep(
+                    finger_mm=max(0.0, (gripped.width_mm - open_mm) / 2),
+                    blocked=held,
+                    t_ms=seen.t_ms,
+                    aligned=aligned,
+                    moves=seen.moves,
+                )
             )
-        )
-        if (
-            held
-            or not aligned
-            or _moved(seen.moves, block) >= command_mm
-            or _others(seen.moves, block) >= command_mm
-        ):
-            break  # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다
-    yield from ask(Grip(action="release" if held else "move", width_mm=open_mm), Gripped)
-    after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+            if (
+                held
+                or not aligned
+                or _moved(seen.moves, block) >= command_mm
+                or _others(seen.moves, block) >= command_mm
+            ):
+                break  # 막혀 섰다 (아주 빡빡하다), 움직임을 모른다, 과녁이 정한 만큼 갔다, 또는 이웃을 미는 중이다
+        yield from ask(Grip(action="release" if held else "move", width_mm=open_mm), Gripped)
+        after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+    except Stopped:
+        raise  # 보호 정지: 판 도구가 쉬는 자세로 보내고 토크를 끈다
+    except Exception:
+        # 장을 못 받았다 (카메라·인식 오류, 12-11 리허설): 위험은 아니다. 손가락을 처음 폭으로 되돌리고, 더듬기면 곧게
+        # 나온 뒤 올린다 (흐름이 실패한 톡으로 남기고 이어 간다)
+        yield from ask(Grip(action="release" if held else "move", width_mm=open_mm), Gripped)
+        if deep is not None and start is not None:
+            yield from ask(Line(to=start, margins=margins, exit_to=start), Moved)
+        raise
+    if deep is not None and start is not None:
+        yield from ask(Line(to=start, margins=margins, exit_to=start), Moved)  # 곧게 나온다
     record = TapRecord(
         n=n,
         block=block,
@@ -125,6 +155,7 @@ def tap_gripper(
         after=after.moves,
         scene=scene,
         shift_mm=None if shift_mm is None else list(shift_mm),
+        probe_mm=None if deep is None or probe_mm is None else list(probe_mm),
     )
     yield from ask(record, Noted)
     return record

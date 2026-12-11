@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from horilab_msgs import run
-from horilab_robot import Grip, GuardedLine, Line, Named, PathTo, ToPose
+from horilab_robot import Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
 from jenga_msgs import BlockMove, Look, SceneState, Seen, TapRecord
-from jenga_skills import Pusher, Reach, slot_name, tap_arm, tap_gripper, tap_view
+from jenga_skills import TOWER, Pusher, Reach, slot_name, tap_arm, tap_gripper, tap_view
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import TowerGeometry, load_params, place_target
 
@@ -66,6 +66,101 @@ def test_a_gripper_tap_stands_off_by_the_twin_fix() -> None:
     )
     assert paths[1].to.pose.quat_xyzw == poses[view].quat_xyzw
     assert record.shift_mm == list(shift)
+    assert record.probe_mm is None and not any(isinstance(q, Line) for q in f.robot.log)
+
+
+def test_a_probing_tap_goes_in_and_out_straight_with_the_given_tower_margin() -> None:
+    """더듬어 치기: 고친 톡 자세에 선 뒤 미는 쪽으로 6 mm 곧게 들어가 치고, 뗀 뒤 장까지 찍고 곧게 나온다. 두 직선만
+    준 탑 묶음 여유로 간다 (2026-12-11: 장면의 여유 3 mm로는 손가락이 아래층 블록에 막힌다)."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = SceneState(t_ms=0, blocks=[])
+    shift, probe = (1.0, -1.0, 0.5), (6.0, 0.0, 0.0)
+    margins = [Margin(other=TOWER, mm=0.5)]
+    record = run(
+        tap_gripper(
+            8,
+            -1,
+            1,
+            1,
+            5,
+            scene,
+            1.5,
+            6.0,
+            32.0,
+            50.0,
+            0.0,
+            1.0,
+            shift_mm=shift,
+            probe_mm=probe,
+            probe_margins=margins,
+        ),
+        f.answer,
+    )
+    start = [a + b for a, b in zip(poses[view].xyz_mm, shift, strict=True)]
+    deep = [a + b for a, b in zip(start, probe, strict=True)]
+    paths = [q for q in f.robot.log if isinstance(q, PathTo)]
+    assert isinstance(paths[-1].to, ToPose) and paths[-1].to.pose.xyz_mm == pytest.approx(start)
+    lines = [q for q in f.robot.log if isinstance(q, Line)]
+    assert len(lines) == 2
+    assert lines[0].to.xyz_mm == pytest.approx(deep) and lines[1].to.xyz_mm == pytest.approx(start)
+    for line in lines:
+        assert line.margins == margins and line.allowed == []
+        assert line.exit_to is not None and line.exit_to.xyz_mm == pytest.approx(start)
+    # 앞 장, 넓히기 9걸음, 뗀 뒤 장은 다 깊은 자리에서
+    order = [type(q).__name__ for q in f.robot.log if isinstance(q, Line | Look)]
+    assert order == ["Line", *["Look"] * 11, "Line"]
+    assert record.shift_mm == list(shift) and record.probe_mm == list(probe)
+
+
+def test_a_probing_tap_whose_look_fails_lets_go_and_backs_out_before_raising() -> None:
+    """더듬기 중 셋째 넓히기 뒤 장을 못 받았다 (12-11 리허설: 카메라가 장을 안 보냄): 손가락을 처음 폭으로 되돌리고
+    곧게 나온 뒤 오류를 올린다. 벌린 손가락이 블록을 누른 채나 깊은 자리에서 다음 길을 떠나지 않는다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    changes = 0
+
+    def answer(q: object) -> object:
+        nonlocal changes
+        if isinstance(q, Look) and q.what == "change":
+            changes += 1
+            if changes == 3:
+                f.robot.log.append(q)
+                raise RuntimeError("기다림 상한 안에 맞는 장이 0장뿐이다")
+        return f.answer(q)  # type: ignore[arg-type]
+
+    shift, probe = (1.0, -1.0, 0.5), (6.0, 0.0, 0.0)
+    margins = [Margin(other=TOWER, mm=0.5)]
+    scene = SceneState(t_ms=0, blocks=[])
+    tap = tap_gripper(
+        8,
+        -1,
+        1,
+        1,
+        5,
+        scene,
+        1.5,
+        6.0,
+        32.0,
+        50.0,
+        0.0,
+        1.0,
+        shift_mm=shift,
+        probe_mm=probe,
+        probe_margins=margins,
+    )
+    with pytest.raises(RuntimeError, match="0장"):
+        run(tap, answer)
+    start = [a + b for a, b in zip(poses[view].xyz_mm, shift, strict=True)]
+    failed, grip, out = [q for q in f.robot.log if isinstance(q, Grip | Line | Look)][-3:]
+    assert isinstance(failed, Look) and failed.what == "change"
+    assert isinstance(grip, Grip) and (grip.action, grip.width_mm) == ("move", 32.0)
+    assert isinstance(out, Line) and out.to.xyz_mm == pytest.approx(start)
+    assert out.margins == margins
 
 
 def test_a_gripper_tap_that_gets_blocked_stops_and_releases() -> None:

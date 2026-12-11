@@ -195,6 +195,9 @@ class TapValues:
     """팔 톡의 미는 빠르기"""
     guard_percent: float
     """팔 톡의 지킴이 기준 [%] (안전 그물. 멈춤은 카메라로 한다)"""
+    probe_tower_margin: float
+    """더듬어 치기에서 고친 톡 자세와 깊은 출발 사이를 미는 쪽으로 곧게 들고 나는 동안 장면의 탑 묶음 여유: 손가락이
+    끝면 줄을 지나 아래층 블록 위로 온다"""
 
 
 @dataclass(frozen=True)
@@ -371,6 +374,7 @@ TAP_KEYS = {
     "reach_mm",
     "push_speed_mm_s",
     "guard_percent",
+    "probe_tower_margin_mm",
 }
 
 
@@ -385,6 +389,7 @@ def _tap(table: dict[str, Any]) -> TapValues:
         reach=float(table["reach_mm"]) * MM,
         push_speed=float(table["push_speed_mm_s"]) * MM,
         guard_percent=float(table["guard_percent"]),
+        probe_tower_margin=float(table["probe_tower_margin_mm"]) * MM,
     )
     _positive(
         "tap",
@@ -398,6 +403,7 @@ def _tap(table: dict[str, Any]) -> TapValues:
             "reach_mm": tap.reach,
             "push_speed_mm_s": tap.push_speed,
             "guard_percent": tap.guard_percent,
+            "probe_tower_margin_mm": tap.probe_tower_margin,
         },
     )
     if tap.free >= tap.gap:
