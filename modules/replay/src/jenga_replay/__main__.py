@@ -3,7 +3,7 @@
     uv run python -m jenga_replay <실험> [--records ../horibot/records] [--out build/replay] [--model models/far-view]
 
 실험: near (1, 가까운 보기의 첫 걸음), placed (4, 놓은 블록 재기), views (2, 보기마다 블록으로 카메라 고치기),
-depth (5, 깊이의 고르기. near의 결과를 쓴다), shapes (3, 블록의 꼴과 붙은 무리), scene (걸음 2, 12-08 판을 장면과 판단에 다시 넣기). 로봇과 카메라에 아무것도 보내지 않는다. 결과는 --out 폴더의
+depth (5, 깊이의 고르기. near의 결과를 쓴다), shapes (3, 블록의 꼴과 붙은 무리), scene (걸음 2, 12-08 판을 장면과 판단에 다시 넣기), locate (탑 찾기, 12-12). 로봇과 카메라에 아무것도 보내지 않는다. 결과는 --out 폴더의
 <실험>.json(장마다)과 <실험>.md(숫자표)다.
 """
 
@@ -13,6 +13,7 @@ import argparse
 from pathlib import Path
 
 from jenga_replay.bench import run_depth, run_near, run_placed, run_shapes, run_views
+from jenga_replay.locate import run_locate
 from jenga_replay.records import Records
 from jenga_replay.scene_replay import run_scene
 
@@ -23,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
         description="재생 벤치 (걸음 0): 지난 실물 판의 기록으로 실험을 돌린다",
     )
     parser.add_argument(
-        "experiment", choices=["near", "placed", "views", "depth", "shapes", "scene"]
+        "experiment", choices=["near", "placed", "views", "depth", "shapes", "scene", "locate"]
     )
     parser.add_argument(
         "--records",
@@ -58,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         if model is None:
             parser.error("shapes는 분할 모델이 있어야 한다 (--model)")
         run_shapes(rec, args.out, model)
+    elif args.experiment == "locate":
+        if model is None:
+            parser.error("locate는 분할 모델이 있어야 한다 (--model)")
+        run_locate(rec, args.out, model)
     return 0
 
 

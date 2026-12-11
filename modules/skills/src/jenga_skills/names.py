@@ -116,6 +116,11 @@ _PATTERNS = {
 }
 
 
+def pose_kind(name: str) -> str | None:
+    """자세 이름의 꼴: fixed, top, tour, end, stack, push, grab, place, tap 가운데 하나. 모르는 꼴이면 None이다."""
+    return next((k for k, p in _PATTERNS.items() if p.fullmatch(name) is not None), None)
+
+
 @dataclass(frozen=True)
 class Reach:
     """자세 표의 이름에서 읽은, 로봇이 할 수 있는 것 (0003의 3)."""
@@ -134,10 +139,13 @@ class Reach:
     """다시 보기의 보는 자세, 도는 차례대로"""
     taps: frozenset[tuple[int, int, int]] = frozenset()
     """그리퍼 톡 자세 (층, 자리, sign). 없는 블록은 팔 톡(밀기 자세)으로 친다"""
+    names: frozenset[str] = frozenset()
+    """읽은 자세 이름 전부 (탑 자리를 옮긴 뒤 다시 읽을 때 쓴다)"""
 
     @classmethod
     def from_names(cls, names: Iterable[str]) -> "Reach":
         """자세 이름들에서 읽는다. 꼴을 모르는 `jenga/` 이름이 있으면 ValueError다 (표와 이름 약속이 어긋났다)."""
+        names = list(names)
         push: set[tuple[int, int, int]] = set()
         grab: set[tuple[int, int, int, int]] = set()
         place: set[tuple[int, int, int, int]] = set()
@@ -175,6 +183,7 @@ class Reach:
             tops=frozenset(tops),
             tour=tuple(name for _, name in sorted(tour)),
             taps=frozenset(taps),
+            names=frozenset(names),
         )
 
     def ways(self, layer: int, index: int) -> list[tuple[int, int]]:

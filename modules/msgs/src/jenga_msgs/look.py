@@ -14,6 +14,17 @@ from jenga_msgs.scene import SceneState
 from jenga_msgs.tap import BlockMove
 from jenga_msgs.tower import Block, Slot
 
+
+def look_key(app: str) -> str:
+    """보라 묻기 (묻고 답: `Look` JSON → `Seen` JSON): 보기 모듈(`python -m jenga_perception`)이 받는다 (2026-12-12)."""
+    return f"{app}/perception/look"
+
+
+def seen_key(app: str) -> str:
+    """보기 모듈이 답마다 다시 내는 `Seen` (봉투): 묻고 답은 기록기에 가지 않는다 (0003의 6)."""
+    return f"{app}/perception/seen"
+
+
 LookWhat = Literal["pick_area", "tower", "whole", "end_face", "out_end", "before", "change", "twin"]
 """pick_area: 집는 자리의 블록. tower: 쌓는 동안 탑 맨 위와 탑 둘레의 블록 (위에서 보이는 것). whole: 다시 보기에서 그
 자세로 보이는 탑의 블록 전부와 탑 위, 탑 둘레 책상의 블록. end_face: 밀기 전에 slot 블록의 끝면 (끝면까지 거리와 높이를
@@ -119,3 +130,6 @@ class Seen(Message):
     """이 장이 잘 보였나 (재지 않았으면 없다)"""
     fix: TwinFix | None = None
     """이 장으로 맞춘 트윈 옮김 (장면이 있고 맞출 점이 있을 때만)"""
+    complete: bool = False
+    """보이는 범위의 블록을 다 봤다 (가짜 인식): 못 본 자리의 블록은 없는 것이다. 실물 먼 보기는 다 보지 못해(12-12 탑
+    재기 8곳에서 39개 가운데 22개) 거짓이다: 못 본 자리는 빠졌는지 모른다 (보이는 범위를 가르는 것은 아직, 2026-12-12)"""

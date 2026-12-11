@@ -1,6 +1,7 @@
 """시험용 가짜 로봇 (jenga 0003의 8): 로봇 포트의 물음에 정한 대로 답한다. 기구학은 흉내 내지 않는다.
 
-- 이름 자세의 끝점은 표(`poses`)로 받는다. 표에 없는 이름이나 관절 각으로 가면 끝점을 모른다.
+- 이름 자세의 끝점은 표(`poses`)로 받는다. 표에 없는 이름이나 관절 각으로 가면 끝점을 모른다. 이름 자세의 끝점
+  물음(`ToolPoses`)도 이 표로 답한다.
 - 직선은 끝점을 그 자세로 옮긴다. 지킴이 있는 직선은 세상(`World`)이 그 움직임대로 바뀌며 서는 곳과 부하를 낸다.
 - 그리퍼의 잡기와 풀기는 세상에 알린다. 세상이 없으면 잡히는 것이 없다.
 - 서보 온도는 움직임 물음마다 정한 만큼 오르고, 쉬는 동안 기다리면 정한 빠르기로 내린다. 쉬는 기준에 닿으면 과열
@@ -37,6 +38,7 @@ from horilab_robot.asks import (
     Moved,
     Named,
     PathTo,
+    Posed,
     ReadState,
     Rest,
     Resume,
@@ -45,6 +47,7 @@ from horilab_robot.asks import (
     StopCause,
     Stopped,
     TakeControl,
+    ToolPoses,
     Unlocked,
     WaitUnlock,
     Wake,
@@ -185,6 +188,8 @@ class FakeRobot:
         if isinstance(q, TakeControl):
             self.control = True
             return Done()
+        if isinstance(q, ToolPoses):
+            return Posed(tcp={n: self.poses[n] for n in q.names if n in self.poses})
         if isinstance(q, ReadState):
             return RobotState(
                 tcp=None if self.tcp is None else Pose.from_matrix(self.tcp),

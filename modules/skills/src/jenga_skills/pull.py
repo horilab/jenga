@@ -6,8 +6,14 @@
 풀어 장면에 되돌리고 나온다.
 
 나가는 직선: 물러 들어가는 동안은 거꾸로, 쥐고 빼는 동안은 남은 빼기를 마저 (0002의 3).
+
+답에는 든 블록과 도구의 관계(블록 좌표의 무는 도구 자세)를 싣는다: 놓기가 그 관계를 그대로 써서 놓을 자리에서 도구
+자세를 셈한다. 무는 두 자세(도구 축 둘레 반 바퀴) 가운데 어느 것으로 물었느냐에 따라 블록이 도구의 어느 쪽에 있는지가
+바뀐다 (2026-12-12 리허설 15: 손가락이 아래로 벌어진 잡기 출발 자세로 물고, 위로 벌어진 놓기 출발 자세로 놓는 자세를
+셈해 블록이 탑 밖 80 mm에 놓였다).
 """
 
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -40,6 +46,29 @@ Pulled = Literal["held", "missed", "stuck"]
 """held: 물어 뺐다 (쥐고 있다). missed: 못 물어 손가락을 벌려 나왔다. stuck: 빼다 지킴이에 서서 쥔 것을 풀고 나왔다."""
 
 
+@dataclass(eq=False)
+class Pull:
+    """빼기의 답."""
+
+    outcome: Pulled
+    held: NDArray[np.float64]
+    """블록 좌표의 무는 도구 끝점 자세 (inv(블록 자세) @ 무는 자세): 든 블록과 도구의 관계"""
+
+
+def grab_tool(
+    params: JengaParams,
+    geom: TowerGeometry,
+    layer: int,
+    sign: int,
+    eta: int,
+    T_block: NDArray[np.float64],
+    tool_x: NDArray[np.float64] | None,
+) -> NDArray[np.float64]:
+    """sign 쪽으로 나온 블록(T_block)을 도구 축 eta로 옆에서 무는 도구 끝점 자세: 도구 축 둘레 두 자세 가운데 도구 x가
+    tool_x(출발 자세에 선 도구 x)에 가까운 쪽 (손목을 덜 돌린다)."""
+    return facing(push_frame(geom, layer, sign, T_block) @ T_block_side(params, eta), tool_x)
+
+
 def pull_out(
     params: JengaParams,
     geom: TowerGeometry,
@@ -50,7 +79,7 @@ def pull_out(
     T_block: NDArray[np.float64],
     name: str,
     neighbours: list[str],
-) -> Steps[Pulled]:
+) -> Steps[Pull]:
     """sign 쪽으로 나온 블록(본 자세 T_block, 장면의 name)을 도구 축 eta로 물어 뺀다. neighbours는 위아래 층과 같은 층
     이웃 블록의 장면 이름이다 (빼는 동안 쥔 블록이 닿아도 된다: 틈 1 mm로 붙어 있어 미끄러져 나온다, 2026-12-09)."""
     e = params.extract
@@ -61,7 +90,8 @@ def pull_out(
 
     start = yield from ask(PathTo(to=Named(name=grab_start(layer, index, sign, eta))), Moved)
     tool_x = None if start.tcp is None else start.tcp.to_matrix()[:3, 0]
-    T_grab = facing(frame @ T_block_side(params, eta), tool_x)
+    T_grab = grab_tool(params, geom, layer, sign, eta, T_block, tool_x)
+    relation = np.linalg.inv(T_block) @ T_grab
     approach = Pose.from_matrix(moved(T_grab, -T_grab[:3, 2] * e.approach))
     pulled = Pose.from_matrix(moved(T_grab, frame[:3, 0] * e.pull))
     yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
@@ -80,7 +110,7 @@ def pull_out(
         yield from ask(
             Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
         )
-        return "missed"
+        return Pull("missed", relation)
     yield from ask(
         Attach(name=name, box=block_box(T_block, params), mass_g=params.block.mass / GRAM), Done
     )
@@ -96,9 +126,9 @@ def pull_out(
         Guarded,
     )
     if not out.tripped:
-        return "held"
+        return Pull("held", relation)
     yield from ask(Grip(action="release", width_mm=open_mm), Gripped)
     yield from ask(Detach(name=name, group=TOWER), Done)
     back = Pose.from_matrix(moved(out.tcp.to_matrix(), -T_grab[:3, 2] * e.approach))
     yield from ask(Line(to=back, speed_mm_s=speed, allowed=fingers, exit_to=back), Moved)
-    return "stuck"
+    return Pull("stuck", relation)

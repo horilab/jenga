@@ -269,18 +269,18 @@ def test_when_the_fixed_twin_still_misses_the_watched_push_reaches_on_by_itself(
     assert want.mm == pytest.approx(0.5) and all(q.margins == [want] for q in guarded)
 
 
-def test_when_the_whole_tower_comes_along_it_stops_as_resisted() -> None:
-    """닿은 뒤 보이는 탑이 통째로 손가락과 같이 밀리면(12-11 9층 −1) 기준 층이 팔만큼 안 움직여 resisted로 바로 그치고,
-    닿음으로 세지 않는다."""
+def test_when_the_whole_visible_tower_comes_along_it_stops_unsure() -> None:
+    """닿은 뒤 보이는 탑이 아래층까지 통째로 손가락과 같이 밀리면(12-11 9층 −1) 카메라가 비켜 선 것과 장에서 같아 보인다
+    (12-12 판 1의 9·5층 −1). unsure로 바로 그치고, 닿음으로도 탑이 밀린 것으로도 세지 않고, 다시 치지 않는다."""
     world = World()
     world.rigid = True
     flow = loop(goal=1)
     run(world, flow)
     taps = [t for t in flow.tried if t.key.startswith("tap:")]
-    assert taps and all(t.outcome == "resisted" for t in taps)
+    assert taps and all(t.outcome == "unsure" for t in taps)
     assert len({t.key for t in taps}) == len(taps)  # 같은 과녁을 다시 치지 않는다
     assert flow.report.skipped[0] == slot_name(8, -1)
-    assert "통째로" in flow.report.reasons[slot_name(8, -1)][0]
+    assert "아래층까지" in flow.report.reasons[slot_name(8, -1)][0]
     first = world.records[0]
     contact = P.tap.gap / 1e-3  # 이 세상에서 실제 끝면은 고친 트윈 끝면 자리다
     assert first.finger_mm <= contact + 1.0 + 0.2 * contact + 2 * P.tap.step / 1e-3

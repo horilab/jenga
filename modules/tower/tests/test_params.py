@@ -37,7 +37,7 @@ def test_repo_params_load_in_si() -> None:
     assert p.pick.y == pytest.approx((-0.235, -0.095))
     assert p.stack.gap == pytest.approx(0.001)
     assert p.stack.tolerance_yaw == pytest.approx(math.radians(5.0))
-    assert p.scene.stale_above == pytest.approx(0.075)
+    assert p.scene.stale_above == pytest.approx(0.035)
     assert p.heat.check_s == pytest.approx(60.0)
 
 

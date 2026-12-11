@@ -236,3 +236,56 @@ def test_a_horibot_module_gets_the_run_folder_and_a_signal_to_stop(
         encoding="utf-8"
     ) == "곱게 끝났다", "판 폴더를 인자로 받고, 신호를 받아 곱게 끝났다"
     out.wait_for("camera 꺼짐 (코드", timeout=0)
+
+
+def test_a_one_shot_step_runs_to_the_end_and_is_not_watched(router: str, tmp_path: Path) -> None:
+    """한 번 걸음(모드 정하기 같은 것)은 끝나기를 기다린 뒤 다음을 띄우고, 끝났다고 묶음을 끄지 않는다. 모듈이 아닌
+    도우미는 띄운 것만으로 준비된 것이다. 인자의 {home}은 사용자 홈 폴더다."""
+    log = tmp_path / "stopped.txt"
+    mark = tmp_path / "once.txt"
+    once = ProcessSpec(
+        name="mode",
+        cmd=["python", "-c", f"import sys; open({str(mark)!r}, 'w').write(sys.argv[1])", "{home}"],
+        ready="started",
+        once=True,
+    )
+    helper = ProcessSpec(
+        name="helper", cmd=["python", "-c", "import time; time.sleep(60)"], ready="started"
+    )
+    out = Lines()
+    launcher = Launcher(stack(router, once, helper, module("a", log)), root=tmp_path, out=out)
+    codes: list[int] = []
+    thread = threading.Thread(target=lambda: codes.append(launcher.run()))
+    thread.start()
+    out.wait_for("a 준비됨")
+    time.sleep(0.5)
+    assert thread.is_alive(), "한 번 걸음이 끝났다고 묶음이 꺼지지 않는다"
+    launcher.stop()
+    thread.join(timeout=60)
+    assert codes == [0]
+    assert mark.read_text(encoding="utf-8") == str(Path.home())
+    assert out.index("mode 띄움") < out.index("helper 띄움") < out.index("a 띄움")
+
+
+def test_a_process_can_work_in_another_folder(router: str, tmp_path: Path) -> None:
+    """horibot 프로그램은 제 레포 폴더에서 설정 파일을 읽는다: `cwd`(레포 뿌리에서)를 주면 그 폴더에서 돈다. 프로그램
+    경로는 그대로 레포 뿌리에서 찾는다."""
+    other = tmp_path / "other"
+    other.mkdir()
+    once = ProcessSpec(
+        name="where",
+        cmd=["python", "-c", "import os; open('here.txt', 'w').write(os.getcwd())"],
+        cwd="other",
+        ready="started",
+        once=True,
+    )
+    log = tmp_path / "stopped.txt"
+    out = Lines()
+    launcher = Launcher(stack(router, once, module("a", log)), root=tmp_path, out=out)
+    codes: list[int] = []
+    thread = threading.Thread(target=lambda: codes.append(launcher.run()))
+    thread.start()
+    out.wait_for("a 준비됨")
+    launcher.stop()
+    thread.join(timeout=60)
+    assert Path((other / "here.txt").read_text(encoding="utf-8")) == other.resolve()

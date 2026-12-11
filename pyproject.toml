@@ -44,7 +44,7 @@ exclude = ["base/web"]
 
 [tool.uv.sources]
 # horibot의 버스 패키지: 1.0 태그 전까지는 커밋으로 묶는다 (0003의 7). 로봇 모듈 실행 파일도 같은 커밋으로 빌드한다
-horibot-bus = { git = "https://github.com/horilab/horibot", subdirectory = "packages/bus", rev = "97811d765e446276dc0ac13d6de2c35c7ad99077" }
+horibot-bus = { git = "https://github.com/horilab/horibot", subdirectory = "packages/bus", rev = "fcddd9ed39a27e8ce7f518a06414f26043a5707e" }
 horilab-annotate = { workspace = true }
 horilab-archive = { workspace = true }
 horilab-gateway = { workspace = true }

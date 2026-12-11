@@ -34,23 +34,19 @@ from jenga_skills.names import (
     top_view,
     tour_view,
 )
+from jenga_skills.starts import start_pose
 from jenga_tower import (
     INDICES,
     PICK_PITCH,
     JengaParams,
-    T_block_push,
     T_block_side,
     T_block_tool,
     TowerGeometry,
-    Z,
-    default_side,
     fit_block,
     moved,
     pick_spots,
     place_target,
-    push_frame,
     slot_fit,
-    spot_block,
 )
 
 GRASP_REACH = 2.0e-3
@@ -401,41 +397,34 @@ class FakePerception:
         return Seen(
             t_ms=round(self.clock() * 1000),
             blocks=[Block(pose=Pose.from_matrix(self.world.blocks[i])) for i in ids],
+            complete=True,
         )
 
 
 def fake_table(params: JengaParams) -> tuple[Reach, dict[str, Pose]]:
-    """가짜 자세 표: 이름 전부(`Reach`)와, 밀기·물기·놓기 출발 자세의 끝점 (가짜 로봇의 `poses`). 4층부터 맨 위층 아래까지
-    모든 자리를 두 쪽에서 밀고 두 도구 축으로 물며, 탑 위의 모든 층과 자리에 놓는다. 보는 자세와 쌓기 출발 자세는 끝점을 두지
-    않는다 (가짜 로봇은 끝점을 모르는 이름 자세로도 간다)."""
+    """가짜 자세 표: 이름 전부(`Reach`)와, 밀기·물기·놓기 출발 자세의 끝점 (가짜 로봇의 `poses`, `start_pose`). 4층부터
+    맨 위층 아래까지 모든 자리를 두 쪽에서 밀고 두 도구 축으로 물며, 탑 위의 모든 층과 자리에 놓는다. 보는 자세와 쌓기
+    출발 자세는 끝점을 두지 않는다 (가짜 로봇은 끝점을 모르는 이름 자세로도 간다)."""
     geom = TowerGeometry(params)
     names: set[str] = {WAIT, PICK_VIEW, tour_view(1)}
     names |= {top_view(k) for k in range(1, params.top.max_layer + 1)}
     names |= {stack_start(layer, index) for layer, index in geom.slots()}
-    poses: dict[str, Pose] = {}
+    starts: list[str] = []
     for layer in range(4, geom.layers):
         for index in INDICES:
             for sign in (1, -1):
-                frame = push_frame(geom, layer, sign, geom.T_cell_slot(layer, index))
                 names |= {end_view(layer, index, sign), end_view(layer, index, -sign)}
-                start = push_start(layer, index, sign)
-                T = frame @ T_block_push(params, -params.push.standoff, default_side(index, sign))
-                poses[start] = Pose.from_matrix(T)
-                out = moved(frame, frame[:3, 0] * params.push.depth)
-                for eta in (1, -1):
-                    G = out @ T_block_side(params, eta)
-                    poses[grab_start(layer, index, sign, eta)] = Pose.from_matrix(
-                        moved(G, -G[:3, 2] * params.extract.approach)
-                    )
+                starts.append(push_start(layer, index, sign))
+                starts += [grab_start(layer, index, sign, eta) for eta in (1, -1)]
     for layer in range(geom.layers + 1, params.top.max_layer + 1):
         for index in INDICES:
             for sign in (1, -1):
-                B = spot_block(geom, layer, index, sign, params.top.overhang)
-                for eta in (1, -1):
-                    P = B @ T_block_side(params, eta)
-                    poses[place_start(layer, index, sign, eta)] = Pose.from_matrix(
-                        moved(P, Z * params.top.lift)
-                    )
+                starts += [place_start(layer, index, sign, eta) for eta in (1, -1)]
+    poses: dict[str, Pose] = {}
+    for name in starts:
+        T = start_pose(params, geom, name)
+        assert T is not None, name
+        poses[name] = Pose.from_matrix(T)
     return Reach.from_names(names | set(poses)), poses
 
 

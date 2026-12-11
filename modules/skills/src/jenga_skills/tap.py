@@ -200,8 +200,14 @@ def tap_gripper(
 
 
 TOWER_MOVE_MM = 0.5
-"""보며 밀기에서 출발 자리로 돌아와 본 장의 기준 층(과녁에서 두 층 넘게 떨어진 층)이 이만큼 넘게 움직였으면 탑이 통째로
-밀렸다: 그친다 (12-11 9층 −1). 팔이 같은 자세로 돌아오는 흔들림(0.1 ~ 0.3 mm 어림)보다 크게 둔다. 가정이다: 판 1에서 잰다"""
+"""보며 밀기의 걸음 장에서 기준(과녁보다 아래층)을 뺀 위층(과녁 층보다 위)이 이만큼 넘게 움직였으면 위쪽 탑이 과녁과 같이
+밀렸다 (빡빡한 블록): 그친다. 12-12 판 1 뗀 뒤 장: 10층 −1은 10 ~ 12층이 8·9층보다 1.1 mm, 7층 −1은 7·8층이 6층보다
+0.9 mm, 12층 −1은 13층이 11층보다 1.4 mm 같이 움직였다. 기준 자체가 이만큼 넘게 움직였으면 카메라가 비켜 섰는지 탑이
+통째로 미끄러졌는지 그 장만으로는 모른다 (unsure: 9층 −1, 5층 −1은 보이는 층이 다 같이 1.0 ~ 1.5 mm였다). 층끼리의
+흔들림은 0.1 ~ 0.3 mm였다 (12-12 판 1 뗀 뒤 장, 과녁만 움직인 톡의 다른 층)"""
+SPREAD_MAX_MM = 1.0
+"""블록 읽기의 창끼리 흩어짐이 이것 넘으면 그 읽기를 믿지 않는다: 12-12 판 1 톡 1(12층 −1)의 첫 걸음 장은 13·11층 창이
+1.1 mm 갈려 두 층이 반대로 0.7 mm씩 움직인 것으로 읽혔고, 바로 뒤 같은 자세의 장(갈림 없음)에서는 둘이 같은 쪽이었다"""
 
 
 def scene_layers(scene: SceneState) -> dict[int, int]:
@@ -215,58 +221,75 @@ def scene_layers(scene: SceneState) -> dict[int, int]:
 
 @dataclass(frozen=True)
 class Watch:
-    """보며 밀기 한 걸음의 읽기 [mm]: 기준 층(과녁에서 두 층 넘게 떨어진 층, 없으면 한 층)의 옮김을 뺀 과녁과 이웃의
-    움직임, 그리고 기준 층 자체의 옮김 (출발 자리로 돌아와 본 장이라 탑이 가만있으면 0 언저리다)."""
+    """보며 밀기 한 걸음의 읽기 [mm]. 기준은 과녁보다 아래층 블록들의 옮김 가운데 값이다: 밀면 과녁과 그 위층만 움직일 수
+    있으니 아래층은 가만있어야 한다 (아래층이 안 보이면 과녁 밖의 모든 블록). 카메라가 비켜 서면 모든 층이 같이 움직여
+    기준을 빼면 사라진다 (12-12 판 1: 출발 자리로 돌아온 카메라가 1 ~ 1.5 mm 다른 자리에 섰다)."""
 
     target: float
+    """기준을 뺀 과녁 움직임"""
+    upper: float
+    """기준을 뺀 위층(과녁 층보다 높은 층) 블록 옮김 가운데 값의 크기: 과녁과 같이 위쪽 탑이 밀렸는가 (위층이나 아래층이
+    안 보이면 0)"""
     neighbor: float
+    """기준을 뺀 다른 블록(과녁과 기준 밖) 움직임의 가장 큰 값"""
     neighbor_block: int | None
     reference: float
+    """기준 자체의 옮김: 카메라가 비켜 섰거나 탑이 통째로 미끄러졌다 (이 장만으로는 못 가린다)"""
     references: int
+    below: bool = True
+    """기준이 아래층인가 (아니면 아래층이 안 보여 과녁 밖의 모든 블록을 기준으로 썼다)"""
 
 
 def watch(moves: list[BlockMove], layers: dict[int, int], block: int) -> Watch | None:
-    """걸음 장의 블록 움직임(앞 장 대비)에서 기준 층을 뺀 읽기. 과녁이나 기준 층이 안 보이면 None (모름)."""
+    """걸음 장의 블록 움직임(앞 장 대비)에서 기준(아래층)을 뺀 읽기. 창끼리 SPREAD_MAX_MM 넘게 갈린 읽기는 버린다. 과녁이나
+    기준이 안 보이면 None (모름)."""
     if block not in layers:
         return None
     home = layers[block]
-    target = next((m for m in moves if m.block == block), None)
-    far = [m for m in moves if m.block != block and abs(layers.get(m.block, home + 99) - home) >= 2]
-    near = [
-        m for m in moves if m.block != block and abs(layers.get(m.block, home + 99) - home) == 1
-    ]
-    ref = far or near
+    sure = [m for m in moves if m.spread_mm <= SPREAD_MAX_MM]
+    target = next((m for m in sure if m.block == block), None)
+    others = [m for m in sure if m.block != block]
+    below = [m for m in others if layers.get(m.block, home) < home]
+    above = [m for m in others if layers.get(m.block, home) > home]
+    ref = below or others
     if target is None or not ref:
         return None
     ru = statistics.median(m.u_mm for m in ref)
     rv = statistics.median(m.v_mm for m in ref)
-    others = [
-        (math.hypot(m.u_mm - ru, m.v_mm - rv), m.block)
-        for m in moves
-        if m.block != block and m not in ref
-    ]
-    neighbor, which = max(others, default=(0.0, None))
+    upper = 0.0
+    if below and above:
+        upper = math.hypot(
+            statistics.median(m.u_mm for m in above) - ru,
+            statistics.median(m.v_mm for m in above) - rv,
+        )
+    rest = [(math.hypot(m.u_mm - ru, m.v_mm - rv), m.block) for m in others if m not in ref]
+    neighbor, which = max(rest, default=(0.0, None))
     return Watch(
         math.hypot(target.u_mm - ru, target.v_mm - rv),
+        upper,
         neighbor,
         which,
         math.hypot(ru, rv),
         len(ref),
+        bool(below),
     )
 
 
 def watch_stop(w: Watch | None, command_mm: float) -> str:
-    """보며 밀기의 걸음 뒤(출발 자리로 돌아와 본 장)에 그칠 까닭 (없으면 ""): unseen(과녁이나 기준을 못 봄),
-    resisted(기준 층이 TOWER_MOVE_MM 넘게 움직임: 탑이 통째로 밀렸다), pushed(과녁이 command만큼 감), dragged(이웃이
-    command의 반 넘게 끌림)."""
+    """보며 밀기의 걸음 뒤(출발 자리로 돌아와 본 장)에 그칠 까닭 (없으면 ""), 위험한 것부터: unseen(과녁이나 기준을 못 봄),
+    resisted(위층이 TOWER_MOVE_MM 넘게 과녁과 같이 밀림: 빡빡한 블록), dragged(이웃이 command의 반 넘게 끌림),
+    pushed(과녁이 command만큼 감), unsure(기준이 TOWER_MOVE_MM 넘게 움직였는데 층끼리는 그대로: 카메라가 비켜 섰는지 탑이
+    통째로 미끄러졌는지 모른다. 더 밀지 않고 안 움직이는 것이 같이 보이는 눈으로 다시 본다)."""
     if w is None:
         return "unseen"
-    if w.reference > TOWER_MOVE_MM:
+    if w.upper > TOWER_MOVE_MM:
         return "resisted"
-    if w.target >= command_mm:
-        return "pushed"
     if w.neighbor >= 0.5 * command_mm:
         return "dragged"
+    if w.target >= command_mm:
+        return "pushed"
+    if w.reference > TOWER_MOVE_MM:
+        return "unsure"
     return ""
 
 

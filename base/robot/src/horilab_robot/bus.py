@@ -49,6 +49,7 @@ from horilab_robot.asks import (
     Moved,
     Named,
     PathTo,
+    Posed,
     ReadState,
     Refused,
     Rest,
@@ -59,6 +60,8 @@ from horilab_robot.asks import (
     StopCause,
     Stopped,
     TakeControl,
+    ToolPoses,
+    ToPose,
     Unlocked,
     WaitUnlock,
     Wake,
@@ -149,6 +152,10 @@ class BusLike(Protocol):
 
     def scene(self, timeout: float = 2.0) -> bus.SceneState: ...
 
+    def poses(self, app: str | None = None) -> list[bus.NamedPose]: ...
+
+    def fk(self, q_deg: list[float]) -> bus.Pose: ...
+
 
 def to_bus_pose(pose: Pose) -> bus.Pose:
     return bus.Pose(xyz_mm=list(pose.xyz_mm), quat_xyzw=list(pose.quat_xyzw))
@@ -215,7 +222,7 @@ class BusRobot:
         if isinstance(q, PathTo):
             return self._path_to(q)
         if isinstance(q, Go):
-            motion = bus.JointMove(to=to_bus_goal(q.to), speed_percent=q.speed_percent)
+            motion = bus.JointMove(to=self._goal(q, q.to), speed_percent=q.speed_percent)
             return self._moved(q, motion, q.allowed, q.margins, precise=q.precise)
         if isinstance(q, Line):
             motion = bus.LineMove(to=self._pose_goal(q.to), speed_mm_s=q.speed_mm_s)
@@ -226,6 +233,8 @@ class BusRobot:
             return self._grip(q)
         if isinstance(q, Chain):
             return self._chain(q)
+        if isinstance(q, ToolPoses):
+            return self._tool_poses(q)
         if isinstance(q, SceneSet):
             objects = [
                 self._object(name, box.pose, box.size_mm, q.group) for name, box in q.boxes.items()
@@ -268,7 +277,7 @@ class BusRobot:
             self._run(q, lambda: self._call(q, self.robot.rest))
             return Done()
         if isinstance(q, Wake):
-            to = None if q.to is None else to_bus_goal(q.to)
+            to = None if q.to is None else self._goal(q, q.to)
             self._run(q, lambda: self._call(q, lambda: self.robot.wake(to)))
             return Done()
         if isinstance(q, Wait):
@@ -278,13 +287,27 @@ class BusRobot:
 
     # 움직임
 
+    def _goal(self, q: Ask, goal: Goal) -> bus.NamedGoal | bus.JointsGoal | bus.PoseGoal:
+        """버스의 갈 곳: 기준 자세가 있는 끝점 자세는 그 이름 자세의 관절 각을 로봇 모듈의 자세 목록에서 읽어 싣는다."""
+        if not isinstance(goal, ToPose) or goal.near is None:
+            return to_bus_goal(goal)
+        named = self._call(q, lambda: self.robot.poses())
+        near = next((p.q_deg for p in named if p.name == goal.near), None)
+        if near is None:
+            raise Refused(q, "bad_value", f"기준 자세 {goal.near}이 로봇 모듈의 자세 목록에 없다")
+        return bus.PoseGoal(
+            xyz_mm=list(goal.pose.xyz_mm),
+            quat_xyzw=list(goal.pose.quat_xyzw),
+            near_deg=list(near),
+        )
+
     def _path_to(self, q: PathTo) -> Moved:
         touch = self._touch(q.allowed, self.held)
         margins = self._margins(q.margins)
         found, why = self._call(
             q,
             lambda: self.robot.path(
-                to_bus_goal(q.to), touch=touch, margins=margins, precise=q.precise
+                self._goal(q, q.to), touch=touch, margins=margins, precise=q.precise
             ),
         )
         if not found.found:
@@ -393,7 +416,7 @@ class BusRobot:
         motion: bus.JointMove | bus.LineMove
         precise = False
         if isinstance(step, Go):
-            motion = bus.JointMove(to=to_bus_goal(step.to), speed_percent=step.speed_percent)
+            motion = bus.JointMove(to=self._goal(step, step.to), speed_percent=step.speed_percent)
             precise = step.precise
         elif isinstance(step, GuardedLine):
             guard = bus.Guard(load_change_percent=step.load_change_percent, then=bus.GuardHold())
@@ -405,6 +428,19 @@ class BusRobot:
         touch = self._touch(step.allowed, held)
         margins = self._margins(step.margins)
         return bus.ChainMoveStep(motion=motion, touch=touch, margins=margins, precise=precise), held
+
+    def _tool_poses(self, q: ToolPoses) -> Posed:
+        """응용 자세 목록에서 물은 이름의 관절 각을 받아 FK로 끝점을 셈한다 (움직이지 않는다)."""
+        wanted = set(q.names)
+        named = self._call(q, lambda: self.robot.poses(self.app))
+        tcp: dict[str, Pose] = {}
+        for pose in named:
+            if pose.name in wanted:
+                q_deg = list(pose.q_deg)
+                tcp[pose.name] = from_bus_pose(
+                    self._call(q, lambda q_deg=q_deg: self.robot.fk(q_deg))
+                )
+        return Posed(tcp=tcp)
 
     @staticmethod
     def _step_checked(step: bus.ChainStepAnswer) -> StepChecked:

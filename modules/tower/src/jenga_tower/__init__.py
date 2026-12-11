@@ -20,6 +20,7 @@ from jenga_tower.extract import (
 )
 from jenga_tower.geometry import INDICES, TowerGeometry, Z
 from jenga_tower.grasp import T_block_tool, groove_grasp, moved
+from jenga_tower.locate import Located, carried, locate_tower, moved_by, place_frame
 from jenga_tower.params import JengaParams, load_params
 from jenga_tower.pick import PICK_PITCH, pick_spots
 from jenga_tower.place import (
@@ -44,7 +45,14 @@ from jenga_tower.rules import (
     load_rules,
     parse_rules,
 )
-from jenga_tower.state import height_layers, slot_fit, tower_state
+from jenga_tower.state import (
+    believe,
+    carry_state,
+    height_layers,
+    observe,
+    slot_fit,
+    tower_state,
+)
 from jenga_tower.top import Box3, TopSpot, box_of, overlap, spot_block, top_spots
 
 __all__ = [
@@ -53,6 +61,7 @@ __all__ = [
     "TOOL_TURN",
     "Box3",
     "JengaParams",
+    "Located",
     "Loss",
     "RuleEngine",
     "RuleError",
@@ -68,9 +77,12 @@ __all__ = [
     "Turn",
     "Z",
     "approach_offsets",
+    "believe",
     "block_frame",
     "box_of",
     "build_order",
+    "carried",
+    "carry_state",
     "compare",
     "default_side",
     "eta_toward",
@@ -81,13 +93,17 @@ __all__ = [
     "is_side",
     "load_params",
     "load_rules",
+    "locate_tower",
     "misplaced",
     "moved",
+    "moved_by",
     "next_slots",
+    "observe",
     "out_length",
     "overlap",
     "parse_rules",
     "pick_spots",
+    "place_frame",
     "place_target",
     "push_frame",
     "side_blocked",

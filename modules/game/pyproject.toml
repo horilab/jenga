@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "게임 모듈: 처음 쌓기와 판의 흐름(지금은 로봇·세상·인식·사람·화면을 가짜 셋으로, 정책은 정책 실행기에 버스로 묻는다) (docs/decisions/0003-run-side-structure.md)"
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    "eclipse-zenoh==1.10.2",
+    "horibot-bus",
     "horilab-msgs",
     "horilab-policy",
     "horilab-robot",

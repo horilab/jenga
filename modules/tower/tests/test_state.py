@@ -11,6 +11,7 @@ from jenga_tower import (
     TowerGeometry,
     height_layers,
     load_params,
+    moved,
     slot_fit,
     spot_block,
     tower_state,
@@ -68,3 +69,45 @@ def test_the_height_counts_what_stands_on_top() -> None:
     upright[:3, 3] = GEOM.center + np.array([0.0, 0.0, GEOM.layer_top(13) + P.block.length / 2])
     standing = built.model_copy(update={"top": [block(upright)]})
     assert height_layers(GEOM, P, standing) == 18  # 234 + 75 = 309 mm
+
+
+def test_blocks_not_seen_this_time_are_unknown_and_kept_where_believed() -> None:
+    """실물 먼 보기는 탑의 블록을 다 보지 못한다 (12-12 탑 재기 8곳에서 39개 가운데 22개). 못 본 자리는 빠진 것이 아니라
+    모르는 자리이고, 믿는 상태는 그 자리에 믿던 블록을 그대로 둔다. 본 자리는 본 블록으로 고친다."""
+    from jenga_tower import believe, observe
+
+    believed = GEOM.built_state()
+    shown = [b for b in believed.slots if b.slot is not None and b.slot.layer >= 8]
+    pushed = shown[0].model_copy(
+        update={"pose": Pose.from_matrix(moved(shown[0].pose.to_matrix(), GEOM.axis(8) * 0.01))}
+    )
+    seen = tower_state(GEOM, P, [pushed, *shown[1:]], 5)
+    observed = observe(believed, seen)
+    assert {s.key() for s in observed.unseen} == {
+        b.slot.key() for b in believed.slots if b.slot is not None and b.slot.layer < 8
+    }
+    merged = believe(believed, observed)
+    assert merged.slot_keys() == believed.slot_keys() and not merged.unseen
+    # 앞 보기에서 보던 자리가 안 보이면 모르는 자리로 달지 않는다 (빠진 것일 수 있다). 믿는 상태에서는 빠졌다고 본 것만 뺀다
+    again = observe(merged, tower_state(GEOM, P, shown[1:], 6), expected=seen.slot_keys())
+    assert {s.key() for s in again.unseen} == {s.key() for s in observed.unseen}
+    gone = (8, -1)
+    assert believe(merged, again).slot_keys() == believed.slot_keys(), "판단 없이는 빼지 않는다"
+    assert believe(merged, again, frozenset({gone})).slot_keys() == believed.slot_keys() - {gone}
+    key = (8, shown[0].slot.index) if shown[0].slot is not None else None
+    first = next(b for b in merged.slots if b.slot is not None and b.slot.key() == key)
+    assert first.protrusion_mm == pytest.approx(10.0), "본 자리는 본 블록으로 고친다"
+
+
+def test_a_moved_tower_carries_its_believed_blocks() -> None:
+    from jenga_tower import carried, carry_state
+    from jenga_tower.params import TowerPlace
+
+    believed = GEOM.built_state()
+    there = TowerPlace(
+        center=(P.tower.center[0] + 0.01, P.tower.center[1]), yaw=P.tower.yaw, layers=P.tower.layers
+    )
+    D = carried(P.tower, there)
+    out = carry_state(believed, D)
+    shift = np.array(out.slots[0].pose.xyz_mm) - np.array(believed.slots[0].pose.xyz_mm)
+    assert shift == pytest.approx([10.0, 0.0, 0.0], abs=1e-6)

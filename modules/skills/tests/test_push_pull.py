@@ -1,15 +1,18 @@
 """밀기, 빼기, 탑 위에 놓기를 가짜 셋으로 돌린다 (0003의 3): 끝면까지 다가가 밀기, 빡빡하면 지킴이에 서기, 나온 끝을
 옆에서 물어 빼기, 못 물면 벌려 나오기, 탑 위에 눕혀 놓기, 높이 닿으면 든 채 나오기. 2026-12-09 리허설에서 찾은 것:
-출발 자세의 도구 x가 아래면 그쪽으로 물고 놓기, 밀기·놓기 동안 탑 묶음 여유, 정밀하게 서기가 막히면 그냥 가기."""
+출발 자세의 도구 x가 아래면 그쪽으로 물고 놓기, 밀기·놓기 동안 탑 묶음 여유, 정밀하게 서기가 막히면 그냥 가기.
+2026-12-12 리허설 15에서 찾은 것: 놓기는 문 때의 블록과 도구의 관계를 그대로 쓴다."""
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from horilab_msgs import Ask, Pose, run
-from horilab_robot import Attach, Blocked, Grip, GuardedLine, Line, Margin, Named, PathTo
+from horilab_robot import Attach, Blocked, Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
 from jenga_skills import (
     TOWER,
+    Pull,
     Pusher,
     grab_start,
     place_start,
@@ -59,10 +62,12 @@ def pushed(f: Fakes, i: int) -> Pusher:
     return pusher
 
 
-def held(f: Fakes, i: int) -> None:
+def held(f: Fakes, i: int) -> Pull:
     pushed(f, i)
     T = f.world.blocks[i].copy()
-    assert run(pull_out(P, GEOM, LAYER, INDEX, SIGN, ETA, T, NAME, []), f.answer) == "held"
+    pull = run(pull_out(P, GEOM, LAYER, INDEX, SIGN, ETA, T, NAME, []), f.answer)
+    assert pull.outcome == "held"
+    return pull
 
 
 def spot() -> TopSpot:
@@ -152,7 +157,9 @@ def test_a_missed_grab_opens_and_backs_out() -> None:
     pushed(f, i)
     f.world.slips = 1
     T = f.world.blocks[i].copy()
-    assert run(pull_out(P, GEOM, LAYER, INDEX, SIGN, ETA, T, NAME, []), f.answer) == "missed"
+    assert (
+        run(pull_out(P, GEOM, LAYER, INDEX, SIGN, ETA, T, NAME, []), f.answer).outcome == "missed"
+    )
     assert not f.robot.holding and f.world.held is None
     assert [q.action for q in f.robot.log if isinstance(q, Grip)][-2:] == ["close", "move"]
     assert isinstance(f.robot.log[-1], Line)
@@ -160,9 +167,9 @@ def test_a_missed_grab_opens_and_backs_out() -> None:
 
 def test_the_held_block_is_laid_on_top_of_the_tower() -> None:
     f, i = built()
-    held(f, i)
+    pull = held(f, i)
     target = spot()
-    assert run(place_top(P, target, ETA, NAME), f.answer) == "placed"
+    assert run(place_top(P, target, ETA, NAME, pull.held), f.answer) == "placed"
     assert f.world.held is None and NAME in f.robot.scene[TOWER]
     assert f.world.blocks[i][:3, 3] == pytest.approx(target.T_block[:3, 3], abs=1e-6)
     path = next(q for q in f.robot.log if isinstance(q, PathTo) and "놓기" in str(q.to))
@@ -189,13 +196,37 @@ def test_a_start_pose_with_the_tool_x_down_grabs_and_places_turned_on_the_tool_a
     ):
         turned[name] = Pose.from_matrix(POSES[name].to_matrix() @ TOOL_TURN)
     f, i = built(turned)
-    held(f, i)
+    pull = held(f, i)
     into = [q for q in f.robot.log if isinstance(q, Line)][-1]
     assert into.to.to_matrix()[2, 0] < -0.99, "무는 자리로 들어가는 직선도 도구 x가 아래"
-    assert run(place_top(P, target, ETA, NAME), f.answer) == "placed"
+    assert run(place_top(P, target, ETA, NAME, pull.held), f.answer) == "placed"
     assert f.world.blocks[i][:3, 3] == pytest.approx(target.T_block[:3, 3], abs=1e-6)
     lines = [q for q in f.robot.log if isinstance(q, Line | GuardedLine)]
     assert all(q.to.to_matrix()[2, 0] < -0.99 for q in lines[-3:]), "놓는 직선도 도구 x가 아래"
+
+
+def test_the_place_keeps_the_grab_and_refuses_a_start_with_the_fingers_the_other_way() -> None:
+    """2026-12-12 리허설 15: 손가락이 아래로 벌어진 잡기 출발 자세로 물고 위로 벌어진 놓기 출발 자세로 놓는 자세를
+    셈해, 블록이 도구의 반대쪽에 와 탑 밖 80 mm에 놓였다. 놓기는 문 때의 관계를 그대로 쓰고, 그 관계로는 손목을 반
+    바퀴 돌려야 하는 출발 자세면 놓지 않고 막힘으로 낸다 (든 채, 출발 자세 뒤로는 움직이지 않는다). 관계를 모르는 옛
+    셈(출발 자세의 도구 x만 따르기)은 블록을 탑 밖에 둔다."""
+    target = spot()
+    turned = dict(POSES)
+    grab = grab_start(LAYER, INDEX, SIGN, ETA)
+    turned[grab] = Pose.from_matrix(POSES[grab].to_matrix() @ TOOL_TURN)
+    f, i = built(turned)
+    pull = held(f, i)
+    with pytest.raises(Blocked, match="반 바퀴"):
+        run(place_top(P, target, ETA, NAME, pull.held), f.answer)
+    assert isinstance(f.robot.log[-1], PathTo), "출발 자세 뒤로는 움직이지 않는다"
+    assert f.robot.holding and f.world.held == i
+    # 옛 셈: 놓기 출발 자세의 도구 x를 따라 물 때와 반대로 돌린 자세로 내려가 블록이 탑 밖에서 닿지 않는다
+    assert run(place_top(P, target, ETA, NAME), f.answer) == "no_contact"
+    # 놓기 출발 자세도 손가락이 아래로 벌어지면 그대로 놓인다
+    start = place_start(target.layer, target.index, target.sign, ETA)
+    f.robot.poses[start] = Pose.from_matrix(POSES[start].to_matrix() @ TOOL_TURN)
+    assert run(place_top(P, target, ETA, NAME, pull.held), f.answer) == "placed"
+    assert f.world.blocks[i][:3, 3] == pytest.approx(target.T_block[:3, 3], abs=1e-6)
 
 
 def test_touching_high_on_top_keeps_the_block() -> None:
@@ -204,3 +235,35 @@ def test_touching_high_on_top_keeps_the_block() -> None:
     f.world.high_contacts = 1
     assert run(place_top(P, spot(), ETA, NAME), f.answer) == "high"
     assert f.robot.holding and f.world.held == i and NAME in f.robot.attached
+
+
+def test_a_known_start_is_approached_from_above_in_its_arm_shape() -> None:
+    """2026-12-12 리허설 18: 놓기 출발 자세(놓는 자리 20 mm 위)에서 든 블록 밑은 같은 층 이웃 블록 윗면과 2 mm라, 출발
+    자세로 바로 가는 길 찾기가 장면 여유 3 mm에 막혔다. 출발 자세의 끝점을 알면 그보다 15 mm 위에 그 팔 꼴로(기준 자세는
+    출발 자세) 먼저 서고 곧게 내려와 놓는다. 그 위로 가는 길이 막히면 출발 자세로 바로 간다."""
+    from jenga_skills.top import HOVER
+
+    target = spot()
+    start = place_start(target.layer, target.index, target.sign, ETA)
+    f, i = built()
+    pull = held(f, i)
+    assert run(place_top(P, target, ETA, NAME, pull.held, POSES[start]), f.answer) == "placed"
+    assert f.world.blocks[i][:3, 3] == pytest.approx(target.T_block[:3, 3], abs=1e-6)
+    path = next(q for q in f.robot.log if isinstance(q, PathTo) and isinstance(q.to, ToPose))
+    assert isinstance(path.to, ToPose) and path.to.near == start
+    rise = (np.array(path.to.pose.xyz_mm) - np.array(POSES[start].xyz_mm)) * 1e-3
+    assert rise == pytest.approx([0.0, 0.0, HOVER], abs=1e-9)
+    after = f.robot.log[f.robot.log.index(path) + 1]
+    assert isinstance(after, Line), "그 위에서 곧게 내려온다"
+
+    f, i = built()
+    pull = held(f, i)
+
+    def answer(q: Ask) -> object:
+        if isinstance(q, PathTo) and isinstance(q.to, ToPose):
+            raise Blocked(q, "그 위에 IK 해가 없다 (시험)")
+        return f.answer(q)
+
+    assert run(place_top(P, target, ETA, NAME, pull.held, POSES[start]), answer) == "placed"
+    path = next(q for q in reversed(f.robot.log) if isinstance(q, PathTo))
+    assert path.to == Named(name=start), "막히면 출발 자세로 바로 간다"

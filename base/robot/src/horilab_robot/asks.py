@@ -40,10 +40,13 @@ class Joints(Message):
 
 
 class ToPose(Message):
-    """끝점 자세: 앞 자세에 가장 가까운 IK 해로 간다."""
+    """끝점 자세: 기준 자세(`near`)가 있으면 그 이름 자세의 관절 각에, 없으면 앞 자세에 가장 가까운 IK 해로 간다 (UR의
+    qnear, horibot 0055)."""
 
     kind: Literal["pose"] = "pose"
     pose: Pose
+    near: str | None = None
+    """기준 자세의 이름 (공통 자세나 응용 자세): 그 팔 꼴로 푼다"""
 
 
 Goal = Annotated[Named | Joints | ToPose, Field(discriminator="kind")]
@@ -217,6 +220,20 @@ class Checked(Message):
     """모든 걸음이 지난다"""
     steps: list[StepChecked]
     """걸음마다의 답: 첫 막힘까지 (막힌 걸음이 마지막이다)"""
+
+
+class ToolPoses(Ask):
+    """이름 자세의 도구 끝점 자세 (움직이지 않고, 조종권 없이): 로봇 모듈이 이름 자세의 관절 각에서 FK로 셈한다. 응용은
+    출발 자세에 서기 전에 그 끝점으로 손가락 쪽과 무는 쪽을 셈한다 (2026-12-12 jenga 리허설: 자세 표의 잡기·놓기 출발
+    자세는 도구 축 방향에 따라 손가락이 위로 벌어지는 것과 아래로 벌어지는 것이 섞여 있다). 답은 `Posed`다."""
+
+    names: list[str]
+
+
+class Posed(Message):
+    """`ToolPoses`의 답: 이름 → 도구 끝점 자세 (셀 좌표). 로봇이 모르는 이름은 빠진다."""
+
+    tcp: dict[str, Pose] = Field(default_factory=dict)
 
 
 class Lock(Ask):

@@ -19,7 +19,9 @@ def _distance_mm(a: Block, b: Block) -> float:
     return math.dist(a.pose.xyz_mm, b.pose.xyz_mm)
 
 
-def _match(before: list[Block], after: list[Block], limit_mm: float) -> tuple[list[int], list[int]]:
+def match_blocks(
+    before: list[Block], after: list[Block], limit_mm: float
+) -> tuple[list[int], list[int]]:
     """가까운 짝부터 맞춘다. 맞지 않은 (앞의 번호, 이번의 번호)를 낸다."""
     pairs = sorted(
         (_distance_mm(a, b), i, j)
@@ -61,8 +63,8 @@ def compare(before: TowerState, after: TowerState, params: JengaParams) -> MoveS
         > shift_mm
     )
 
-    vanished_i, placed_j = _match(before.top, after.top, match_mm)
-    _, fallen_j = _match(before.off_tower, after.off_tower, match_mm)
+    vanished_i, placed_j = match_blocks(before.top, after.top, match_mm)
+    _, fallen_j = match_blocks(before.off_tower, after.off_tower, match_mm)
     placed = [after.top[j] for j in placed_j]
     vanished = [before.top[i] for i in vanished_i]
     fallen = [after.off_tower[j] for j in fallen_j]

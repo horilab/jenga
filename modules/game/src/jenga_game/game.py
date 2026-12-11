@@ -18,6 +18,7 @@
   대기 자세에서 잠금을 걸고 사람이 치운 뒤 풀기를 기다린다. 한 번 띄운 묶음이 판 하나다 (0003의 6).
 """
 
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
@@ -28,6 +29,7 @@ from numpy.typing import NDArray
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
+    Blocked,
     Detach,
     Done,
     Grip,
@@ -39,12 +41,14 @@ from horilab_robot import (
     Locked,
     Moved,
     Named,
+    Posed,
     ReadState,
     Resume,
     RobotState,
     StopCause,
     Stopped,
     TakeControl,
+    ToolPoses,
     Unlocked,
     WaitUnlock,
     heat_gate,
@@ -61,7 +65,9 @@ from jenga_msgs import (
     LossReason,
     MoveConfirmed,
     MoveSeen,
+    PlaceTower,
     Probe,
+    Seen,
     SelectAnswer,
     SelectRequest,
     Side,
@@ -69,39 +75,66 @@ from jenga_msgs import (
     SkillRequest,
     Slot,
     StartGame,
+    TowerPlaced,
     TowerState,
 )
 from jenga_skills import (
+    TOUR_MARGINS,
     TOWER,
     WAIT,
+    LookFailed,
     Pusher,
     Reach,
     game_scene,
     go_wait,
+    grab_start,
+    grab_tool,
     look,
     look_end,
+    place_start,
+    place_tool,
     place_top,
     pull_out,
+    push_start,
     relook,
     slot_name,
     stale_tower,
 )
 from jenga_tower import (
     JengaParams,
+    Located,
     RuleEngine,
     RuleSet,
     TopSpot,
     TowerGeometry,
     Turn,
+    believe,
+    carried,
+    carry_state,
     compare,
     height_layers,
+    locate_tower,
     moved,
+    moved_by,
+    observe,
     slot_fit,
     top_spots,
     tower_state,
 )
 
 MM = 1e-3
+PLACE_MM = 2.0
+"""다시 보기로 찾은 탑 자리가 믿는 자리에서 이만큼 [mm] 넘게 벗어나면 탑 자리를 바꾸고 응용 자세를 옮긴다 (탑 찾기의
+흩어짐: 12-12 탑 재기 장에서 손 고른 자리와 1.3 mm)"""
+PLACE_DEG = 0.7
+"""탑 방향이 이만큼 [°] 넘게 달라도 그렇다 (12-12: 0.5°)"""
+OUT_ALONG_MM = 15.0
+"""못 문 뒤 다시 본 나온 끝은 믿는 자세에서 블록 길이 방향으로 이만큼 [mm] 안이어야 쓴다 (12-09 실물: 실제 끝면이 셈보다
+6 ~ 8 mm 멀어 빈 곳을 물었다). 먼 보기로 민 블록을 재는 읽기는 실물 답으로 맞춘 적이 없어(12-12) 못 문 뒤에만 쓴다"""
+OUT_ACROSS_MM = 6.0
+"""가로와 높이로는 이만큼 [mm] 안"""
+LOOK_AGAIN_VIEWS = 2
+"""못 문 뒤 나온 끝을 다시 볼 다시 보기 자세의 수: 끝점을 아는 자세는 나온 끝에 가까운 것부터"""
 
 HUMAN_TURN = "사람 차례입니다. 블록 하나를 빼서 탑 위에 놓은 뒤 '내 차례 끝'을 눌러 주세요"
 TAKE_BLOCK = (
@@ -144,6 +177,14 @@ class GameReport:
     locks: list[str] = field(default_factory=list)
     stops: list[StopCause] = field(default_factory=list)
     rests: int = 0
+    places: list[Located] = field(default_factory=list)
+    """다시 보기에서 탑을 찾아 탑 자리를 바꾼 것 (차례대로)"""
+    blocked: list[str] = field(default_factory=list)
+    """길이 막혀 다른 자리·도구 축·놓을 곳으로 넘어간 것 (까닭)"""
+    looks_again: list[str] = field(default_factory=list)
+    """못 문 뒤 나온 끝을 다시 본 것 (보기 자세와 믿는 자세에서의 차)"""
+    look_errors: list[str] = field(default_factory=list)
+    """장을 못 받은 보기 (카메라·인식 오류): 실패로 남기고 이어 갔다"""
 
 
 class _Game:
@@ -182,6 +223,20 @@ class _Game:
         self.retries = 0
         self.stale = False
         """멈춘 뒤라 다시 봐야 한다"""
+        self.blocked: set[tuple[int, int]] = set()
+        """이 차례에 다가가는 길이 막힌 자리 (다시 고르지 않는다)"""
+        self.tower_scene = False
+        """탑 묶음을 장면에 넣었다 (판 처음 다시 보기 앞에는 없다)"""
+        self.tcps: dict[str, Pose] = {}
+        """밀기·잡기·놓기 출발 자세의 도구 끝점 (로봇에 물은 것: 표가 바뀌면 다시 묻는다)"""
+        self.held: NDArray[np.float64] | None = None
+        """든 블록과 도구의 관계 (블록 좌표의 무는 도구 자세, `jenga_skills.Pull.held`). 놓기가 그대로 쓴다"""
+        self._spots: tuple[TowerState, list[TopSpot]] | None = None
+        """`top_spots`를 셈한 상태와 그 답"""
+        self.last_seen: set[tuple[int, int]] | None = None
+        """앞 다시 보기에서 본 자리 (판 처음 다시 보기 앞에는 없다)"""
+        self.look_complete = False
+        """마지막 다시 보기가 보이는 범위의 블록을 다 봤다 (`Seen.complete`, 가짜 인식)"""
 
     # ---- 판 ----
 
@@ -215,6 +270,7 @@ class _Game:
         self.human_moved = True
         height = height_layers(self.geom, self.p, self.state)
         yield from ask(stale_tower(self.geom, self.p, height), Done)
+        self.tower_scene = True
 
     def boundary(self, t_ms: int, side: Side) -> None:
         self.boundaries.append((t_ms, side))
@@ -270,7 +326,7 @@ class _Game:
                         Grip(action="release", width_mm=self.p.extract.open / MM), Gripped
                     )
                     yield from ask(Detach(name=self.hand, group=TOWER), Done)
-                    self.hand = None
+                    self.hand = self.held = None
                 yield from go_wait()
                 yield from self.lock(GAME_OVER.format(winner=WINNER[result.loser]))
                 yield from ask(WaitUnlock(), Unlocked)
@@ -292,8 +348,10 @@ class _Game:
         self.move = RobotMove()
         self.report.robot_turns.append(self.move)
         self.must = self.pending = self.hand = None
+        self.held = None
         self.retries = 0
         self.stale = False
+        self.blocked = set()
         opened = False
         while self.report.result is None:
             try:
@@ -313,6 +371,7 @@ class _Game:
         if (yield from heat_gate(self.gate, Named(name=WAIT))):
             self.report.rests += 1
         seen = yield from self.look_around()
+        diff: MoveSeen | None = None
         if self.human_moved:
             diff = compare(self.state, seen, self.p)
             if (yield from self.fallen(diff)):
@@ -326,7 +385,7 @@ class _Game:
                     return False
             self.report.human_moves.append(diff)
             self.human_moved = False
-        yield from self.accept(seen)
+        yield from self.accept(seen, self.dropped(seen, diff))
         return True
 
     def step(self) -> Steps[bool]:
@@ -336,9 +395,10 @@ class _Game:
         if self.stale:
             self.stale = False
             seen = yield from self.look_around()
-            if (yield from self.fallen(compare(self.state, seen, self.p))):
+            diff = compare(self.state, seen, self.p)
+            if (yield from self.fallen(diff)):
                 return True
-            yield from self.accept(seen)
+            yield from self.accept(seen, self.dropped(seen, diff))
         if self.hand is not None:
             return (yield from self.place())
         if self.turn.extracted is not None:
@@ -350,7 +410,7 @@ class _Game:
             layer, index, sign = self.must
             yield from self.attempt(layer, index, sign, new=False)
             return self.report.result is not None
-        reachable = self.reach.removable()
+        reachable = {k for k in self.reach.removable() - self.blocked if self.ways(*k)}
         candidates = self.engine.candidates(self.turn, self.state, reachable)
         if not candidates:
             loss = self.engine.stuck_without_candidates(self.turn, self.state, reachable)
@@ -368,8 +428,16 @@ class _Game:
         )
         ranked = [s.slot.key() for s in answer.ranked if s.slot.key() in candidates]
         layer, index = (ranked or candidates)[0]
-        sign = self.reach.ways(layer, index)[0][0]
-        yield from self.attempt(layer, index, sign, new=True)
+        sign = self.ways(layer, index)[0][0]
+        touched = len(self.move.touched)
+        try:
+            yield from self.attempt(layer, index, sign, new=True)
+        except Blocked as error:
+            if len(self.move.touched) > touched:
+                raise  # 끝면에 닿은 뒤에 막혔다: 시도다 (흐름 밖으로)
+            # 다가가는 길이 막혔다: 건드리지 않은 것이다 (0003의 2). 이 차례에는 그 자리를 다시 고르지 않는다
+            self.blocked.add((layer, index))
+            self.report.blocked.append(f"{layer}층 {index:+d}: {error}")
         return self.report.result is not None
 
     def attempt(self, layer: int, index: int, sign: int, *, new: bool) -> Steps[None]:
@@ -451,7 +519,12 @@ class _Game:
     ) -> Steps[NDArray[np.float64]]:
         """자리 블록의 자세: 그 끝면을 보는 자세가 있으면 보고, 없으면 믿는 상태에서."""
         layer, index = key
-        blocks = yield from look_end(self.reach, layer, index, face, what)
+        try:
+            blocks = yield from look_end(self.reach, layer, index, face, what)
+        except LookFailed as error:
+            # 장을 못 받았다: 믿는 상태로 이어 간다
+            self.report.look_errors.append(f"{layer}층 {index:+d} {what}: {error}")
+            blocks = None
         for block in blocks or []:
             fit = slot_fit(self.geom, self.p, block)
             if fit is not None and fit[:2] == key:
@@ -486,7 +559,17 @@ class _Game:
         layer, index, sign = self.pending
         key = (layer, index)
         etas = [eta for s, eta in self.reach.ways(layer, index) if s == sign]
-        self.eta = next((e for e in etas if any(self.spots(e))), etas[0])
+        believed = self.believed(key)
+        # 문 관계는 블록에 대한 것이라 민 뒤의 자세로 셈해도 같다
+
+        def fits(eta: int) -> bool:
+            """그 도구 축으로 물면 놓을 자리가 있다 (출발 자세의 손가락 쪽까지 맞는 것)."""
+            if believed is None:
+                return any(self.spots(eta))
+            relation = self.expected_held(layer, index, sign, eta, believed)
+            return any(self.place_options(relation, eta))
+
+        self.eta = next((e for e in etas if fits(e)), etas[0])
         name = slot_name(layer, index)
         # 빼는 동안 쥔 블록이 닿아도 되는 블록: 위아래 층과 같은 층 이웃 (틈 1 mm로 붙어 있어 미끄러져 나온다, 2026-12-09)
         neighbours = [
@@ -496,27 +579,106 @@ class _Game:
             and abs(b.slot.layer - layer) <= 1
             and b.slot.key() != (layer, index)
         ]
-        for _ in range(self.p.extract.retries + 1):
+        etas = [self.eta] + [e for e in etas if e != self.eta]
+        tries = 0
+        missed = False
+        while tries < self.p.extract.retries + 1 and etas:
+            tries += 1
             T = yield from self.block_pose(key, sign, "out_end")
-            outcome = yield from pull_out(
-                self.p, self.geom, layer, index, sign, self.eta, T, name, neighbours
-            )
-            if outcome == "held":
+            if missed and (layer, index, sign) not in self.reach.ends:
+                # 끝면 보기 자세가 표에 없다: 못 문 뒤에는 다시 보기 자세에서 나온 끝을 다시 본다 ([extract] retries)
+                again = yield from self.look_again(key, sign)
+                if again is not None:
+                    T = again
+            # 물다 서서 이어 가면(`recover`) 문 관계를 모른다: 출발 자세로 셈한 관계를 먼저 둔다
+            self.held = self.expected_held(layer, index, sign, etas[0], T)
+            try:
+                pull = yield from pull_out(
+                    self.p, self.geom, layer, index, sign, etas[0], T, name, neighbours
+                )
+            except Blocked as error:
+                if (yield from self.still_holding()):
+                    raise  # 문 뒤에 막혔다: 쥔 채로 다른 길을 찾지 않는다
+                # 무는 길이 막혔다: 다른 도구 축으로 (12-12 리허설)
+                self.report.blocked.append(f"빼기 {layer}층 {index:+d} 옆{etas[0]:+d}: {error}")
+                etas.pop(0)
+                continue
+            self.eta = etas[0]
+            if pull.outcome == "held":
+                self.held = pull.held
                 self.took(key)
                 return
-            if outcome == "stuck":
+            if pull.outcome == "stuck":
                 break
-        self.pending = None
+            missed = True
+        self.pending = self.held = None
         if not self.engine.may_abandon(self.turn):
             self.lose("robot", "stuck")
 
+    def look_again(self, key: tuple[int, int], sign: int) -> Steps[NDArray[np.float64] | None]:
+        """못 문 뒤 나온 끝을 다시 본다: 다시 보기 자세에서 LOOK_AGAIN_VIEWS곳까지 (끝점을 아는 자세는 나온 끝에 가까운
+        것부터, 길이 막힌 자세는 건너뛴다). 그 자리 블록이 믿는 자세에서 OUT_ALONG_MM·OUT_ACROSS_MM 안으로 보이면 그
+        자세를 믿는 상태와 장면에 넣고 낸다. 못 보거나 벗어났으면 None이다 (믿는 자세 그대로)."""
+        believed = self.believed(key)
+        if believed is None:
+            return None
+        layer, index = key
+        axis, across = self.geom.axis(layer), self.geom.across(layer)
+        end = believed[:3, 3] + axis * sign * self.p.block.length / 2
+
+        def distance(view: str) -> float:
+            tcp = self.tcps.get(view)
+            return math.inf if tcp is None else float(np.linalg.norm(tcp.to_matrix()[:3, 3] - end))
+
+        views = sorted(self.reach.tour, key=distance)[:LOOK_AGAIN_VIEWS]
+        margins = TOUR_MARGINS if self.tower_scene else None
+        where = f"{layer}층 {index:+d}"
+        for view in views:
+            try:
+                seen = yield from look(view, "whole", margins=margins)
+            except (Blocked, LookFailed) as error:
+                self.report.looks_again.append(f"{where} {view}: {error}")
+                continue
+            self.t_ms = max(self.t_ms, seen.t_ms)
+            fits = (slot_fit(self.geom, self.p, b) for b in seen.blocks)
+            fit = next((f for f in fits if f is not None and f[:2] == key), None)
+            if fit is None:
+                self.report.looks_again.append(f"{where} {view}: 안 보임")
+                continue
+            T = fit[3].pose.to_matrix()
+            d = T[:3, 3] - believed[:3, 3]
+            along, side, up = (float(v) / MM for v in (d @ axis, d @ across, d[2]))
+            ok = abs(along) <= OUT_ALONG_MM and max(abs(side), abs(up)) <= OUT_ACROSS_MM
+            self.report.looks_again.append(
+                f"{where} {view}: 길이 {along:+.1f}, 가로 {side:+.1f}, 높이 {up:+.1f} mm"
+                + ("" if ok else " (벗어나 안 씀)")
+            )
+            if not ok:
+                continue
+            # 다시 본 블록 (자리와 나온 길이를 맞춘 것)으로 믿는 상태를 고친다
+            slots = [
+                fit[3] if b.slot is not None and b.slot.key() == key else b
+                for b in self.state.slots
+            ]
+            self.state = self.state.model_copy(update={"slots": slots})
+            yield from ask(game_scene(self.state, self.p), Done)
+            return T
+        return None
+
     def took(self, key: tuple[int, int]) -> None:
         """뺀 블록을 들었다."""
+        if self.last_seen is not None:
+            self.last_seen.discard(key)
         self.hand, self.pending = slot_name(*key), None
         self.engine.extract(self.turn)
         self.move.extracted = key
         slots = [b for b in self.state.slots if b.slot is None or b.slot.key() != key]
         self.state = self.state.model_copy(update={"slots": slots})
+
+    def still_holding(self) -> Steps[bool]:
+        """로봇 상태로 쥔 것이 있는지 본다."""
+        state = yield from ask(ReadState(), RobotState)
+        return state.holding
 
     def spots(self, eta: int) -> Iterator[TopSpot]:
         return top_spots(
@@ -527,19 +689,94 @@ class _Game:
             allowed=self.reach.can_place(eta),
         )
 
+    def ways(self, layer: int, index: int) -> list[tuple[int, int]]:
+        """그 블록을 빼는 법 (미는 sign, 무는 eta) 가운데 빼면 놓을 자리가 있는 것: 문 관계(잡기 출발 자세의 끝점으로
+        셈한다)로 놓을 수 있는 놓기 출발 자세가 있다 (2026-12-12 리허설 16·17: 4층 가운데는 −쪽 옆−로만 빼는데, 그 관계와
+        맞는 14층 놓기 출발 자세는 그리퍼가 맨 위층에 2.7 mm라 빠져, 밀고 뺀 뒤 놓을 곳이 없었다). 출발 자세의 끝점을
+        모르면 표의 빼는 법 그대로다."""
+        ways = self.reach.ways(layer, index)
+        T = self.believed((layer, index))
+        if not self.tcps or T is None:
+            return ways
+        return [
+            (sign, eta)
+            for sign, eta in ways
+            if any(self.place_options(self.expected_held(layer, index, sign, eta, T), eta))
+        ]
+
+    def top_spots(self) -> list[TopSpot]:
+        """믿는 탑 상태에서 놓기 출발 자세가 있는(어느 도구 축이든) 놓을 자리, 낮은 층부터. 상태마다 한 번 셈한다."""
+        if self._spots is None or self._spots[0] is not self.state:
+            place = self.reach.place
+
+            def allowed(layer: int, index: int, sign: int) -> bool:
+                return any((layer, index, sign, e) in place for e in (1, -1))
+
+            spots = top_spots(
+                self.geom, self.p, self.state, overhang=self.p.top.overhang, allowed=allowed
+            )
+            self._spots = (self.state, list(spots))
+        return self._spots[1]
+
+    def believed(self, key: tuple[int, int]) -> NDArray[np.float64] | None:
+        """믿는 탑 상태에서 자리 블록의 자세."""
+        for block in self.state.slots:
+            if block.slot is not None and block.slot.key() == key:
+                return block.pose.to_matrix()
+        return None
+
+    def expected_held(
+        self, layer: int, index: int, sign: int, eta: int, T_block: NDArray[np.float64]
+    ) -> NDArray[np.float64]:
+        """잡기 출발 자세의 끝점으로 셈한, 블록(T_block)을 도구 축 eta로 물면 될 블록과 도구의 관계 (`pull_out`과 같은 셈)."""
+        tcp = self.tcps.get(grab_start(layer, index, sign, eta))
+        tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
+        return np.linalg.inv(T_block) @ grab_tool(
+            self.p, self.geom, layer, sign, eta, T_block, tool_x
+        )
+
+    def place_options(
+        self, held: NDArray[np.float64] | None, eta: int
+    ) -> Iterator[tuple[TopSpot, int]]:
+        """든 블록을 놓을 (자리, 놓기 도구 축): 낮은 층부터 (`top_spots`). 블록과 도구의 관계(held)를 알면 두 도구 축
+        가운데 출발 자세의 끝점에서 그 관계로 놓을 수 있는 것만 (`place_tool`, 블록이 대칭이라 다른 도구 축도 될 수 있다).
+        모르면 문 도구 축 eta만이다. 끝점을 모르는 출발 자세는 가서 본다."""
+        place = self.reach.place
+        ways = (eta,) if held is None else (eta, -eta)
+        for spot in self.top_spots():
+            for e in ways:
+                if (spot.layer, spot.index, spot.sign, e) not in place:
+                    continue
+                tcp = self.tcps.get(place_start(spot.layer, spot.index, spot.sign, e))
+                if (
+                    held is not None
+                    and tcp is not None
+                    and place_tool(spot.T_block, held, tcp.to_matrix()) is None
+                ):
+                    continue
+                yield spot, e
+
     def place(self) -> Steps[bool]:
         """든 블록을 탑 위에 놓고 넘긴다. 넘겼거나 판이 끝났으면 참이다."""
         assert self.hand is not None
         placed: TopSpot | None = None
-        for spot in islice(self.spots(self.eta), self.p.stack.retries + 1):
-            outcome = yield from place_top(self.p, spot, self.eta, self.hand)
+        options = self.place_options(self.held, self.eta)
+        for spot, eta in islice(options, self.p.stack.retries + 1):
+            try:
+                start = self.tcps.get(place_start(spot.layer, spot.index, spot.sign, eta))
+                outcome = yield from place_top(self.p, spot, eta, self.hand, self.held, start)
+            except Blocked as error:
+                if not (yield from self.still_holding()):
+                    raise  # 놓은 뒤 물러나다 막혔다: 손가락이 블록에 걸린 채라 사람이 본다
+                self.report.blocked.append(f"놓기 {spot.layer}층 {spot.index:+d}: {error}")
+                continue
             if outcome == "placed":
                 placed = spot
                 break
         if placed is None:
             self.lose("robot", "no_place")
             return True
-        self.hand = None
+        self.hand = self.held = None
         self.move.placed = (placed.layer, placed.index, placed.sign)
         top = [*self.state.top, Block(pose=Pose.from_matrix(placed.T_block))]
         self.state = self.state.model_copy(update={"top": top})
@@ -548,8 +785,14 @@ class _Game:
     def end_turn(self) -> Steps[bool]:
         """놓은 뒤: 맨 위를 보고 떨어진 블록이 없는지 본 뒤(0003의 4), 대기 자세에서 넘긴다."""
         view = self.reach.top_view_for(height_layers(self.geom, self.p, self.state))
+        seen: Seen | None = None
         if view is not None:
-            seen = yield from look(view, "whole")
+            try:
+                seen = yield from look(view, "whole")
+            except LookFailed as error:
+                # 장을 못 받았다: 위험이 아니라 실패로 남기고 넘긴다 (다음 차례 다시 보기가 본다)
+                self.report.look_errors.append(f"{view}: {error}")
+        if seen is not None:
             self.t_ms = max(self.t_ms, seen.t_ms)
             check = tower_state(self.geom, self.p, seen.blocks, seen.t_ms)
             after = self.state.model_copy(
@@ -557,7 +800,7 @@ class _Game:
             )
             if (yield from self.fallen(compare(self.state, after, self.p))):
                 return True
-            yield from self.accept(after)
+            yield from self.accept(after, complete=seen.complete)
         yield from go_wait()
         if (yield from self.collapsed()):
             return True
@@ -577,16 +820,81 @@ class _Game:
     # ---- 보기와 멈춤 ----
 
     def look_around(self) -> Steps[TowerState]:
-        """다시 보기: 탑 상태를 낸다 (받아들이는 것은 `accept`)."""
+        """다시 보기: 탑 상태를 낸다 (받아들이는 것은 `accept`). 본 블록으로 탑을 찾아(`locate_tower`) 믿는 탑 자리에서
+        PLACE_MM이나 PLACE_DEG 넘게 벗어났으면 탑 자리를 그리로 바꾸고 응용 자세를 옮긴다 (`PlaceTower`): 사람이 탑을
+        다시 쌓거나 옮겨도 로봇이 보고 안다 (2026-12-12 사용자 "다시 쌓는다고 탑을 인식 못하면 되겠냐고")."""
         height = height_layers(self.geom, self.p, self.state)
-        blocks, t_ms = yield from relook(self.reach, height)
+        margins = TOUR_MARGINS if self.tower_scene else None
+        blocks, t_ms, self.look_complete = yield from relook(self.reach, height, margins)
         self.t_ms = max(self.t_ms, t_ms)
-        return tower_state(self.geom, self.p, blocks, t_ms)
+        found = locate_tower(self.p, blocks)
+        if found is not None:
+            d, turn = moved_by(self.p.tower, found.place)
+            if d > PLACE_MM * MM or turn > math.radians(PLACE_DEG):
+                # 믿는 블록도 탑과 같이 옮긴다 (못 본 자리는 믿는 블록 그대로 둔다)
+                self.state = carry_state(self.state, carried(self.p.tower, found.place))
+                self.p = found.params(self.p)
+                self.geom = TowerGeometry(self.p)
+                self.report.places.append(found)
+                # 옮긴 자세의 부딪힘 검사가 찾은 자리의 탑을 보게 장면에 먼저 넣는다 (12-12 리허설: 판 처음에는 장면에
+                # 탑이 없어, 탑 블록에 여유 3 mm 안인 밀기 출발 자세가 남았다)
+                seen = observe(self.state, tower_state(self.geom, self.p, blocks, t_ms))
+                yield from ask(game_scene(believe(self.state, seen), self.p), Done)
+                self.tower_scene = True
+                placed = yield from ask(
+                    PlaceTower(
+                        center_mm=[v / MM for v in found.place.center],
+                        yaw_deg=math.degrees(found.place.yaw),
+                    ),
+                    TowerPlaced,
+                )
+                self.reach = Reach.from_names(placed.kept)
+                self.tcps = {}
+                self._spots = None
+        if not self.tcps:
+            yield from self.tool_poses()
+        # 못 본 믿는 자리는 모르는 자리다 (실물 먼 보기는 탑의 블록을 다 보지 못한다, `jenga_tower.observe`). 앞 다시
+        # 보기에서 보던 자리가 안 보이면 빠진 것일 수 있다
+        seen = tower_state(self.geom, self.p, blocks, t_ms)
+        expected = self.state.slot_keys() if self.look_complete else self.last_seen
+        observed = observe(self.state, seen, expected)
+        self.last_seen = seen.slot_keys()
+        return observed
 
-    def accept(self, state: TowerState) -> Steps[None]:
-        """본 탑 상태를 믿고 장면의 탑 묶음을 바꾼다."""
-        self.state = state
-        yield from ask(game_scene(state, self.p), Done)
+    def dropped(self, seen: TowerState, diff: MoveSeen | None) -> frozenset[tuple[int, int]]:
+        """믿는 상태에서 뺄 자리: 다 본 보기면 못 본 자리 다, 아니면 사람의 수·떨어짐으로 빠졌다고 판단한 자리만 (`gone`)."""
+        if self.look_complete:
+            return frozenset(self.state.slot_keys() - seen.slot_keys())
+        return frozenset() if diff is None else gone(diff)
+
+    def tool_poses(self) -> Steps[None]:
+        """밀기·잡기·놓기 출발 자세와 다시 보기 자세의 도구 끝점을 로봇에 묻는다 (움직이지 않는다, 로봇 모듈 FK). 놓기는 이것으로 든 블록과
+        손가락 쪽이 맞는 출발 자세를 가서 보기 전에 고른다 (2026-12-12 리허설 15: 자세 표의 잡기·놓기 출발 자세는 손가락이
+        위로 벌어지는 것과 아래로 벌어지는 것이 섞여 있다)."""
+        names = sorted(
+            [push_start(*k) for k in self.reach.push]
+            + [grab_start(*k) for k in self.reach.grab]
+            + [place_start(*k) for k in self.reach.place]
+            + list(self.reach.tour)
+        )
+        if names:
+            found = yield from ask(ToolPoses(names=names), Posed)
+            self.tcps = dict(found.tcp)
+
+    def accept(
+        self,
+        state: TowerState,
+        drop: frozenset[tuple[int, int]] = frozenset(),
+        complete: bool | None = None,
+    ) -> Steps[None]:
+        """본 탑 상태로 믿는 상태를 고치고(못 본 자리는 믿던 블록 그대로, 빠졌다고 판단한 drop만 뺀다,
+        `jenga_tower.believe`) 장면의 탑 묶음을 바꾼다: 장면에 못 본 블록이 빠지면 길 찾기가 그 자리로 지나간다. 다 보지
+        못한 보기(complete가 거짓, 없으면 마지막 다시 보기)면 못 본 탑 위 블록도 남긴다."""
+        whole = self.look_complete if complete is None else complete
+        keep_top = None if whole else self.p.diff.match / MM
+        self.state = believe(self.state, state, drop, keep_top)
+        yield from ask(game_scene(self.state, self.p), Done)
+        self.tower_scene = True
 
     def recover(self, stopped: Stopped) -> Steps[None]:
         """멈춤에서 이어 간다: 사람이 할 일을 마치기를 기다려 조종권을 다시 받고, 나가는 직선으로 나온 뒤 탑 묶음을
@@ -608,12 +916,20 @@ class _Game:
                 cause = again.cause
         height = height_layers(self.geom, self.p, self.state)
         yield from ask(stale_tower(self.geom, self.p, height), Done)
+        self.tower_scene = True
         state = yield from ask(ReadState(), RobotState)
         if state.holding and self.hand is None and self.pending is not None:
             self.took(self.pending[:2])  # 빼다 섰고 나가는 직선이 빼기를 마쳤다
         elif self.hand is not None and not state.holding:
             self.hand = None  # 놓고 물러나다 섰다 (든 채 쥔 것을 푸는 길은 놓기뿐이다)
         self.stale = True
+
+
+def gone(diff: MoveSeen) -> frozenset[tuple[int, int]]:
+    """빠졌다고 판단한 자리: 사람의 수나 떨어짐으로 본 차이에서 뺀 자리. 애매하면 빼지 않는다 (`believe`)."""
+    if diff.verdict not in ("move", "fallen"):
+        return frozenset()
+    return frozenset(s.key() for s in diff.removed)
 
 
 def _slot(key: tuple[int, int]) -> Slot:

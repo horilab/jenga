@@ -1434,6 +1434,12 @@
           ],
           "default": null,
           "description": "이 장으로 맞춘 트윈 옮김 (장면이 있고 맞출 점이 있을 때만)"
+        },
+        "complete": {
+          "default": false,
+          "description": "보이는 범위의 블록을 다 봤다 (가짜 인식): 못 본 자리의 블록은 없는 것이다. 실물 먼 보기는 다 보지 못해(12-12 탑\n재기 8곳에서 39개 가운데 22개) 거짓이다: 못 본 자리는 빠졌는지 모른다 (보이는 범위를 가르는 것은 아직, 2026-12-12)",
+          "title": "Complete",
+          "type": "boolean"
         }
       },
       "required": [
@@ -1447,7 +1453,8 @@
         "moves",
         "still",
         "quality",
-        "fix"
+        "fix",
+        "complete"
       ],
       "title": "Seen",
       "type": "object"

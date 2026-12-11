@@ -18,7 +18,16 @@ from jenga_msgs.game import (
     Side,
     StartGame,
 )
-from jenga_msgs.look import Look, LookWhat, Seen, SeenQuality, SeenWarning, TwinFix
+from jenga_msgs.look import (
+    Look,
+    LookWhat,
+    Seen,
+    SeenQuality,
+    SeenWarning,
+    TwinFix,
+    look_key,
+    seen_key,
+)
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import (
     Probe,
@@ -29,7 +38,7 @@ from jenga_msgs.policy import (
     SkillAnswer,
     SkillRequest,
 )
-from jenga_msgs.poses import PoseTable
+from jenga_msgs.poses import PlaceTower, PoseTable, TowerPlaced
 from jenga_msgs.scene import (
     Attempt,
     Choice,
@@ -69,6 +78,7 @@ __all__ = [
     "LossReason",
     "MoveConfirmed",
     "MoveSeen",
+    "PlaceTower",
     "PoseTable",
     "Probe",
     "RulesUsed",
@@ -92,9 +102,12 @@ __all__ = [
     "TapMethod",
     "TapRecord",
     "TapStep",
+    "TowerPlaced",
     "TowerState",
     "Tried",
     "TwinFix",
     "ViewKind",
     "ViewOption",
+    "look_key",
+    "seen_key",
 ]

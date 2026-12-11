@@ -12,8 +12,10 @@
   더하고(params `[look] fix_support_min`), 로봇 모듈의 탑 묶음도 고친 자리로 바꾼다.
 - 톡: 보며 밀기 (`push_watched`, 2026-12-11 걸음 0: 톡을 따로 완성하지 않고 밀기의 처음 1 ~ 2 mm로 합친다). 자세 표의 톡
   자세에서 고친 트윈만큼 옮겨 서서, 그리퍼는 그대로 팔을 미는 쪽으로 조금씩 보내고, 걸음마다 출발 자리로 돌아와 앞 장과
-  같은 카메라 자리에서 본다. 기준 층(과녁에서 두 층 넘게 떨어진 층)을 뺀 과녁의 움직임이 TOUCH_MM 넘으면 닿았다. 기준
-  층이 움직였으면(탑이 통째로 밀림) resisted로 그친다. 이웃이 끌리면 neighbor다. 못 본 걸음 뒤에는 더 가지 않는다.
+  같은 카메라 자리에서 본다. 기준은 과녁보다 아래층이다 (`jenga_skills.watch`, 2026-12-12 판 1). 기준을 뺀 과녁의
+  움직임이 TOUCH_MM 넘으면 닿았다. 위층이 과녁과 같이 밀렸으면 resisted(빡빡한 블록), 이웃이 끌리면 neighbor다. 아래층까지
+  같이 움직였는데 층끼리는 그대로면 unsure다: 카메라가 비켜 섰는지 탑이 통째로 미끄러졌는지 그 장으로는 모르니 더 밀지
+  않고 넘긴다. 못 본 걸음 뒤에는 더 가지 않는다. 뗀 뒤 장도 걸음 장과 같이 읽는다.
 - 더듬어 치기(지킴이 없이 6·12 mm 더 들어가기)는 쓰지 않는다: 보며 밀기가 걸음마다 보며 트윈 끝면 너머 `[tap] reach_mm`까지
   간다. 그래도 못 닿으면 다시 보기로 트윈을 고친다.
 - 길이 막히면(`Blocked`) 그 시도를 남겨 같은 장면에서 되풀이하지 않고 이어 간다. 막힌 것은 잘 보였나·톡 성공 어림에는
@@ -173,6 +175,14 @@ class TapLoop:
         """잇달아 장을 못 받은 보기 수 (장을 받으면 0)"""
 
     # ---- 장면 --------------------------------------------------------------------------------------
+
+    @staticmethod
+    def layer_of(name: str) -> int:
+        """탑 묶음 이름의 층 (`slot_name`의 두 자리 수). 탑 위에 놓은 블록은 가장 위(99), 떨어진 블록은 −1이다."""
+        part = name.removeprefix(f"{TOWER}/").split("/")[0]
+        if part.isdigit():
+            return int(part)
+        return 99 if part == "위" else -1
 
     def state(self) -> SceneState:
         blocks = []
@@ -348,10 +358,20 @@ class TapLoop:
                     self.report.touched.append(name)
                     return
                 if result == "resisted":
-                    # 탑이 통째로 밀렸다: 빡빡한 블록이다. 다시 치지 않고 넘긴다 (사용자가 두는 법: 이웃이 같이 움직이면
-                    # 그만두고 다른 후보를 찾는다. C7 가짜 리허설: 다시 본 뒤 또 쳐서 탑을 두 번 밀었다)
+                    # 위쪽 탑이 같이 밀렸다: 빡빡한 블록이다. 다시 치지 않고 넘긴다 (사용자가 두는 법: 이웃이 같이
+                    # 움직이면 그만두고 다른 후보를 찾는다. C7 가짜 리허설: 다시 본 뒤 또 쳐서 탑을 두 번 밀었다)
                     self.report.skipped.append(name)
-                    self.report.reasons[name] = ["보며 밀기에서 탑이 통째로 밀렸다 (빡빡한 블록)"]
+                    self.report.reasons[name] = [
+                        "보며 밀기에서 위쪽 탑이 과녁과 같이 밀렸다 (빡빡한 블록)"
+                    ]
+                    return
+                if result == "unsure":
+                    # 아래층까지 같이 움직였다: 카메라가 비켜 섰는지 탑이 통째로 미끄러졌는지 이 장으로는 모른다. 더
+                    # 밀지 않고 넘긴다. 다음 과녁의 보기가 탑을 다시 재 장면을 고친다
+                    self.report.skipped.append(name)
+                    self.report.reasons[name] = [
+                        "보며 밀기에서 아래층까지 같이 움직였다 (카메라가 비켜 섰는지 탑이 미끄러졌는지 모름)"
+                    ]
                     return
                 probe = None  # 보며 밀기는 걸음마다 보며 끝면 너머 reach까지 간다: 지킴이 없는 더듬기를 내지 않는다
                 continue
@@ -485,18 +505,24 @@ class TapLoop:
         self.report.taps += 1
         self.t_ms = max(self.t_ms, record.t_after)
         layers = scene_layers(state)
-        reads = [
-            (s.finger_mm, watch(s.moves, layers, record.block)) for s in record.steps if s.aligned
-        ]
-        stops = [watch_stop(w, record.command_mm) for _, w in reads]
-        touched = max((w.target for _, w in reads if w is not None), default=0.0) >= TOUCH_MM
+        settled = watch(record.after, layers, record.block)
+        # 뗀 뒤 장(손가락이 떨어지고 팔이 출발 자리에 선 장)도 걸음 장과 같이 읽는다: 걸음 장의 읽기가 흩어져 버려졌을 때
+        # 남는 읽기다 (12-12 판 1 톡 1)
+        reads = [watch(s.moves, layers, record.block) for s in record.steps if s.aligned]
+        reads.append(settled)
+        stops = [watch_stop(w, record.command_mm) for w in reads]
+        touched = max((w.target for w in reads if w is not None), default=0.0) >= TOUCH_MM
         travel = (tp.gap + tp.reach) / MM
         if "resisted" in stops:
-            result = "resisted"  # 탑이 통째로 밀렸다: 과녁이 기준보다 더 갔어도 닿음으로 세지 않는다 (위험 신호가 먼저)
+            result = "resisted"  # 위쪽 탑이 같이 밀렸다: 과녁이 기준보다 더 갔어도 닿음으로 세지 않는다 (위험 신호가 먼저)
         elif touched:
             result = "touched"
         elif "dragged" in stops:
             result = "neighbor"
+        elif "unsure" in stops:
+            result = (
+                "unsure"  # 아래층까지 같이 움직였다: 카메라가 비켜 섰는지 탑이 미끄러졌는지 모른다
+            )
         elif (
             record.finger_mm >= travel - FULL_SHORT_MM
             and not any(s.blocked for s in record.steps)
@@ -505,10 +531,14 @@ class TapLoop:
             result = "no_contact"
         else:
             result = "stopped"
-        settled = watch(record.after, layers, record.block)
         if settled is not None and settled.target > 0.0:
-            # 뗀 뒤(앞 장과 같은 자세) 기준 층을 뺀 과녁 움직임을 미는 쪽으로 장면에 옮긴다
+            # 뗀 뒤(앞 장과 같은 자세) 아래층을 뺀 과녁 움직임을 미는 쪽으로 장면에 옮긴다
             self.tower[name][:3, 3] += push * settled.target * MM
+        if settled is not None and settled.upper > TOUCH_MM:
+            # 위쪽 탑이 같이 밀렸다: 과녁 층의 다른 자리와 위층 자리도 그만큼 옮긴다
+            for other, T in self.tower.items():
+                if other != name and self.layer_of(other) >= layer:
+                    T[:3, 3] += push * settled.upper * MM
         self.tried.append(
             Tried(
                 key=choice.key,

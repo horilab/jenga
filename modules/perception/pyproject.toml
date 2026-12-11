@@ -6,16 +6,21 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     # 버스의 장과 카메라 자리 (horibot 0053, 0054): 카메라·캘리브레이션 도우미
     "horibot-bus",
+    # 보기 모듈 (python -m jenga_perception): 버스로 Look에 답한다 (2026-12-12 실물 묶음)
+    "eclipse-zenoh==1.10.2",
     "horilab-msgs",
+    "horilab-runtime",
     "horilab-vision",
     "jenga-msgs",
     "jenga-tower",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
+    "pydantic>=2.14",
 ]
 
 [tool.uv.sources]
 horilab-msgs = { workspace = true }
+horilab-runtime = { workspace = true }
 horilab-vision = { workspace = true }
 jenga-msgs = { workspace = true }
 jenga-tower = { workspace = true }

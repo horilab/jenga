@@ -350,14 +350,60 @@ def test_watch_reads_the_push_against_far_layers() -> None:
     assert watch_stop(w, 2.0) == ""
 
 
-def test_watch_stop_says_resisted_when_the_far_layers_moved_too() -> None:
-    """기준 층까지 2 mm 움직였으면(탑이 통째로 밀림) resisted다. 과녁이나 기준을 못 보면 unseen, 이웃이 끌리면 dragged다."""
+def test_watch_stop_says_unsure_when_the_lower_layers_moved_too() -> None:
+    """아래층까지 다 같이 2 mm 움직였으면 카메라가 비켜 섰는지 탑이 통째로 미끄러졌는지 모른다(unsure). 위층만 과녁과 같이
+    움직였으면 resisted다. 과녁이나 기준을 못 보면 unseen, 이웃이 끌리면 dragged다."""
     layers = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}
     moves = [
         BlockMove(block=b, u_mm=2.0, v_mm=0.0, spread_mm=0.1, pixels=5000) for b in (1, 2, 3, 4, 5)
     ]
-    assert watch_stop(watch(moves, layers, 3), 1.5) == "resisted"
+    assert watch_stop(watch(moves, layers, 3), 1.5) == "unsure"
     assert watch_stop(watch(moves[:1], layers, 3), 1.5) == "unseen"
+    upper = [m if m.block > 2 else m.model_copy(update={"u_mm": 0.0}) for m in moves]
+    assert watch_stop(watch(upper, layers, 3), 1.5) == "resisted"
     still = [m.model_copy(update={"u_mm": 0.0}) for m in moves]
     dragged = [m if m.block != 4 else m.model_copy(update={"u_mm": 1.0}) for m in still]
-    assert watch_stop(watch(dragged, layers, 3), 1.5) == "dragged"
+    w = watch(
+        [*dragged, BlockMove(block=6, u_mm=0.0, v_mm=0.0, spread_mm=0.1, pixels=5000)],
+        {**layers, 6: 4},
+        3,
+    )
+    assert watch_stop(w, 1.5) == "dragged"
+
+
+# 12-12 판 1 뗀 뒤 장의 층 띠 옮김 [mm] (`build/run1-2026-12-12/steps_replay.py`): 과녁 층(긴 옆면)과 보인 층들. 사용자
+# 사진에서는 8층 −1만 눈에 띄었다. 층끼리 견주면 과녁만 밀린 톡(11·8층), 위층이 같이 밀린 톡(12·10·7층), 보인 층이 다 같이
+# 움직인 톡(9·5층: 카메라가 비켜 섰거나 탑이 통째로 미끄러짐, 이 장으로는 못 가린다)으로 갈린다.
+RUN1_AFTER = {
+    "12/-1": (12, {13: 1.56, 12: 2.09, 11: 0.15}, "resisted"),
+    "11/-1": (11, {12: -0.05, 11: -2.34, 10: 0.16}, "pushed"),
+    "10/-1": (10, {12: 1.62, 11: 1.80, 10: 1.66, 9: 0.52, 8: 0.60}, "resisted"),
+    "9/-1": (9, {10: -0.96, 9: -1.29, 8: -1.02}, "unsure"),
+    "8/-1": (8, {10: 0.33, 9: 0.24, 8: 2.72, 7: 0.24, 6: 0.29}, "pushed"),
+    "7/-1": (7, {8: -1.47, 7: -1.35, 6: -0.54}, "resisted"),
+    "5/-1": (5, {6: -1.16, 5: -1.49, 4: -1.20, 3: -1.47}, "unsure"),
+}
+
+
+@pytest.mark.parametrize("slot", sorted(RUN1_AFTER))
+def test_watch_reads_the_run1_taps_against_the_lower_layers(slot: str) -> None:
+    """12-12 판 1의 일곱 톡: 아래층을 기준으로 읽으면 카메라가 비켜 선 장(보인 층이 다 같이 움직임)을 탑이 밀린 것으로 읽지
+    않고 unsure로, 위층이 같이 밀린 장을 resisted로, 과녁만 밀린 장을 pushed로 읽는다 (판 중 고리는 9·7·5층을 "탑 통째
+    밀림"으로, 10층을 "닿음"으로 셌다)."""
+    target, bands, want = RUN1_AFTER[slot]
+    moves = [
+        BlockMove(block=layer, u_mm=mm, v_mm=0.0, spread_mm=0.1, pixels=5000)
+        for layer, mm in bands.items()
+    ]
+    layers = {layer: layer for layer in bands}
+    assert watch_stop(watch(moves, layers, target), 1.5) == want
+
+
+def test_watch_drops_reads_whose_windows_disagree() -> None:
+    """12-12 판 1 톡 1의 첫 걸음 장: 13·11층 창이 1.1 mm 갈렸다. 갈린 읽기를 버리면 기준(아래층)이 없어 모름(None)이다."""
+    moves = [
+        BlockMove(block=13, u_mm=0.64, v_mm=0.0, spread_mm=1.1, pixels=5000),
+        BlockMove(block=12, u_mm=1.76, v_mm=0.0, spread_mm=0.0, pixels=5000),
+        BlockMove(block=11, u_mm=-0.75, v_mm=0.0, spread_mm=1.1, pixels=5000),
+    ]
+    assert watch(moves, {13: 13, 12: 12, 11: 11}, 12) is None

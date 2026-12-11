@@ -1,0 +1,60 @@
+# 시뮬레이션 리허설 (2026-12-12, build/real-stack-2026-12-12/plan.md): 실물 판(stacks/real.toml)과 같은 게임 길을 horibot
+# 시뮬레이션에서 돈다. 로봇 물음은 시뮬레이션 로봇 모듈이 진짜로 길·IK·장면을 보고, 블록이 어떻게 되는지(보기, 잡기,
+# 지킴이, 사람의 수)는 게임 안의 가짜 세상이 답한다 (`jenga_game.rehearse`). 가짜 세상의 탑은 12-12 실물 판에 사용자가
+# 쌓은 자리(176.05, 164.6 mm, 2.905°)다: 게임은 값 파일 자리로 시작해 다시 보기에서 탑을 찾는다. 실물 로봇에 붙지 않는다.
+#
+#   uv run horilab-launch stacks/sim.toml
+
+app = "jenga"
+name = "rehearse"
+kind = "sim"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+[[process]]
+name = "sim"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_sim", "--port", "5600"]
+cwd = "../horibot"
+ready = { port = 5600 }
+start_timeout_s = 60.0
+
+[[process]]
+name = "controller"
+cmd = ["../horibot/target/release/horibot-controller", "serve", "--sim", "127.0.0.1:5600", "--auto", "--pace", "fast"]
+cwd = "../horibot"
+ready = { port = 5700 }
+
+[[process]]
+name = "robot-module"
+cmd = ["../horibot/target/release/horibot-robot-module", "serve", "--robot", "horibot", "--router", "{router}", "--controller", "ws://127.0.0.1:5700/api"]
+cwd = "../horibot"
+ready = { key = "robot/horibot/info" }
+
+# 흉내 사람: 사람 차례의 잠금을 시뮬레이션 컨트롤러에서 푼다 (응용은 잠금을 풀지 못한다, horibot 0047). 3초마다 풀기를
+# 보내고, 잠금이 없거나 건 지 1초가 안 됐으면 컨트롤러가 거절한다
+[[process]]
+name = "sim-human"
+cmd = ["python", "-c", "import subprocess, time\nwhile True:\n    subprocess.run(['../horibot/target/release/horibot-remote.exe', 'unlock'], capture_output=True)\n    time.sleep(3)"]
+ready = "started"
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "runner"
+cmd = [
+    "python", "-m", "horilab_runner",
+    "--policy", "params/policies/select-0.toml",
+    "--policy", "params/policies/skill-0.toml",
+    "--policy", "params/policies/judge-0.toml",
+]
+
+[[process]]
+name = "game"
+cmd = ["python", "-X", "utf8", "-m", "jenga_game", "--real", "--rehearse", "176.05", "164.6", "2.905"]

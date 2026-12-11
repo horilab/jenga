@@ -5,7 +5,8 @@
 
 - 띄우기: 앞 프로세스가 준비된 뒤 다음을 띄운다. 준비는 모듈이면 살아 있음 토큰(`<응용>/alive/<이름>`), 라우터와
   horibot 실행 파일이면 듣는 포트, horibot 모듈이면 물으면 답하는 키(`ready = { key = "camera/wrist/info" }`)다. 준비
-  중에 코드 0으로 끝난 모듈은 할 일을 마친 것으로 본다.
+  중에 코드 0으로 끝난 모듈은 할 일을 마친 것으로 본다. 한 번 걸음(`once = true`, 모드 정하기 같은 것)은 끝나기를 기다려
+  지켜보기에서 뺀다. 모듈이 아닌 도우미(그래픽카드 붙잡기)는 `ready = "started"`로 띄운 것만으로 준비된 것으로 본다.
 - 끄기: 거꾸로. 모듈에는 끄기 신호를 버스로 보내고 끝나기를 기다린 뒤, 시간이 지나면 강제로 끈다. 버스의 끄기
   신호를 모르는 horibot 모듈(`stop_signal = true`)에는 OS 신호(윈도는 Ctrl+Break)를 먼저 보내 곱게 끝내게 한다. 다른
   것은 바로 끈다. Windows에는 SIGTERM이 없어서 끄는 차례를 OS 신호가 아니라 버스로 지킨다.
@@ -77,13 +78,21 @@ class ProcessSpec(BaseModel):
     """모듈 이름: 키의 한 마디가 된다"""
     cmd: list[str] = Field(min_length=1)
     """명령. 맨 앞이 `python`이면 띄우개와 같은 Python이고, `/`가 든 길은 레포 뿌리에서 찾는다. 인자의 `{run}`은 판
-    폴더, `{router}`는 묶음의 라우터로 바꾼다 (horibot 모듈에 판 폴더를 넘긴다, 0003의 6)"""
-    ready: Literal["alive"] | PortReady | KeyReady = "alive"
+    폴더, `{router}`는 묶음의 라우터, `{home}`은 사용자 홈 폴더로 바꾼다 (horibot 모듈에 판 폴더를 넘긴다, 0003의 6)"""
+    ready: Literal["alive", "started"] | PortReady | KeyReady = "alive"
+    """준비: alive는 살아 있음 토큰(모듈), started는 띄운 것만으로 (모듈이 아닌 도우미, 예: 그래픽카드 붙잡기),
+    포트와 키는 위의 꼴"""
     env: dict[str, str] = Field(default_factory=dict)
     """더할 환경 변수 (예: zenohd의 RUST_LOG)"""
+    cwd: str | None = None
+    """일하는 폴더 (레포 뿌리에서, 없으면 레포 뿌리): horibot 프로그램은 제 레포 폴더에서 설정 파일(`data/…`)을 읽는다.
+    명령의 프로그램 경로는 그대로 레포 뿌리에서 찾고, 인자의 상대 경로는 이 폴더에서 읽힌다"""
     start_timeout_s: float = Field(default=30.0, gt=0)
     stop_timeout_s: float = Field(default=10.0, gt=0)
     """끄기 신호를 보낸 뒤 이만큼 기다리고 강제로 끈다"""
+    once: bool = False
+    """한 번 걸음: 끝나기를 기다리고(start_timeout_s 안) 코드 0이면 지켜보기에서 빼고 다음을 띄운다 (D405 모드 정하기
+    같은 것). 0이 아니면 띄우기를 그친다"""
     stop_signal: bool = False
     """끌 때 OS 신호(윈도는 Ctrl+Break: 따로 된 프로세스 묶음이라 그 프로세스에만 간다, 그 밖은 SIGINT)를 먼저 보내
     곱게 끝내게 한다. 버스의 끄기 신호를 모르는 horibot 모듈에 쓴다: 카메라 모듈은 남은 무손실 장과 meta.json을 쓴다
@@ -180,6 +189,20 @@ class Launcher:
                 child = self._start(spec)
                 if not self._wait_ready(child):
                     return 1
+                if spec.once:
+                    # 한 번 걸음 (모드 정하기 등): 끝나기를 기다려 지켜보기에서 뺀다
+                    try:
+                        code = child.popen.wait(timeout=spec.start_timeout_s)
+                    except subprocess.TimeoutExpired:
+                        self.out(
+                            f"[띄우개] {spec.name}이 {spec.start_timeout_s:g}초 안에 끝나지 않았다"
+                        )
+                        return 1
+                    child.pump.join(timeout=2.0)
+                    self.children.remove(child)
+                    if code != 0:
+                        self.out(f"[띄우개] {spec.name}이 코드 {code}로 끝났다")
+                        return 1
             return self._watch()
         except KeyboardInterrupt:
             self.out("[띄우개] Ctrl+C: 거꾸로 끈다")
@@ -234,10 +257,11 @@ class Launcher:
             env[ENV_NAMESPACE] = self.stack.namespace
         env.update(spec.env)
         cmd = [self._resolve(spec.cmd[0]), *(self._fill(arg) for arg in spec.cmd[1:])]
+        cwd = self.root if spec.cwd is None else (self.root / spec.cwd).resolve()
         if sys.platform == "win32":
             popen = subprocess.Popen(
                 cmd,
-                cwd=self.root,
+                cwd=cwd,
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -246,7 +270,7 @@ class Launcher:
         else:
             popen = subprocess.Popen(
                 cmd,
-                cwd=self.root,
+                cwd=cwd,
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -261,8 +285,12 @@ class Launcher:
         return child
 
     def _fill(self, arg: str) -> str:
-        """명령 인자의 `{run}`(판 폴더)과 `{router}`(묶음의 라우터)를 채운다."""
-        return arg.replace("{run}", str(self.run_dir)).replace("{router}", self.stack.router)
+        """명령 인자의 `{run}`(판 폴더), `{router}`(묶음의 라우터), `{home}`(사용자 홈 폴더: 레포 밖 보관함)을 채운다."""
+        return (
+            arg.replace("{run}", str(self.run_dir))
+            .replace("{router}", self.stack.router)
+            .replace("{home}", str(Path.home()))
+        )
 
     def _pump(self, name: str, stream: IO[bytes]) -> None:
         for raw in iter(stream.readline, b""):
@@ -300,6 +328,8 @@ class Launcher:
             self.out(f"[건강] {envelope.sender}: {health.state}{detail}")
 
     def _ready(self, spec: ProcessSpec) -> bool:
+        if spec.ready == "started":
+            return True
         if isinstance(spec.ready, PortReady):
             return _port_open(spec.ready.port)
         if isinstance(spec.ready, KeyReady):

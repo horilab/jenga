@@ -1,0 +1,82 @@
+# 실물 판 (2026-12-12, build/real-stack-2026-12-12/plan.md): 사람이 쌓은 탑에서 젠가 응용이 판 하나를 둔다. 로봇이 먼저
+# 탑을 본다(다시 보기에서 탑을 찾아 응용 자세를 옮긴다) → 로봇 차례 → 사람 차례(펜던트·게임패드의 잠금 풀기) → 다시 보기.
+# 사용자 곁에서 시작 말을 들은 뒤에만 띄운다 (jenga CLAUDE.md). 판 폴더는 records/games/ 아래에 생긴다.
+# horibot 실행 파일과 가상환경은 옆 폴더(../horibot)의 것이다 (윈도). 캘리브레이션 값 묶음 보관함은 홈 폴더의
+# horilab-calibration이다 (레포 밖, horibot 0054의 3).
+#
+#   uv run horilab-launch stacks/real.toml
+
+app = "jenga"
+name = "game"
+kind = "real"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+# 그래픽카드 붙잡기: 판 동안 일꾼이 학습을 멈추고 클릭 AI를 내린다 (0010의 3). 보기 모듈의 분할 모델이 그래픽카드를 쓴다
+[[process]]
+name = "gpu"
+cmd = ["python", "-X", "utf8", "-m", "horilab_pipeline", "hold-gpu", "--reason", "실물 판"]
+ready = "started"
+
+# D405 모드와 먼 보기 노출 (12-07·12-09 판의 값): 카메라 파이 서비스를 다시 띄우면 처음 값으로 돌아가 판마다 정한다
+[[process]]
+name = "d405-mode"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "tools/d405_control.py", "mode", "1280x720@5+ir"]
+cwd = "../horibot"
+ready = "started"
+once = true
+
+[[process]]
+name = "robot-module"
+cmd = ["../horibot/target/release/horibot-robot-module", "serve", "--robot", "horibot", "--router", "{router}", "--controller", "ws://hori1.local:5700/api"]
+cwd = "../horibot"
+ready = { key = "robot/horibot/info" }
+
+# 손목 D405: 보기 모듈이 물은 장만 무손실로 판 폴더에 남긴다 (모든 장은 30분에 50 GB 남짓이라 남기지 않는다)
+[[process]]
+name = "camera-wrist"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_camera_module", "--camera", "wrist", "--source", "pi", "--host", "hori2.local", "--router", "{router}", "--record", "{run}/camera/wrist"]
+cwd = "../horibot"
+ready = { key = "camera/wrist/info" }
+stop_signal = true
+
+[[process]]
+name = "d405-exposure"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "tools/d405_control.py", "exposure", "45848", "16"]
+cwd = "../horibot"
+ready = "started"
+once = true
+
+[[process]]
+name = "calibration"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_camera_calibration", "--store", "{home}/horilab-calibration", "--router", "{router}", "--record", "{run}/calibration"]
+cwd = "../horibot"
+ready = { key = "calibration/info" }
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "runner"
+cmd = [
+    "python", "-m", "horilab_runner",
+    "--policy", "params/policies/select-0.toml",
+    "--policy", "params/policies/skill-0.toml",
+    "--policy", "params/policies/judge-0.toml",
+]
+
+# 보기 모듈: 분할 모델을 뜰 때 한 번 읽는다 (몇십 초)
+[[process]]
+name = "perception"
+cmd = ["python", "-X", "utf8", "-m", "jenga_perception"]
+start_timeout_s = 180.0
+
+[[process]]
+name = "game"
+cmd = ["python", "-X", "utf8", "-m", "jenga_game", "--real"]

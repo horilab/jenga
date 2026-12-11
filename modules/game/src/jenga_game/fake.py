@@ -7,7 +7,9 @@
 - 프로세스 안의 정책은 명세 파일의 정책을 씨앗을 정한 난수로 돌린다 (모듈은 정책 실행기에 버스로 묻는다).
 """
 
+import math
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Literal
 
 import numpy as np
@@ -27,10 +29,12 @@ from jenga_msgs import (
     GameStart,
     JudgeRequest,
     MoveConfirmed,
+    PlaceTower,
     SelectRequest,
     Side,
     SkillRequest,
     StartGame,
+    TowerPlaced,
     TowerState,
 )
 from jenga_skills import WAIT, Reach
@@ -45,6 +49,7 @@ from jenga_tower import (
     top_spots,
     tower_state,
 )
+from jenga_tower.params import TowerPlace
 
 PICK_AREA_FULL = 5
 """가짜 집는 자리에 한 번에 들어가는 블록 수"""
@@ -233,6 +238,7 @@ class GameFakes:
         built: bool = True,
         **robot: object,
     ) -> None:
+        self.params = params
         reach, poses = fake_table(params)
         self.reach: Reach = reach
         robot.setdefault("motion_s", 1.0)
@@ -256,6 +262,17 @@ class GameFakes:
             self.robot.answer(Lock(reason=BUILT))
 
     def answer(self, q: Ask) -> object:
+        if isinstance(q, PlaceTower):
+            # 탑을 찾은 자리로 가짜 로봇의 출발 자세 끝점을 다시 셈한다 (실물은 로봇 모듈의 IK로 관절 각을 다시 푼다)
+            self.robot.log.append(q)
+            place = TowerPlace(
+                center=(q.center_mm[0] * 1e-3, q.center_mm[1] * 1e-3),
+                yaw=math.radians(q.yaw_deg),
+                layers=self.params.tower.layers,
+            )
+            reach, poses = fake_table(replace(self.params, tower=place))
+            self.robot.poses.update(poses)
+            return TowerPlaced(kept=sorted(reach.names))
         if isinstance(q, SCREEN_ASKS):
             self.robot.log.append(q)
             return self.screen.answer(q)

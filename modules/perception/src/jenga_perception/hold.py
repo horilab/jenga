@@ -134,13 +134,14 @@ def bus_hold(
     camera: Camera,
     calibration: Calibration,
     *,
-    after_ms: float,
+    after_ms: float | None,
     count: int,
     tag: str,
     exposure: ExposureCondition | None = None,
     timeout_ms: int | None = None,
 ) -> LiveHold:
-    """버티기 하나를 버스로 받는다: `after_ms`(가라앉은 창의 시작 + 노출의 반 + 10 ms) 뒤의 장 `count`개."""
+    """버티기 하나를 버스로 받는다: `after_ms`(가라앉은 창의 시작 + 노출의 반 + 10 ms, None이면 물은 때) 뒤의 장
+    `count`개."""
     frames = camera.frames(
         count,
         after_ms=after_ms,

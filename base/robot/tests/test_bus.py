@@ -29,10 +29,13 @@ from horilab_robot import (
     Moved,
     Named,
     PathTo,
+    Posed,
     ReadState,
     Refused,
     RobotState,
     Stopped,
+    ToolPoses,
+    ToPose,
 )
 from horilab_robot.bus import FINGERS, BusRobot
 
@@ -241,6 +244,19 @@ class FakeBus:
 
     def scene(self, timeout: float = 2.0) -> bus.SceneState:
         return bus.SceneState(objects=self.objects, attached=[], fingerprint="지문")
+
+    def poses(self, app: str | None = None) -> list[bus.NamedPose]:
+        self._note("poses", app=app)
+        return [
+            bus.NamedPose.model_construct(name="jenga/대기", q_deg=HOME),
+            bus.NamedPose.model_construct(
+                name="jenga/밀기/05/0/+", q_deg=[10.0, -80.0, 80.0, 0.0, 90.0, 0.0]
+            ),
+        ]
+
+    def fk(self, q_deg: list[float]) -> bus.Pose:
+        self._note("fk", q_deg=q_deg)
+        return bus.Pose(xyz_mm=[q_deg[0], 2.0, 3.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
 
     def named(self, call: str) -> list[dict[str, Any]]:
         return [fields for n, fields in self.calls if n == call]
@@ -483,3 +499,30 @@ def test_read_state_gives_the_temperatures_and_holding() -> None:
     assert isinstance(reply, RobotState) and reply.holding
     assert reply.temp_c == [30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 33.0]
     assert (reply.temp_warn_c, reply.temp_rest_c) == (45.0, 50.0)
+
+
+def test_tool_poses_are_the_fk_of_the_named_joints_without_moving() -> None:
+    """이름 자세의 끝점: 응용 자세 목록의 관절 각을 FK로 셈한다. 모르는 이름은 빠지고, 움직이는 명령은 보내지 않는다."""
+    fake = FakeBus()
+    posed = adapter(fake).answer(ToolPoses(names=["jenga/밀기/05/0/+", "jenga/모름"]))
+    assert isinstance(posed, Posed)
+    assert list(posed.tcp) == ["jenga/밀기/05/0/+"]
+    assert posed.tcp["jenga/밀기/05/0/+"].xyz_mm == [10.0, 2.0, 3.0]
+    assert [n for n, _ in fake.calls] == ["poses", "fk"]
+    assert fake.named("poses") == [{"app": "jenga"}]
+
+
+def test_a_pose_goal_near_a_named_pose_solves_with_its_joints() -> None:
+    """기준 자세가 있는 끝점 자세: 그 이름 자세의 관절 각을 로봇 모듈의 자세 목록에서 읽어 길 물음의 near_deg로 싣는다
+    (2026-12-12 놓기: 놓기 출발 자세 위에 그 팔 꼴로 먼저 선다). 목록에 없는 이름은 받지 않는다."""
+    fake = FakeBus()
+    above = Pose(xyz_mm=[100.0, 200.0, 300.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
+    adapter(fake).answer(PathTo(to=ToPose(pose=above, near="jenga/밀기/05/0/+")))
+    (path,) = fake.named("path")
+    assert path["to"] == bus.PoseGoal(
+        xyz_mm=[100.0, 200.0, 300.0],
+        quat_xyzw=[0.0, 0.0, 0.0, 1.0],
+        near_deg=[10.0, -80.0, 80.0, 0.0, 90.0, 0.0],
+    )
+    with pytest.raises(Refused, match="자세 목록에 없다"):
+        adapter(fake).answer(PathTo(to=ToPose(pose=above, near="jenga/모름")))

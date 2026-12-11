@@ -6,15 +6,20 @@
 - 자리에 맞지 않는 블록은 처음 탑의 맨 위보다 높으면 탑 위의 블록, 아니면 탑에서 떨어진 블록이다.
 - 같은 블록을 여러 자세에서 보면 하나로 모은다: 자리의 블록은 자리로, 나머지는 가운데끼리 가까운 것으로. 믿음이 큰 것을
   남긴다.
-- 어느 자세에서도 보지 못한 자리를 가르는 것(보이는 범위)은 실물 인식을 만들 때 더한다 (0003의 9의 단계 6).
+- 어느 자세에서도 보지 못한 자리를 가르는 것(보이는 범위)은 아직이다. 그때까지는 믿던 블록 가운데 이번에 못 본 것을 모르는
+  자리(`unseen`)로 달고(`observe`), 믿는 상태는 못 본 자리에 믿던 블록을 그대로 둔다(`believe`): 실물 먼 보기는 탑의
+  블록을 다 보지 못해(12-12 탑 재기 8곳에서 39개 가운데 22개), 못 본 것을 빠진 것으로 믿으면 로봇 모듈 장면에서 그
+  블록이 빠져 길 찾기가 그 자리로 지나가고, 규칙과 놓을 자리가 구멍 난 탑으로 셈한다 (2026-12-12).
 """
 
 import math
 
 import numpy as np
+from numpy.typing import NDArray
 
 from horilab_msgs import Pose
 from jenga_msgs import Block, Slot, TowerState
+from jenga_tower.diff import match_blocks
 from jenga_tower.geometry import INDICES, TowerGeometry
 from jenga_tower.params import JengaParams
 from jenga_tower.place import FIT_YAW, FLAT_COS
@@ -116,3 +121,59 @@ def height_layers(geom: TowerGeometry, params: JengaParams, state: TowerState) -
         )
         top = max(top, float(T[2, 3]) + reach)
     return math.ceil(top / t - 1e-6)
+
+
+def _key(block: Block) -> tuple[int, int]:
+    assert block.slot is not None
+    return block.slot.key()
+
+
+def observe(
+    believed: TowerState, seen: TowerState, expected: set[tuple[int, int]] | None = None
+) -> TowerState:
+    """이번 보기(seen)에서 못 본 믿는 자리를 모르는 자리(`unseen`)로 단 본 상태. expected(앞 다시 보기에서 본 자리)가
+    있으면 그 자리는 달지 않는다: 같은 보기 자세들에서 보이던 블록이 안 보이면 빠진 것일 수 있다 (`compare`가 뺀 것으로
+    센다). 한 번도 못 본 자리는 빠졌는지 모른다."""
+    unknown = believed.slot_keys() - seen.slot_keys()
+    if expected is not None:
+        unknown -= expected
+    return seen.model_copy(
+        update={
+            "unseen": [Slot.model_validate({"layer": k[0], "index": k[1]}) for k in sorted(unknown)]
+        }
+    )
+
+
+def believe(
+    believed: TowerState,
+    seen: TowerState,
+    drop: frozenset[tuple[int, int]] = frozenset(),
+    keep_top_mm: float | None = None,
+) -> TowerState:
+    """믿는 탑 상태를 본 것(seen)으로 고친다: 본 자리는 본 블록이고, 못 본 자리는 믿던 블록 그대로 둔다. 빠졌다고 본
+    자리(drop: 사람의 수나 떨어짐으로 판단한 것)만 뺀다. 장면에 있는 블록이 빠지는 것보다 없는 블록이 남는 편이 안전하다.
+    탑 위와 탑 밖은 본 것이고, keep_top_mm가 있으면(다 보지 못한 보기) 본 탑 위 블록과 그만큼 [mm] 안으로 맞지 않는 믿던
+    탑 위 블록도 남긴다."""
+    seen_keys = seen.slot_keys()
+    kept = [
+        b
+        for b in believed.slots
+        if b.slot is not None and b.slot.key() not in seen_keys and b.slot.key() not in drop
+    ]
+    slots = sorted([*seen.slots, *kept], key=_key)
+    top = list(seen.top)
+    if keep_top_mm is not None:
+        unmatched, _ = match_blocks(believed.top, seen.top, keep_top_mm)
+        top += [believed.top[i] for i in unmatched]
+    return seen.model_copy(update={"slots": slots, "unseen": [], "top": top})
+
+
+def carry_state(state: TowerState, D: NDArray[np.float64]) -> TowerState:
+    """탑이 옮겨진 만큼(D, 셀 좌표 4 × 4) 탑의 블록과 탑 위 블록을 옮긴다 (탑 밖 책상의 블록은 그대로)."""
+
+    def carried(block: Block) -> Block:
+        return block.model_copy(update={"pose": Pose.from_matrix(D @ block.pose.to_matrix())})
+
+    return state.model_copy(
+        update={"slots": [carried(b) for b in state.slots], "top": [carried(b) for b in state.top]}
+    )
