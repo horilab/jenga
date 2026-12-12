@@ -34,6 +34,8 @@ from horilab_robot import (
     Moved,
     Named,
     PathTo,
+    ReadState,
+    RobotState,
 )
 from jenga_skills.names import TOWER, grab_start
 from jenga_skills.scene import block_box
@@ -41,6 +43,8 @@ from jenga_tower import JengaParams, T_block_side, TowerGeometry, facing, moved,
 
 MM = 1e-3
 GRAM = 1e-3
+TEST_PULL_MM = 3.0
+"""문 뒤 먼저 당겨 보는 길이 [mm]: 그 뒤에도 쥐고 있어야 마저 뺀다 (Fable 검토 12-13: 폭 문턱 대신 따라오나로 본다)"""
 
 Pulled = Literal["held", "missed", "stuck"]
 """held: 물어 뺐다 (쥐고 있다). missed: 못 물어 손가락을 벌려 나왔다. stuck: 빼다 지킴이에 서서 쥔 것을 풀고 나왔다."""
@@ -101,20 +105,37 @@ def pull_out(
         Moved,
     )
     got = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
-    if (
-        not got.holding
-        or abs(got.width_mm * MM - params.block.thickness) > params.grip.grasp_tolerance
-    ):
-        let_go: GripAction = "release" if got.holding else "move"
-        yield from ask(Grip(action=let_go, width_mm=open_mm), Gripped)
+    if not got.holding:
+        yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
         yield from ask(
             Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
         )
         return Pull("missed", relation)
+    # 문 폭은 판단에 쓰지 않는다: 12-13 실물에서 두께 18 ± 1 mm 가정이 쥔(holding) 블록을 16.26 mm라고 놓게 했고, 그리퍼
+    # 폭은 허공에서도 명령과 0.8 ~ 0.9 mm 다르다. 대신 TEST_PULL_MM 당겨 본 뒤에도 쥐고 있는지로 본다
     yield from ask(
         Attach(name=name, box=block_box(T_block, params), mass_g=params.block.mass / GRAM), Done
     )
     held = [Contact(part="held", other=n) for n in neighbours]
+    test = Pose.from_matrix(moved(T_grab, frame[:3, 0] * TEST_PULL_MM * MM))
+    first = yield from ask(
+        GuardedLine(
+            to=test,
+            speed_mm_s=speed,
+            load_change_percent=e.guard_load_change_percent,
+            allowed=held,
+            exit_to=test,
+        ),
+        Guarded,
+    )
+    state = yield from ask(ReadState(), RobotState)
+    if first.tripped or not state.holding:
+        let_go: GripAction = "release" if state.holding else "move"
+        yield from ask(Grip(action=let_go, width_mm=open_mm), Gripped)
+        yield from ask(Detach(name=name, group=TOWER), Done)
+        back = Pose.from_matrix(moved(first.tcp.to_matrix(), -T_grab[:3, 2] * e.approach))
+        yield from ask(Line(to=back, speed_mm_s=speed, allowed=fingers, exit_to=back), Moved)
+        return Pull("stuck" if state.holding else "missed", relation)
     out = yield from ask(
         GuardedLine(
             to=pulled,

@@ -9,7 +9,18 @@ import numpy as np
 import pytest
 
 from horilab_msgs import Ask, Pose, run
-from horilab_robot import Attach, Blocked, Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
+from horilab_robot import (
+    Attach,
+    Blocked,
+    Grip,
+    Gripped,
+    GuardedLine,
+    Line,
+    Margin,
+    Named,
+    PathTo,
+    ToPose,
+)
 from jenga_skills import (
     TOWER,
     Pull,
@@ -150,6 +161,32 @@ def test_the_pushed_end_is_held_from_the_side_and_pulled_out() -> None:
     pull = log[-1]
     assert isinstance(pull, GuardedLine) and pull.exit_to == pull.to, "쥐고 빼다 서면 마저 뺀다"
     assert f.world.block_at(LAYER, INDEX) is None
+
+
+def test_a_held_grab_is_kept_whatever_the_width() -> None:
+    """2026-12-13 06:54 실물: 반대쪽에서 물어 holding인데 폭이 16.26 mm라, 두께 18 ± 1 mm 가정(설정에 "가정"이라 적힌
+    값)이 잘못 문 것으로 보고 놓았다. 폭은 판단에 쓰지 않고, 3 mm 당겨 본 뒤에도 쥐고 있으면 마저 뺀다 (갈래 001)."""
+    f, i = built()
+    pushed(f, i)
+
+    def answer(q: Ask) -> object:
+        got = f.answer(q)
+        if isinstance(q, Grip) and q.action == "close" and isinstance(got, Gripped) and got.holding:
+            return got.model_copy(update={"width_mm": 16.26})
+        return got
+
+    T = f.world.blocks[i].copy()
+    pull = run(pull_out(P, GEOM, LAYER, INDEX, SIGN, ETA, T, NAME, []), answer)
+    assert pull.outcome == "held"
+    assert f.world.held == i and f.robot.holding and NAME in f.robot.attached
+    log = f.robot.log
+    close = next(k for k, q in enumerate(log) if isinstance(q, Grip) and q.action == "close")
+    grab = log[close - 1]
+    assert isinstance(grab, Line) and isinstance(grab.to, Pose)
+    first, out = [q for q in log[close:] if isinstance(q, GuardedLine)]
+    at = grab.to.to_matrix()[:3, 3]
+    assert np.linalg.norm(first.to.to_matrix()[:3, 3] - at) == pytest.approx(3e-3, abs=1e-6)
+    assert np.linalg.norm(out.to.to_matrix()[:3, 3] - at) == pytest.approx(P.extract.pull)
 
 
 def test_a_missed_grab_opens_and_backs_out() -> None:
