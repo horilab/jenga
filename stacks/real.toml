@@ -69,6 +69,7 @@ cmd = [
     "--policy", "params/policies/select-0.toml",
     "--policy", "params/policies/skill-0.toml",
     "--policy", "params/policies/judge-0.toml",
+    "--policy", "params/policies/push-0.toml",
 ]
 
 # 보기 모듈: 분할 모델을 뜰 때 한 번 읽는다 (몇십 초)

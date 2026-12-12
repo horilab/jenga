@@ -39,6 +39,7 @@ from horilab_robot import (
     Line,
     Lock,
     Locked,
+    Margin,
     Moved,
     Named,
     Posed,
@@ -67,6 +68,8 @@ from jenga_msgs import (
     MoveSeen,
     PlaceTower,
     Probe,
+    SceneBlock,
+    SceneState,
     Seen,
     SelectAnswer,
     SelectRequest,
@@ -96,9 +99,12 @@ from jenga_skills import (
     place_top,
     pull_out,
     push_start,
+    push_steps,
     relook,
     slot_name,
     stale_tower,
+    tap_view,
+    watched_stand,
 )
 from jenga_tower import (
     JengaParams,
@@ -135,6 +141,16 @@ OUT_ACROSS_MM = 6.0
 """가로와 높이로는 이만큼 [mm] 안"""
 LOOK_AGAIN_VIEWS = 2
 """못 문 뒤 나온 끝을 다시 볼 다시 보기 자세의 수: 끝점을 아는 자세는 나온 끝에 가까운 것부터"""
+SCENE_SIGMA_MM = 1.4
+"""보기 모듈에 줄 장면 블록 자리의 흩어짐 (12-09 여러 각도 탑 재기 셋이 ±1.4 mm, `jenga_game.tapping`과 같다)"""
+WATCHED_MAX_STEP_MM = 10.0
+"""보며 밀기에서 정책이 낸 한 걸음의 상한 [mm] (배운 정책의 가장 큰 걸음)"""
+PUSH_OUT_STEP_MM = 2.5
+"""밀기 자세에서 마저 밀 때 지킴이 직선 하나의 길이 [mm]: 3 mm/s로 0.83초. 12-09 실물에서 끝면을 2 mm씩 민 0.85초
+토막 125개는 부하가 10.4 %를 넘지 않았고, 헛걸림 셋은 다 지킴이 직선을 떠나고 1.0 ~ 1.2초 뒤였다"""
+LEAVE_CLEAR_MM = 5.0
+"""톡 자세에서 물러난 자리에서 그리퍼를 밀기 열림(솜씨가 쓰는 가장 넓은 폭)으로 벌려도 미는 손가락과 끝면 줄 사이에 남을
+거리 [mm]: 로봇 모듈 장면 여유 3 mm에 팔이 선 자리의 오차(12-12 리허설의 시뮬레이션 팔 1.4 mm)를 더함 (`leave_stand`)"""
 
 HUMAN_TURN = "사람 차례입니다. 블록 하나를 빼서 탑 위에 놓은 뒤 '내 차례 끝'을 눌러 주세요"
 TAKE_BLOCK = (
@@ -185,6 +201,8 @@ class GameReport:
     """못 문 뒤 나온 끝을 다시 본 것 (보기 자세와 믿는 자세에서의 차)"""
     look_errors: list[str] = field(default_factory=list)
     """장을 못 받은 보기 (카메라·인식 오류): 실패로 남기고 이어 갔다"""
+    pushes: list[str] = field(default_factory=list)
+    """보며 밀기마다 그친 까닭과 걸음 수 (정책 실행기의 결정 기록에 걸음마다의 물음과 답이 있다)"""
 
 
 class _Game:
@@ -237,6 +255,12 @@ class _Game:
         """앞 다시 보기에서 본 자리 (판 처음 다시 보기 앞에는 없다)"""
         self.look_complete = False
         """마지막 다시 보기가 보이는 범위의 블록을 다 봤다 (`Seen.complete`, 가짜 인식)"""
+        self.pushes = 0
+        """보며 밀기의 차례 (기록 `TapRecord.n`)"""
+        self.grab_blocked: set[tuple[int, int, int, int]] = set()
+        """이 판에서 빼는 길이 막힌 물기 꼴 (층의 홀짝, 자리, 미는 쪽, 무는 쪽): 같은 꼴의 블록은 더 밀어 내지 않는다
+        (`ways`). 12-12 리허설 3: 5·9·11·7층 −1을 차례로 끝까지 밀었는데, 넷 다 나온 끝을 옆+로 물러 들어가는 직선이 같은
+        자리(카메라 ↔ 같은 층 +1 블록 3 mm)에서 막혀 네 블록이 38 mm 나온 채 남았다"""
 
     # ---- 판 ----
 
@@ -408,7 +432,13 @@ class _Game:
             return self.report.result is not None
         if self.must is not None:
             layer, index, sign = self.must
-            yield from self.attempt(layer, index, sign, new=False)
+            try:
+                yield from self.attempt(layer, index, sign, new=False)
+            except (Blocked, LookFailed) as error:
+                # 꼭 빼야 하는 블록을 다시 밀다 막혔다(장을 못 받았다): 못 뺀 것이다 (판을 끄지 않고 규칙대로 끝낸다)
+                self.failure_log(error).append(f"{layer}층 {index:+d} 꼭 빼야 하는데: {error}")
+                self.must = None
+                self.lose("robot", "stuck")
             return self.report.result is not None
         reachable = {k for k in self.reach.removable() - self.blocked if self.ways(*k)}
         candidates = self.engine.candidates(self.turn, self.state, reachable)
@@ -426,22 +456,71 @@ class _Game:
             ),
             SelectAnswer,
         )
-        ranked = [s.slot.key() for s in answer.ranked if s.slot.key() in candidates]
-        layer, index = (ranked or candidates)[0]
-        sign = self.ways(layer, index)[0][0]
+        ranked = [s.slot.key() for s in answer.ranked if s.slot.key() in candidates] or candidates
+        # 보며 밀 수 있는 블록(그리퍼 톡 자세가 있는 옆 블록)을 정책이 고른 차례대로 먼저 민다: 가운데 블록은 옆에서
+        # 과녁이 안 보여 걸음마다의 읽기가 모자란다 (Fable 검토 (3)의 3, 2026-12-12)
+        watched = [k for k in ranked if self.watch_sign(*k) is not None]
+        layer, index = (watched or ranked)[0]
+        sign = self.watch_sign(layer, index) or self.ways(layer, index)[0][0]
         touched = len(self.move.touched)
         try:
             yield from self.attempt(layer, index, sign, new=True)
-        except Blocked as error:
-            if len(self.move.touched) > touched:
-                raise  # 끝면에 닿은 뒤에 막혔다: 시도다 (흐름 밖으로)
-            # 다가가는 길이 막혔다: 건드리지 않은 것이다 (0003의 2). 이 차례에는 그 자리를 다시 고르지 않는다
+        except (Blocked, LookFailed) as error:
+            # 장을 못 받은 것(카메라·인식 오류)도 막힘과 같이 위험이 아니라 실패다
             self.blocked.add((layer, index))
-            self.report.blocked.append(f"{layer}층 {index:+d}: {error}")
+            log = self.failure_log(error)
+            if len(self.move.touched) > touched:
+                # 끝면에 닿은 뒤에 막혔다: 실패한 시도로 남기고 이어 간다 (12-12 판 2는 여기서 판이 꺼졌다). 꼭 빼야
+                # 하는 블록이었으면 못 뺀 것이다
+                log.append(f"{layer}층 {index:+d} 닿은 뒤: {error}")
+                if self.must is not None:
+                    self.must = None
+                    self.lose("robot", "stuck")
+            else:
+                # 다가가는 길이 막혔다: 건드리지 않은 것이다 (0003의 2). 이 차례에는 그 자리를 다시 고르지 않는다
+                log.append(f"{layer}층 {index:+d}: {error}")
         return self.report.result is not None
 
+    def failure_log(self, error: Exception) -> list[str]:
+        """실패를 남길 기록: 장을 못 받았으면 보기 오류, 아니면 막힘."""
+        return self.report.look_errors if isinstance(error, LookFailed) else self.report.blocked
+
+    def watch_sign(self, layer: int, index: int) -> int | None:
+        """그 블록을 보며 밀 쪽: 그리퍼 톡 자세가 있고 그 쪽으로 밀어 뺄 길이 있는 sign (없으면 None)."""
+        for sign, _ in self.ways(layer, index):
+            if (layer, index, sign) in self.reach.taps:
+                return sign
+        return None
+
+    def scene_state(self) -> tuple[SceneState, dict[tuple[int, int], int]]:
+        """보기 모듈에 줄 장면(블록마다 번호와 믿는 자세)과 자리 → 번호. 걸음 장의 블록 움직임이 이 번호로 온다."""
+        blocks: list[SceneBlock] = []
+        ids: dict[tuple[int, int], int] = {}
+        for block in [*self.state.slots, *self.state.top]:
+            k = len(blocks)
+            if block.slot is not None:
+                ids[block.slot.key()] = k
+            blocks.append(
+                SceneBlock(
+                    id=k,
+                    pose=block.pose,
+                    sigma_mm=SCENE_SIGMA_MM,
+                    sigma_deg=0.5,
+                    shape="unknown",
+                    shape_from="none",
+                    seen=1,
+                    last_seen_ms=self.state.t_ms,
+                    slot=block.slot,
+                )
+            )
+        return SceneState(t_ms=self.state.t_ms, blocks=blocks), ids
+
     def attempt(self, layer: int, index: int, sign: int, *, new: bool) -> Steps[None]:
-        """블록 하나를 민다. new면 끝면에 닿을 때 한 시도로 센다. 다 밀면 빼러 갈 블록으로 둔다."""
+        """블록 하나를 민다. new면 끝면에 닿을 때 한 시도로 센다. 다 밀면 빼러 갈 블록으로 둔다. 그리퍼 톡 자세가 있는
+        쪽이면 보며 밀고(`attempt_watched`), 아니면 부하로 더듬는다 (가운데 블록, 정책 0판의 옛 길)."""
+        if (layer, index, sign) in self.reach.taps:
+            yield from self.attempt_watched(layer, index, sign, new=new)
+            return
         if (yield from heat_gate(self.gate, Named(name=WAIT))):
             self.report.rests += 1
         key = (layer, index)
@@ -505,6 +584,143 @@ class _Game:
                     return
                 yield from pusher.back_off()
             target = depth
+        self.must, self.pending = None, (layer, index, sign)
+        yield from pusher.retract()
+
+    def attempt_watched(self, layer: int, index: int, sign: int, *, new: bool) -> Steps[None]:
+        """보며 밀기로 더듬고 걸음마다 2층 밀기 걸음 정책에 묻는다 (0007의 1, Fable 검토 걸음 2, 2026-12-12).
+
+        1. 옆 블록의 톡 자세에 서서 앞 장을 찍는다 (`watched_stand`): 믿는 블록 자리가 자세 표를 셈한 자리에서 벗어난
+           만큼 옮겨 선다. 여기서 막히면 건드리지 않은 것이다.
+        2. 시도로 센다. 걸음마다 그 걸음 장의 읽기를 붙여 정책에 묻는다 (`push_steps`). 정책이 그만이라 하면 이 시도를
+           접는다 (꼭 빼야 하면 정책 실행 쪽이 그만을 받지 않는다). 지킴이는 안전 그물이고 걸리면 그만과 같이 본다.
+        3. 톡 자세에서 갈 수 있는 끝(트윈 끝면 너머 `[tap] reach_mm`, 실물 톡 판에서 간 길)까지 밀었으면 밀기 자세에서 미는
+           깊이까지 마저 밀고(`push_out`, 12-09에 실물로 간 길) 빼러 간다.
+        """
+        if (yield from heat_gate(self.gate, Named(name=WAIT))):
+            self.report.rests += 1
+        key = (layer, index)
+        if new:
+            self.retries = 0
+        must = self.engine.last_attempt(self.turn) if new else True
+        scene, ids = self.scene_state()
+        block = ids.get(key)
+        T = self.believed(key)
+        if block is None or T is None:
+            raise RuntimeError(f"{key} 자리의 블록이 장면에 없다")
+        tp = self.p.tap
+        shift = (T[:3, 3] - self.geom.slot_center(layer, index)) / MM
+        axis = self.geom.axis(layer) * sign
+        push = (float(axis[0]), float(axis[1]), float(axis[2]))
+        margins = [Margin(other=TOWER, mm=tp.probe_tower_margin / MM)]
+        leave = self.leave_mm()
+        stand = yield from watched_stand(
+            layer,
+            index,
+            sign,
+            scene,
+            tp.open / MM,
+            (float(shift[0]), float(shift[1]), float(shift[2])),
+            base=self.tcps.get(tap_view(layer, index, sign)),
+            push_mm=push,
+            leave_mm=leave,
+            margins=margins,
+        )
+        if new:
+            must = self.engine.touch(self.turn, key, self.state)
+            self.move.touched.append(key)
+        if must:
+            self.must = (layer, index, sign)
+        self.pushes += 1
+        try:
+            pushed = yield from push_steps(
+                stand,
+                layer,
+                index,
+                sign,
+                self.pushes,
+                block,
+                scene,
+                push,
+                tp.gap / MM,
+                tp.reach / MM,
+                tp.free / MM,
+                WATCHED_MAX_STEP_MM,
+                tp.push_speed / MM,
+                tp.guard_percent,
+                margins,
+                rules=self.engine.rules.label,
+                must_extract=must,
+                leave_mm=leave,
+            )
+        except LookFailed as error:
+            # 걸음 장을 못 받았다 (카메라·인식 오류): 위험이 아니라 실패다 (손은 톡 자세에서 물러나 있다). 못 본 걸음과
+            # 같이 본다: 그만둘 수 있으면 이 시도를 접고, 꼭 빼야 하면 밀기 자세에서 지킴이로 마저 민다
+            self.report.look_errors.append(f"{layer}층 {index:+d} 보며 밀기: {error}")
+            self.report.pushes.append(f"{layer}층 {index:+d}: 장 못 받음")
+            if not must and self.engine.may_abandon(self.turn):
+                return
+            yield from self.push_out(layer, index, sign, must)
+            return
+        record = pushed.record
+        self.report.probes.append(
+            Probe(
+                slot=_slot(key),
+                tripped=pushed.end != "reached",
+                pushed_mm=max(0.0, record.finger_mm - tp.gap / MM),
+            )
+        )
+        self.report.pushes.append(f"{layer}층 {index:+d}: {pushed.end}, {len(record.steps)}걸음")
+        if pushed.end != "reached" and not must and self.engine.may_abandon(self.turn):
+            return  # 정책이 그만이라 했거나 안전 그물이 걸렸다: 이 시도를 접는다
+        yield from self.push_out(layer, index, sign, must)
+
+    def leave_mm(self) -> float:
+        """보며 밀기 뒤 톡 자세에서 물러날 거리 [mm] (`leave_stand`): 그리퍼를 톡 열림에서 밀기 열림으로 벌리면 미는 손가락이
+        그 반만큼 끝면 쪽으로 가고, 톡 자세의 손가락은 끝면 gap 앞이다. 지금 값으로 (58 − 32) / 2 + 5 − 6 = 12 mm."""
+        open_more = (self.p.push.open - self.p.tap.open) / 2 / MM
+        return max(0.0, open_more + LEAVE_CLEAR_MM - self.p.tap.gap / MM)
+
+    def push_out(self, layer: int, index: int, sign: int, must: bool) -> Steps[None]:
+        """보며 더듬은 블록을 밀기 자세에서 미는 깊이까지 마저 민다 (손가락은 처음 탑 면에서 미는 깊이까지만 들어간다).
+        지킴이는 안전 그물이다: 걸리면 그만둘 수 있을 때 그만두고, 꼭 빼야 하면 물러났다 다시 민다 (상한을 넘으면 못
+        뺀 것이다)."""
+        key = (layer, index)
+        speed = min(self.p.tap.push_speed, self.p.push.max_speed) / MM
+        guard = min(self.p.tap.guard_percent, self.p.push.guard_cap_percent)
+        T = yield from self.block_pose(key, -sign, "end_face")
+        direction = self.geom.axis(layer) * sign
+        ahead = float((T[:3, 3] - self.geom.slot_center(layer, index)) @ direction)
+        depth = self.p.push.depth - ahead
+        pusher = Pusher(self.p, self.geom, layer, index, sign, slot_name(layer, index))
+        yield from pusher.approach(T, speed)
+        reached = 0.0
+        while reached < depth - 1e-9:
+            # 지킴이 직선은 짧게 (PUSH_OUT_STEP_MM): 12-09에 3 mm/s 지킴이 직선의 헛걸림은 다 떠나고 1초 넘어서였다
+            target = min(reached + PUSH_OUT_STEP_MM * MM, depth)
+            done = yield from pusher.push(target, speed, guard)
+            if not done.tripped:
+                reached = target
+                continue
+            self.report.probes.append(
+                Probe(
+                    slot=_slot(key),
+                    load_change_percent=done.load_change_percent,
+                    tripped=True,
+                    pushed_mm=pusher.pushed_mm,
+                )
+            )
+            yield from self.shift(key, ahead, pusher)
+            if not must and self.engine.may_abandon(self.turn):
+                yield from pusher.retract()
+                return
+            self.retries += 1
+            if self.retries > self.p.push.max_retries:
+                yield from pusher.retract()
+                self.lose("robot", "stuck")
+                return
+            yield from pusher.back_off()
+        yield from self.shift(key, ahead, pusher)
         self.must, self.pending = None, (layer, index, sign)
         yield from pusher.retract()
 
@@ -599,8 +815,9 @@ class _Game:
             except Blocked as error:
                 if (yield from self.still_holding()):
                     raise  # 문 뒤에 막혔다: 쥔 채로 다른 길을 찾지 않는다
-                # 무는 길이 막혔다: 다른 도구 축으로 (12-12 리허설)
+                # 무는 길이 막혔다: 다른 도구 축으로 (12-12 리허설). 같은 꼴의 블록은 이 판에서 더 밀어 내지 않는다
                 self.report.blocked.append(f"빼기 {layer}층 {index:+d} 옆{etas[0]:+d}: {error}")
+                self.grab_blocked.add((layer % 2, index, sign, etas[0]))
                 etas.pop(0)
                 continue
             self.eta = etas[0]
@@ -693,8 +910,12 @@ class _Game:
         """그 블록을 빼는 법 (미는 sign, 무는 eta) 가운데 빼면 놓을 자리가 있는 것: 문 관계(잡기 출발 자세의 끝점으로
         셈한다)로 놓을 수 있는 놓기 출발 자세가 있다 (2026-12-12 리허설 16·17: 4층 가운데는 −쪽 옆−로만 빼는데, 그 관계와
         맞는 14층 놓기 출발 자세는 그리퍼가 맨 위층에 2.7 mm라 빠져, 밀고 뺀 뒤 놓을 곳이 없었다). 출발 자세의 끝점을
-        모르면 표의 빼는 법 그대로다."""
-        ways = self.reach.ways(layer, index)
+        모르면 표의 빼는 법 그대로다. 이 판에서 빼는 길이 막힌 꼴(`grab_blocked`)은 뺀다."""
+        ways = [
+            (sign, eta)
+            for sign, eta in self.reach.ways(layer, index)
+            if (layer % 2, index, sign, eta) not in self.grab_blocked
+        ]
         T = self.believed((layer, index))
         if not self.tcps or T is None:
             return ways
@@ -868,13 +1089,15 @@ class _Game:
         return frozenset() if diff is None else gone(diff)
 
     def tool_poses(self) -> Steps[None]:
-        """밀기·잡기·놓기 출발 자세와 다시 보기 자세의 도구 끝점을 로봇에 묻는다 (움직이지 않는다, 로봇 모듈 FK). 놓기는 이것으로 든 블록과
+        """밀기·잡기·놓기 출발 자세, 톡 자세와 다시 보기 자세의 도구 끝점을 로봇에 묻는다 (움직이지 않는다, 로봇 모듈 FK). 놓기는 이것으로 든 블록과
         손가락 쪽이 맞는 출발 자세를 가서 보기 전에 고른다 (2026-12-12 리허설 15: 자세 표의 잡기·놓기 출발 자세는 손가락이
-        위로 벌어지는 것과 아래로 벌어지는 것이 섞여 있다)."""
+        위로 벌어지는 것과 아래로 벌어지는 것이 섞여 있다). 보며 밀기는 톡 자세의 끝점에서 옮겨 서고 민다 (`watched_stand`의
+        base)."""
         names = sorted(
             [push_start(*k) for k in self.reach.push]
             + [grab_start(*k) for k in self.reach.grab]
             + [place_start(*k) for k in self.reach.place]
+            + [tap_view(*k) for k in self.reach.taps]
             + list(self.reach.tour)
         )
         if names:

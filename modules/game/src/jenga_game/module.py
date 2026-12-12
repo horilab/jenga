@@ -28,6 +28,8 @@ from jenga_msgs import (
     GameStart,
     JudgeAnswer,
     JudgeRequest,
+    PushStepAnswer,
+    PushStepRequest,
     RulesUsed,
     SelectAnswer,
     SelectRequest,
@@ -49,6 +51,7 @@ POLICIES: dict[type[Ask], tuple[str, type[BaseModel]]] = {
     SelectRequest: ("select", SelectAnswer),
     SkillRequest: ("skill", SkillAnswer),
     JudgeRequest: ("judge", JudgeAnswer),
+    PushStepRequest: ("push", PushStepAnswer),
 }
 """게임이 묻는 정책: 물음 타입 → (정책 이름, 답 타입)"""
 

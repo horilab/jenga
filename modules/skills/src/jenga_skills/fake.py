@@ -21,7 +21,7 @@ from numpy.typing import NDArray
 from horilab_msgs import Ask, Pose
 from horilab_robot import GripAction
 from horilab_robot.fake import FakeRobot
-from jenga_msgs import Block, BlockMove, Look, Seen
+from jenga_msgs import Block, BlockMove, Look, SceneBlock, Seen
 from jenga_skills.names import (
     PICK_VIEW,
     WAIT,
@@ -69,6 +69,8 @@ HIGH = 6e-3
 """`high_contacts` 동안 내려놓을 때 닿는 곳이 이만큼 높다 [m]."""
 TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
 """블록 틀을 z 둘레로 180° 돌린다 (블록은 같은 모양이다)."""
+SCENE_MATCH = 10e-3
+"""걸음 장에서 앞 장의 블록과 물음 장면의 블록을 가운데끼리 이 거리 [m] 안에서 짝짓는다 (블록 가운데는 18 mm 넘게 떨어진다)."""
 
 
 def _rot_z(a: float) -> NDArray[np.float64]:
@@ -376,15 +378,27 @@ class FakePerception:
             self.before[q.view] = {i: T.copy() for i, T in self.world.blocks.items()}
             return Seen(t_ms=t_ms, still=True)
         if q.what == "change":
-            # 가짜 인식에는 카메라가 없어 움직임을 셀 x·y [mm]로 답한다. 블록 번호는 가짜 세상의 번호다
+            # 가짜 인식에는 카메라가 없어 움직임을 셀 x·y [mm]로 답한다. 블록 번호는 물음의 장면에 블록이 있으면 그 장면의
+            # 번호다 (실물 보기 모듈과 같다: 12-12 리허설에서 가짜 세상의 번호로 답해 과녁을 못 찾아 읽기가 늘 비었다),
+            # 없으면 가짜 세상의 번호다
             ref = self.before.get(q.view, {})
+            ids = (
+                None
+                if q.scene is None or not q.scene.blocks
+                else self._scene_ids(q.scene.blocks, ref)
+            )
             moves = []
             for i, T in self.world.blocks.items():
-                if i in ref:
+                block = i if ids is None else ids.get(i)
+                if i in ref and block is not None:
                     d = (T[:3, 3] - ref[i][:3, 3]) * 1000.0
                     moves.append(
                         BlockMove(
-                            block=i, u_mm=float(d[0]), v_mm=float(d[1]), spread_mm=0.0, pixels=5000
+                            block=block,
+                            u_mm=float(d[0]),
+                            v_mm=float(d[1]),
+                            spread_mm=0.0,
+                            pixels=5000,
                         )
                     )
             return Seen(t_ms=t_ms, moves=moves)
@@ -399,6 +413,19 @@ class FakePerception:
             blocks=[Block(pose=Pose.from_matrix(self.world.blocks[i])) for i in ids],
             complete=True,
         )
+
+    @staticmethod
+    def _scene_ids(scene: list[SceneBlock], ref: dict[int, NDArray[np.float64]]) -> dict[int, int]:
+        """가짜 세상 번호 → 장면 번호: 앞 장의 블록과 장면 블록(믿는 자세)을 가운데끼리 SCENE_MATCH 안에서 짝짓는다."""
+        out: dict[int, int] = {}
+        for b in scene:
+            c = np.asarray(b.pose.xyz_mm, dtype=float) * 1e-3
+            near = [(float(np.linalg.norm(T[:3, 3] - c)), i) for i, T in ref.items()]
+            if near:
+                d, i = min(near)
+                if d <= SCENE_MATCH:
+                    out[i] = b.id
+        return out
 
 
 def fake_table(params: JengaParams) -> tuple[Reach, dict[str, Pose]]:

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from horilab_msgs import Pose, run
-from horilab_robot import Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
+from horilab_robot import Grip, GuardedLine, Line, Margin, Moved, Named, PathTo, ToPose
 from jenga_msgs import (
     BlockMove,
     Look,
@@ -20,6 +20,7 @@ from jenga_msgs import (
 )
 from jenga_skills import (
     TOWER,
+    LookFailed,
     Pusher,
     Reach,
     push_steps,
@@ -30,6 +31,7 @@ from jenga_skills import (
     tap_view,
     watch,
     watch_stop,
+    watched_stand,
 )
 from jenga_skills.fake import Fakes, fake_table
 from jenga_tower import TowerGeometry, load_params, place_target
@@ -462,13 +464,19 @@ def test_an_asked_push_takes_the_steps_the_policy_answers_and_reads_each_against
         return f.answer(q)  # type: ignore[arg-type]
 
     margins = [Margin(other=TOWER, mm=0.5)]
-    record = run(
-        push_steps(
-            8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 38.0, 32.0, 3.0, 10.0, 3.0, 15.0, margins,
-            rules="normal@1", must_extract=False,
-        ),
-        answer,
-    )  # fmt: skip
+
+    def asked_push():
+        stand = yield from watched_stand(8, -1, 1, scene, 32.0)
+        return (
+            yield from push_steps(
+                stand, 8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 38.0, 3.0, 10.0, 3.0, 15.0,
+                margins, rules="normal@1", must_extract=False,
+            )
+        )  # fmt: skip
+
+    pushed = run(asked_push(), answer)
+    record = pushed.record
+    assert pushed.end == "stopped"
     assert [len(q.readings) for q in asked] == [0, 1, 2, 3]
     assert [q.pushed_mm for q in asked] == pytest.approx([-3.0, -1.0, 1.0, 11.0])
     assert asked[-1].steps_mm == pytest.approx([2.0, 2.0, 10.0])
@@ -506,11 +514,84 @@ def test_an_asked_push_of_a_block_that_must_come_out_does_not_take_stop_and_keep
             return next(answers, PushStepAnswer(action="push", step_mm=50.0))
         return f.answer(q)  # type: ignore[arg-type]
 
-    record = run(
-        push_steps(
-            8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 4.0, 32.0, 3.0, 5.0, 3.0, 15.0, [],
-            rules="normal@1", must_extract=True,
-        ),
-        answer,
-    )  # fmt: skip
+    def asked_push():
+        stand = yield from watched_stand(8, -1, 1, scene, 32.0)
+        return (
+            yield from push_steps(
+                stand, 8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 4.0, 3.0, 5.0, 3.0, 15.0, [],
+                rules="normal@1", must_extract=True,
+            )
+        )  # fmt: skip
+
+    pushed = run(asked_push(), answer)
+    record = pushed.record
+    assert pushed.end == "reached"
     assert [s.finger_mm for s in record.steps] == pytest.approx([3.5, 8.5, 10.0])
+
+
+def test_a_watched_stand_shifts_from_the_table_pose_not_from_where_the_arm_was_measured() -> None:
+    """옮겨 서기는 자세 표 톡 자세의 끝점(로봇 모듈 FK)에서 셈한다: 섰을 때 잰 끝점은 팔이 다 서기 전이면 어긋난다 (12-12
+    리허설 2: 2.5 mm 낮게 받아 옮겨 선 자리에서 손가락이 아래층 블록과 0.4 mm)."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    base = next(iter(POSES.values()))
+    poses[view] = base
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3})
+    x, y, z = base.xyz_mm
+
+    def answer(q: object) -> object:
+        if isinstance(q, PathTo) and isinstance(q.to, Named):
+            f.answer(q)
+            return Moved(tcp=Pose(xyz_mm=[x, y, z - 2.5], quat_xyzw=base.quat_xyzw))  # 덜 선 팔
+        return f.answer(q)  # type: ignore[arg-type]
+
+    stand = run(watched_stand(8, -1, 1, scene, 32.0, (0.0, -1.0, 0.0), base=base), answer)
+    assert stand.start.xyz_mm == pytest.approx([x, y - 1.0, z])
+    shifted = [q.to for q in f.robot.log if isinstance(q, PathTo) and isinstance(q.to, ToPose)]
+    assert isinstance(shifted[-1], ToPose)
+    assert shifted[-1].pose.xyz_mm == pytest.approx([x, y - 1.0, z])
+
+
+@pytest.mark.parametrize("fail", [None, "change", "before"])
+def test_a_watched_push_leaves_the_tap_stand_before_another_skill_can_open_the_gripper(
+    fail: str | None,
+) -> None:
+    """그리퍼 톡 자세는 그리퍼가 미는 쪽으로 벌어진다: 그 자리에서 밀기 열림(58 mm)으로 벌리면 미는 손가락이 과녁 안으로
+    들어간다 (12-12 리허설). 보며 밀기는 끝날 때, 걸음 장을 못 받아 올릴 때, 앞 장을 못 받아 올릴 때 다 미는 쪽 반대로
+    leave_mm 곧게 물러난다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3})
+    margins = [Margin(other=TOWER, mm=0.5)]
+
+    def answer(q: object) -> object:
+        if isinstance(q, PushStepRequest):
+            return PushStepAnswer(action="stop")
+        if isinstance(q, Look) and q.what == fail:
+            raise LookFailed(f"{q.view}: 장을 못 받음 (시험)")
+        return f.answer(q)  # type: ignore[arg-type]
+
+    def asked_push():
+        stand = yield from watched_stand(
+            8, -1, 1, scene, 32.0, push_mm=(1.0, 0.0, 0.0), leave_mm=12.0, margins=margins
+        )
+        return (
+            yield from push_steps(
+                stand, 8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 10.0, 3.0, 10.0, 3.0, 15.0,
+                margins, rules="normal@1", must_extract=False, leave_mm=12.0,
+            )
+        )  # fmt: skip
+
+    if fail is None:
+        assert run(asked_push(), answer).end == "stopped"
+    else:
+        with pytest.raises(LookFailed):
+            run(asked_push(), answer)
+    moves = [q for q in f.robot.log if isinstance(q, Line | GuardedLine | PathTo | Grip)]
+    start = next(iter(POSES.values())).xyz_mm
+    last = moves[-1]
+    assert isinstance(last, Line), "마지막 움직임은 물러나는 직선이다"
+    assert last.to.xyz_mm == pytest.approx([start[0] - 12.0, start[1], start[2]])

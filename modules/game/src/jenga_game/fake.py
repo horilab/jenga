@@ -30,6 +30,7 @@ from jenga_msgs import (
     JudgeRequest,
     MoveConfirmed,
     PlaceTower,
+    PushStepRequest,
     SelectRequest,
     Side,
     SkillRequest,
@@ -221,7 +222,7 @@ class FakePolicies:
 
 
 SCREEN_ASKS = (StartGame, ConfirmMove, ConfirmFallen, CheckCollapse)
-POLICY_ASKS = (SelectRequest, SkillRequest, JudgeRequest)
+POLICY_ASKS = (SelectRequest, SkillRequest, JudgeRequest, PushStepRequest)
 
 
 class GameFakes:

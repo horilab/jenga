@@ -27,6 +27,8 @@ RUNNER = [
     "params/policies/skill-0.toml",
     "--policy",
     "params/policies/judge-0.toml",
+    "--policy",
+    "params/policies/push-0.toml",
     "--seed",
     "5",
 ]
@@ -73,7 +75,10 @@ def test_the_game_module_builds_the_tower_plays_a_game_and_the_run_is_recorded(
     info = GameInfo.model_validate_json((run_dir / "game.json").read_text(encoding="utf-8"))
     assert (info.app, info.kind, info.ended, info.name) == ("jenga", "fake", "played", run_dir.name)
     assert info.commits["jenga"] != ""
-    assert (info.seed, info.policies) == (5, {"select": "0", "skill": "0", "judge": "0"})
+    assert (info.seed, info.policies) == (
+        5,
+        {"select": "0", "skill": "0", "judge": "0", "push": "0"},
+    )
     assert info.rules is not None and info.rules.label == "hard@1"
     assert info.first == "human" and info.result is not None
     assert (run_dir / "settings" / "params" / "jenga.toml").is_file()

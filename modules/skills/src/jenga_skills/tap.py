@@ -29,9 +29,11 @@ import itertools
 import math
 import statistics
 from dataclasses import dataclass
+from typing import Literal
 
 from horilab_msgs import Noted, Pose, Steps, ask
 from horilab_robot import (
+    Blocked,
     Contact,
     Grip,
     Gripped,
@@ -57,7 +59,7 @@ from jenga_msgs import (
     TapRecord,
     TapStep,
 )
-from jenga_skills.names import slot_name, tap_view
+from jenga_skills.names import WAIT, slot_name, tap_view
 from jenga_skills.push import MM, Pusher
 
 MIN_PIXELS = 300
@@ -447,7 +449,94 @@ def push_reading(w: Watch | None) -> PushReading:
     )
 
 
+@dataclass(frozen=True)
+class Stand:
+    """정책에 묻는 보며 밀기의 출발: 톡 자세(트윈 옮김만큼 옮긴 자리)와 거기서 찍은 앞 장."""
+
+    view: str
+    start: Pose
+    before: Seen
+    shift_mm: tuple[float, float, float] | None = None
+
+
+def leave_stand(
+    at: Pose,
+    push_mm: tuple[float, float, float],
+    leave_mm: float,
+    margins: list[Margin],
+    allowed: list[Contact] | None = None,
+) -> Steps[None]:
+    """톡 자세(at)에서 미는 쪽(push_mm, 셀의 단위 벡터) 반대로 leave_mm 곧게 물러난다 (at과 같은 직선 위면 어디서든). 그리퍼
+    톡 자세는 그리퍼가 미는 쪽으로 벌어지는 자세라(horibot studies/jenga.py `tap_pose`), 그 자리에서 그리퍼를 더 벌리면 미는
+    손가락이 끝면 줄(과녁, 옆 블록, 위아래 층 블록의 옆면)로 들어간다: 12-12 리허설에서 보며 밀기 뒤 다음 블록의 밀기가 톡
+    자세에 선 채 그리퍼를 32에서 58 mm로 벌려 손가락이 과녁 안으로 7 mm 들어갔다 (실물이면 지킴이 없이 민다). 보며 밀기는
+    톡 자세를 떠날 때 늘 여기까지 물러나, 다음 솜씨가 그리퍼를 벌려도 되는 자리에 둔다 (밀기 길의 standoff와 같은 몫).
+    곧게 못 나오면 길을 찾아 대기 자세로 간다."""
+    away = _offset(at, (-push_mm[0] * leave_mm, -push_mm[1] * leave_mm, -push_mm[2] * leave_mm))
+    try:
+        yield from ask(Line(to=away, margins=margins, allowed=allowed or [], exit_to=away), Moved)
+    except Blocked:
+        yield from ask(PathTo(to=Named(name=WAIT)), Moved)
+
+
+def watched_stand(
+    layer: int,
+    index: int,
+    sign: int,
+    scene: SceneState,
+    open_mm: float,
+    shift_mm: tuple[float, float, float] | None = None,
+    *,
+    base: Pose | None = None,
+    push_mm: tuple[float, float, float] | None = None,
+    leave_mm: float = 0.0,
+    margins: list[Margin] | None = None,
+) -> Steps[Stand]:
+    """그리퍼를 open_mm으로 하고 옆 블록의 톡 자세(`tap_view`)에 서서(shift_mm은 자세 표를 셈한 뒤 다시 본 장들로 고친
+    과녁 자리의 차) 앞 장을 찍는다. 여기까지는 블록에 닿지 않는다: 여기서 막히면 건드리지 않은 것이다 (0003의 2). 톡 자세에
+    선 뒤 옮겨 서기가 막히거나 장을 못 받으면 미는 쪽(push_mm) 반대로 leave_mm 물러난 뒤 올린다 (`leave_stand`).
+
+    base(자세 표 톡 자세의 끝점, 로봇 모듈 FK `ToolPoses`)가 있으면 옮겨 서기와 미는 직선을 이것에서 셈한다. 없으면 섰을 때
+    잰 끝점이다: 팔이 다 서기 전에 재면 어긋난다 (12-12 리허설 2: 시뮬레이션 팔의 끝점을 2.5 mm 낮게 받아, 옮겨 선 자리에서
+    미는 손가락이 아래층 블록과 0.4 mm가 되어 막혔다)."""
+    view = tap_view(layer, index, sign)
+    yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
+    moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
+    here = base or moved.tcp
+    """팔이 선 톡 자세 (떠날 때 여기서 물러난다)"""
+    try:
+        start = here
+        if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
+            if start is None:
+                raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
+            start = _offset(start, shift_mm)
+            yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
+            here = start
+        if start is None:
+            raise ValueError(f"{view}의 끝점을 모른다: 미는 쪽으로 곧게 갈 수 없다")
+        before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+    except Stopped:
+        raise  # 보호 정지: 판 도구가 쉬는 자세로 보내고 토크를 끈다
+    except Exception:
+        if here is not None and push_mm is not None:
+            yield from leave_stand(here, push_mm, leave_mm, margins or [])
+        raise
+    return Stand(view=view, start=start, before=before, shift_mm=shift_mm)
+
+
+PushEnd = Literal["stopped", "reached", "tripped"]
+"""정책에 묻는 보며 밀기가 그친 까닭: 정책이 그만이라 했다, 톡 자세에서 갈 수 있는 끝까지 갔다, 지킴이(안전 그물)가
+걸렸다"""
+
+
+@dataclass(frozen=True)
+class Pushed:
+    record: TapRecord
+    end: PushEnd
+
+
 def push_steps(
+    stand: Stand,
     layer: int,
     index: int,
     sign: int,
@@ -457,7 +546,6 @@ def push_steps(
     push_mm: tuple[float, float, float],
     gap_mm: float,
     reach_mm: float,
-    open_mm: float,
     free_mm: float,
     max_step_mm: float,
     speed_mm_s: float,
@@ -466,25 +554,16 @@ def push_steps(
     *,
     rules: str,
     must_extract: bool,
-    shift_mm: tuple[float, float, float] | None = None,
-) -> Steps[TapRecord]:
-    """정책에 묻는 보며 밀기 (0007의 1, 2026-12-12 걸음 2). `push_watched`와 같은 자리·같은 길로 밀되, 걸음마다 그 걸음
-    장의 읽기(처음 장 대비, 아래층 기준)를 붙여 2층 밀기 걸음 정책에 묻고(`PushStepRequest`) 답한 깊이만큼 더 민다. 정책이
-    그만이라 하면 그친다 (꼭 빼야 하는 블록이면 그만을 받지 않고 가장 작은 걸음을 민다). 첫 걸음 free_mm(닿지 않을
-    거리)은 묻지 않고 간다: 시뮬레이션 학습도 거기서 처음 묻는다. 한 걸음은 max_step_mm으로, 깊이는 트윈 끝면 너머
+    leave_mm: float = 0.0,
+) -> Steps[Pushed]:
+    """정책에 묻는 보며 밀기 (0007의 1, 2026-12-12 걸음 2). `watched_stand`에 선 뒤 `push_watched`와 같은 길로 밀되, 걸음마다
+    그 걸음 장의 읽기(처음 장 대비, 아래층 기준)를 붙여 2층 밀기 걸음 정책에 묻고(`PushStepRequest`) 답한 깊이만큼 더
+    민다. 정책이 그만이라 하면 그친다 (꼭 빼야 하는 블록이면 그만을 받지 않고 가장 작은 걸음을 민다). 첫 걸음 free_mm(닿지
+    않을 거리)은 묻지 않고 간다: 시뮬레이션 학습도 거기서 처음 묻는다. 한 걸음은 max_step_mm으로, 깊이는 트윈 끝면 너머
     reach_mm로 자른다 (안전 틀, 0007의 8). 지킴이가 걸리면(안전 그물) 그 걸음을 남기고 그친다. 기록의 command_mm은 한
-    걸음의 끝(max_step_mm)이다. 걸음마다의 물음과 답은 정책 실행기의 결정 기록에 남는다."""
-    view = tap_view(layer, index, sign)
-    yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
-    moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
-    start = moved.tcp
-    if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
-        if start is None:
-            raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
-        start = _offset(start, shift_mm)
-        yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
-    if start is None:
-        raise ValueError(f"{view}의 끝점을 모른다: 미는 쪽으로 곧게 갈 수 없다")
+    걸음의 끝(max_step_mm)이다. 걸음마다의 물음과 답은 정책 실행기의 결정 기록에 남는다. 끝나면(막히거나 장을 못 받아
+    올릴 때도) 톡 자세에서 leave_mm 물러난다 (`leave_stand`)."""
+    view, start, before = stand.view, stand.start, stand.before
     layers = scene_layers(scene)
     allowed = [Contact(part="fingers", other=slot_name(layer, index))]
     back = Line(to=start, margins=margins, allowed=allowed, exit_to=start)
@@ -493,7 +572,7 @@ def push_steps(
     def at(depth: float) -> Pose:
         return _offset(start, (push_mm[0] * depth, push_mm[1] * depth, push_mm[2] * depth))
 
-    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+    end_why: PushEnd = "reached"
     steps: list[TapStep] = []
     readings: list[PushReading] = []
     pushed: list[float] = []
@@ -519,6 +598,7 @@ def push_steps(
                 PushStepAnswer,
             )
             if answer.action == "stop" and not must_extract:
+                end_why = "stopped"
                 break
             step = MIN_STEP_MM if answer.action == "stop" else answer.step_mm
             depth = min(reached + min(max(step, MIN_STEP_MM), max_step_mm), end)
@@ -562,17 +642,19 @@ def push_steps(
             )
             readings.append(push_reading(watch(seen.moves, layers, block) if aligned else None))
             if done.tripped:
+                end_why = "tripped"
                 break
         if out:
             yield from ask(back, Moved)
             out = False
+        after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
     except Stopped:
         raise  # 보호 정지: 판 도구가 쉬는 자세로 보내고 토크를 끈다
     except Exception:
-        # 길이 막혔거나 장을 못 받았다: 출발 자리로 곧게 나온 뒤 올린다 (흐름이 실패한 시도로 남기고 이어 간다)
-        yield from ask(back, Moved)
+        # 길이 막혔거나 장을 못 받았다: 미는 쪽 반대로 곧게(출발 자리를 지나) 물러난 뒤 올린다 (흐름이 실패한 시도로 남기고
+        # 이어 간다)
+        yield from leave_stand(start, push_mm, leave_mm, margins, allowed)
         raise
-    after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
     record = TapRecord(
         n=n,
         block=block,
@@ -589,10 +671,12 @@ def push_steps(
         t_after=after.t_ms,
         after=after.moves,
         scene=scene,
-        shift_mm=None if shift_mm is None else list(shift_mm),
+        shift_mm=None if stand.shift_mm is None else list(stand.shift_mm),
     )
     yield from ask(record, Noted)
-    return record
+    if leave_mm > 0.0:
+        yield from leave_stand(start, push_mm, leave_mm, margins)
+    return Pushed(record=record, end=end_why)
 
 
 def tap_arm(

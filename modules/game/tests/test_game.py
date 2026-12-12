@@ -425,3 +425,153 @@ def test_looks_without_frames_are_recorded_and_the_game_goes_on() -> None:
     report = play(g, answer)
     assert len(failed) >= 2 and report.look_errors, "실패로 남긴다"
     assert any(m.extracted is not None and m.placed is not None for m in report.robot_turns)
+
+
+WATCHED = [(7, -1), (8, 1), (9, -1)]
+"""보며 밀기 시험에서 그리퍼 톡 자세를 주는 옆 블록"""
+
+
+def watched_setup() -> GameFakes:
+    """그리퍼 톡 자세가 있는 옆 블록 셋을 더한 가짜 셋. 톡 자세는 탑 위 허공이라 가짜 세상의 블록을 밀지 않고, 걸음
+    장의 움직임은 시험이 답한다."""
+    from horilab_msgs import Pose
+    from jenga_skills import Reach, tap_view
+
+    g = GameFakes(P, rules=NORMAL, first="robot", policies=[*SPECS, PUSH])
+    taps = {tap_view(layer, index, sign) for layer, index in WATCHED for sign in (1, -1)}
+    g.reach = Reach.from_names(set(g.reach.names) | taps)
+    cx, cy = P.tower.center
+    for name in taps:
+        g.robot.poses[name] = Pose(
+            xyz_mm=[cx * 1e3, cy * 1e3, 900.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0]
+        )
+    return g
+
+
+def watched_answer(
+    g: GameFakes, tight: Callable[[int], bool], blocked: Callable[[int], bool]
+) -> Callable[[Ask], object]:
+    """톡 자세의 장: 앞 장은 그대로, 걸음 장은 n번째 보며 밀기(tight(n)이면 위층이 과녁과 같이 1 mm, 아니면 과녁만
+    걸음마다 0 → 1 → 3 → 5 → 10 mm)로 답한다. blocked(n)이면 그 보며 밀기의 첫 지킴이 직선을 막는다."""
+    from horilab_robot import Blocked
+    from jenga_msgs import BlockMove, Look, Seen
+    from jenga_skills.names import _PATTERNS
+
+    state = {"n": 0, "looks": 0}
+    loose = [0.0, 1.0, 3.0, 5.0, 10.0]
+
+    def answer(q: Ask) -> object:
+        if isinstance(q, Look) and _PATTERNS["tap"].fullmatch(q.view):
+            g.robot.log.append(q)
+            if q.what == "before":
+                state["n"] += 1
+                state["looks"] = 0
+                return Seen(t_ms=g.robot.now_ms(), still=True)
+            layer = int(_PATTERNS["tap"].fullmatch(q.view).groups()[0])  # type: ignore[union-attr]
+            k = state["looks"]
+            state["looks"] += 1
+            n = state["n"]
+            target = 1.0 if tight(n) else loose[min(k, len(loose) - 1)]
+            upper = 1.0 if tight(n) else 0.0
+            assert q.scene is not None
+            moves = []
+            for b in q.scene.blocks:
+                if b.slot is None:
+                    continue
+                if b.slot.layer == layer - 1:
+                    moves.append(
+                        BlockMove(block=b.id, u_mm=0.0, v_mm=0.0, spread_mm=0.1, pixels=5000)
+                    )
+                elif b.slot.layer == layer + 1:
+                    moves.append(
+                        BlockMove(block=b.id, u_mm=upper, v_mm=0.0, spread_mm=0.1, pixels=5000)
+                    )
+            mine = next(
+                b.id
+                for b in q.scene.blocks
+                if b.slot is not None and b.slot.key() == watched_key(q.view)
+            )
+            moves.append(BlockMove(block=mine, u_mm=target, v_mm=0.0, spread_mm=0.1, pixels=5000))
+            return Seen(t_ms=g.robot.now_ms(), still=True, moves=moves)
+        if isinstance(q, GuardedLine) and blocked(state["n"]) and state["looks"] == 0 and q.allowed:
+            raise Blocked(q, "보며 밀기의 지킴이 직선이 막혔다 (시험)")
+        return g.answer(q)
+
+    return answer
+
+
+def watched_key(view: str) -> tuple[int, int]:
+    from jenga_skills.names import _INDEX_OF, _PATTERNS
+
+    m = _PATTERNS["tap"].fullmatch(view)
+    assert m is not None
+    return int(m.groups()[0]), _INDEX_OF[m.groups()[1]]
+
+
+PUSH = load_spec(ROOT / "params" / "policies" / "push-0.toml")
+
+
+def test_watched_pushes_ask_the_push_policy_leave_a_tight_block_and_push_a_loose_one_out() -> None:
+    """그리퍼 톡 자세가 있는 옆 블록은 보며 밀고 걸음마다 밀기 정책에 묻는다 (0007의 1, 걸음 2). 첫 블록은 위층이 과녁과
+    같이 밀려(빡빡함) 정책이 그만이라 하고 이 시도를 접는다. 다음 블록은 과녁만 움직여 톡 자세에서 갈 수 있는 끝까지 간 뒤
+    밀기 자세에서 마저 밀어 빼고 탑 위에 놓는다."""
+    from jenga_msgs import PushStepRequest
+
+    g = watched_setup()
+    report = play(g, watched_answer(g, tight=lambda n: n == 1, blocked=lambda n: False))
+    first = report.robot_turns[0]
+    assert report.pushes[0].endswith("stopped, 1걸음"), report.pushes
+    assert any(p.split(":")[1].strip().startswith("reached") for p in report.pushes[1:2]), (
+        report.pushes
+    )
+    assert first.touched[0] in WATCHED and first.extracted == first.touched[1], (
+        "빡빡한 블록은 두고 다음을 뺀다"
+    )
+    assert first.placed is not None
+    asked_steps = asked(g, PushStepRequest)
+    assert (
+        asked_steps
+        and asked_steps[0].readings == []
+        and asked_steps[0].pushed_mm == pytest.approx(-3.0)
+    )
+    pushes_out = [q for q in asked(g, GuardedLine) if _kind(q) == "push"]
+    assert pushes_out, "밀기 자세에서 마저 민다"
+
+
+def test_a_blocked_grab_keeps_the_game_from_pushing_out_blocks_of_the_same_kind() -> None:
+    """빼는 길이 막힌 물기 꼴(층의 홀짝, 자리, 미는 쪽, 무는 쪽)과 같은 꼴의 블록은 그 판에서 더 밀어 내지 않는다 (12-12
+    리허설 3: 같은 꼴 넷을 차례로 끝까지 밀고 넷 다 빼는 길이 막혀 38 mm 나온 채 남았다). 여기서는 홀수 층 −1 블록의
+    물기가 다 막힌다: 같은 꼴은 한 번씩만 해 본다."""
+    from horilab_robot import Blocked, Named, PathTo
+    from jenga_skills.names import _INDEX_OF, _PATTERNS, _SIGN_OF
+
+    g = watched_setup()
+    inner = watched_answer(g, tight=lambda n: False, blocked=lambda n: False)
+    tried: list[tuple[int, int, int]] = []
+
+    def answer(q: Ask) -> object:
+        if isinstance(q, PathTo) and isinstance(q.to, Named):
+            m = _PATTERNS["grab"].fullmatch(q.to.name)
+            if m is not None and int(m.group(1)) % 2 == 1 and _INDEX_OF[m.group(2)] == -1:
+                tried.append((int(m.group(1)), _SIGN_OF[m.group(3)], _SIGN_OF[m.group(4)]))
+                raise Blocked(q, "빼는 길이 막혔다 (시험)")
+        return inner(q)
+
+    report = play(g, answer)
+    kinds = [(sign, eta) for _, sign, eta in tried]
+    assert tried and len(kinds) == len(set(kinds)), tried
+    assert any(b.startswith("빼기 ") for b in report.blocked), report.blocked
+
+
+def test_a_watched_push_blocked_after_touching_is_a_failed_attempt_and_the_game_goes_on() -> None:
+    """보며 밀기에서 블록에 닿은 뒤 지킴이 직선이 막혔다 (12-12 판 2는 이것으로 판이 꺼졌다): 실패한 시도로 남기고 이
+    차례에 그 자리를 다시 고르지 않고 이어 간다."""
+    g = watched_setup()
+    report = play(g, watched_answer(g, tight=lambda n: False, blocked=lambda n: n == 1))
+    first = report.robot_turns[0]
+    assert any("닿은 뒤" in b for b in report.blocked), report.blocked
+    assert (
+        len(first.touched) >= 2
+        and first.extracted is not None
+        and first.extracted != first.touched[0]
+    )

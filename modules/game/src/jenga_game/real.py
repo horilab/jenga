@@ -96,8 +96,8 @@ def _clear(robot: Ik, q_deg: list[float], fingers_mm: float | None = None) -> bo
 
 
 def fingers_for(params: JengaParams, name: str) -> float | None:
-    """그 자세에서 쓰는 손가락 폭 [mm]: 밀기 출발은 미는 열림, 잡기 출발은 무는 열림, 놓기 출발은 블록을 쥔 폭. 그 밖은
-    None(지금 폭)이다."""
+    """그 자세에서 쓰는 손가락 폭 [mm]: 밀기 출발은 미는 열림, 잡기 출발은 무는 열림, 놓기 출발은 블록을 쥔 폭, 그리퍼 톡
+    자세는 톡 열림. 그 밖은 None(지금 폭)이다."""
     kind = pose_kind(name)
     if kind == "push":
         return params.push.open / MM
@@ -105,6 +105,8 @@ def fingers_for(params: JengaParams, name: str) -> float | None:
         return params.extract.open / MM
     if kind == "place":
         return params.block.thickness / MM
+    if kind == "tap":
+        return params.tap.open / MM
     return None
 
 
