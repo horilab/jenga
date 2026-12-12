@@ -67,6 +67,8 @@ STEPS: dict[str, str] = {
     # 분할 모델: 정답 목록 → 데이터셋 판 → 학습 (0006의 6, 0008의 2)
     "dataset": "horilab_pipeline.learn_steps:dataset_step",
     "train-seg": "horilab_pipeline.learn_steps:train_step",
+    # 갈래(R&D 브랜치)의 실험 하나: 커밋의 실험 폴더 + NAS 입력 → uv 스크립트 → 결과 폴더를 NAS에
+    "experiment": "horilab_pipeline.experiment:experiment_step",
 }
 
 
