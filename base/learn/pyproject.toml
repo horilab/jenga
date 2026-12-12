@@ -9,6 +9,8 @@ dependencies = [
     "mlflow-skinny==3.18.0",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
+    # 강화학습 (rl.py). horilab-vision과 같은 판, 색인은 루트 pyproject
+    "torch==2.15.0",
 ]
 
 [tool.uv.sources]

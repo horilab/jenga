@@ -89,8 +89,20 @@ ALLOWED = {
         "jenga_scene",
         "jenga_tower",
     },
-    # 탑 모양으로 정답 그리기. 파이프라인에는 entry points로 이름만 걸린다 (바탕은 젠가를 부르지 않는다)
-    "jenga_learn": {"horilab_archive", "horilab_learn", "horilab_pipeline", "horilab_vision"},
+    # 탑 모양으로 정답 그리기, 손끝 환경의 강화학습 (0007의 1). 파이프라인에는 entry points로 이름만 걸린다 (바탕은
+    # 젠가를 부르지 않는다). 지금 손 규칙(jenga_skills)은 기준선으로만 부른다
+    "jenga_learn": {
+        "horilab_archive",
+        "horilab_learn",
+        "horilab_pipeline",
+        "horilab_policy",
+        "horilab_vision",
+        "jenga_msgs",
+        "jenga_policy",
+        "jenga_sim",
+        "jenga_skills",
+        "jenga_tower",
+    },
     "jenga_backend": {"horilab_gateway", "horilab_msgs", "horilab_runtime", "jenga_msgs"},
 }
 

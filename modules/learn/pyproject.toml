@@ -9,6 +9,13 @@ dependencies = [
     "horilab-pipeline",
     # 책상 평면 찾기 (horilab_vision.table, 인식과 같은 셈)
     "horilab-vision",
+    # 손끝 환경의 강화학습 (0007의 1): 환경, 블록 값, 기준선인 지금 손 규칙, 실물과 같은 물음·관측 셈(정책)
+    "horilab-policy",
+    "jenga-msgs",
+    "jenga-policy",
+    "jenga-sim",
+    "jenga-skills",
+    "jenga-tower",
     "numpy>=2.5",
     "opencv-python==5.1.0.95",
 ]
@@ -26,6 +33,12 @@ horilab-vision = { workspace = true }
 horilab-archive = { workspace = true }
 horilab-learn = { workspace = true }
 horilab-pipeline = { workspace = true }
+horilab-policy = { workspace = true }
+jenga-msgs = { workspace = true }
+jenga-policy = { workspace = true }
+jenga-sim = { workspace = true }
+jenga-skills = { workspace = true }
+jenga-tower = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

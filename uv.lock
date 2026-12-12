@@ -1118,6 +1118,8 @@ dependencies = [
     { name = "mlflow-skinny" },
     { name = "numpy" },
     { name = "opencv-python" },
+    { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin'" },
+    { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" }, marker = "sys_platform != 'darwin'" },
 ]
 
 [package.metadata]
@@ -1126,6 +1128,8 @@ requires-dist = [
     { name = "mlflow-skinny", specifier = "==3.18.0" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "opencv-python", specifier = "==5.1.0.95" },
+    { name = "torch", marker = "sys_platform != 'darwin'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cu132" },
+    { name = "torch", marker = "sys_platform == 'darwin'", specifier = "==2.15.0" },
 ]
 
 [[package]]
@@ -1517,7 +1521,13 @@ dependencies = [
     { name = "horilab-archive" },
     { name = "horilab-learn" },
     { name = "horilab-pipeline" },
+    { name = "horilab-policy" },
     { name = "horilab-vision" },
+    { name = "jenga-msgs" },
+    { name = "jenga-policy" },
+    { name = "jenga-sim" },
+    { name = "jenga-skills" },
+    { name = "jenga-tower" },
     { name = "numpy" },
     { name = "opencv-python" },
 ]
@@ -1527,7 +1537,13 @@ requires-dist = [
     { name = "horilab-archive", editable = "base/archive" },
     { name = "horilab-learn", editable = "base/learn" },
     { name = "horilab-pipeline", editable = "base/pipeline" },
+    { name = "horilab-policy", editable = "base/policy" },
     { name = "horilab-vision", editable = "base/vision" },
+    { name = "jenga-msgs", editable = "modules/msgs" },
+    { name = "jenga-policy", editable = "modules/policy" },
+    { name = "jenga-sim", editable = "modules/sim" },
+    { name = "jenga-skills", editable = "modules/skills" },
+    { name = "jenga-tower", editable = "modules/tower" },
     { name = "numpy", specifier = ">=2.5" },
     { name = "opencv-python", specifier = "==5.1.0.95" },
 ]
