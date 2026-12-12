@@ -31,6 +31,10 @@ TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
 """블록 틀을 z 둘레로 180° 돌린다 (오른쪽에서 곱한다)."""
 REST_PAD = 0.010
 """블록이 놓일 수 있는 곳의 여유 [m]: 먼 보기의 위치 오차 몇 mm"""
+OVERLAP = 0.75
+"""자리에 맞지 않는 블록의 가운데가 자리 블록의 가운데에서 블록 두께의 이만큼 안이면 같은 곳을 차지하는 것이라 헛것으로
+버린다 (맞닿은 블록의 가운데는 두께 18 mm 넘게 떨어진다). 2026-12-12 실물 판 2: 10층 +1 자리 블록과 7.4 mm 떨어진 같은
+방향 상자가 자리 맞춤에서 빠져 탑 밖 블록으로 장면에 들어가, 9층 가운데를 미는 길을 막아 판이 꺼졌다"""
 
 
 def rests(geom: TowerGeometry, params: JengaParams, block: Block) -> bool:
@@ -123,11 +127,17 @@ def tower_state(
         clean = block.model_copy(update={"slot": None, "protrusion_mm": None})
         (top if block.pose.xyz_mm[2] * 1e-3 > top_of_tower else off).append(clean)
     limit = params.diff.match * 1e3
+    taken = list(slots.values())
+    apart = OVERLAP * params.block.thickness * 1e3
+
+    def free(block: Block) -> bool:
+        return not any(_near(block, s, apart) for s in taken)
+
     return TowerState(
         t_ms=t_ms,
         slots=[slots[k] for k in sorted(slots)],
-        top=_gather(top, limit),
-        off_tower=_gather(off, limit),
+        top=_gather([b for b in top if free(b)], limit),
+        off_tower=_gather([b for b in off if free(b)], limit),
     )
 
 

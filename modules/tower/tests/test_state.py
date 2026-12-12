@@ -84,6 +84,21 @@ def test_blocks_that_could_not_rest_there_are_dropped() -> None:
     assert state.off_tower[0].pose.xyz_mm[2] == pytest.approx(sticking[2, 3] * 1e3)
 
 
+def test_a_box_overlapping_a_slot_block_is_a_phantom() -> None:
+    """2026-12-12 실물 판 2: 10층 +1 자리 블록과 7.4 mm 떨어진 같은 방향 상자가 높이 맞춤(4.5 mm)에서 빠져 탑 밖 블록으로
+    들어가 미는 길을 막았다. 자리 블록과 같은 곳을 차지하는 상자는 버린다. 가운데가 두께 넘게 떨어진 블록은 남는다."""
+    slot = GEOM.T_cell_slot(10, 1)
+    phantom = slot.copy()
+    phantom[2, 3] += 0.0074
+    beside = GEOM.T_cell_slot(5, 0).copy()
+    c, s = np.cos(np.radians(30.0)), np.sin(np.radians(30.0))
+    beside[:2, :2] = beside[:2, :2] @ np.array([[c, -s], [s, c]])
+    state = tower_state(GEOM, P, [block(slot), block(phantom, 0.4), block(beside)], t_ms=1)
+    assert [b.slot.key() for b in state.slots if b.slot is not None] == [(10, 1)]
+    assert len(state.off_tower) == 1, "겹친 헛것은 버리고, 자리 블록과 떨어진 비틀린 블록은 남긴다"
+    assert state.off_tower[0].pose.xyz_mm[2] == pytest.approx(beside[2, 3] * 1e3)
+
+
 def test_the_height_counts_what_stands_on_top() -> None:
     built = GEOM.built_state()
     assert height_layers(GEOM, P, built) == 13
