@@ -23,7 +23,14 @@ from jenga_msgs.game import (
 )
 from jenga_msgs.look import Look, Seen
 from jenga_msgs.move import MoveSeen
-from jenga_msgs.policy import SelectAnswer, SelectRequest, SkillAnswer, SkillRequest
+from jenga_msgs.policy import (
+    PushStepAnswer,
+    PushStepRequest,
+    SelectAnswer,
+    SelectRequest,
+    SkillAnswer,
+    SkillRequest,
+)
 from jenga_msgs.poses import PoseTable
 from jenga_msgs.scene import Attempt, JudgeAnswer, JudgeRequest
 from jenga_msgs.tap import TapRecord
@@ -38,6 +45,8 @@ MODELS: tuple[type[BaseModel], ...] = (
     SelectAnswer,
     SkillRequest,
     SkillAnswer,
+    PushStepRequest,
+    PushStepAnswer,
     JudgeRequest,
     JudgeAnswer,
     Attempt,

@@ -5,9 +5,9 @@
 묻는다.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from horilab_msgs import Ask, Message
 from jenga_msgs.tower import Slot, TowerState
@@ -73,3 +73,56 @@ class SkillAnswer(Message):
     """더듬기 길이 [mm] (밀기 전에 쓴다)"""
     guard_load_change_percent: Annotated[float, Field(gt=0.0)]
     """지킴이의 부하 바뀜 기준 [%] (horibot 0050의 9). 게임이 안전 상한으로 자른다 (0003의 2)"""
+
+
+class PushReading(Message):
+    """보며 밀기 걸음 장의 읽기 [mm] (`jenga_skills.tap.Watch`): 시도의 처음 장 대비 블록 움직임에서, 같은 장 안의
+    아래층(기준) 움직임을 뺀 크기다. 장을 못 읽었으면(seen 거짓) 나머지는 0이다."""
+
+    target_mm: float = 0.0
+    """과녁 (못 보면 0)"""
+    upper_mm: float = 0.0
+    """위층(과녁 층보다 위)"""
+    neighbor_mm: float = 0.0
+    """과녁·기준 밖 블록 가운데 가장 많이 움직인 것"""
+    reference_mm: float = 0.0
+    """기준 자체의 옮김: 카메라가 비켜 섰거나 탑이 통째로 미끄러졌다 (그 장만으로는 못 가린다)"""
+    target_seen: bool = False
+    seen: bool = False
+
+
+class PushStepRequest(Ask):
+    """2층 밀기 걸음에 묻는 것 (0007의 1, 2026-12-12): 보며 밀기에서 걸음마다 더 밀지(얼마나)·그만둘지. 답은
+    `PushStepAnswer`다. 시뮬레이션 학습도 같은 것을 만들어 묻는다: 정책 입력은 이것에서 같은 셈으로 나온다
+    (`jenga_policy.push.observation`)."""
+
+    rules: str
+    slot: Slot
+    must_extract: bool
+    """꼭 빼야 하는 블록이다 (그만둘 수 없다, 0004의 2)"""
+    middle: bool
+    """가운데 블록이다 (옆에서 과녁이 안 보인다)"""
+    readings: list[PushReading] = Field(default_factory=list)
+    """이 시도의 걸음 장 읽기 (차례대로. 첫 걸음 전에는 비었다)"""
+    steps_mm: list[Annotated[float, Field(gt=0.0)]] = Field(default_factory=list)
+    """걸음마다 더 민 깊이 [mm] (readings와 같은 수)"""
+    pushed_mm: float
+    """믿은 끝면에서 손가락이 간 깊이 [mm] (끝면 앞이면 음수)"""
+
+    @model_validator(mode="after")
+    def _one_reading_per_step(self) -> Self:
+        if len(self.readings) != len(self.steps_mm):
+            raise ValueError(
+                f"걸음마다 읽기가 하나다: 읽기 {len(self.readings)}개, 걸음 {len(self.steps_mm)}개"
+            )
+        return self
+
+
+PushAction = Literal["push", "stop"]
+"""push: step_mm만큼 더 민다. stop: 그만둔다 (꼭 빼야 하는 블록이면 게임이 받지 않는다)"""
+
+
+class PushStepAnswer(Message):
+    action: PushAction
+    step_mm: Annotated[float, Field(ge=0.0)] = 0.0
+    """push일 때 더 밀 깊이 [mm]. 게임이 안전 상한으로 자른다 (0007의 8)"""

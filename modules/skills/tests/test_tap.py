@@ -8,11 +8,21 @@ import pytest
 
 from horilab_msgs import Pose, run
 from horilab_robot import Grip, GuardedLine, Line, Margin, Named, PathTo, ToPose
-from jenga_msgs import BlockMove, Look, SceneBlock, SceneState, Seen, TapRecord
+from jenga_msgs import (
+    BlockMove,
+    Look,
+    PushStepAnswer,
+    PushStepRequest,
+    SceneBlock,
+    SceneState,
+    Seen,
+    TapRecord,
+)
 from jenga_skills import (
     TOWER,
     Pusher,
     Reach,
+    push_steps,
     scene_layers,
     slot_name,
     tap_arm,
@@ -407,3 +417,100 @@ def test_watch_drops_reads_whose_windows_disagree() -> None:
         BlockMove(block=11, u_mm=-0.75, v_mm=0.0, spread_mm=1.1, pixels=5000),
     ]
     assert watch(moves, {13: 13, 12: 12, 11: 11}, 12) is None
+
+
+def test_an_asked_push_takes_the_steps_the_policy_answers_and_reads_each_against_the_first_frame() -> (
+    None
+):
+    """정책에 묻는 보며 밀기 (0007의 1, 걸음 2): 첫 걸음(free 3 mm)은 묻지 않고 간 뒤 걸음마다 묻는다. 물음에는 그때까지의
+    읽기(처음 장 대비, 아래층 기준)와 걸음 깊이, 믿은 끝면에서 간 깊이가 실린다. 답한 깊이만큼 지킴이 직선으로 더 밀고
+    출발 자리로 돌아와 보며, 정책이 그만이라 하면 그친다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3, 4: 4, 5: 5})
+    targets = iter([0.2, 1.8, 11.9])
+    asked: list[PushStepRequest] = []
+    answers = iter(
+        [
+            PushStepAnswer(action="push", step_mm=2.0),
+            PushStepAnswer(action="push", step_mm=2.0),
+            PushStepAnswer(action="push", step_mm=10.0),
+            PushStepAnswer(action="stop"),
+        ]
+    )
+
+    def answer(q: object) -> object:
+        if isinstance(q, PushStepRequest):
+            asked.append(q)
+            return next(answers)
+        if isinstance(q, Look) and q.what == "change":
+            f.robot.log.append(q)
+            t = next(targets, 11.9)
+            below = [
+                BlockMove(block=b, u_mm=0.3, v_mm=0.0, spread_mm=0.1, pixels=5000) for b in (1, 2)
+            ]
+            return Seen(
+                t_ms=2,
+                still=True,
+                moves=[
+                    BlockMove(block=3, u_mm=0.3 + t, v_mm=0.0, spread_mm=0.1, pixels=5000),
+                    *below,
+                ],
+            )
+        return f.answer(q)  # type: ignore[arg-type]
+
+    margins = [Margin(other=TOWER, mm=0.5)]
+    record = run(
+        push_steps(
+            8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 38.0, 32.0, 3.0, 10.0, 3.0, 15.0, margins,
+            rules="normal@1", must_extract=False,
+        ),
+        answer,
+    )  # fmt: skip
+    assert [len(q.readings) for q in asked] == [0, 1, 2, 3]
+    assert [q.pushed_mm for q in asked] == pytest.approx([-3.0, -1.0, 1.0, 11.0])
+    assert asked[-1].steps_mm == pytest.approx([2.0, 2.0, 10.0])
+    last = asked[-1].readings[-1]
+    assert last.seen and last.target_seen and last.target_mm == pytest.approx(11.9)
+    assert last.reference_mm == pytest.approx(0.3), (
+        "아래층이 같이 움직인 만큼(카메라 비킴)은 기준에만 남는다"
+    )
+    order = [type(q).__name__ for q in f.robot.log if isinstance(q, Line | GuardedLine | Look)]
+    assert order == [
+        "Look", "Line",  # 앞 장, 첫 걸음 (묻지 않음)
+        "GuardedLine", "Line", "Look",  # 첫 물음: 끝면 1 mm 앞까지 지킴이 직선, 돌아와 장
+        "Line", "GuardedLine", "Line", "Look",  # 앞 깊이까지 지킴이 없이 → 새 2 mm만 지킴이
+        "Line", "GuardedLine", "Line", "Look",
+        "Look",  # 뗀 뒤 장
+    ]  # fmt: skip
+    assert [s.finger_mm for s in record.steps] == pytest.approx([5.0, 7.0, 17.0])
+    assert record.command_mm == 10.0
+
+
+def test_an_asked_push_of_a_block_that_must_come_out_does_not_take_stop_and_keeps_to_the_reach() -> (
+    None
+):
+    """꼭 빼야 하는 블록은 정책이 그만이라 해도 가장 작은 걸음을 민다. 한 걸음은 max_step으로, 깊이는 끝면 너머 reach로
+    자른다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3})
+    answers = iter([PushStepAnswer(action="stop"), PushStepAnswer(action="push", step_mm=50.0)])
+
+    def answer(q: object) -> object:
+        if isinstance(q, PushStepRequest):
+            return next(answers, PushStepAnswer(action="push", step_mm=50.0))
+        return f.answer(q)  # type: ignore[arg-type]
+
+    record = run(
+        push_steps(
+            8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 4.0, 32.0, 3.0, 5.0, 3.0, 15.0, [],
+            rules="normal@1", must_extract=True,
+        ),
+        answer,
+    )  # fmt: skip
+    assert [s.finger_mm for s in record.steps] == pytest.approx([3.5, 8.5, 10.0])

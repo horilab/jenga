@@ -5,7 +5,9 @@
   기록기에 가지 않아서다 (0003의 6). 그래서 나중에 같은 결정을 다시 낸다 (`horilab_policy.replay`).
 - 난수는 판의 씨앗과 정책 이름으로 정한다: 같은 씨앗이면 같은 결정이다.
 - 내는 정책의 명세를 `<응용>/policies`에서 답한다: 게임이 판 정보에 정책 판을 남긴다.
-- 그림자 칸(실행하지 않고 기록만 하는 정책)은 학습한 판이 생길 때 붙인다.
+- 그림자 칸 (jenga 0008, 2026-12-12): 정책마다 같은 물음을 받아 결정만 내고 기록하는 정책을 붙인다 (`shadows`). 답은
+  본 정책의 것만 나가고, 그림자의 결정은 그 이름의 결정 기록으로만 남는다. 그래서 학습한 판을 실물 판에서 로봇을 움직이지
+  않고 견준다. 그림자가 못 정하면 판을 막지 않고 건강 경고로 남긴다.
 """
 
 import threading
@@ -13,7 +15,7 @@ from types import TracebackType
 from typing import Self
 
 import zenoh
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from horilab_msgs import Message
 from horilab_policy import Policy, PolicySpec, decide, seeded
@@ -29,6 +31,8 @@ class Served(Message):
 
     specs: list[PolicySpec]
     seed: int
+    shadows: dict[str, list[PolicySpec]] = Field(default_factory=dict)
+    """정책 이름 → 그 물음에 결정만 내고 기록하는 그림자 정책들"""
 
 
 class _Served:
@@ -42,15 +46,35 @@ class _Served:
 class Runner:
     """모듈 안에서 정책들을 버스에 내놓는다. `with` 문 동안 답한다."""
 
-    def __init__(self, module: Module, policies: list[Policy], *, seed: int) -> None:
-        names = [p.spec.name for p in policies]
+    def __init__(
+        self,
+        module: Module,
+        policies: list[Policy],
+        *,
+        seed: int,
+        shadows: dict[str, list[Policy]] | None = None,
+    ) -> None:
+        shadows = shadows or {}
+        names = [p.spec.name for p in policies] + [
+            s.spec.name for group in shadows.values() for s in group
+        ]
         if len(set(names)) != len(names):
             raise ValueError(f"정책 이름이 겹친다: {names}")
         for name in names:
             keys.check_name(name)
+        mains = {p.spec.name: p for p in policies}
+        for name, group in shadows.items():
+            if name not in mains:
+                raise ValueError(f"그림자를 붙일 정책 {name}이 없다: {sorted(mains)}")
+            for s in group:
+                if s.request is not mains[name].request:
+                    raise ValueError(
+                        f"그림자 {s.spec.name}은 {name}과 같은 물음({mains[name].request.__name__})을 받아야 한다"
+                    )
         self.module = module
         self.seed = seed
         self.served = [_Served(p, seed) for p in policies]
+        self.shadows = {name: [_Served(s, seed) for s in group] for name, group in shadows.items()}
         self._queryables: list[zenoh.Queryable[None]] = []
 
     def __enter__(self) -> Self:
@@ -60,7 +84,11 @@ class Runner:
             self._queryables.append(
                 session.declare_queryable(key, lambda q, s=served: self._answer(s, q))
             )
-        listing = Served(specs=[s.policy.spec for s in self.served], seed=self.seed)
+        listing = Served(
+            specs=[s.policy.spec for s in self.served],
+            seed=self.seed,
+            shadows={name: [s.policy.spec for s in group] for name, group in self.shadows.items()},
+        )
         self._queryables.append(
             session.declare_queryable(
                 keys.policies(self.module.app),
@@ -94,6 +122,16 @@ class Runner:
             return
         query.reply(query.key_expr, answer.model_dump_json())
         self.module.publish(keys.decisions(self.module.app, policy.spec.name), record)
+        for shadow in self.shadows.get(policy.spec.name, []):
+            name = shadow.policy.spec.name
+            try:
+                with shadow.lock:
+                    shadow.n += 1
+                    _, kept = decide(shadow.policy, request, shadow.rng, shadow.n)
+            except (ValidationError, ValueError, TypeError) as error:
+                self.module.health("warning", f"그림자 {name}: {error}")
+                continue
+            self.module.publish(keys.decisions(self.module.app, name), kept)
 
 
 def ask[A: BaseModel](

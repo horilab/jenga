@@ -1,0 +1,14 @@
+# 2층 밀기 걸음, 정책 0판 (docs/decisions/0007-skills-learning.md의 1, 2026-12-12): 지금 손 규칙(jenga_skills.tap.watch_stop)을
+# 끝까지 밀기로 넓힌 것. 문턱은 watch_stop과 같다 (정책은 jenga_skills를 부르지 못해 값으로 든다). 읽기는 시도의 처음 장 대비다.
+name = "push"
+tier = 2
+version = "0"
+entry = "jenga_policy.push:make_rule"
+
+[values]
+probe_mm = 2.0 # 과녁이 덜 갔을 때 한 걸음에 더 미는 깊이 (더듬기)
+push_mm = 10.0 # 과녁이 loose_mm 넘게 갔을 때 한 걸음에 더 미는 깊이 (밀어내기)
+command_mm = 1.5 # 과녁이 이만큼 가면 닿아 밀린 것이다 ([tap] command_mm과 같다)
+tower_move_mm = 0.5 # 위층이 이만큼 넘게 같이 밀렸으면 빡빡한 블록이다 (jenga_skills.tap.TOWER_MOVE_MM과 같다)
+drag_ratio = 0.5 # 이웃이 command_mm의 이만큼 넘게 끌렸으면 그만둔다 (watch_stop과 같다)
+loose_mm = 3.0 # 과녁이 이만큼 넘게 갔으면 헐겁다고 보고 밀어 낸다

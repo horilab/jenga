@@ -1045,6 +1045,138 @@
       "title": "Probe",
       "type": "object"
     },
+    "PushReading": {
+      "additionalProperties": false,
+      "description": "보며 밀기 걸음 장의 읽기 [mm] (`jenga_skills.tap.Watch`): 시도의 처음 장 대비 블록 움직임에서, 같은 장 안의\n아래층(기준) 움직임을 뺀 크기다. 장을 못 읽었으면(seen 거짓) 나머지는 0이다.",
+      "properties": {
+        "target_mm": {
+          "default": 0.0,
+          "description": "과녁 (못 보면 0)",
+          "title": "Target Mm",
+          "type": "number"
+        },
+        "upper_mm": {
+          "default": 0.0,
+          "description": "위층(과녁 층보다 위)",
+          "title": "Upper Mm",
+          "type": "number"
+        },
+        "neighbor_mm": {
+          "default": 0.0,
+          "description": "과녁·기준 밖 블록 가운데 가장 많이 움직인 것",
+          "title": "Neighbor Mm",
+          "type": "number"
+        },
+        "reference_mm": {
+          "default": 0.0,
+          "description": "기준 자체의 옮김: 카메라가 비켜 섰거나 탑이 통째로 미끄러졌다 (그 장만으로는 못 가린다)",
+          "title": "Reference Mm",
+          "type": "number"
+        },
+        "target_seen": {
+          "default": false,
+          "title": "Target Seen",
+          "type": "boolean"
+        },
+        "seen": {
+          "default": false,
+          "title": "Seen",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "target_mm",
+        "upper_mm",
+        "neighbor_mm",
+        "reference_mm",
+        "target_seen",
+        "seen"
+      ],
+      "title": "PushReading",
+      "type": "object"
+    },
+    "PushStepAnswer": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "push",
+            "stop"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "step_mm": {
+          "default": 0.0,
+          "description": "push일 때 더 밀 깊이 [mm]. 게임이 안전 상한으로 자른다 (0007의 8)",
+          "minimum": 0.0,
+          "title": "Step Mm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "action",
+        "step_mm"
+      ],
+      "title": "PushStepAnswer",
+      "type": "object"
+    },
+    "PushStepRequest": {
+      "additionalProperties": false,
+      "description": "2층 밀기 걸음에 묻는 것 (0007의 1, 2026-12-12): 보며 밀기에서 걸음마다 더 밀지(얼마나)·그만둘지. 답은\n`PushStepAnswer`다. 시뮬레이션 학습도 같은 것을 만들어 묻는다: 정책 입력은 이것에서 같은 셈으로 나온다\n(`jenga_policy.push.observation`).",
+      "properties": {
+        "rules": {
+          "title": "Rules",
+          "type": "string"
+        },
+        "slot": {
+          "$ref": "#/$defs/Slot"
+        },
+        "must_extract": {
+          "description": "꼭 빼야 하는 블록이다 (그만둘 수 없다, 0004의 2)",
+          "title": "Must Extract",
+          "type": "boolean"
+        },
+        "middle": {
+          "description": "가운데 블록이다 (옆에서 과녁이 안 보인다)",
+          "title": "Middle",
+          "type": "boolean"
+        },
+        "readings": {
+          "description": "이 시도의 걸음 장 읽기 (차례대로. 첫 걸음 전에는 비었다)",
+          "items": {
+            "$ref": "#/$defs/PushReading"
+          },
+          "title": "Readings",
+          "type": "array"
+        },
+        "steps_mm": {
+          "description": "걸음마다 더 민 깊이 [mm] (readings와 같은 수)",
+          "items": {
+            "exclusiveMinimum": 0.0,
+            "type": "number"
+          },
+          "title": "Steps Mm",
+          "type": "array"
+        },
+        "pushed_mm": {
+          "description": "믿은 끝면에서 손가락이 간 깊이 [mm] (끝면 앞이면 음수)",
+          "title": "Pushed Mm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rules",
+        "slot",
+        "must_extract",
+        "middle",
+        "readings",
+        "steps_mm",
+        "pushed_mm"
+      ],
+      "title": "PushStepRequest",
+      "type": "object"
+    },
     "RulesUsed": {
       "additionalProperties": false,
       "description": "판에 쓴 규칙 묶음 (0004의 6).",

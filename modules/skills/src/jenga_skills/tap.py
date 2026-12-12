@@ -45,7 +45,18 @@ from horilab_robot import (
     Stopped,
     ToPose,
 )
-from jenga_msgs import BlockMove, Look, SceneState, Seen, Slot, TapRecord, TapStep
+from jenga_msgs import (
+    BlockMove,
+    Look,
+    PushReading,
+    PushStepAnswer,
+    PushStepRequest,
+    SceneState,
+    Seen,
+    Slot,
+    TapRecord,
+    TapStep,
+)
 from jenga_skills.names import slot_name, tap_view
 from jenga_skills.push import MM, Pusher
 
@@ -405,6 +416,172 @@ def push_watched(
         command_mm=command_mm,
         gap_mm=gap_mm,
         finger_mm=max((s.finger_mm for s in steps), default=0.0),
+        camera=after.camera,
+        still=bool(before.still),
+        t_before=before.t_ms,
+        steps=steps,
+        t_after=after.t_ms,
+        after=after.moves,
+        scene=scene,
+        shift_mm=None if shift_mm is None else list(shift_mm),
+    )
+    yield from ask(record, Noted)
+    return record
+
+
+MIN_STEP_MM = 0.5
+"""정책에 묻는 보며 밀기에서 한 걸음의 가장 작은 깊이 [mm] ([tap] step_mm과 같다)"""
+
+
+def push_reading(w: Watch | None) -> PushReading:
+    """걸음 장의 읽기(`watch`)를 2층 밀기 걸음 정책이 받는 꼴로. 못 맞춘 장이나 과녁·기준이 안 보인 장은 못 읽은 것이다."""
+    if w is None:
+        return PushReading()
+    return PushReading(
+        target_mm=w.target,
+        upper_mm=w.upper,
+        neighbor_mm=w.neighbor,
+        reference_mm=w.reference,
+        target_seen=True,
+        seen=True,
+    )
+
+
+def push_steps(
+    layer: int,
+    index: int,
+    sign: int,
+    n: int,
+    block: int,
+    scene: SceneState,
+    push_mm: tuple[float, float, float],
+    gap_mm: float,
+    reach_mm: float,
+    open_mm: float,
+    free_mm: float,
+    max_step_mm: float,
+    speed_mm_s: float,
+    guard_percent: float,
+    margins: list[Margin],
+    *,
+    rules: str,
+    must_extract: bool,
+    shift_mm: tuple[float, float, float] | None = None,
+) -> Steps[TapRecord]:
+    """정책에 묻는 보며 밀기 (0007의 1, 2026-12-12 걸음 2). `push_watched`와 같은 자리·같은 길로 밀되, 걸음마다 그 걸음
+    장의 읽기(처음 장 대비, 아래층 기준)를 붙여 2층 밀기 걸음 정책에 묻고(`PushStepRequest`) 답한 깊이만큼 더 민다. 정책이
+    그만이라 하면 그친다 (꼭 빼야 하는 블록이면 그만을 받지 않고 가장 작은 걸음을 민다). 첫 걸음 free_mm(닿지 않을
+    거리)은 묻지 않고 간다: 시뮬레이션 학습도 거기서 처음 묻는다. 한 걸음은 max_step_mm으로, 깊이는 트윈 끝면 너머
+    reach_mm로 자른다 (안전 틀, 0007의 8). 지킴이가 걸리면(안전 그물) 그 걸음을 남기고 그친다. 기록의 command_mm은 한
+    걸음의 끝(max_step_mm)이다. 걸음마다의 물음과 답은 정책 실행기의 결정 기록에 남는다."""
+    view = tap_view(layer, index, sign)
+    yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
+    moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
+    start = moved.tcp
+    if shift_mm is not None and math.hypot(*shift_mm) > 0.05:
+        if start is None:
+            raise ValueError(f"{view}의 끝점을 모른다: 트윈 옮김만큼 옮겨 설 수 없다")
+        start = _offset(start, shift_mm)
+        yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
+    if start is None:
+        raise ValueError(f"{view}의 끝점을 모른다: 미는 쪽으로 곧게 갈 수 없다")
+    layers = scene_layers(scene)
+    allowed = [Contact(part="fingers", other=slot_name(layer, index))]
+    back = Line(to=start, margins=margins, allowed=allowed, exit_to=start)
+    slot = Slot.model_validate({"layer": layer, "index": index})
+
+    def at(depth: float) -> Pose:
+        return _offset(start, (push_mm[0] * depth, push_mm[1] * depth, push_mm[2] * depth))
+
+    before = yield from ask(Look(view=view, what="before", scene=scene), Seen)
+    steps: list[TapStep] = []
+    readings: list[PushReading] = []
+    pushed: list[float] = []
+    end = gap_mm + reach_mm
+    out = False
+    """손가락이 출발 자리를 떠나 있다"""
+    try:
+        yield from ask(
+            Line(to=at(free_mm), speed_mm_s=speed_mm_s, margins=margins, exit_to=start), Moved
+        )
+        out, reached = True, free_mm
+        while reached < end - 1e-9:
+            answer = yield from ask(
+                PushStepRequest(
+                    rules=rules,
+                    slot=slot,
+                    must_extract=must_extract,
+                    middle=index == 0,
+                    readings=list(readings),
+                    steps_mm=list(pushed),
+                    pushed_mm=reached - gap_mm,
+                ),
+                PushStepAnswer,
+            )
+            if answer.action == "stop" and not must_extract:
+                break
+            step = MIN_STEP_MM if answer.action == "stop" else answer.step_mm
+            depth = min(reached + min(max(step, MIN_STEP_MM), max_step_mm), end)
+            if not out:  # 앞 걸음까지 이미 가 본 깊이는 지킴이 없이
+                yield from ask(
+                    Line(
+                        to=at(reached),
+                        speed_mm_s=speed_mm_s,
+                        allowed=allowed,
+                        margins=margins,
+                        exit_to=start,
+                    ),
+                    Moved,
+                )
+            done = yield from ask(
+                GuardedLine(
+                    to=at(depth),
+                    speed_mm_s=speed_mm_s,
+                    load_change_percent=guard_percent,
+                    allowed=allowed,
+                    margins=margins,
+                    exit_to=start,
+                ),
+                Guarded,
+            )
+            pushed.append(depth - reached)
+            reached = depth
+            # 출발 자리로 돌아와 앞 장과 같은 카메라 자리에서 본다 (`push_watched`와 같은 까닭)
+            yield from ask(back, Moved)
+            out = False
+            seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+            aligned = "unaligned" not in seen.warnings
+            steps.append(
+                TapStep(
+                    finger_mm=depth,
+                    blocked=done.tripped,
+                    t_ms=seen.t_ms,
+                    aligned=aligned,
+                    moves=seen.moves,
+                )
+            )
+            readings.append(push_reading(watch(seen.moves, layers, block) if aligned else None))
+            if done.tripped:
+                break
+        if out:
+            yield from ask(back, Moved)
+            out = False
+    except Stopped:
+        raise  # 보호 정지: 판 도구가 쉬는 자세로 보내고 토크를 끈다
+    except Exception:
+        # 길이 막혔거나 장을 못 받았다: 출발 자리로 곧게 나온 뒤 올린다 (흐름이 실패한 시도로 남기고 이어 간다)
+        yield from ask(back, Moved)
+        raise
+    after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
+    record = TapRecord(
+        n=n,
+        block=block,
+        slot=slot,
+        sign=1 if sign > 0 else -1,
+        method="arm",
+        command_mm=max_step_mm,
+        gap_mm=gap_mm,
+        finger_mm=max((s.finger_mm for s in steps), default=free_mm),
         camera=after.camera,
         still=bool(before.still),
         t_before=before.t_ms,

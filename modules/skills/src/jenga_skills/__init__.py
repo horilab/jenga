@@ -32,6 +32,8 @@ from jenga_skills.scene import block_box, game_scene, pick_area_scene, stale_tow
 from jenga_skills.stack import Stacked, stack
 from jenga_skills.tap import (
     Watch,
+    push_reading,
+    push_steps,
     push_watched,
     scene_layers,
     tap_arm,
@@ -70,7 +72,9 @@ __all__ = [
     "place_tool",
     "place_top",
     "pull_out",
+    "push_reading",
     "push_start",
+    "push_steps",
     "push_watched",
     "relook",
     "scene_layers",

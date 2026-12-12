@@ -31,6 +31,10 @@ from jenga_msgs.look import (
 from jenga_msgs.move import MoveSeen
 from jenga_msgs.policy import (
     Probe,
+    PushAction,
+    PushReading,
+    PushStepAnswer,
+    PushStepRequest,
     Scored,
     SelectAnswer,
     SelectRequest,
@@ -81,6 +85,10 @@ __all__ = [
     "PlaceTower",
     "PoseTable",
     "Probe",
+    "PushAction",
+    "PushReading",
+    "PushStepAnswer",
+    "PushStepRequest",
     "RulesUsed",
     "SceneBlock",
     "SceneState",
