@@ -550,6 +550,7 @@ def main() -> None:
     t.add_argument("--iterations", type=int, default=300)
     t.add_argument("--envs", type=int, default=16)
     t.add_argument("--steps", type=int, default=32)
+    t.add_argument("--lr-end", type=float, default=None, help="학습률을 이 값까지 곧게 줄인다")
     e = sub.add_parser("eval")
     e.add_argument("--policy", type=Path)
     e.add_argument("--episodes", type=int, default=512)
@@ -561,7 +562,9 @@ def main() -> None:
     e.add_argument("--shuffle", action="store_true", help="배운 정책을 읽기 칸을 섞어서도 돌린다")
     args = parser.parse_args()
     if args.command == "train":
-        config = PPOConfig(envs=args.envs, steps=args.steps, iterations=args.iterations)
+        config = PPOConfig(
+            envs=args.envs, steps=args.steps, iterations=args.iterations, lr_end=args.lr_end
+        )
         train(
             make_env,
             config,

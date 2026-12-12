@@ -51,6 +51,8 @@ class PPOConfig:
     epochs: int = 4
     minibatch: int = 256
     lr: float = 3e-4
+    lr_end: float | None = None
+    """있으면 학습률을 모으기마다 lr에서 이 값까지 곧게 줄인다 (PPO의 흔한 설정: 끝에서 덜 흔들린다)"""
     entropy: float = 0.01
     value_coef: float = 0.5
     max_grad_norm: float = 0.5
@@ -205,6 +207,10 @@ def train(
         with (out / "log.jsonl").open("a", encoding="utf-8") as logfile:
             for it in range(1, config.iterations + 1):
                 t0 = time.time()
+                if config.lr_end is not None:
+                    frac = (it - 1) / max(1, config.iterations - 1)
+                    for group in opt.param_groups:
+                        group["lr"] = config.lr + (config.lr_end - config.lr) * frac
                 buf_o = np.zeros((T, n, obs.shape[1]), np.float32)
                 buf_p = np.zeros((T, n, priv.shape[1]), np.float32)
                 buf_m = np.zeros((T, n, mask.shape[1]), bool)
