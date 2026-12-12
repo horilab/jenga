@@ -3,7 +3,10 @@
 - 처음 쌓은 층(1 ~ 층 수)에 눕혀 놓인 블록은 높이로 층에, 가로 자리로 -1·0·1에 맞춘다. 길이 방향으로 움직인 길이가 나온
   길이다 (민 블록, 사람이 밀다 그만둔 블록). 블록 자세는 x가 층의 길이 방향 + 쪽으로 오게 고쳐 낸다: 블록은 z 둘레 180°에
   같은 모양이라, 그래야 나온 길이의 부호가 보기마다 같다.
-- 자리에 맞지 않는 블록은 처음 탑의 맨 위보다 높으면 탑 위의 블록, 아니면 탑에서 떨어진 블록이다.
+- 자리에 맞지 않는 블록은 처음 탑의 맨 위보다 높으면 탑 위의 블록, 아니면 탑에서 떨어진 블록이다. 그 자리에 놓일 수
+  없는 블록은 버린다 (`rests`): 탑 위 블록은 가운데가 맨 위층 발자국 위에 있어야 서고, 탑 밖 블록은 책상에 놓였거나
+  탑에 걸쳐 있어야 한다 (2026-12-12 실물 판 1: 맨 위층 보기가 탑 가운데에서 15 cm 떨어진 허공의 위팔을 블록으로 냈고,
+  탑 위 블록으로 장면에 들어가 팔이 갇혔다. 보기 모듈도 블록 꼴이 아닌 상자를 이제 내지 않는다).
 - 같은 블록을 여러 자세에서 보면 하나로 모은다: 자리의 블록은 자리로, 나머지는 가운데끼리 가까운 것으로. 믿음이 큰 것을
   남긴다.
 - 어느 자세에서도 보지 못한 자리를 가르는 것(보이는 범위)은 아직이다. 그때까지는 믿던 블록 가운데 이번에 못 본 것을 모르는
@@ -26,6 +29,25 @@ from jenga_tower.place import FIT_YAW, FLAT_COS
 
 TURN = np.diag([-1.0, -1.0, 1.0, 1.0])
 """블록 틀을 z 둘레로 180° 돌린다 (오른쪽에서 곱한다)."""
+REST_PAD = 0.010
+"""블록이 놓일 수 있는 곳의 여유 [m]: 먼 보기의 위치 오차 몇 mm"""
+
+
+def rests(geom: TowerGeometry, params: JengaParams, block: Block) -> bool:
+    """자리에 맞지 않는 블록이 그곳에 놓일 수 있다: 처음 탑의 맨 위보다 높으면 가운데가 맨 위층 발자국(한 변이 블록 길이인
+    정사각형) 위에 있고, 그 아래면 책상에 놓였거나(가운데가 블록을 세운 높이 아래) 탑에 걸쳐 있다(가운데가 발자국에서
+    블록 반길이 안: 빠져나온 블록)."""
+    c = np.asarray(block.pose.xyz_mm, dtype=float) * 1e-3
+    d = c - geom.center
+    axis, across = geom.axis(geom.layers), geom.across(geom.layers)
+    half = params.block.length / 2 + REST_PAD
+
+    def within(reach: float) -> bool:
+        return abs(float(d @ axis)) <= reach and abs(float(d @ across)) <= reach
+
+    if c[2] > geom.layer_top(geom.layers):
+        return within(half)
+    return float(c[2]) <= half or within(half + params.block.length / 2)
 
 
 def slot_fit(
@@ -95,6 +117,8 @@ def tower_state(
             held = slots.get((layer, index))
             if held is None or fixed.confidence > held.confidence:
                 slots[(layer, index)] = fixed
+            continue
+        if not rests(geom, params, block):
             continue
         clean = block.model_copy(update={"slot": None, "protrusion_mm": None})
         (top if block.pose.xyz_mm[2] * 1e-3 > top_of_tower else off).append(clean)

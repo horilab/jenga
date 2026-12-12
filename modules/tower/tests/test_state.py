@@ -58,6 +58,32 @@ def test_blocks_seen_twice_are_gathered_and_sorted_into_top_and_off() -> None:
     assert len(state.off_tower) == 1 and state.off_tower[0].slot is None
 
 
+def test_blocks_that_could_not_rest_there_are_dropped() -> None:
+    """2026-12-12 실물 판 1: 맨 위층 보기가 탑 가운데에서 (-121, -78) mm, 꼭대기 0.1 mm 위의 허공(위팔)을 비뚤게 누운
+    블록으로 냈다. 탑 위 블록은 맨 위층 발자국 위에 있어야 하고, 탑 밖 블록은 책상에 놓였거나 탑에 걸쳐 있어야 한다."""
+    top = GEOM.layer_top(P.tower.layers)
+    arm = np.eye(4)
+    arm[:3, :3] = Pose(xyz_mm=[0, 0, 0], quat_xyzw=[0.5958, 0.2177, 0.6816, 0.3647]).to_matrix()[
+        :3, :3
+    ]
+    arm[:3, 3] = GEOM.center + np.array([-0.121, -0.078, top + 0.0001])
+    floating = np.eye(4)
+    floating[:3, 3] = GEOM.center + np.array([0.20, 0.0, 0.12])
+    c, s = np.cos(np.radians(30.0)), np.sin(np.radians(30.0))
+    twist = np.eye(4)
+    twist[:2, :2] = [[c, -s], [s, c]]
+    sticking = GEOM.T_cell_slot(5, 0) @ twist  # 30° 비틀려 자리에 맞지 않지만 탑에 걸쳐 있다
+    on_top = spot_block(GEOM, P.tower.layers + 1, 0, 1, P.top.overhang)
+    on_top[2, 3] = top + P.block.thickness / 2
+    state = tower_state(
+        GEOM, P, [block(arm, 1e-13), block(floating), block(sticking), block(on_top)], t_ms=1
+    )
+    assert len(state.top) == 1, "발자국 위의 블록만 탑 위에 남는다"
+    assert state.top[0].pose.xyz_mm[2] == pytest.approx((top + P.block.thickness / 2) * 1e3)
+    assert len(state.off_tower) == 1, "허공에 뜬 블록은 버리고, 탑에 걸친 비틀린 블록은 남긴다"
+    assert state.off_tower[0].pose.xyz_mm[2] == pytest.approx(sticking[2, 3] * 1e3)
+
+
 def test_the_height_counts_what_stands_on_top() -> None:
     built = GEOM.built_state()
     assert height_layers(GEOM, P, built) == 13

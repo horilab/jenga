@@ -3,8 +3,18 @@ from pathlib import Path
 import numpy as np
 from modules.perception.tests.scene import Drawn, K, block, draw, look_at
 
+from horilab_vision.boxes import BoxFit
 from horilab_vision.models import Piece
-from jenga_perception.far import Region, Segment, outline_crop, see_far, vote
+from jenga_perception.far import (
+    RMS_SCALE,
+    SIZE_SCALE,
+    Region,
+    Segment,
+    block_shaped,
+    outline_crop,
+    see_far,
+    vote,
+)
 from jenga_perception.hold import Hold, middle
 from jenga_tower import load_params
 
@@ -74,6 +84,20 @@ def test_tower_blocks_come_back_from_depth_and_pieces() -> None:
     q = seen.quality
     assert q is not None and q.pixels > 1000 and q.depth_read > 0.99 and q.depth_match is None
     assert q.distance_mm is not None and 150 < q.distance_mm < 260
+
+
+def test_a_box_that_does_not_fit_the_block_shape_is_not_a_block() -> None:
+    """2026-12-12 실물 판 1: 하얀 위팔을 블록 면으로 본 상자는 믿음 1e-13이었다. 그 판의 진짜 블록은 가장 낮은 믿음이
+    0.057이라 크기 차 6.8 mm, rms 1.7 mm 아래다."""
+
+    def fit(size_error: float, rms: float) -> BoxFit:
+        return BoxFit(
+            T=np.eye(4), measured=(True, True, True), faces=(), rms=rms, size_error=size_error
+        )
+
+    assert block_shaped(fit(0.0068, 0.0017)), "그 판에서 가장 덜 믿은 진짜 블록의 한계"
+    assert not block_shaped(fit(4 * SIZE_SCALE, 0.0005)), "크기가 블록과 16 mm 다르다"
+    assert not block_shaped(fit(0.002, 4 * RMS_SCALE)), "면이 평평하지 않다 (원통)"
 
 
 def test_pieces_must_show_in_more_than_half_the_frames() -> None:

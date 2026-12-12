@@ -6,7 +6,7 @@
 3. 분할 모델이 장마다 면 조각을 낸다. 장 사이에 같은 부류로 IoU 0.5 넘게 겹치는 조각을 묶어, 반 넘는 장에 나온
    묶음만 쓴다 (화소도 반 넘게 칠해진 곳만): "답은 장마다 낸 값의 가운데 값"(0006의 2의 1)을 조각에서 지킨다.
 4. 조각마다 깊이 점에 평면을 맞추고 블록 크기의 상자를 맞춘다 (horilab_vision.boxes). 블록은 보통 눕혀 있어 두께
-   축을 위로 본다.
+   축을 위로 본다. 블록 꼴이 아닌 상자(크기 차나 면 rms가 너무 큰 것, `NOT_A_BLOCK`)는 내지 않는다.
 5. 끝면이 보이는 블록은 줄로도 읽어(stripes) 두 읽기가 같은 끝면을 내는지 본다 (0006의 2의 5, 홈 사이보다 좁은
    params의 same_end 안): 같으면 믿음을 그대로 두고, 줄을 못 읽으면 NO_LINE배, 다르면 DIFFER배에 경고를 낸다.
 6. 믿음 = 모델 점수 × 나온 장의 몫 × 평면이 고른 정도 × 크기가 맞는 정도 × 5의 몫.
@@ -43,6 +43,12 @@ MIN_OUTLINE = 2000  # 윤곽이 이 화소보다 작으면 볼 것이 없다 (�
 MIN_POINTS = 30  # 평면을 맞출 깊이 점의 최소 수
 RMS_SCALE = 0.001  # 평면 rms가 이만큼이면 믿음 e^-1배
 SIZE_SCALE = 0.004  # 보인 길이와 블록 크기의 차가 이만큼이면 믿음 e^-1배
+NOT_A_BLOCK = 3.0
+"""크기 차가 SIZE_SCALE의, 면 rms가 RMS_SCALE의 이만큼 배를 넘는 상자는 블록 꼴이 아니라 블록으로 내지 않는다 (12 mm,
+3 mm: 그 항 하나만으로 믿음 e^-9배 아래). 2026-12-12 실물 판 1: 장면 없이 넓힌 볼 곳(값 파일 탑 자리 ±80 mm)으로 맨 위층을
+내려다본 장에서 모델이 하얀 위팔을 블록 면으로 보았고, 상자가 맞지 않았는데(믿음 1e-13) 블록으로 냈다. 게임이 그것을 탑
+위 블록으로 장면에 넣어, 팔이 선 자리가 막혀 어디로도 못 갔다. 그 판의 진짜 블록 25개는 가장 낮은 믿음이 0.057이라 항마다
+크기 차 6.8 mm, rms 1.7 mm 아래여서 다 남는다"""
 NO_LINE, DIFFER = 0.8, 0.5
 TABLE_BAND = 0.03  # 책상 높이를 재는 띠: 볼 곳 둘레 이만큼
 PAD = 0.01  # 볼 곳의 옆 여유: 블록 가운데와 면의 점이 이 밖이면 버린다
@@ -260,6 +266,11 @@ def end_reading(
     return read, "agree" if gap <= params.look.same_end else "differ"
 
 
+def block_shaped(fit: BoxFit) -> bool:
+    """맞춘 상자가 블록 꼴이다: 보인 길이와 블록 크기의 차, 면 평면의 rms가 블록이라 볼 수 있는 안이다 (`NOT_A_BLOCK`)."""
+    return fit.size_error <= NOT_A_BLOCK * SIZE_SCALE and fit.rms <= NOT_A_BLOCK * RMS_SCALE
+
+
 def confidence(fit: BoxFit, agreement: Agreement) -> float:
     score = max(f.score for f in fit.faces)
     flat = math.exp(-((fit.rms / RMS_SCALE) ** 2))
@@ -298,7 +309,7 @@ def see_far(
         size = np.array([params.block.length, params.block.width, params.block.thickness])
         faces = faces_of(voted, depth, hold.K, hold.T_cam, crop, region)
         for fit in fit_boxes(faces, size, up=Z, up_axis=2):
-            if not inside(fit.T[None, :3, 3], region)[0]:
+            if not inside(fit.T[None, :3, 3], region)[0] or not block_shaped(fit):
                 continue
             read, agree = end_reading(fit, hold, params, size)
             if agree == "differ" and "readings_differ" not in warnings:
