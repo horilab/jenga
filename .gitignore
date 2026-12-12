@@ -6,6 +6,7 @@ docs-local/
 
 # 생성물
 build/
+MUJOCO_LOG.TXT
 
 # 대결 기록, 데이터셋, 모델. 비공개로 NAS에 둔다 (horibot 0046의 3)
 records/
