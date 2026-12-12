@@ -4,6 +4,7 @@
 (`params/jenga.toml`의 [sim]). 홈 있는 모양은 기본으로 넣지 않는다: 미는 손가락은 블록 끝면만 밀어 바깥 상자로 된다.
 """
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import mujoco
@@ -13,10 +14,12 @@ from numpy.typing import NDArray
 from jenga_sim.blocks import TOUCH_BIT, WORLD_BIT, block_mjcf, block_names, quat_wxyz
 from jenga_tower import JengaParams, TowerGeometry, place_target
 
-PUSHER_HALF = (0.005, 0.004, 0.004)
-"""미는 손가락의 반크기 [m]: 미는 쪽 10 mm, 옆과 위아래 8 mm (손가락 끝을 어림한 상자)"""
+PUSHER_HALF = (0.005, 0.005, 0.0065)
+"""미는 손가락의 반크기 [m]: 미는 쪽·옆 10 mm, 위아래 13 mm (실물 손가락 세로, 2026-12-09 밀기 판의 `FINGER_HW` 6.5 mm)"""
 PUSHER_HOME = (0.0, 0.0, 1.0)
 """쓰지 않을 때 미는 손가락을 두는 곳: 탑 위 멀리"""
+TOUCH_MARGIN = 0.001
+"""손가락 닿음 센서의 자리를 손가락보다 키운 양 [m]: 닿는 점이 손가락 겉면에 생긴다"""
 
 
 @dataclass(frozen=True)
@@ -33,43 +36,63 @@ class Push:
     """다른 블록이 가장 많이 움직인 거리 [m]"""
 
 
-def env_mjcf(params: JengaParams, poses: dict[str, NDArray[np.float64]], *, grooves: bool) -> str:
-    """탑만 환경의 MJCF: 블록 조각에 한 걸음, 책상, 미는 손가락을 더한다."""
-    blocks = block_mjcf(params, poses, grooves=grooves, solref_time=params.sim.contact_time)
+def env_mjcf(
+    params: JengaParams,
+    poses: dict[str, NDArray[np.float64]],
+    *,
+    grooves: bool,
+    surfaces: Mapping[str, Sequence[float]] | None = None,
+) -> str:
+    """탑만 환경의 MJCF: 블록 조각에 한 걸음, 책상, 닿음 센서를 단 미는 손가락을 더한다."""
+    blocks = block_mjcf(
+        params, poses, grooves=grooves, solref_time=params.sim.contact_time, surfaces=surfaces
+    )
     s = params.sim
     pusher_affinity = TOUCH_BIT if grooves else 1
     option = (
         f'  <option timestep="{s.timestep:.6g}" integrator="implicitfast" cone="elliptic"'
         ' impratio="10"/>\n'
     )
+    touch = " ".join(f"{h + TOUCH_MARGIN:.6g}" for h in PUSHER_HALF)
     world = (
         f'    <geom name="desk" type="plane" size="2 2 0.01" contype="{WORLD_BIT}" conaffinity="1"'
         f' friction="{s.desk_friction:.6g} 0.005 0.0001" rgba="0.35 0.25 0.2 1"/>\n'
         f'    <body name="pusher" mocap="true" pos="{" ".join(map(str, PUSHER_HOME))}">\n'
         f'      <geom name="pusher" type="box" size="{" ".join(map(str, PUSHER_HALF))}"'
         f' contype="0" conaffinity="{pusher_affinity}" rgba="0.2 0.4 0.9 1"/>\n'
+        f'      <site name="pusher" type="box" size="{touch}" group="4"/>\n'
         "    </body>\n"
     )
     head = '<mujoco model="jenga-blocks">\n'
     assert blocks.startswith(head) and "  <worldbody>\n" in blocks
     xml = '<mujoco model="jenga-tower">\n' + option + blocks.removeprefix(head)
-    return xml.replace("  <worldbody>\n", "  <worldbody>\n" + world, 1)
+    xml = xml.replace("  <worldbody>\n", "  <worldbody>\n" + world, 1)
+    sensor = '  <sensor>\n    <touch name="pusher" site="pusher"/>\n  </sensor>\n'
+    return xml.replace("</mujoco>\n", sensor + "</mujoco>\n")
 
 
 class TowerEnv:
     """탑만 환경. `place`로 블록을 놓고, `run`으로 시간을 보내고, `push`로 민다."""
 
     def __init__(
-        self, params: JengaParams, poses: dict[str, NDArray[np.float64]], *, grooves: bool = False
+        self,
+        params: JengaParams,
+        poses: dict[str, NDArray[np.float64]],
+        *,
+        grooves: bool = False,
+        surfaces: Mapping[str, Sequence[float]] | None = None,
     ) -> None:
+        """surfaces는 블록마다 받침점 높이 (`block_mjcf`). 그 높이로 쌓은 자리는 `tower_layout(..., surfaces)`가 낸다."""
         self.params = params
         self.geom = TowerGeometry(params)
         self.names = block_names(params)
-        self.model = mujoco.MjModel.from_xml_string(env_mjcf(params, poses, grooves=grooves))
+        self.model = mujoco.MjModel.from_xml_string(
+            env_mjcf(params, poses, grooves=grooves, surfaces=surfaces)
+        )
         self.data = mujoco.MjData(self.model)
         self._qpos = {n: int(self.model.jnt_qposadr[self.model.joint(n).id]) for n in self.names}
         self._body = {n: self.model.body(n).id for n in self.names}
-        self._pusher_geom = self.model.geom("pusher").id
+        self._touch = int(self.model.sensor_adr[self.model.sensor("pusher").id])
         self.place(poses)
 
     @property
@@ -100,15 +123,9 @@ class TowerEnv:
             out[name] = T
         return out
 
-    def _pusher_force(self) -> float:
-        total = 0.0
-        wrench = np.zeros(6)
-        for i in range(self.data.ncon):
-            contact = self.data.contact[i]
-            if self._pusher_geom in (contact.geom1, contact.geom2):
-                mujoco.mj_contactForce(self.model, self.data, i, wrench)
-                total += abs(wrench[0])
-        return total
+    def pusher_force(self) -> float:
+        """미는 손가락이 받는 닿음 힘(수직 성분의 합) [N]: 손가락의 닿음 센서."""
+        return float(self.data.sensordata[self._touch])
 
     def push(
         self, layer: int, index: int, depth: float, *, speed: float = 0.01, gap: float = 0.005
@@ -128,7 +145,7 @@ class TowerEnv:
         for k in range(1, steps + 1):
             self.data.mocap_pos[0] = start + axis * travel * k / steps
             mujoco.mj_step(self.model, self.data)
-            if (f := self._pusher_force()) > 0.0:
+            if (f := self.pusher_force()) > 0.0:
                 forces.append(f)
         self.data.mocap_pos[0] = PUSHER_HOME
         after = self.poses()

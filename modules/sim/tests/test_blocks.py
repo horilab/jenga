@@ -1,4 +1,5 @@
-"""블록 조각: 이름, 무게, 마찰, 닿는 비트가 약속대로이고, 홈 모양이 설계 치수를 따른다 (0003의 9의 단계 4)."""
+"""블록 조각: 이름, 무게, 마찰, 닿는 비트가 약속대로이고, 홈 모양이 설계 치수를 따른다 (0003의 9의 단계 4).
+받침점은 설계 윗면에 있고, 블록마다 준 높이만큼 오르내린다."""
 
 from pathlib import Path
 
@@ -11,9 +12,13 @@ from jenga_sim import (
     GROOVE_CONTYPE,
     OUTER_CONAFFINITY,
     OUTER_CONTYPE,
+    SUPPORT_CONAFFINITY,
+    SUPPORT_CONTYPE,
     block_mjcf,
     block_names,
     grasp_opening,
+    support_points,
+    surface_heights,
     tower_layout,
 )
 from jenga_tower import load_params
@@ -23,9 +28,10 @@ P = load_params(ROOT / "params" / "jenga.toml")
 
 
 def compile_one(grooves: bool = True) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    """블록 조각을 만들고 자리만 셈한다 (블록이 모두 원점에 겹쳐 있어 닿음은 셈하지 않는다)."""
     model = mujoco.MjModel.from_xml_string(block_mjcf(P, grooves=grooves))
     data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
+    mujoco.mj_kinematics(model, data)
     return model, data
 
 
@@ -38,16 +44,60 @@ def test_bodies_are_named_and_weighed_as_promised() -> None:
         assert body.mass[0] == pytest.approx(0.01193)
         assert model.joint(name).type[0] == mujoco.mjtJoint.mjJNT_FREE
     outer = model.geom("block00/outer")
-    assert outer.size == pytest.approx([0.0375, 0.0125, 0.009])
+    assert outer.size == pytest.approx([0.0375, 0.0125, 0.0085]), "윗면만 1 mm 낮춘 상자"
+    assert outer.pos == pytest.approx([0.0, 0.0, -0.0005]), "밑면은 설계대로"
     assert outer.friction[0] == pytest.approx(0.2)
     assert (outer.contype[0], outer.conaffinity[0]) == (OUTER_CONTYPE, OUTER_CONAFFINITY)
+    support = model.geom("block00/support0")
+    assert (support.contype[0], support.conaffinity[0]) == (SUPPORT_CONTYPE, SUPPORT_CONAFFINITY)
+    assert support.friction[0] == pytest.approx(0.2)
     groove = model.geom("block00/bottom")
     assert (groove.contype[0], groove.conaffinity[0]) == (GROOVE_CONTYPE, GROOVE_CONAFFINITY)
 
 
-def test_without_grooves_a_block_is_one_box() -> None:
+def test_without_grooves_a_block_is_one_box_and_twelve_supports() -> None:
     model, _ = compile_one(grooves=False)
-    assert model.ngeom == 39
+    assert model.ngeom == 39 * 13
+
+
+def test_supports_carry_the_block_above_at_the_design_top() -> None:
+    """받침점 꼭대기가 설계 윗면이고, 위층 블록이 얹히는 세 자리(가운데와 양옆 26 mm)마다 위 블록 안과 홈 입구 밖에
+    2×2로 있다. 위 블록이 받는 점이 한 줄에 서지 않는다."""
+    model, data = compile_one(grooves=False)
+    top = P.block.thickness / 2
+    radius = float(model.geom("block00/support0").size[0])
+    tops = [data.geom_xpos[model.geom(f"block00/support{k}").id][2] + radius for k in range(12)]
+    assert tops == pytest.approx([top] * 12, abs=1e-9)
+    pitch = P.block.width + P.stack.gap
+    points = support_points(P)
+    for c in (-pitch, 0.0, pitch):
+        under = [(x, y) for x, y in points if abs(x - c) < P.block.width / 2]
+        assert len(under) == 4
+        assert len({x for x, _ in under}) == 2 and len({y for _, y in under}) == 2
+        assert all(abs(y) > P.groove.half_width for _, y in under)
+
+
+def test_surfaces_raise_and_lower_the_supports() -> None:
+    """블록마다 준 높이는 만들 때 들어간다: 두께 +0.2 mm, 가운데가 0.1 mm 높게 휜 블록."""
+    heights = surface_heights(P, thickness=0.0002, bow=0.0001)
+    model = mujoco.MjModel.from_xml_string(
+        block_mjcf(P, grooves=False, surfaces={"block00": heights})
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    radius = float(model.geom("block00/support0").size[0])
+    top = P.block.thickness / 2
+    got = [
+        data.geom_xpos[model.geom(f"block00/support{k}").id][2] + radius - top for k in range(12)
+    ]
+    assert got == pytest.approx(heights, abs=1e-8), "MJCF 글의 유효 숫자 6자리 안"
+    middle = [h for (x, _), h in zip(support_points(P), heights, strict=True) if abs(x) < 0.01]
+    ends = [h for (x, _), h in zip(support_points(P), heights, strict=True) if abs(x) > 0.03]
+    assert min(middle) > max(ends) > 0.0002
+    other = data.geom_xpos[model.geom("block01/support0").id][2] + radius
+    assert other == pytest.approx(top, abs=1e-8), "높이를 주지 않은 블록은 설계대로"
+    with pytest.raises(ValueError, match="받침점 높이는 12개다"):
+        block_mjcf(P, grooves=False, surfaces={"block00": [0.0] * 6})
 
 
 def test_the_design_grasp_opening_is_the_grip_width() -> None:
@@ -113,3 +163,18 @@ def test_the_tower_layout_puts_39_blocks_in_their_slots() -> None:
     mujoco.mj_forward(model, data)
     tops = sorted(data.xpos[model.body(n).id][2] for n in block_names(P))
     assert tops[0] == pytest.approx(0.009) and tops[-1] == pytest.approx(0.009 + 12 * 0.018)
+
+
+def test_the_tower_layout_lifts_each_layer_by_the_highest_support_below() -> None:
+    names = block_names(P)
+    surfaces = {
+        names[0]: surface_heights(P, thickness=0.0002),
+        names[4]: surface_heights(P, -0.0001),
+    }
+    flat, lifted = tower_layout(P), tower_layout(P, surfaces=surfaces)
+    rise = {n: lifted[n][2, 3] - flat[n][2, 3] for n in names}
+    assert [rise[n] for n in names[:3]] == pytest.approx([0.0] * 3)
+    assert [rise[n] for n in names[3:6]] == pytest.approx([0.0002] * 3), "1층에서 가장 높은 받침점"
+    assert [rise[n] for n in names[6:9]] == pytest.approx([0.0002] * 3), (
+        "2층은 설계대로가 가장 높다"
+    )

@@ -1,7 +1,7 @@
-"""탑만 환경: 13층 탑이 서 있고, 가운데 블록을 밀면 그 블록만 나온다 (0003의 8의 블록 MJCF, 9의 단계 4).
+"""탑만 환경: 13층 탑이 서 있고, 블록마다 두께가 달라도 가만둔 탑은 흐르지 않고, 가운데 블록을 밀면 그 블록만
+나온다 (0003의 8의 블록 MJCF, 9의 단계 4).
 
-닿음 값은 블록 날 기록으로 맞출 때까지 가정이라, 숫자보다 성질을 본다: 닿음이 조금 파고들어 탑은 1 mm쯤
-가라앉고, 밀면 가장 가볍게 눌린 맨 위층 블록이 몇 mm 끌려간다 (15층 탑으로 2026-12-04 재 보기).
+닿음 값은 실물 기록으로 맞출 때까지 가정이라, 숫자보다 성질을 본다.
 """
 
 from pathlib import Path
@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jenga_sim import TowerEnv, block_names, pick_layout, tower_layout
-from jenga_tower import load_params
+from jenga_sim import TowerEnv, block_names, pick_layout, surface_heights, tower_layout
+from jenga_tower import build_order, load_params
 
 ROOT = Path(__file__).resolve().parents[3]
 P = load_params(ROOT / "params" / "jenga.toml")
@@ -35,6 +35,28 @@ def test_the_13_layer_tower_stands() -> None:
     assert displacement(start, settled) < 1.5e-3, "놓은 자리에서 조금만 가라앉는다"
     assert displacement(settled, end) < 0.1e-3, "가라앉은 뒤에는 서 있다"
     assert tilt(start, end) < np.radians(0.5)
+
+
+def test_a_tower_of_uneven_blocks_stands_still() -> None:
+    """블록마다 두께가 σ 0.1 mm로 달라 층이 조금씩 기운 탑도 가만두면 이웃 층끼리 0.1 mm 넘게 어긋나지 않는다.
+    상자 면끼리 얹던 때는 닿는 점이 걸음마다 바뀌어 3.33초에 0.3 ~ 2.5 mm 흘렀다 (2026-12-12)."""
+    rng = np.random.default_rng(6)
+    names = block_names(P)
+    surfaces = {
+        n: surface_heights(P, thickness=float(np.clip(rng.normal(0.0, 1e-4), -2.5e-4, 2.5e-4)))
+        for n in names
+    }
+    env = TowerEnv(P, tower_layout(P, surfaces=surfaces), surfaces=surfaces)
+    env.run(0.5)
+    before = env.poses()
+    env.run(2.0)
+    after = env.poses()
+    layer_of = {n: layer for n, (layer, _) in zip(names, build_order(P), strict=False)}
+    moved = {n: (after[n][:2, 3] - before[n][:2, 3]) for n in names}
+    for n in names:
+        below = [moved[b] for b in names if layer_of[b] == layer_of[n] - 1]
+        base = np.mean(below, axis=0) if below else np.zeros(2)
+        assert float(np.linalg.norm(moved[n] - base)) < 0.1e-3, n
 
 
 def test_pushing_a_centre_block_moves_only_that_block() -> None:

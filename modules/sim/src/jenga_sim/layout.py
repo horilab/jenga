@@ -3,6 +3,8 @@
 시뮬레이션은 판마다 이 자리로 다시 놓는다. 쓰지 않는 블록은 사람 손에 있는 것으로 보고 팔이 닿지 않는 곳에 둔다.
 """
 
+from collections.abc import Mapping, Sequence
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -32,13 +34,28 @@ def parked(params: JengaParams, n: int) -> list[NDArray[np.float64]]:
     return out
 
 
-def tower_layout(params: JengaParams, layers: int | None = None) -> dict[str, NDArray[np.float64]]:
-    """처음 탑을 layers층까지 쌓은 자리 (쌓는 차례대로 블록 이름을 매긴다). 나머지는 사람 손."""
+def tower_layout(
+    params: JengaParams,
+    layers: int | None = None,
+    surfaces: Mapping[str, Sequence[float]] | None = None,
+) -> dict[str, NDArray[np.float64]]:
+    """처음 탑을 layers층까지 쌓은 자리 (쌓는 차례대로 블록 이름을 매긴다). 나머지는 사람 손.
+
+    surfaces(블록마다 받침점 높이, `block_mjcf`)를 주면 층마다 아래층의 가장 높은 받침점만큼 올려 놓는다: 놓은 뒤
+    가라앉히면 위층이 그 층에서 높은 받침점들에 얹힌다.
+    """
     geom = TowerGeometry(params)
     layers = params.tower.layers if layers is None else layers
     slots = [(layer, index) for layer, index in build_order(params) if layer <= layers]
     names = block_names(params)
     poses = [place_target(geom, params, layer, index) for layer, index in slots]
+    if surfaces:
+        lift = {1: 0.0}
+        for layer in range(2, layers + 1):
+            below = [n for n, (la, _) in zip(names, slots, strict=False) if la == layer - 1]
+            lift[layer] = lift[layer - 1] + max(max(surfaces.get(n, [0.0])) for n in below)
+        for T, (layer, _) in zip(poses, slots, strict=True):
+            T[2, 3] += lift[layer]
     poses += parked(params, len(names) - len(poses))
     return dict(zip(names, poses, strict=True))
 
