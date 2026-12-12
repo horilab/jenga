@@ -2,6 +2,7 @@
 
 import itertools
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from jenga_skills import (
     Pusher,
     Reach,
     push_steps,
+    push_watched,
     scene_layers,
     slot_name,
     tap_arm,
@@ -495,6 +497,106 @@ def test_an_asked_push_takes_the_steps_the_policy_answers_and_reads_each_against
     ]  # fmt: skip
     assert [s.finger_mm for s in record.steps] == pytest.approx([5.0, 7.0, 17.0])
     assert record.command_mm == 10.0
+
+
+def _motion_before_each_change(log: Sequence[object]) -> list[object]:
+    """걸음 장·뗀 뒤 장(Look change)마다 바로 앞의 움직임 물음."""
+    out: list[object] = []
+    last: object = None
+    for q in log:
+        if isinstance(q, Line | GuardedLine | PathTo):
+            last = q
+        elif isinstance(q, Look) and q.what == "change":
+            out.append(last)
+    return out
+
+
+def _asked_push_log(script: list[str]) -> tuple[str, int, list[object], Pose]:
+    """정책이 script("push"는 2 mm, "stop"은 그만)대로 답하는 보며 밀기: (그친 까닭, 걸음 수, 로봇 물음, 톡 자세)."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3})
+    answers = iter(
+        PushStepAnswer(action="push", step_mm=2.0) if a == "push" else PushStepAnswer(action="stop")
+        for a in script
+    )
+
+    def answer(q: object) -> object:
+        if isinstance(q, PushStepRequest):
+            return next(answers)
+        return f.answer(q)  # type: ignore[arg-type]
+
+    def asked_push():
+        stand = yield from watched_stand(8, -1, 1, scene, 32.0)
+        return (
+            yield from push_steps(
+                stand, 8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 6.0, 10.0, 3.0, 10.0, 3.0, 15.0, [],
+                rules="normal@1", must_extract=False,
+            )
+        )  # fmt: skip
+
+    pushed = run(asked_push(), answer)
+    return pushed.end, len(pushed.record.steps), list(f.robot.log), poses[view]
+
+
+@pytest.mark.parametrize("script", [["push", "push", "stop"], ["stop"]])
+def test_every_frame_of_an_asked_push_is_taken_after_standing_again_like_the_first(
+    script: list[str],
+) -> None:
+    """앞 장은 정밀하게 서서 찍는다. 걸음 장도 곧게 돌아온 뒤 같은 마지막 움직임으로 출발 자리에 다시 서서 찍는다: 직선으로만
+    돌아오면 카메라가 관절 헐거움만큼 비켜 서 기준(아래층)이 움직인 것으로 읽힌다 (12-12 실물 톡 18걸음 가운데 넷이
+    0.5 mm 넘음). 정책이 첫 물음에 그만이라 해도 뗀 뒤 장은 다시 서서 찍는다."""
+    end, steps, log, stand = _asked_push_log(script)
+    assert end == "stopped" and steps == script.count("push")
+    first = next(q for q in log if isinstance(q, PathTo))
+    assert first.precise and first.to == Named(name=tap_view(8, -1, 1))
+    before = _motion_before_each_change(log)
+    assert len(before) == steps + 1  # 걸음 장들과 뗀 뒤 장
+    for q in before:
+        assert isinstance(q, PathTo) and q.precise, "장 앞의 마지막 움직임은 정밀하게 서기다"
+        assert isinstance(q.to, ToPose)
+        assert q.to.pose.xyz_mm == pytest.approx(stand.xyz_mm)
+        assert q.to.pose.quat_xyzw == stand.quat_xyzw
+
+
+def test_every_step_frame_of_a_watched_push_is_taken_after_standing_again_like_the_first() -> None:
+    """톡 판 도구의 보며 밀기(`push_watched`)도 걸음마다 곧게 돌아온 뒤 출발 자리에 정밀하게 다시 서서 찍는다. 가짜 장은
+    과녁이 0.2 mm만 가고 아래층은 그대로라 끝(끝면 너머 2 mm)까지 간다."""
+    view = tap_view(8, -1, 1)
+    poses = dict(POSES)
+    poses[view] = next(iter(POSES.values()))
+    f = Fakes(P, poses=poses)
+    scene = _scene_of_layers({1: 1, 2: 2, 3: 3})
+
+    def answer(q: object) -> object:
+        if isinstance(q, Look) and q.what == "change":
+            f.robot.log.append(q)
+            return Seen(
+                t_ms=2,
+                still=True,
+                moves=[
+                    BlockMove(
+                        block=b, u_mm=0.2 if b == 3 else 0.0, v_mm=0.0, spread_mm=0.1, pixels=5000
+                    )
+                    for b in (1, 2, 3)
+                ],
+            )
+        return f.answer(q)  # type: ignore[arg-type]
+
+    record = run(
+        push_watched(
+            8, -1, 1, 1, 3, scene, (1.0, 0.0, 0.0), 1.5, 6.0, 2.0, 32.0, 3.0, 2.0, 3.0, 15.0, []
+        ),
+        answer,
+    )
+    assert [s.finger_mm for s in record.steps] == pytest.approx([3.0, 5.0, 7.0, 8.0])
+    before = _motion_before_each_change(f.robot.log)
+    assert len(before) == len(record.steps) + 1
+    for q in before:
+        assert isinstance(q, PathTo) and q.precise and isinstance(q.to, ToPose)
+        assert q.to.pose.xyz_mm == pytest.approx(poses[view].xyz_mm)
 
 
 def test_an_asked_push_of_a_block_that_must_come_out_does_not_take_stop_and_keeps_to_the_reach() -> (

@@ -96,6 +96,17 @@ def _offset(tcp: Pose, mm: tuple[float, float, float]) -> Pose:
     return Pose(xyz_mm=[x + mm[0], y + mm[1], z + mm[2]], quat_xyzw=tcp.quat_xyzw)
 
 
+def stand_again(back: Line, start: Pose) -> Steps[None]:
+    """민 뒤 출발 자리(start)로 곧게 돌아와(back) 앞 장과 같은 마지막 움직임으로 다시 선다 (정밀하게 서기). 걸음 장은 앞
+    장과 같은 카메라 자리에서 봐야 블록 움직임이 나오는데, 앞 장은 정밀하게 서서 찍고 걸음 장은 직선으로 돌아와 찍으면
+    마지막 움직임이 달라 관절 헐거움만큼 카메라가 비켜 선다: 12-12 실물 톡 18걸음의 아래층 옮김은 가운데 0.2 mm, 넷이
+    0.5 mm 넘었고 가장 큰 것이 1.37 mm다 (`build/run1-2026-12-12/steps_replay.py`). 같은 마지막 움직임으로 서면 같은 자리로
+    돌아오는 흩어짐이 보드에서 0.88 → 0.26 mm로 준다 (horibot `kinematics::precise::APPROACH_DEG`). 직선 이동은 정밀하게
+    서지 못해(horibot 컨트롤러) 곧게 돌아온 뒤 길 찾아 다시 선다."""
+    yield from ask(back, Moved)
+    yield from ask(PathTo(to=ToPose(pose=start), precise=True), Moved)
+
+
 def _ladder(start: float, end: float, free: float, step: float) -> list[float]:
     """start에서 end까지 갈 자리: 첫 걸음은 free(끝면에 닿지 않을 만큼, 0이면 step), 그다음은 step씩, 마지막은 end."""
     out: list[float] = []
@@ -328,10 +339,10 @@ def push_watched(
     """보며 밀기 (2026-12-11 사용자: 톡을 따로 완성하지 않고 밀기의 처음 1 ~ 2 mm로 합친다). 옆 블록(장면 번호 block)의
     그리퍼 톡 자세(손가락이 트윈 끝면 gap_mm 앞, 카메라가 탑 옆면을 본다)에 서서 앞 장을 찍고, 그리퍼는 open_mm 그대로 팔을
     미는 쪽(push_mm, 셀 단위 벡터)으로 처음 free_mm, 그 뒤 step_mm씩 트윈 끝면 너머 reach_mm까지 보낸다. 걸음마다 출발
-    자리로 곧게 돌아와 앞 장과 같은 카메라 자리에서 장을 보고(`watch`: 기준 층을 빼면 과녁·이웃이 민 양이 나온다)
-    `watch_stop`의 까닭이 있으면 그친다. 못 본 걸음 뒤에는 더 가지 않는다. 첫 걸음 뒤는 앞 걸음까지 간 깊이를 지킴이 없이,
-    새로 미는 step만 지킴이 직선(안전 그물)으로 간다. 마지막 걸음 장이 뗀 뒤 장이다. shift_mm은 톡 자세에 선 뒤 더 옮겨 설
-    트윈 고침이다."""
+    자리로 곧게 돌아와 앞 장과 같은 마지막 움직임으로 다시 서서(`stand_again`) 장을 보고(`watch`: 기준 층을 빼면 과녁·이웃이
+    민 양이 나온다) `watch_stop`의 까닭이 있으면 그친다. 못 본 걸음 뒤에는 더 가지 않는다. 첫 걸음 뒤는 앞 걸음까지 간
+    깊이를 지킴이 없이, 새로 미는 step만 지킴이 직선(안전 그물)으로 간다. 마지막 걸음 장이 뗀 뒤 장이다. shift_mm은 톡
+    자세에 선 뒤 더 옮겨 설 트윈 고침이다."""
     view = tap_view(layer, index, sign)
     yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
     moved = yield from ask(PathTo(to=Named(name=view), precise=True), Moved)
@@ -387,7 +398,7 @@ def push_watched(
             reached = depth
             # 출발 자리로 돌아와 앞 장과 같은 카메라 자리에서 본다: 민 채로 보면 카메라가 탑 옆면을 비스듬히 보며 같이
             # 움직여 장 안의 자리마다 옮김이 달라, 가만있는 과녁도 움직인 것으로 읽혔다 (C7 가짜 리허설, 10 mm 갈 때 0.9 mm)
-            yield from ask(back, Moved)
+            yield from stand_again(back, start)
             seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
             aligned = "unaligned" not in seen.warnings
             steps.append(
@@ -627,7 +638,7 @@ def push_steps(
             pushed.append(depth - reached)
             reached = depth
             # 출발 자리로 돌아와 앞 장과 같은 카메라 자리에서 본다 (`push_watched`와 같은 까닭)
-            yield from ask(back, Moved)
+            yield from stand_again(back, start)
             out = False
             seen = yield from ask(Look(view=view, what="change", scene=scene), Seen)
             aligned = "unaligned" not in seen.warnings
@@ -645,7 +656,7 @@ def push_steps(
                 end_why = "tripped"
                 break
         if out:
-            yield from ask(back, Moved)
+            yield from stand_again(back, start)
             out = False
         after = yield from ask(Look(view=view, what="change", scene=scene), Seen)
     except Stopped:
