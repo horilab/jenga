@@ -9,7 +9,7 @@
 장을 stride장마다 하나씩 scale배로 줄여 넣는다. 손마다 점 21개(원래 장의 픽셀), 왼손·오른손, 점수를 낸다.
 탑 둘레에 손이 들고 나는 때를 가르는 것은 이 결과와 장을 보고 적은 정답으로 따로 한다.
 
-    uv run --script hands.py <영상 또는 영상이 하나 든 폴더> <결과 폴더> [--stride 1] [--scale 0.5]
+    uv run --script hands.py <영상 또는 영상이 하나 든 폴더> <결과 폴더> [--stride 1] [--scale 0.5] [--confidence 0.5]
 
 결과 폴더: hands.npz (t 초, 점 [장, 손 2, 21, xyz], 손 [장, 2] 0 왼손·1 오른손·-1 없음, 점수 [장, 2]),
 hands.csv (장마다 손 수와 손을 감싸는 상자), result.json (장 수, 손이 보인 장 수, 처리 빠르기, 모델 지문).
@@ -52,6 +52,8 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--stride", type=int, default=1)
     parser.add_argument("--scale", type=float, default=0.5)
+    # 손 찾기·있음·따라가기 문턱 (MediaPipe 기본 0.5)
+    parser.add_argument("--confidence", type=float, default=0.5)
     args = parser.parse_args()
     video = video_of(args.video)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -65,6 +67,9 @@ def main() -> None:
         base_options=mp_tasks.BaseOptions(model_asset_path=str(model)),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2,
+        min_hand_detection_confidence=args.confidence,
+        min_hand_presence_confidence=args.confidence,
+        min_tracking_confidence=args.confidence,
     )
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -136,6 +141,7 @@ def main() -> None:
         "frames_per_s": round(len(times) / seconds, 1),
         "stride": args.stride,
         "scale": args.scale,
+        "confidence": args.confidence,
         "model_sha256": digest,
         "mediapipe": mp.__version__,
     }
