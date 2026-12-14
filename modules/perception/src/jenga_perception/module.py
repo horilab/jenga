@@ -6,6 +6,8 @@
 
 - 키 `<응용>/perception/look`(`jenga_msgs.look_key`)에서 묻고 답한다. 답마다 `<응용>/perception/seen`으로 다시 낸다:
   묻고 답은 기록기에 가지 않는다 (0003의 6).
+- 장은 물음을 받은 뒤 팔이 가라앉은 창(0.3 s 동안 관절마다 0.10° 안, horibot 0053의 3) 뒤에 찍힌 것만 쓴다
+  (`jenga_perception.settle`). 이미 서 있었으면 물은 때 뒤의 장이다.
 - 먼 보기(pick_area, tower, whole, end_face, out_end): 물음을 받은 뒤 찍힌 버티기 하나(`bus_hold`, 장 수는 물음의
   frames나 params `[look] frames`) → 사진마다 책상 평면으로 카메라 자리 고침 → 분할 모델 + 깊이 상자(`see_far`). 고친
   양이 한계를 넘으면(`fix.too_large`) 블록을 내지 않고 `table_height`를 단다: 다른 자리에서 다시 보는 것은 판단이
@@ -144,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     from horilab_vision.models import load_seg
     from jenga_perception.change import bus_shots
     from jenga_perception.hold import bus_hold
+    from jenga_perception.settle import bus_state_watch
 
     params = load_params(args.params / "jenga.toml")
     spec, model = load_seg(args.model)
@@ -159,13 +162,17 @@ def main(argv: list[str] | None = None) -> int:
         ) as calibration,
     ):
         camera = Camera(m.session, args.camera, sender=m.name)
+        # 팔이 정말 선 뒤의 장만 쓴다 (horibot 0053의 3 가라앉은 창, jenga_perception.settle)
+        watch, state_subscriber = bus_state_watch(m.session, args.robot)
 
         def hold(tag: str, count: int) -> Held:
-            live = bus_hold(camera, calibration, after_ms=None, count=count, tag=tag)
+            live = bus_hold(
+                camera, calibration, after_ms=watch.settled_after(), count=count, tag=tag
+            )
             return Held(live.hold, bool(live.fix.too_large))
 
         changes = ChangeLooks(
-            bus_shots(camera, calibration),
+            bus_shots(camera, calibration, settle=watch.settled_after),
             half,
             match=params.look.match,
             match_min=params.look.depth_match_min,
@@ -177,4 +184,5 @@ def main(argv: list[str] | None = None) -> int:
             m.stopping.wait()
         finally:
             queryable.undeclare()
+            state_subscriber.undeclare()
     return 0

@@ -18,7 +18,9 @@ from horibot_bus.calibration import Calibration, matrix_pose
 from horibot_bus.camera import Camera, pack
 
 from horilab_runtime import free_endpoint, open_router, open_session
+from jenga_perception.change import bus_shots
 from jenga_perception.hold import HoldError, bus_hold, observe_plane
+from jenga_perception.settle import bus_state_watch
 
 W, H = 160, 120
 MODE = "160x120@5+ir"
@@ -252,6 +254,33 @@ def test_bus_hold_fixes_the_camera_with_the_table_and_observes_it(client: zenoh.
         calibration.close()
     finally:
         sub.undeclare()
+        world.close()
+
+
+def test_step_shots_ask_after_the_arm_settled(client: zenoh.Session) -> None:
+    """보며 밀기의 걸음 장도 가라앉은 창 뒤의 장을 묻는다 (horibot 0053의 3, 갈래 001 12-15)."""
+    world = FakeWorld(client)
+    try:
+        time.sleep(0.3)
+        calibration = Calibration(client, sender="test-perception", cameras=["wrist"])
+        time.sleep(0.5)
+        take = bus_shots(Camera(client, "wrist", sender="t"), calibration, settle=lambda: 1234.0)
+        take(2, "step")
+        assert world.asked[-1]["after_ms"] == 1234.0
+        calibration.close()
+    finally:
+        world.close()
+
+
+def test_state_watch_follows_the_robot_state_on_the_bus(client: zenoh.Session) -> None:
+    world = FakeWorld(client)
+    watch, subscriber = bus_state_watch(client, "horibot")
+    try:
+        time.sleep(0.6)  # 선 상태가 0.3 s 넘게 쌓인다
+        after = watch.settled_after(wait_ms=1000)
+        assert after is not None and abs(after - time.time() * 1000) < 200, "벌써 서 있으면 물은 때"
+    finally:
+        subscriber.undeclare()
         world.close()
 
 

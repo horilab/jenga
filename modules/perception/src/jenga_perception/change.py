@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -60,12 +61,18 @@ class Shots(Protocol):
     def __call__(self, count: int, tag: str) -> Shot: ...
 
 
-def bus_shots(camera: Camera, calibration: Calibration) -> Shots:
-    """실물 장: horibot 카메라 모듈에 지금 뒤의 장(깊이, 왼쪽 눈 영상)을 묻고, 마지막 장을 찍은 때의 카메라 자리를
-    캘리브레이션 도우미로 셈한다 (로봇 상태의 링크 × 값 묶음의 손-눈, horibot 0054의 5)."""
+def bus_shots(
+    camera: Camera,
+    calibration: Calibration,
+    settle: Callable[[], float | None] | None = None,
+) -> Shots:
+    """실물 장: horibot 카메라 모듈에 장(깊이, 왼쪽 눈 영상)을 묻고, 마지막 장을 찍은 때의 카메라 자리를
+    캘리브레이션 도우미로 셈한다 (로봇 상태의 링크 × 값 묶음의 손-눈, horibot 0054의 5). `settle`이 있으면 그것이 낸
+    때(가라앉은 창, `jenga_perception.settle`) 뒤의 장을, 없거나 None을 내면 지금 뒤의 장을 묻는다."""
 
     def take(count: int, tag: str) -> Shot:
-        frames = camera.frames(count, streams=["depth", "left"], tag=tag)
+        after = settle() if settle is not None else None
+        frames = camera.frames(count, after_ms=after, streams=["depth", "left"], tag=tag)
         if not frames:
             raise HoldError("장이 오지 않았다")
         grays, depths = [], []
