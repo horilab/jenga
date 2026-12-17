@@ -1,0 +1,48 @@
+# 휘는 손끝 책상 시험 미리 돌려 보기: horibot 시뮬레이션 로봇(길, IK, 장면, 잠금)과 가짜 장(끝점 높이로 셈한 휨,
+# flex_check.FakeFrames). 실물 로봇과 카메라에 붙지 않는다. 뿌리 폴더에서 띄운다.
+#
+#   uv run horilab-launch build/wt/007-tools/rnd/007-tools/flex-check-sim.toml
+
+app = "jenga"
+name = "flex-check"
+kind = "sim"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+[[process]]
+name = "sim"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_sim", "--port", "5600"]
+cwd = "../horibot"
+ready = { port = 5600 }
+start_timeout_s = 60.0
+
+[[process]]
+name = "controller"
+cmd = ["../horibot/target/release/horibot-controller", "serve", "--sim", "127.0.0.1:5600", "--auto", "--pace", "fast"]
+cwd = "../horibot"
+ready = { port = 5700 }
+
+[[process]]
+name = "robot-module"
+cmd = ["../horibot/target/release/horibot-robot-module", "serve", "--robot", "horibot", "--router", "{router}", "--controller", "ws://127.0.0.1:5700/api"]
+cwd = "../horibot"
+ready = { key = "robot/horibot/info" }
+
+# 흉내 사람: 잠금을 시뮬레이션 컨트롤러에서 푼다 (stacks/sim.toml과 같다)
+[[process]]
+name = "sim-human"
+cmd = ["python", "-c", "import subprocess, time\nwhile True:\n    subprocess.run(['../horibot/target/release/horibot-remote.exe', 'unlock'], capture_output=True)\n    time.sleep(3)"]
+ready = "started"
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "flex-check"
+cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/flex_check.py", "--fake-frames"]

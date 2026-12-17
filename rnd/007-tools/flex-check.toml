@@ -1,0 +1,45 @@
+# 휘는 손끝 책상 시험 (갈래 007, rnd/007-tools/flex_check.py): 사용자 곁, 시작 말 뒤. 뿌리 폴더(D:/Study/horilab/jenga)에서
+# 띄운다: 명령의 `/`가 든 길과 ../horibot이 뿌리를 기준으로 한다. 판 폴더는 records/games/ 아래에 생긴다.
+#
+#   uv run horilab-launch build/wt/007-tools/rnd/007-tools/flex-check.toml
+
+app = "jenga"
+name = "flex-check"
+kind = "real"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+# 보정 값(marks_px.json)을 잰 모드: 왼쪽 눈 영상이 실린다 (카메라 파이 서비스를 다시 띄우면 처음 값으로 돌아가 판마다 정한다)
+[[process]]
+name = "d405-mode"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "tools/d405_control.py", "mode", "1280x720@5+ir"]
+cwd = "../horibot"
+ready = "started"
+once = true
+
+[[process]]
+name = "robot-module"
+cmd = ["../horibot/target/release/horibot-robot-module", "serve", "--robot", "horibot", "--router", "{router}", "--controller", "ws://hori1.local:5700/api"]
+cwd = "../horibot"
+ready = { key = "robot/horibot/info" }
+
+# 손목 D405: 시험이 물은 장만 무손실로 판 폴더에 남긴다. 노출은 시험이 고른다 (고정 노출 넷을 견줌)
+[[process]]
+name = "camera-wrist"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_camera_module", "--camera", "wrist", "--source", "pi", "--host", "hori2.local", "--router", "{router}", "--record", "{run}/camera/wrist"]
+cwd = "../horibot"
+ready = { key = "camera/wrist/info" }
+stop_signal = true
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "flex-check"
+cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/flex_check.py"]
