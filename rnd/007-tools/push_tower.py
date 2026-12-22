@@ -8,10 +8,12 @@
 2. 건네받기: 탑 반대쪽(AT_MM)에서 손가락을 닫고 잠금을 건다. 사람이 도구 머리 홈을 손가락 끝에 끝까지 끼우고 잠금을 푼다 →
    홈 안에서 벌려 잡는다. 거기서 노출을 고르고 표식을 찾는다.
 3. 규칙이 허락하고, 도구로 밀 자세(tool_poses.json)와 물어 빼는 길이 있는 블록을 가운데·위층부터 --tries개까지 민다.
-   - 믿는 끝면 STAND_MM 앞에 서서 휨의 영점과 탑의 앞 장을 잡고, 1 mm씩 나아가며 걸음마다 휨(표식)과 층마다 간 양(깊이)을
-     읽는다. 판단은 `tower_feel.Judge`다: 다 밀면 물러나고, 빡빡하거나 위층이 같이 가면 물러나 다음 블록으로 간다.
+   - 믿는 끝면 STAND_FAR_MM 앞에 서서 도구 끝과 탑의 어긋남(옆, 위, 앞뒤)을 그 자리에서 재고, 그만큼 옮긴 자리의 STAND_MM 앞으로
+     가서 다시 잰다 (`tower_near`).
+   - 휨의 영점과 탑의 앞 장을 잡고, 1 mm씩 나아가며 걸음마다 휨(표식)과 층마다 간 양(깊이)을 읽는다. 판단은 `tower_feel.Judge`다: 다 밀면 물러나고, 빡빡하거나 위층이 같이 가면 물러나 다음 블록으로 간다.
    - 밀고 난 뒤 본 만큼 탑의 믿는 자리와 장면을 고친다.
-4. 돌려주기: 사람이 도구를 받으면 탑을 다시 둘러보고(그 사이 탑이 움직였을 수 있다), 맨 손가락으로 물어 빼서 위에 놓는다.
+4. 돌려주기: 사람이 도구를 받으면 네 곳에서 탑이 그 사이 옮겨졌는지 보고, 맨 손가락으로 물어 빼서 위에 놓는다 (`tower_place`:
+   실물 기록에서 잰 틀림에 맞춘 빼기와 놓기).
 5. --blocks번 되풀이하고, 끝나면 탑을 둘러봐 위에 놓인 블록을 센 뒤 쉬는 자세로 가 토크를 끈다.
 
 기록: 판 폴더의 tool/ (걸음 steps.jsonl, 표식 그림, 요약 summary.json, 그때 돈 코드). 물은 장은 카메라 모듈이 남긴다.
@@ -28,7 +30,7 @@ import math
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
+import tower_near as tn  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
     RealSight,
@@ -49,12 +52,20 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Sight,
     ToolWorld,
 )
+from tower_place import (  # pyright: ignore[reportMissingImports]
+    REAL_THICKNESS_MM,
+    ToolGame,
+    grip_at,
+    real_params,
+)
 
 from horilab_msgs import Ask, Pose, StepRecord, Steps, ask
 from horilab_robot import (
     Attach,
     Blocked,
     Box,
+    Chain,
+    Checked,
     Contact,
     Detach,
     Done,
@@ -91,11 +102,11 @@ from jenga_game.module import (
     WAIT_S,
     load_rule_sets,
 )
-from jenga_msgs import Block, GameInfo, GameStart, PoseTable, StartGame
+from jenga_msgs import Block, GameInfo, GameStart, Look, PoseTable, StartGame
 from jenga_skills import WAIT, LookFailed, Reach, go_wait
 from jenga_skills.names import TOWER, slot_name
 from jenga_skills.scene import game_scene
-from jenga_tower import JengaParams, load_params, push_frame
+from jenga_tower import JengaParams, carried, load_params, push_frame
 from jenga_tower.rules import Turn
 
 F = NDArray[np.float64]
@@ -154,8 +165,22 @@ STILL_DEG = 0.10
 STILL_LIMIT_S = 3.0
 """선 자리에서는 관절마다 SETTLE_S 동안 STILL_DEG 안에 머물 때까지 기다린다 (horibot 0053의 3과 같은 창). 12-13 실물 기록에서
 "도착" 때 손끝은 명령보다 0.7 ~ 2.9 mm 뒤에 있었고, 1 ~ 2초에 걸쳐 다가갔다"""
+TWIST_DEG = (0.0, 4.0, -4.0, 8.0, -8.0)
+"""도구를 미는 쪽에서 옆으로 비트는 각, 차례대로 해 본다 (끝은 그대로 블록 방향으로 곧게 간다). 탑이 돌아앉으면 곧게 둔 도구 뒤의
+아래팔이 뒤쪽 벽의 안전 거리 5 mm 안으로 들어간다 (12-13 실물 자리 하나, -3.74°에서 가운데 블록: 벽까지 1.7 ~ 2.8 mm)"""
+TWIST_MID_MM = 19.0
+"""비튼 도구의 축이 끝면 가운데 선과 만나는 곳 (도구 끝에서 뒤로): 다 밀면 목이 38 mm 들어가므로 그 가운데다. 들어간 목이 양쪽
+이웃에서 같은 만큼 떨어지고, 먼저 닿는 도구 끝 모서리가 끝면 가운데로 온다"""
 OFF_FACE_MM = (8.0, 5.0)
 """도구 끝(8 × 8 mm)이 끝면(25 × 18 mm) 가운데에서 벗어나도 되는 양 (옆, 위아래): 넘으면 이웃 블록을 같이 민다"""
+NEAR_OK_MM = (1.5, 1.2, 1.5)
+"""선 자리에서 잰 어긋남(옆, 위, 앞뒤)이 이 안이면 옮기지 않는다 (재는 틀림 0.4 ~ 1 mm보다 크게)"""
+NEAR_LEFT_MM = (3.5, 2.5, 4.0)
+"""NEAR_TRIES번 옮긴 뒤 이만큼 안에 남았으면 민다: 끝면의 여유(옆 8.5, 위아래 5 mm)의 절반 안"""
+NEAR_LIMIT_MM = (12.0, 6.0, 12.0)
+"""이보다 크게 어긋나 보이면 잘못 잰 것으로 보고 밀지 않는다 (12-13 실물에서 가장 큰 것: 옆 9, 위아래 3 mm). 앞뒤는 STAND_FAR_MM
+앞에서 처음 재므로 탑이 이만큼 가까워도 닿지 않는다"""
+NEAR_TRIES = 2
 ZERO_FRAMES = 10
 STEP_FRAMES = 2
 STEP_FRAMES_NOISY = 6
@@ -166,6 +191,12 @@ NEAR_PX = 14.0
 EXPOSURES_US = (5000.0, 10000.0, 20000.0, 45848.0, 80000.0)
 LOOK_EXPOSURE_US = 45848.0
 """둘러보기의 노출 (인식 모델이 본 사진과 같은 값, 게인 16): 도구 일이 끝나면 되돌린다"""
+NEAR_EXPOSURE_US = 10000.0
+"""탑 앞에서 노출을 고르기 전에 가까운 장을 남기는 노출"""
+BUMPED_MM, BUMPED_DEG = 4.0, 1.5
+"""도구를 돌려준 뒤 본 탑이 믿는 자리에서 이보다 옮겨졌으면 다시 다 둘러본다. 안이면 밀며 잰 자리를 그대로 쓴다 (12-12·13 실물 아홉
+판: 네 곳으로 찾은 자리는 0.8 mm·0.5° 안으로 되풀이되고, 게임은 2 mm·0.7° 안의 차를 고치지 않는다)"""
+HAND_BLOCK = "놓을 곳이 없습니다. 로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 주세요. 풀면 손가락을 엽니다"
 MOVED_MM = 1.0
 """믿는 자리를 고칠 만큼 간 것 (깊이의 틀림보다 크게)"""
 
@@ -180,29 +211,35 @@ def down_pose(x: float, y: float, z: float, yaw_deg: float) -> F:
     return T
 
 
-def tool_pose(frame: F, at_mm: float, up: int, block_len_m: float) -> F:
+def tool_pose(frame: F, at_mm: float, up: int, block_len_m: float, twist_deg: float = 0.0) -> F:
     """밀기 틀(frame: x가 미는 쪽, 원점이 블록 가운데)에서 도구 끝이 끝면 가운데로 at_mm 들어간 도구 끝점 자세. 도구 x(넓은
-    몸)가 세로다: up이 +1이면 위, -1이면 아래."""
+    몸)가 세로다: up이 +1이면 위, -1이면 아래. 도구 축은 미는 쪽에서 (위에서 보아 왼쪽으로) twist_deg 돌아 있다."""
     d = frame[:3, 0]
+    side = np.cross((0.0, 0.0, 1.0), d)
+    a = math.radians(twist_deg)
     T = np.eye(4)
-    T[:3, 2] = d
+    T[:3, 2] = d * math.cos(a) + side * math.sin(a)
     T[:3, 0] = (0.0, 0.0, float(up))
     T[:3, 1] = np.cross(T[:3, 2], T[:3, 0])
     face = frame[:3, 3] - d * block_len_m / 2
-    T[:3, 3] = face + d * (at_mm - TIP_BELOW_TCP_MM) * 1e-3
+    tip = face + (d * at_mm + side * TWIST_MID_MM * math.sin(a)) * 1e-3
+    T[:3, 3] = tip - T[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
     return T
 
 
-def grip_at(params: JengaParams, from_end_mm: float) -> JengaParams:
-    """나온 끝을 블록 끝에서 from_end_mm 자리에서 무는 값 묶음."""
-    return replace(params, extract=replace(params.extract, grip_from_end=from_end_mm * 1e-3))
-
-
-def foot_room_mm(frame: F, others: list[F], half_m: F) -> float:
-    """도구 몸의 앞이 옆 블록(others)에 닿기까지 도구 끝이 믿는 끝면에서 들어갈 수 있는 깊이 [mm]."""
+def foot_room_mm(frame: F, others: list[F], half_m: F, twist_deg: float = 0.0) -> float:
+    """도구 몸이 옆 블록(others)에 닿기까지 도구 끝이 믿는 끝면에서 들어갈 수 있는 깊이 [mm]. 비튼 도구는 앞 모서리와, 뒤로 갈수록
+    나가는 옆면까지 본다."""
     d = frame[:3, 0]
     side = np.cross((0.0, 0.0, 1.0), d)
     face = frame[:3, 3] - d * half_m[0]
+    # 위에서 본 몸의 테두리: (끝에서 뒤로, 옆으로) → 도구 끝이 끝면에 있을 때의 (민 쪽, 옆)
+    a, wide = math.radians(twist_deg), BODY_HALF_MM[1]
+    front = [(FOOT_MM, w) for w in np.linspace(-wide, wide, 13)]
+    flanks = [(s, w) for s in np.arange(FOOT_MM, TOOL_LEN_MM + 1.0, 2.0) for w in (-wide, wide)]
+    back, out = np.array(front + flanks).T
+    along = -back * math.cos(a) - out * math.sin(a)
+    beside = (TWIST_MID_MM - back) * math.sin(a) + out * math.cos(a)
     room = math.inf
     signs = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float)
     for T in others:
@@ -210,10 +247,31 @@ def foot_room_mm(frame: F, others: list[F], half_m: F) -> float:
         up, across = p[:, 2], p @ side
         if up.min() > BODY_HALF_MM[0] or up.max() < -BODY_HALF_MM[0]:
             continue
-        if across.min() > BODY_HALF_MM[1] or across.max() < -BODY_HALF_MM[1]:
-            continue
-        room = min(room, float((p @ d).min()) + FOOT_MM - FOOT_GAP_MM)
+        met = (beside >= across.min()) & (beside <= across.max())
+        if met.any():
+            room = min(room, float((p @ d).min() - along[met].max()) - FOOT_GAP_MM)
     return room
+
+
+@dataclass(frozen=True)
+class Stand:
+    """끝면 앞에 서서 끝까지 곧게 밀 수 있는 자세."""
+
+    q_deg: list[float]
+    up: int
+    """도구 x(넓은 몸)가 위(+1)인지 아래(-1)인지"""
+    twist: float
+    """도구를 미는 쪽에서 비튼 각 [°] (TWIST_DEG)"""
+    room_mm: float
+    """이 자세로 도구 끝이 믿는 끝면에서 들어갈 수 있는 깊이"""
+
+
+class Restand(Exception):
+    """선 자리에서 잰 만큼 옮기면 끝까지 밀 수 없다: nudge [m]만큼 옮긴 자리로 다시 설 자세를 고른다."""
+
+    def __init__(self, nudge: F, why: str) -> None:
+        super().__init__(why)
+        self.nudge = nudge
 
 
 @dataclass
@@ -226,15 +284,21 @@ class Attempt:
     verdict: str
     """`tower_feel.Verdict`나 no_pose, no_room, off_face, blocked, guard, stopping"""
     why: str = ""
+    twist_deg: float = 0.0
+    """도구를 미는 쪽에서 비튼 각"""
     off_mm: tuple[float, float] | None = None
-    """선 자리에서 도구 끝이 끝면 가운데에서 벗어난 양 (옆, 위): 잰 관절로 셈한 것"""
+    """선 자리에서 도구 끝이 겨눈 자리에서 벗어난 양 (옆, 위): 잰 관절로 셈한 것"""
+    nudge_mm: tuple[float, ...] | None = None
+    """가까이서 잰 어긋남만큼 믿는 끝면에서 옮겨 겨눈 양 (옆, 위, 앞)"""
+    near: list[dict[str, Any]] = field(default_factory=list)
+    """선 자리에서 잰 어긋남들 (`tower_near.Near`)"""
     goal_mm: float | None = None
     room_mm: float | None = None
-    """도구 몸이 탑이나 옆 블록에 닿기까지 도구 끝이 들어갈 수 있는 깊이 (믿는 끝면에서): 명령이 이것을 넘지 않는다"""
+    """도구 몸이 탑이나 옆 블록에 닿기까지 도구 끝이 들어갈 수 있는 깊이 (겨눈 끝면에서): 명령이 이것을 넘지 않는다"""
     touch_mm: float | None = None
-    """닿은 때 끝면의 자리 (믿는 끝면에서): 믿는 자리의 틀림"""
+    """닿은 때 끝면의 자리 (겨눈 끝면에서): 맞춘 뒤에도 남은 틀림"""
     block_mm: float = 0.0
-    """블록 끝면이 믿는 자리에서 간 양"""
+    """블록 끝면이 탑에 견주어 간 양"""
     depth_mm: float | None = None
     """그친 때 깊이로 잰, 그 블록이 아래층에 견주어 간 양 (block_mm과 견준다)"""
     max_flex_mm: float | None = None
@@ -285,6 +349,17 @@ class ToolArm:
         """지금 쓰는 읽개 (표식을 못 찾았으면 없다: 깊이로만 본다)"""
         self.tuned = False
         """이번에 쥔 뒤 탑 앞에서 노출을 골랐다"""
+        self.near_us = NEAR_EXPOSURE_US
+        """탑 가까이에서 깊이가 가장 많이 읽힌 노출"""
+        self.exposed_us: float | None = None
+        """지금 카메라의 노출"""
+        self.nudge: F = np.zeros(3)
+        """지금 미는 면에서 도구를 믿는 자리보다 옮겨 겨누는 양 [m] (셀): 팔이 셈과 다르게 서는 만큼"""
+        self.nudges: dict[tuple[int, int], F] = {}
+        """미는 쪽(축) → 앞에서 배운 옮길 양. 같은 면에서는 비슷하게 틀리므로 다음 블록은 여기서 시작한다"""
+        self.tower_off: F = np.zeros(3)
+        """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
+        self.saved = 0
         self.notes: list[str] = []
         self.attempts: list[Attempt] = []
         self.summary: dict[str, Any] = {}
@@ -359,12 +434,29 @@ class ToolArm:
         return Pose(xyz_mm=list(c.tcp.xyz_mm), quat_xyzw=list(c.tcp.quat_xyzw)).to_matrix()
 
     def tip_at(self, frame: F) -> tuple[float, float, float]:
-        """잰 관절로 셈한 도구 끝이 믿는 끝면 가운데에서 벗어난 양 [mm]: (민 쪽, 옆, 위). 도구가 휘지 않았을 때의 끝이다."""
-        T = self.robot_tcp()
-        tip = T[:3, 3] + T[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
-        face = frame[:3, 3] - frame[:3, 0] * self.half[0]
+        """잰 관절로 셈한 도구 끝이 겨눈 끝면 가운데에서 벗어난 양 [mm]: (민 쪽, 옆, 위). 도구가 휘지 않았을 때의 끝이다."""
+        tip = self.robot_tip()[:3, 3]
+        face = self.aimed(frame)[:3, 3] - frame[:3, 0] * self.half[0]
         ahead, side, up = (frame[:3, :3].T @ (tip - face)) * 1e3
         return float(ahead), float(side), float(up)
+
+    def robot_tip(self) -> F:
+        """잰 관절로 셈한 도구 끝의 자세 (z가 도구 축)."""
+        T = self.robot_tcp()
+        T[:3, 3] += T[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
+        return T
+
+    def aimed(self, frame: F) -> F:
+        """믿는 블록의 밀기 틀을 가까이서 잰 어긋남만큼 옮긴 것: 로봇에 보내는 자세는 모두 이것으로 셈한다."""
+        out = frame.copy()
+        out[:3, 3] += self.nudge
+        return out
+
+    def view(self, T_cam: F) -> F:
+        """팔 셈의 카메라 자리를 믿는 탑의 좌표로 옮긴 것: 탑이 벗어나 보이는 만큼 되돌려 블록마다 제 면을 찍는다."""
+        out = np.array(T_cam)
+        out[:3, 3] -= self.tower_off
+        return out
 
     def settle(
         self, window_s: float = SETTLE_S, limit_s: float = STILL_LIMIT_S, poll_s: float = 0.02
@@ -391,9 +483,24 @@ class ToolArm:
         self.ask(Detach(name=TOOL, group="flex"))
         self.ask(SceneSet(group="flex"))
         self.holding = self.gripped = False
+        self.note("손가락을 모았다: 도구를 빼기를 기다린다")
         self.ask(Lock(reason="도구를 빼셨으면 잠금을 풀어 주세요: 탑을 다시 봅니다"))
         self.ask(WaitUnlock())
-        self.sight.exposure(LOOK_EXPOSURE_US)
+
+    def expose(self, us: float) -> None:
+        """카메라 노출을 us로 둔다. 이미 그 값이면 묻지 않는다 (실물에서 한 번에 0.5 ~ 0.6초 든다)."""
+        if us != self.exposed_us:
+            self.sight.exposure(us)
+            self.exposed_us = us
+
+    def see(self, tag: str) -> None:
+        """손목 장 두 장을 탑 가까이의 노출로 남긴다: 빼기와 놓기를 보며 고칠 때 쓸 데이터다. 못 찍어도 판은 이어 간다."""
+        self.saved += 1
+        try:
+            self.expose(self.near_us)
+            self.sight.shots(2, f"tool/see/{self.saved:03d}-{tag}")
+        except Exception as error:
+            self.note(f"장을 못 남겼다 ({tag}): {type(error).__name__} {error}")
 
     # ---- 표식 ----
 
@@ -406,13 +513,18 @@ class ToolArm:
         best: tuple[float, float, fr.Reader | None] | None = None
         """(점수, 노출, 읽개)"""
         for us in EXPOSURES_US:
-            self.sight.exposure(us)
+            self.expose(us)
             shots = self.sight.shots(2, f"tool/marks-{len(self.attempts):02d}-{us:.0f}")
             points = 0
             if tower is not None:
                 blocks, d = tower
                 seen = tf.face_offsets(
-                    median_depth(shots.depths), shots.K, shots.T_cam, blocks, self.half, d
+                    median_depth(shots.depths),
+                    shots.K,
+                    self.view(shots.T_cam),
+                    blocks,
+                    self.half,
+                    d,
                 )
                 points = sum(f.points for f in seen.values())
             reader: fr.Reader | None = None
@@ -445,7 +557,9 @@ class ToolArm:
                 best = (score, us, reader)
         self.summary.setdefault("exposures", []).append(rows)
         us, self.reader = (best[1], best[2]) if best is not None else (LOOK_EXPOSURE_US, None)
-        self.sight.exposure(us)
+        self.expose(us)
+        if tower is not None:
+            self.near_us = us
         row = next((r for r in rows if r["us"] == us), {})
         self.note(
             f"노출 {us:.0f} µs: 표식 {'읽힘' if self.reader is not None else '안 읽힘 (깊이로만 본다)'},"
@@ -456,33 +570,75 @@ class ToolArm:
     # ---- 밀기 ----
 
     def stands(
-        self, frame: F, layer: int, index: int, sign: int, to_mm: float
-    ) -> list[tuple[list[float], int]]:
-        """믿는 끝면 STAND_FAR_MM 앞에 서는 (관절 각, 도구 x가 위인지): 표(설계 탑 자리에서 셈한 J6 0° 자세, 짐이 가벼운
-        차례)의 팔 꼴에 가장 가까운 풀이 가운데, 끝면에서 to_mm 들어갈 때까지 곧게 밀 수 있는 것."""
+        self,
+        frame: F,
+        layer: int,
+        index: int,
+        sign: int,
+        goal_mm: float,
+        room_of: Callable[[float], float],
+        why: list[str] | None = None,
+    ) -> Iterator[Stand]:
+        """믿는 끝면 STAND_FAR_MM 앞에 서는 자세를 하나씩 낸다: 표(설계 탑 자리에서 셈한 J6 0° 자세, 짐이 가벼운 차례)의 팔 꼴에
+        가장 가까운 풀이 가운데, goal_mm 나오게 끝까지 곧게 밀 수 있는 것. 도구를 블록 방향으로 곧게 둔 것이 먼저이고, 팔이 벽이나
+        제 몸에 걸리면 조금씩 비튼다 (TWIST_DEG). room_of(비튼 각)는 도구 몸이 닿기까지의 깊이다. 막힌 까닭은 why에 적는다."""
         name = f"{layer:02d}/{index:+d}/{'+' if sign > 0 else '-'}".replace("+0", "0")
-        out: list[tuple[list[float], int]] = []
+        shapes: list[tuple[list[float], int]] = []
         for row in self.table.get(name, []):
             near = list(row["q_deg"])
             fk = self.robot.fk(near)
             x = Pose(xyz_mm=list(fk.xyz_mm), quat_xyzw=list(fk.quat_xyzw)).to_matrix()[:3, 0]
-            up = 1 if x[2] > 0 else -1
-            pose = Pose.from_matrix(tool_pose(frame, -STAND_FAR_MM, up, self.p.block.length))
-            for q in self.robot.ik(to_bus_pose(pose), near_deg=near, every=True):
-                turned = max(abs(a - b) for a, b in zip(q, near, strict=True))
-                if turned > SHAPE_DEG or abs(q[5]) > J6_OK_DEG:
-                    continue
-                if self.stroke(list(q), frame, up, to_mm):
-                    out.append((list(q), up))
+            shapes.append((near, 1 if x[2] > 0 else -1))
+        for twist in TWIST_DEG:
+            room = room_of(twist)
+            to_mm = min(goal_mm + SPARE_MM, room)
+            for near, up in shapes:
+                far = tool_pose(self.aimed(frame), -STAND_FAR_MM, up, self.p.block.length, twist)
+                for q in self.robot.ik(
+                    to_bus_pose(Pose.from_matrix(far)), near_deg=near, every=True
+                ):
+                    turned = max(abs(a - b) for a, b in zip(q, near, strict=True))
+                    if turned > SHAPE_DEG or abs(q[5]) > J6_OK_DEG:
+                        continue
+                    if not self.stroke(list(q), frame, up, to_mm, twist):
+                        continue
+                    stand = Stand(list(q), up, twist, room)
+                    stuck = self.stuck(stand, frame, to_mm)
+                    if stuck is None:
+                        yield stand
+                    elif why is not None:
+                        why.append(f"{twist:+.0f}°: {stuck}")
                     break
-        return out
 
-    def stroke(self, q: list[float], frame: F, up: int, to_mm: float) -> bool:
+    def push_line(self, frame: F, at_mm: float, s: Stand, speed: float | None = None) -> Line:
+        """선 자세 그대로 도구 끝을 믿는 끝면에서 at_mm 들어간 곳으로 곧게 옮기는 물음."""
+        to = tool_pose(self.aimed(frame), at_mm, s.up, self.p.block.length, s.twist)
+        return Line(
+            to=Pose.from_matrix(to),
+            speed_mm_s=speed,
+            allowed=[Contact(part="held", other=TOWER)],
+            margins=[Margin(other=TOWER, mm=self.p.push.tower_margin * 1e3)],
+        )
+
+    def stuck(self, s: Stand, frame: F, to_mm: float, here: bool = False) -> str | None:
+        """선 자세(here면 지금 자세)에서 끝면 안 to_mm까지 밀어 가는 길을 움직이지 않고 로봇에 묻는다 (벽, 제 몸, 관절 한계,
+        탑): 막히면 그 까닭. 가다가 알면 반쯤 나온 블록을 남긴다."""
+        checked = self.ask(
+            Chain(
+                start=None if here else Joints(q_deg=s.q_deg),
+                steps=[self.push_line(frame, at, s) for at in (-STAND_MM, to_mm)],
+            )
+        )
+        assert isinstance(checked, Checked)
+        return None if checked.passed else (checked.steps[-1].why or "까닭 없음")
+
+    def stroke(self, q: list[float], frame: F, up: int, to_mm: float, twist: float = 0.0) -> bool:
         """선 자세에서 끝면 안 to_mm까지 곧게 밀어 가는 동안 관절 한계 안의 풀이가 끊기지 않고 이어진다."""
         last, at = q, -STAND_FAR_MM
         while at < to_mm:
             at = min(at + STROKE_STEP_MM, to_mm)
-            pose = Pose.from_matrix(tool_pose(frame, at, up, self.p.block.length))
+            to = tool_pose(self.aimed(frame), at, up, self.p.block.length, twist)
+            pose = Pose.from_matrix(to)
             found = self.robot.ik(to_bus_pose(pose), near_deg=last)
             if not found:
                 return False
@@ -522,73 +678,101 @@ class ToolArm:
         blocks = {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
         others = [B for k, B in blocks.items() if k != key]
         others += [b.pose.to_matrix() for b in g.state.top]
-        room = foot_room_mm(frame, others, self.half)
-        a.room_mm = round(room, 1)
-        a.goal_mm = goal = min(goal, room)
+
+        def room_of(twist: float) -> float:
+            return foot_room_mm(frame, others, self.half, twist)
+
+        a.room_mm = round(room_of(0.0), 1)
         where = f"{layer}층 {index:+d}"
-        if goal < MIN_GOAL_MM - ahead:
-            a.verdict, a.why = "no_room", f"옆 블록이 나와 있어 {room:.0f} mm까지만 들어간다"
+        if min(goal, a.room_mm) < MIN_GOAL_MM - ahead:
+            a.verdict, a.why = (
+                "no_room",
+                f"옆 블록이 나와 있어 {a.room_mm:.0f} mm까지만 들어간다",
+            )
             self.note(f"{where}: {a.why}")
             return a
-        stood = False
-        up, j6 = 1, 0.0
-        for q, up in self.stands(frame, layer, index, sign, min(goal + SPARE_MM, room)):
+        face = (round(float(d[0])), round(float(d[1])))
+        self.nudge = self.nudges.get(face, np.zeros(3))
+        self.tower_off = self.nudge
+        moved: tf.Advances | None = None
+        for _ in range(NEAR_TRIES + 1):
+            stand: Stand | None = None
+            stuck: list[str] = []
+            for s in self.stands(frame, layer, index, sign, goal, room_of, stuck):
+                if min(goal, s.room_mm) < MIN_GOAL_MM - ahead:
+                    continue
+                try:
+                    self.ask(PathTo(to=Joints(q_deg=s.q_deg)))
+                    stand = s
+                    break
+                except Blocked as error:
+                    stuck.append(f"{s.twist:+.0f}°: {error}")
+                    self.note(f"{where}: 서는 길이 막힘: {error}")
+            if stand is None:
+                a.verdict = "blocked" if stuck else "no_pose"
+                a.why = "; ".join(stuck) or "표에 이 탑 자리에서 끝까지 밀 수 있는 자세가 없다"
+                self.note(f"{where}: 서지 못했다 ({a.why})")
+                return a
+            a.twist_deg = stand.twist
+            a.room_mm = round(stand.room_mm, 1)
+            a.goal_mm = min(goal, stand.room_mm)
+            if stand.twist:
+                self.note(
+                    f"{where}: 도구를 {stand.twist:+.0f}° 비틀어 선다 (곧게 두면 {stuck[:1]})"
+                )
+            again: F | None = None
             try:
-                self.ask(PathTo(to=Joints(q_deg=q)))
-                self.line(frame, -STAND_MM, up)
-                stood, j6 = True, q[5]
-                break
+                moved = self.advance(g, a, frame, stand, blocks)
+            except Restand as error:
+                a.verdict, a.why, again = "blocked", str(error), error.nudge
+                self.note(f"{where}: 잰 만큼 옮기면 끝까지 못 민다 ({error}): 다시 선다")
             except Blocked as error:
                 a.verdict, a.why = "blocked", str(error)
-                self.note(f"{where}: 서는 길이 막힘: {error}")
-        if not stood:
-            a.why = a.why or "표에 이 탑 자리에서 끝까지 밀 수 있는 자세가 없다"
-            self.note(f"{where}: 서지 못했다 ({a.why})")
-            return a
-        try:
-            moved = self.advance(g, a, frame, up, j6, blocks)
-        finally:
-            self.line(frame, -STAND_FAR_MM, up, speed=20.0)
+                self.note(f"{where}: 끝면 앞으로 가는 길이 막힘: {error}")
+            finally:
+                self.line(frame, -STAND_FAR_MM, stand)
+            if again is None:
+                break
+            self.nudge = again
+        if a.steps:
+            self.nudges[face] = self.nudge
         self.believe(g, key, sign, d, a, moved)
         a.seconds = round(time.monotonic() - t0, 1)
         row = {k: round(v, 3) if isinstance(v, float) else v for k, v in asdict(a).items()}
         self.note(f"{where}: {json.dumps(row, ensure_ascii=False)}")
         return a
 
-    def line(self, frame: F, at_mm: float, up: int, speed: float = 20.0) -> None:
-        r = self.ask(
-            Line(
-                to=Pose.from_matrix(tool_pose(frame, at_mm, up, self.p.block.length)),
-                speed_mm_s=speed,
-                allowed=[Contact(part="held", other=TOWER)],
-                margins=[Margin(other=TOWER, mm=self.p.push.tower_margin * 1e3)],
-            )
-        )
-        assert isinstance(r, Moved)
+    def line(self, frame: F, at_mm: float, s: Stand, speed: float = 20.0) -> None:
+        assert isinstance(self.ask(self.push_line(frame, at_mm, s, speed)), Moved)
 
     def advance(
         self,
         game: _Game,
         a: Attempt,
         frame: F,
-        up: int,
-        j6: float,
+        s: Stand,
         blocks: dict[tuple[int, int], F],
     ) -> tf.Advances | None:
-        """선 자리에서 영점과 앞 장을 잡고 판단이 그칠 때까지 1 mm씩 민다. 마지막 걸음의 층마다 간 양을 낸다."""
+        """STAND_FAR_MM 앞에서 도구 끝을 끝면에 맞추고(centre), 영점과 앞 장을 잡아 판단이 그칠 때까지 1 mm씩 민다. 마지막
+        걸음의 층마다 간 양을 낸다."""
         tag = f"{len(self.attempts):02d}-{a.layer:02d}{a.index:+d}"
         d = frame[:3, 0]
         still = self.settle()
         _, side, height = self.tip_at(frame)
-        a.off_mm = (round(side, 2), round(height, 2))
         if abs(side) > OFF_FACE_MM[0] or abs(height) > OFF_FACE_MM[1]:
             a.verdict, a.why = "off_face", f"도구 끝이 끝면에서 옆 {side:.1f}, 위 {height:.1f} mm"
             return None
-        rest, zero = self.zero(a, tag, j6, (blocks, d))
-        faces = tf.face_offsets(median_depth(rest.depths), rest.K, rest.T_cam, blocks, self.half, d)
+        found = self.centre(a, frame, s, blocks, tag)
+        if found is None:
+            return None
+        rest, zero = found
+        _, side, height = self.tip_at(frame)
+        a.off_mm = (round(side, 2), round(height, 2))
+        eye = self.view(rest.T_cam)
+        faces = tf.face_offsets(median_depth(rest.depths), rest.K, eye, blocks, self.half, d)
         a.faces = len(faces)
         halves = [
-            tf.face_offsets(median_depth(part), rest.K, rest.T_cam, blocks, self.half, d)
+            tf.face_offsets(median_depth(part), rest.K, eye, blocks, self.half, d)
             for part in (rest.depths[: len(rest.depths) // 2], rest.depths[len(rest.depths) // 2 :])
         ]
         both = [abs(halves[0][k].mm - halves[1][k].mm) for k in halves[0] if k in halves[1]]
@@ -623,13 +807,14 @@ class ToolArm:
             at += step
             a.steps += 1
             try:
+                next_step = self.push_line(frame, at, s)
                 g = self.ask(
                     GuardedLine(
-                        to=Pose.from_matrix(tool_pose(frame, at, up, self.p.block.length)),
+                        to=next_step.to,
                         speed_mm_s=STEP_SPEED_MM_S,
                         load_change_percent=GUARD_PERCENT,
-                        allowed=[Contact(part="held", other=TOWER)],
-                        margins=[Margin(other=TOWER, mm=self.p.push.tower_margin * 1e3)],
+                        allowed=next_step.allowed,
+                        margins=next_step.margins,
                     )
                 )
             except Blocked as error:
@@ -641,7 +826,7 @@ class ToolArm:
             shots = self.sight.shots(count, f"tool/{tag}/{a.steps:02d}")
             flex, why = self.flex_of(shots, zero, f"{tag}-{a.steps:02d}")
             now = tf.face_offsets(
-                median_depth(shots.depths), shots.K, shots.T_cam, blocks, self.half, d
+                median_depth(shots.depths), shots.K, self.view(shots.T_cam), blocks, self.half, d
             )
             adv = tf.advances(faces, now, a.layer, a.index)
             # 도구가 들어간 깊이는 명령이 아니라 잰 관절에서 읽는다
@@ -662,10 +847,64 @@ class ToolArm:
         if judge.steps:
             last = judge.steps[-1]
             where = judge.block_at(last)
+            if where is not None and a.near[-1]["ahead_mm"] is None and judge.touch_mm is not None:
+                where -= judge.touch_mm  # 앞뒤를 못 쟀으면 닿은 자리가 블록이 있던 곳이다
             a.block_mm = round(max(where, 0.0), 2) if where is not None else 0.0
             a.above_mm, a.beside_mm, a.base_mm = last.above_mm, last.beside_mm, last.base_mm
             a.depth_mm = last.block_mm
         return adv
+
+    def centre(
+        self, a: Attempt, frame: F, s: Stand, blocks: dict[tuple[int, int], F], tag: str
+    ) -> tuple[Shots, fr.Zero | None] | None:
+        """STAND_FAR_MM 앞에 선 채 찍은 장으로 도구 끝과 탑의 어긋남(옆, 위, 앞뒤)을 재고, 그만큼 옮긴 자리의 STAND_MM 앞으로 가서
+        다시 잰다: 탑이 믿는 자리보다 가까우면 곧장 STAND_MM 앞으로 가다가 건드린다. 마지막 자리의 앞 장들과 휨 영점을 낸다.
+        어긋남이 믿을 수 없게 크거나 옮겨도 남으면 None이고(verdict off_face), 옮긴 자리에서 끝까지 밀 수 없으면 Restand다. 못 읽은
+        것은 앞에서 배운 만큼을 그대로 둔다."""
+        d, up = frame[:3, 0], np.array([0.0, 0.0, 1.0])
+        axes = np.stack([np.cross(up, d), up, d])
+        where = f"{a.layer}층 {a.index:+d}"
+        assert a.goal_mm is not None and a.room_mm is not None
+        why = ""
+        for k in range(NEAR_TRIES + 1):
+            rest, zero = self.zero(a, tag + (f"-{k}" if k else ""), s.q_deg[5], (blocks, d))
+            near = tn.look(
+                median_depth(rest.depths),
+                rest.images[-1],
+                rest.K,
+                rest.T_cam,
+                blocks,
+                self.half,
+                d,
+                a.layer,
+                self.robot_tip(),
+            )
+            now = axes @ self.nudge * 1e3
+            want = near.nudge(now)
+            self.tower_off = axes.T @ near.tower(now) * 1e-3
+            a.nudge_mm = tuple(round(float(v), 2) for v in now)
+            row = {i: round(v, 2) if isinstance(v, float) else v for i, v in asdict(near).items()}
+            a.near.append({"at": a.nudge_mm, **row})
+            self.note(f"{where} 가까이서 잰 어긋남 {json.dumps(a.near[-1], ensure_ascii=False)}")
+            left = np.abs(want - now)
+            if (np.abs(want) > NEAR_LIMIT_MM).any():
+                why = f"어긋남이 너무 크다 (옆, 위, 앞): {np.round(want, 1).tolist()} mm"
+                break
+            fine = bool((left <= NEAR_OK_MM).all())
+            if k and (fine or (k == NEAR_TRIES and (left <= NEAR_LEFT_MM).all())):
+                return rest, zero
+            why = f"옮겨도 남았다 (옆, 위, 앞): {np.round(left, 1).tolist()} mm"
+            if not fine and k < NEAR_TRIES:
+                before, self.nudge = self.nudge, axes.T @ want * 1e-3
+                stuck = self.stuck(s, frame, min(a.goal_mm + SPARE_MM, a.room_mm), here=True)
+                if stuck is not None:
+                    new, self.nudge = self.nudge, before
+                    raise Restand(new, stuck)
+            self.line(frame, -STAND_MM, s)
+            self.settle()
+        a.verdict, a.why = "off_face", why
+        self.note(f"{where}: {why}")
+        return None
 
     def touch(self, game: _Game, a: Attempt) -> None:
         """규칙 엔진에 건드린 블록을 알린다 (끝면에 닿은 때, 0003의 2)."""
@@ -773,14 +1012,6 @@ class ToolArm:
         self.steps_file.close()
 
 
-class ToolGame(_Game):
-    """차례를 사람에게 넘기지 않는다: 놓은 뒤 대기 자세로 간다 (탑은 다음 둘러보기가 본다)."""
-
-    def end_turn(self) -> Steps[bool]:
-        yield from go_wait()
-        return True
-
-
 @dataclass
 class Result:
     tries: int = 0
@@ -801,6 +1032,8 @@ class Play:
         self.result = Result()
         self.stuck: set[tuple[int, int]] = set()
         """밀어 보았지만 다 나오지 않은 블록: 다음에는 다른 것을 먼저 민다"""
+        self.left: list[tuple[int, int, int]] = []
+        """다 밀어 냈지만 못 뺀 블록: 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다"""
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
@@ -846,6 +1079,30 @@ class Play:
             f" 떨어진 {len(g.state.off_tower)}개"
         )
 
+    def look_after_push(self, key: tuple[int, int]) -> None:
+        """도구를 돌려준 뒤: 네 곳에서 탑이 그 사이 옮겨졌는지만 본다. 옮겨지지 않았으면 밀며 잰 자리를 그대로 쓰고, 옮겨졌으면
+        (사람 손이 건드렸다) 다 둘러본 뒤 민 블록은 잰 자리를 탑과 같이 옮긴다: 사진 한 장의 틀린 읽기로 바꾸지 않는다."""
+        g = self.g
+        shift = self.run(g.recheck())
+        if shift is not None and shift[0] <= BUMPED_MM and shift[1] <= BUMPED_DEG:
+            self.tool.note(
+                f"탑은 그대로다 (네 곳에서 본 차 {shift[0]:.1f} mm, {shift[1]:.1f}°): 밀며 잰 자리로 뺀다"
+            )
+        else:
+            self.tool.note(f"탑이 옮겨졌거나 안 보인다 ({shift}): 다 둘러본다")
+            before, T = g.p.tower, g.believed(key)
+            assert T is not None
+            self.look()
+            T = carried(before, g.p.tower) @ T
+            slots = [
+                b.model_copy(update={"pose": Pose.from_matrix(T)})
+                if b.slot is not None and b.slot.key() == key
+                else b
+                for b in g.state.slots
+            ]
+            g.state = g.state.model_copy(update={"slots": slots})
+            self.tool.ask(game_scene(g.state, g.p))
+
     def play(self, tries: int, blocks: int) -> None:
         """blocks개를 위에 놓거나 블록을 tries번 밀어 볼 때까지. 못 빼거나 못 놓으면 다음 블록으로 간다."""
         g = self.g
@@ -855,9 +1112,12 @@ class Play:
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
-        while self.result.tries < tries and len(self.result.placed) < blocks:
+        while (self.left or self.result.tries < tries) and len(self.result.placed) < blocks:
             self.look()
             self.new_turn()
+            if self.left:
+                self.pull_left(self.left.pop(0))
+                continue
             todo = self.candidates()
             self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
             if not todo:
@@ -869,10 +1129,25 @@ class Play:
                 self.tool.note("다 민 블록이 없다")
                 return
             self.result.pushed.append(slot_name(pushed.layer, pushed.index))
-            self.look()
+            self.look_after_push((pushed.layer, pushed.index))
             g.pending = (pushed.layer, pushed.index, pushed.sign)
             if not self.take_out(f"{pushed.layer}층 {pushed.index:+d}"):
-                self.stuck.add((pushed.layer, pushed.index))
+                key = (pushed.layer, pushed.index)
+                self.stuck.add(key)
+                if g.believed(key) is not None:
+                    self.left.append((*key, pushed.sign))
+
+    def pull_left(self, block: tuple[int, int, int]) -> None:
+        """앞에서 다 밀어 냈지만 못 뺀 블록을, 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다."""
+        g = self.g
+        layer, index, _ = block
+        if (layer, index) not in g.engine.candidates(g.turn, g.state):
+            return
+        g.engine.touch(g.turn, (layer, index), g.state)
+        g.move.touched.append((layer, index))
+        g.pending = block
+        self.tool.note(f"{layer}층 {index:+d}: 다시 본 자리로 한 번 더 빼 본다")
+        self.take_out(f"{layer}층 {index:+d}")
 
     def new_turn(self) -> None:
         g = self.g
@@ -901,8 +1176,10 @@ class Play:
         return None
 
     def take_out(self, name: str) -> bool:
-        """다 민 블록을 맨 손가락으로 빼서 위에 놓는다. 끝 가까이를 물어 보고, 안 되면 더 안쪽을 문다."""
+        """다 민 블록을 맨 손가락으로 빼서 위에 놓는다. 끝 가까이를 물어 보고, 안 되면 더 안쪽을 문다. 문 뒤에 길이 막혔으면
+        제자리에 풀어 놓고 물러난 뒤에 다음을 해 본다. 놓을 자리는 실제로 문 자리로 셈하므로, 놓기를 마칠 때까지 그 값을 둔다."""
         g, tool = self.g, self.tool
+        assert g.pending is not None
         pending, blocked = g.pending, set(g.grab_blocked)
         for mm in GRIP_FROM_END_MM:
             g.p = grip_at(g.p, mm)
@@ -913,18 +1190,23 @@ class Play:
                 raise
             except (Blocked, LookFailed, RuntimeError) as error:
                 tool.note(f"{name} 빼기 막힘: {error}")
+                try:
+                    self.run(g.let_go(slot_name(*pending[:2])))
+                except Blocked as stuck:
+                    tool.note(f"{name}: 풀어 놓고 물러나는 길이 막힘: {stuck}")
             if g.hand is not None:
                 break
             tool.note(f"{name}: 끝에서 {mm:.0f} mm를 물어 못 뺐다 ({g.report.blocked[-2:]})")
             g.report.result = None
             g.pending = g.held = None
-        g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
         if g.hand is None:
+            g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
             self.run(go_wait())
             return False
         self.result.extracted.append(name)
         tool.note(f"{name}: 뺐다")
         self.run(g.place())
+        g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
         if g.hand is not None:
             tool.note(f"{name}: 못 놓았다 ({g.report.result}, {g.report.blocked[-2:]})")
             self.run(self.hand_block())
@@ -939,11 +1221,29 @@ class Play:
         g = self.g
         assert g.hand is not None
         yield from go_wait()
-        yield from g.lock("블록을 잡고 잠금을 풀어 주세요")
+        self.tool.note("놓을 곳이 없는 블록을 건넨다: 손으로 받쳐 쥐기를 기다린다")
+        yield from g.lock(HAND_BLOCK)
         yield from ask(WaitUnlock(), Unlocked)
         yield from ask(Grip(action="release", width_mm=g.p.extract.open * 1e3), Gripped)
         yield from ask(Detach(name=g.hand, group=TOWER), Done)
         g.hand = g.held = None
+
+
+def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], object]:
+    """블록을 물고 놓는 물음 앞뒤로 손목 장을 남긴다. 인식 모델이 보는 장(둘러보기)은 그 모델이 배운 노출로 찍는다."""
+
+    def respond(q: Ask) -> object:
+        if isinstance(q, Look):
+            tool.expose(LOOK_EXPOSURE_US)
+        if not isinstance(q, Grip) or q.action not in ("close", "release"):
+            return answer(q)
+        name = "물기" if q.action == "close" else "놓기"
+        tool.see(f"{name}-앞")
+        r = answer(q)
+        tool.see(f"{name}-뒤")
+        return r
+
+    return respond
 
 
 def parse_slots(text: str) -> dict[tuple[int, int], float]:
@@ -971,6 +1271,29 @@ def main() -> int:
     ap.add_argument("--slips", default="", help='리허설: 자리마다 미끄러지는 휨 [mm] "12/0:4"')
     ap.add_argument("--drags", default="", help='리허설: 밀면 위층이 다 같이 가는 자리 "11/0"')
     ap.add_argument("--no-marks", action="store_true", help="리허설: 표식이 안 보이는 도구")
+    ap.add_argument("--misses", type=int, default=0, help="리허설: 처음 이만큼 물기를 놓친다")
+    ap.add_argument(
+        "--arm-off",
+        type=float,
+        nargs=3,
+        default=(0.0, 0.0, 0.0),
+        metavar=("X", "Y", "Z"),
+        help="리허설: 도구를 쥔 팔이 셈한 자리에서 벗어나 서는 양 [mm] (셀)",
+    )
+    ap.add_argument(
+        "--seat",
+        type=float,
+        nargs=2,
+        default=(0.0, 0.0),
+        metavar=("X", "Y"),
+        help="리허설: 도구가 어긋나게 물려 끝이 벗어난 양 [mm] (도구 x 세로, y 옆)",
+    )
+    ap.add_argument(
+        "--layer-mm",
+        type=float,
+        default=REAL_THICKNESS_MM,
+        help="리허설: 가짜 탑의 한 층 높이 (믿는 값과 다르게 두면 물고 놓는 높이가 틀린 판을 돈다)",
+    )
     ap.add_argument(
         "--calibration",
         type=Path,
@@ -978,7 +1301,9 @@ def main() -> int:
         help="리허설: 손목 카메라 값 파일",
     )
     args = ap.parse_args()
-    params: JengaParams = grip_at(load_params(args.params / "jenga.toml"), GRIP_FROM_END_MM[0])
+    params: JengaParams = grip_at(
+        real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
+    )
     from horibot_bus.calibration import Calibration
     from horibot_bus.camera import Camera
     from horibot_bus.robot import Robot
@@ -1056,7 +1381,10 @@ def main() -> int:
                     moves.flush()
                     m.publish(keys.steps(m.app, m.name), step)
 
-                executor = Executor(respond, record=record, clock=m.clock, stopping=m.stopping)
+                g.see, g.say = tool.see, tool.note
+                executor = Executor(
+                    watched(respond, tool), record=record, clock=m.clock, stopping=m.stopping
+                )
                 play = Play(g, tool, executor.run)
                 m.ready("탑에서 도구 시험")
                 try:
@@ -1114,33 +1442,51 @@ def rehearsal(
     real: Any,
 ) -> tuple[Callable[[Ask], object], ToolWorld]:
     """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다."""
+    from jenga_game import TAKE_BLOCK
     from jenga_game.fake import GameFakes
     from jenga_game.rehearse import Rehearsal, move_tower
     from jenga_tower import slot_fit
     from jenga_tower.params import TowerPlace
 
     rules = next(r for label, r in rule_sets.items() if label == "normal@1")
-    fakes = GameFakes(params, rules=rules, first="robot", built=True)
+    # 가짜 탑은 잰 두께로 쌓인 높이에 있다 (층 두께 18 mm로 셈한 것보다 13층에서 2.1 mm 높다). 시작할 때 가짜 사람이 탑을
+    # 반듯이 하므로, 블록의 높이가 아니라 가짜 세상의 블록 두께를 바꾼다
+    thick = replace(params, block=replace(params.block, thickness=args.layer_mm * 1e-3))
+    fakes = GameFakes(thick, rules=rules, first="robot", built=True)
     x, y, yaw = args.rehearse
     move_tower(
         fakes,
         TowerPlace(center=(x * 1e-3, y * 1e-3), yaw=math.radians(yaw), layers=params.tower.layers),
     )
 
+    fakes.world.slips = args.misses
+
     def slot_of(i: int) -> tuple[int, int] | None:
         T = fakes.world.blocks[i]
         fit = slot_fit(fakes.world.geom, fakes.world.params, Block(pose=Pose.from_matrix(T)))
         return None if fit is None else fit[:2]
 
-    b = params.block
+    b = thick.block
     world = ToolWorld(
         fakes.world.blocks,
         np.array([b.length, b.width, b.thickness]) / 2,
         slot_of,
         slips=parse_slots(args.slips),
         drags=set(parse_slots(args.drags)),
+        arm_off_m=np.array(args.arm_off) * 1e-3,
+        seat_m=np.array([*args.seat, 0.0]) * 1e-3,
     )
-    return Rehearsal(real, fakes).answer, world
+    both = Rehearsal(real, fakes)
+
+    def answer(q: Ask) -> object:
+        # 사슬 물음(움직이지 않는다)은 시뮬레이션 로봇 모듈만 답한다: 가짜 세상은 로봇의 길을 모른다
+        if isinstance(q, Chain):
+            return real.bot.answer(q)
+        if isinstance(q, Lock) and q.reason == HAND_BLOCK:
+            q = Lock(reason=TAKE_BLOCK)  # 가짜 사람은 게임의 말을 들어야 블록을 받는다
+        return both.answer(q)
+
+    return answer, world
 
 
 if __name__ == "__main__":

@@ -1,0 +1,308 @@
+"""선 자리에서 도구 끝과 탑의 어긋남을 재고 맞추기의 시험 (갈래 007): 그린 깊이와 그림에서 넣은 어긋남을 되찾는지, 어긋난 팔로도 도구 끝이
+끝면 가운데에 오는지.
+
+uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower_near.py
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from functools import lru_cache
+from pathlib import Path
+from types import SimpleNamespace as Space
+from typing import Any
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tool_sight as ts  # pyright: ignore[reportMissingImports]
+import tower_near as tn  # pyright: ignore[reportMissingImports]
+
+from horilab_msgs import Pose
+from horilab_robot import Chain, Checked, Guarded, GuardedLine, Line, Moved, StepChecked
+from jenga_tower import TowerGeometry, load_params, push_frame
+
+ROOT = Path(__file__).resolve().parents[2]
+P = load_params(ROOT / "params" / "jenga.toml")
+GEOM = TowerGeometry(P)
+HALF = np.array([P.block.length, P.block.width, P.block.thickness]) / 2
+K = np.array([[643.0, 0.0, 635.8], [0.0, 643.0, 358.8], [0.0, 0.0, 1.0]])
+
+
+def hand_eye() -> np.ndarray:
+    """도구 끝점에서 본 손목 카메라 (12-13 캘리브레이션 값): 도구 y로 67 mm 옆, 83 mm 뒤, 광축이 도구 쪽으로 19.6° 기운다."""
+    a = math.radians(19.6)
+    T = np.eye(4)
+    T[:3, 2] = (0.0, -math.sin(a), math.cos(a))
+    T[:3, 1] = (1.0, 0.0, 0.0)
+    T[:3, 0] = np.cross(T[:3, 1], T[:3, 2])
+    T[:3, 3] = np.array([1.8, 67.3, -82.9]) * 1e-3
+    return T
+
+
+def tower() -> dict[tuple[int, int], np.ndarray]:
+    out = {}
+    for layer in range(1, P.tower.layers + 1):
+        for index in (-1, 0, 1):
+            T = np.eye(4)
+            axis = GEOM.axis(layer)
+            T[:3, 0] = axis
+            T[:3, 1] = np.cross((0.0, 0.0, 1.0), axis)
+            T[:3, 3] = GEOM.slot_center(layer, index)
+            out[(layer, index)] = T
+    return out
+
+
+@lru_cache
+def speckle(i: int) -> tuple[np.ndarray, np.ndarray]:
+    """깊이 한 장의 흔들림 [m]과 읽힌 화소. 장마다 새로 뽑으면 시험이 느려, 몇 장을 돌려 쓴다."""
+    rng = np.random.default_rng(i)
+    return rng.normal(0.0, 0.5e-3, (720, 1280)).astype(np.float32), rng.random((720, 1280)) > 0.3
+
+
+class Eyes:
+    """팔 셈의 끝점에 붙은 카메라로 가짜 세상을 그린다 (실제 카메라는 팔이 어긋난 만큼 옮겨 있다)."""
+
+    def __init__(self, world: ts.ToolWorld, tcp: object, neck: bool = True) -> None:
+        self.world, self.tcp, self.neck = world, tcp, neck
+        self.taken = 0
+
+    def shots(self, count: int, tag: str) -> ts.Shots:
+        T_cam = self.tcp() @ hand_eye()  # type: ignore[operator]
+        eye = T_cam.copy()
+        eye[:3, 3] += self.world.arm_off_m
+        clean, shown = ts.tool_view(self.world, K, eye)
+        if not self.neck:  # 도구의 깊이가 안 읽히는 장
+            clean = np.where(shown, clean, 0.0).astype(np.float32)
+        plain = (110.0 + 6e3 * speckle(0)[0]).astype(np.uint8)
+        boxes = [(T, self.world.half) for T in self.world.blocks.values()]
+        image = ts.paint_tower(np.stack([plain] * 3, axis=-1), boxes, K, eye, shown)
+        depths = []
+        for _ in range(count):
+            self.taken += 1
+            noise, keep = speckle(self.taken % 13)
+            depths.append(np.where((clean > 0) & keep, clean + noise, 0.0).astype(np.float32))
+        return ts.Shots(tuple([image] * count), tuple(depths), K, T_cam, 0)
+
+    def exposure(self, us: float, gain: float = 16.0) -> None:
+        pass
+
+
+def off_of(d: np.ndarray, side_mm: float, up_mm: float, ahead_mm: float = 0.0) -> np.ndarray:
+    """팔이 벗어난 양 [m]: 미는 쪽에서 본 옆, 위, 앞."""
+    side = np.cross((0.0, 0.0, 1.0), d)
+    return (side * side_mm + np.array([0.0, 0.0, up_mm]) + d * ahead_mm) * 1e-3
+
+
+def stood(key: tuple[int, int], sign: int, up: int, twist: float, off, seat, neck: bool = True):
+    """key 블록 앞 10 mm에 선 팔이 off만큼 어긋나 있고 도구 끝이 seat만큼 어긋나 물렸을 때의 장과 읽은 어긋남."""
+    blocks = tower()
+    frame = push_frame(GEOM, key[0], sign, blocks[key])
+    d = frame[:3, 0]
+    tcp = pt.tool_pose(frame, -pt.STAND_MM, up, P.block.length, twist)
+    tip = tcp.copy()
+    tip[:3, 3] += tip[:3, 2] * pt.TIP_BELOW_TCP_MM * 1e-3
+    world = ts.ToolWorld(
+        dict(enumerate(blocks.values())),
+        HALF,
+        lambda i: list(blocks)[i],
+        arm_off_m=off_of(d, *off),
+        seat_m=np.array([*seat, 0.0]) * 1e-3,
+    )
+    world.move(tip)
+    shots = Eyes(world, lambda: tcp, neck).shots(6, "")
+    depth = pt.median_depth(shots.depths)
+    near = tn.look(depth, shots.images[-1], K, shots.T_cam, blocks, HALF, d, key[0], tip)
+    return near, d, tip
+
+
+@pytest.mark.parametrize("key", [(12, 0), (11, 0), (8, 0), (11, -1)])
+@pytest.mark.parametrize("up", [1, -1])
+def test_near_look_reads_how_far_the_arm_is_off(key: tuple[int, int], up: int) -> None:
+    """12-13 실물: 선 자리에서 탑이 믿는 자리보다 옆으로 최대 9 mm, 위아래로 3 mm 어긋나 보였다."""
+    for side, high in ((-9.0, 2.0), (9.0, -3.0)):
+        near, _, _ = stood(key, 1, up, 0.0, (side, high, 2.0), (0.0, 0.0))
+        # 팔이 +로 벗어나 서면 탑은 팔 셈의 좌표로 -에 있다
+        assert near.side_mm == pytest.approx(-side, abs=0.8)
+        assert near.up_mm == pytest.approx(-high, abs=0.7)
+        assert near.tool_side_mm == pytest.approx(0.0, abs=0.8)
+        assert near.tool_up_mm == pytest.approx(0.0, abs=0.6)
+        assert near.ahead_mm == pytest.approx(-2.0, abs=0.8)
+
+
+@pytest.mark.parametrize("twist", [0.0, 8.0, -8.0])
+@pytest.mark.parametrize("seat", [(1.5, -2.5), (-1.5, 2.0)])
+def test_near_look_reads_a_tool_that_sits_crooked(twist: float, seat: tuple[float, float]) -> None:
+    near, d, tip = stood((11, 0), 1, 1, twist, (3.0, -1.0), seat)
+    want = tip[:3, 0] * seat[0] + tip[:3, 1] * seat[1]
+    side = np.cross((0.0, 0.0, 1.0), d)
+    assert near.tool_side_mm == pytest.approx(float(want @ side), abs=0.8)
+    assert near.tool_up_mm == pytest.approx(float(want[2]), abs=0.6)
+    assert near.side_mm == pytest.approx(-3.0, abs=0.8)
+
+
+def test_ragged_depth_is_not_taken_for_the_edge_of_the_tower() -> None:
+    """층마다 다른 데까지만 깊이가 읽히면 거기가 모서리로 보인다: 층끼리 크게 흩어지면 쓰지 않는다."""
+    blocks = tower()
+    frame = push_frame(GEOM, 11, 1, blocks[(11, 0)])
+    d, side = frame[:3, 0], np.cross((0.0, 0.0, 1.0), frame[:3, 0])
+    T_cam = pt.tool_pose(frame, -pt.STAND_MM, 1, P.block.length) @ hand_eye()
+    depth = ts.render_depth([(T, HALF) for T in blocks.values()], K, T_cam)
+    gray = np.full(depth.shape, 110, np.uint8)
+    near = tn.look(depth, gray, K, T_cam, blocks, HALF, d, 11)
+    assert near.side_mm == pytest.approx(0.0, abs=0.8) and near.layers >= 5
+    toward = 1.0 if float((T_cam[:3, 3] - frame[:3, 3]) @ side) > 0 else -1.0
+    v, u = np.mgrid[0:720, 0:1280]
+    rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(u.shape)], axis=-1)
+    cell = rays * depth[..., None] @ T_cam[:3, :3].T + T_cam[:3, 3]
+    layer = np.floor(cell[..., 2] / P.block.thickness).astype(int)
+    cut = np.array([0.0, 13.0, 2.0, 12.0, 7.0])[layer % 5]
+    out = (cell - frame[:3, 3]) @ side * toward * 1e3 > 37.5 - cut
+    ragged = np.where(out, 0.0, depth).astype(np.float32)
+    assert tn.look(ragged, gray, K, T_cam, blocks, HALF, d, 11).side_mm is None
+    # 앞뒤도 층마다 제각각이면 쓰지 않는다 (12-13 실물 장 하나: 1.8, 9.2, 13.3, 16.6 mm)
+    bump = np.array([0.0, 9.0, -8.0, 10.0, -6.0])[layer % 5]
+    uneven = np.where(depth > 0, depth + bump * 1e-3, 0.0).astype(np.float32)
+    assert tn.look(uneven, gray, K, T_cam, blocks, HALF, d, 11).ahead_mm is None
+
+
+def test_tool_that_depth_cannot_see_is_left_to_the_joints() -> None:
+    near, _, _ = stood((11, 0), 1, 1, 0.0, (5.0, 0.0), (0.0, 2.0), neck=False)
+    assert near.tool_side_mm is None and near.tool_up_mm is None
+    assert near.nudge(np.zeros(3))[0] == pytest.approx(-5.0, abs=0.8)
+
+
+def test_what_was_not_read_keeps_the_nudge_learned_before() -> None:
+    now = np.array([4.0, -1.0, 2.0])
+    near = tn.Near(side_mm=None, up_mm=-2.0, tool_side_mm=1.0, tool_up_mm=0.5, ahead_mm=None)
+    assert near.nudge(now).tolist() == [4.0, -2.5, 2.0]
+    assert near.tower(now).tolist() == [4.0, -2.0, 2.0]
+
+
+class Exact:
+    """물은 자세에 그대로 서는 로봇. 셈의 끝점을 상태로 낸다."""
+
+    def __init__(self, blocked: int = 0) -> None:
+        self.T = np.eye(4)
+        self.lines = 0
+        self.blocked = blocked
+        """이 수만큼의 사슬 물음에 막혔다고 답한다"""
+
+    @property
+    def state(self):
+        pose = Pose.from_matrix(self.T)
+        tcp = Space(xyz_mm=pose.xyz_mm, quat_xyzw=pose.quat_xyzw)
+        return Space(controller=Space(tcp=tcp, q_deg=[0.0] * 6))
+
+    def answer(self, q):
+        if isinstance(q, Chain):
+            ok = self.blocked <= 0
+            self.blocked -= 1
+            why = None if ok else "아래팔 ↔ 벽"
+            return Checked(passed=ok, steps=[StepChecked(ok=ok, why=why)] * len(q.steps))
+        assert isinstance(q, Line | GuardedLine)
+        self.T = q.to.to_matrix()
+        pose = Pose.from_matrix(self.T)
+        if isinstance(q, GuardedLine):
+            return Guarded(tcp=pose, tripped=False, load_change_percent=5.0)
+        self.lines += 1
+        return Moved(tcp=pose)
+
+
+class Bench:
+    """어긋난 팔로 key 블록 앞 STAND_FAR_MM에 섰다."""
+
+    def __init__(self, tmp_path: Path, off, seat, blocked: int = 0, key=(11, 0), goal=38.0):
+        self.blocks = tower()
+        self.key = key
+        self.frame = push_frame(GEOM, key[0], 1, self.blocks[key])
+        self.d = self.frame[:3, 0]
+        self.robot = Exact(blocked)
+        self.world = ts.ToolWorld(
+            {i: T.copy() for i, T in enumerate(self.blocks.values())},
+            HALF,
+            lambda i: list(self.blocks)[i],
+            arm_off_m=off_of(self.d, *off),
+            seat_m=np.array([*seat, 0.0]) * 1e-3,
+        )
+        eyes = Eyes(self.world, lambda: self.robot.T)
+        bot: Any = self.robot
+        self.arm = pt.ToolArm(bot, bot, eyes, P, {}, tmp_path, lambda: False, world=self.world)
+        self.arm.holding, self.arm.tuned = True, True
+        self.stand = pt.Stand([0.0] * 6, 1, 0.0, goal + 6.0)
+        self.attempt = pt.Attempt(key[0], key[1], 1, "go", goal_mm=goal, room_mm=goal + 6.0)
+        self.closest = -math.inf
+        """도구 끝이 실제 끝면에 가장 다가간 자리 [mm] (앞이면 음수)"""
+        move = self.world.move
+
+        def moved(tip: np.ndarray) -> None:
+            move(tip)
+            self.closest = max(self.closest, self.real()[2])
+
+        self.world.move = moved  # type: ignore[method-assign]
+        self.arm.line(self.frame, -pt.STAND_FAR_MM, self.stand)
+
+    def real(self) -> tuple[float, float, float]:
+        """도구 끝의 실제 자리: 처음 끝면 가운데에서 옆, 위, 미는 쪽 [mm]."""
+        assert self.world.tip is not None
+        left = np.cross((0.0, 0.0, 1.0), self.d)
+        r = (self.world.tip[:3, 3] - self.frame[:3, 3] + self.d * HALF[0]) * 1e3
+        return float(r @ left), float(r[2]), float(r @ self.d)
+
+    def centre(self):
+        return self.arm.centre(self.attempt, self.frame, self.stand, self.blocks, "t")
+
+
+@pytest.mark.parametrize("off", [(-6.4, 2.0), (4.5, -3.0), (9.0, 1.0)])
+@pytest.mark.parametrize("seat", [(0.0, 0.0), (1.5, -2.0)])
+def test_tool_tip_is_brought_to_the_middle_of_the_end_face(tmp_path: Path, off, seat) -> None:
+    b = Bench(tmp_path, off, seat)
+    assert b.centre() is not None
+    side, high, _ = b.real()
+    assert abs(side) < 1.6 and abs(high) < 1.6
+    # 같은 면에서 다음 블록은 배운 만큼 옮긴 자리에서 시작한다
+    assert np.abs(b.arm.nudge).max() > 1e-3
+
+
+@pytest.mark.parametrize("ahead", [9.0, -9.0])
+def test_tool_stands_as_far_from_the_real_face_as_meant(tmp_path: Path, ahead: float) -> None:
+    """팔이 앞뒤로 틀리면 재기도 전에 탑을 건드리거나, 블록을 그만큼 덜 민다 (12-22 리허설: 38 mm가 아니라 31 mm)."""
+    b = Bench(tmp_path, (3.0, 0.0, ahead), (0.0, 0.0))
+    assert b.centre() is not None
+    assert b.real()[2] == pytest.approx(-pt.STAND_MM, abs=1.6)
+    assert b.closest < -5.0 and not b.attempt.why
+
+
+@pytest.mark.parametrize("ahead", [7.0, -7.0])
+def test_block_is_pushed_as_far_as_meant_and_believed_where_it_is(tmp_path: Path, ahead) -> None:
+    b = Bench(tmp_path, (0.0, 0.0, ahead), (0.0, 0.0), goal=12.0)
+    game: Any = Space(turn=Space(touched={b.key}))
+    b.arm.advance(game, b.attempt, b.frame, b.stand, b.blocks)
+    assert b.attempt.verdict == "out"
+    i = list(b.blocks).index(b.key)
+    out = float((b.world.blocks[i][:3, 3] - b.blocks[b.key][:3, 3]) @ b.d) * 1e3
+    assert out == pytest.approx(12.0, abs=2.5)
+    assert b.attempt.block_mm == pytest.approx(out, abs=1.5)
+
+
+def test_tool_that_stands_right_is_not_moved(tmp_path: Path) -> None:
+    b = Bench(tmp_path, (0.6, -0.5), (0.0, 0.0))
+    assert b.centre() is not None
+    assert np.abs(b.arm.nudge).max() == 0.0 and b.robot.lines == 2
+    assert b.real() == pytest.approx((0.0, 0.0, -pt.STAND_MM), abs=1.0)
+
+
+def test_offset_too_large_to_be_true_is_not_pushed(tmp_path: Path) -> None:
+    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0))
+    assert b.centre() is None
+    assert b.robot.lines == 1 and "너무 크다" in b.attempt.why
+
+
+def test_shifted_stroke_that_the_arm_cannot_make_asks_for_another_stand(tmp_path: Path) -> None:
+    b = Bench(tmp_path, (-6.4, 0.0), (0.0, 0.0), blocked=1)
+    with pytest.raises(pt.Restand):
+        b.centre()

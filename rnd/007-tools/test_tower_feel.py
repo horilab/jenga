@@ -264,6 +264,103 @@ def test_foot_room_shrinks_only_for_blocks_in_the_way_of_the_body() -> None:
     assert math.isfinite(flat)
 
 
+@pytest.mark.parametrize("sign", (1, -1))
+@pytest.mark.parametrize("twist", pt.TWIST_DEG)
+def test_twisted_tool_still_pushes_the_middle_of_the_end_face(twist: float, sign: int) -> None:
+    """도구를 블록 방향에서 비틀어도 끝은 끝면 가운데를 블록 방향으로 곧게 밀고, 블록 자리로 들어간 목은 옆 블록에서 떨어져 있다."""
+    frame = push_frame(GEOM, KEY[0], sign, tower()[KEY])
+    d = frame[:3, 0]
+    side = np.cross((0.0, 0.0, 1.0), d)
+    face = frame[:3, 3] - d * HALF[0]
+    for at in (-pt.STAND_MM, 0.0, 38.0 + pt.SPARE_MM):
+        T = pt.tool_pose(frame, at, 1, P.block.length, twist)
+        axis = T[:3, 2]
+        tip = T[:3, 3] + axis * pt.TIP_BELOW_TCP_MM * 1e-3
+        assert float((tip - face) @ d) * 1e3 == pytest.approx(at)
+        assert abs(float((tip - face) @ side)) * 1e3 <= 3.0
+        assert float(np.cross(d, axis)[2]) == pytest.approx(math.sin(math.radians(twist)))
+        assert float(T[2, 0]) == pytest.approx(1.0) and float(tip[2]) == pytest.approx(face[2])
+        assert float(np.linalg.det(T[:3, :3])) == pytest.approx(1.0)
+        for back in np.linspace(0.0, max(at, 0.0), 10):  # 블록 자리 안에 든 목 (폭 8 mm)
+            middle = float((tip - axis * back * 1e-3 - face) @ side) * 1e3
+            assert abs(middle) + 4.0 <= HALF[1] * 1e3 - 4.5
+
+
+def test_foot_room_follows_the_twist() -> None:
+    blocks = tower()
+    frame = push_frame(GEOM, KEY[0], 1, blocks[KEY])
+    d = frame[:3, 0]
+    side = np.cross((0.0, 0.0, 1.0), d)
+    others = [T for k, T in blocks.items() if k != KEY]
+    flat = pt.foot_room_mm(frame, others, HALF)
+    for twist in (8.0, -8.0):  # 몸의 앞 모서리가 조금 먼저 닿는다
+        assert flat - 2.0 < pt.foot_room_mm(frame, others, HALF, twist) < flat
+    # 몸의 뒤가 옆으로 나간 쪽에 이웃 블록이 길게 나와 있으면 거기에 먼저 닿는다
+    beside = next(
+        i for i in (-1, 1) if (blocks[(KEY[0], i)][:3, 3] - blocks[KEY][:3, 3]) @ side > 0
+    )
+    out = moved(blocks, {(KEY[0], beside): -30.0}, d)
+    others = [T for k, T in out.items() if k != KEY]
+    assert pt.foot_room_mm(frame, others, HALF, -8.0) < flat - 6.0
+    assert pt.foot_room_mm(frame, others, HALF, 8.0) > flat - 2.0
+
+
+def test_world_moves_the_block_along_itself_when_the_tool_is_twisted() -> None:
+    blocks = tower()
+    keys = list(blocks)
+    world = ToolWorld(dict(enumerate(blocks.values())), HALF, lambda i: keys[i])
+    frame = push_frame(GEOM, KEY[0], 1, blocks[KEY])
+    for at in (-5.0, 10.0, 21.0):
+        tip = pt.tool_pose(frame, at, 1, P.block.length, 8.0)
+        tip[:3, 3] += tip[:3, 2] * pt.TIP_BELOW_TCP_MM * 1e-3
+        world.move(tip)
+    gone = (world.blocks[keys.index(KEY)][:3, 3] - blocks[KEY][:3, 3]) * 1e3
+    assert float(gone @ frame[:3, 0]) == pytest.approx(20.0, abs=0.1)  # 미끄러지는 휨 1 mm
+    assert np.linalg.norm(gone) == pytest.approx(20.0, abs=0.1)
+
+
+class Walled:
+    """풀이는 늘 있고, 도구를 off_deg 넘게 비틀지 않으면 팔이 벽에 닿는 로봇."""
+
+    def __init__(self, d: np.ndarray, off_deg: float) -> None:
+        self.d = d
+        self.off_deg = off_deg
+        self.asked: list[object] = []
+
+    def fk(self, q):
+        from types import SimpleNamespace as Space
+
+        return Space(xyz_mm=[0.0, 0.0, 0.0], quat_xyzw=[0.0, -(0.5**0.5), 0.0, 0.5**0.5])
+
+    def ik(self, pose, *, near_deg=None, every=False):
+        return [list(near_deg or [0.0] * 6)]
+
+    def answer(self, q):
+        from horilab_robot import Chain, Checked, StepChecked
+
+        assert isinstance(q, Chain)
+        self.asked.append(q)
+        axis = q.steps[0].to.to_matrix()[:3, 2]  # type: ignore[union-attr]
+        turned = math.degrees(math.acos(min(1.0, float(axis @ self.d))))
+        if turned >= self.off_deg - 1e-6:
+            return Checked(passed=True, steps=[StepChecked(ok=True)] * len(q.steps))
+        return Checked(passed=False, steps=[StepChecked(ok=False, why="아래팔 ↔ 벽")])
+
+
+@pytest.mark.parametrize(("off_deg", "twist"), [(0.0, 0.0), (3.0, 4.0), (6.0, 8.0), (20.0, None)])
+def test_tool_is_twisted_only_as_much_as_the_arm_needs(
+    tmp_path: Path, off_deg: float, twist: float | None
+) -> None:
+    """12-13 실물 자리 하나(-3.74°)에서는 도구를 블록 방향으로 곧게 두면 아래팔이 뒤쪽 벽의 안전 거리 안으로 들어간다."""
+    frame = push_frame(GEOM, KEY[0], 1, tower()[KEY])
+    robot = Walled(frame[:3, 0], off_deg)
+    table = {"10/0/+": [{"q_deg": [0.0] * 6}]}
+    arm = pt.ToolArm(robot, robot, None, P, table, tmp_path, lambda: False)  # type: ignore[arg-type]
+    first = next(iter(arm.stands(frame, *KEY, 1, 38.0, lambda t: 44.0)), None)
+    assert (None if first is None else abs(first.twist)) == twist
+    assert all(q.start is not None and len(q.steps) >= 2 for q in robot.asked)  # type: ignore[attr-defined]
+
+
 class Arm:
     """IK만 흉내 내는 로봇: 도구 끝점이 민 쪽으로 limit_mm 넘게 가면 관절 한계 밖이다."""
 

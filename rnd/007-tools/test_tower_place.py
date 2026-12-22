@@ -1,0 +1,621 @@
+"""실물 기록에서 잰 틀림에 맞춘 빼기·놓기의 시험 (갈래 007): 놓을 자리의 여유, 닿을 때까지 내려가기, 탑 높이, 다시 보기.
+
+uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower_place.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_place as tp  # pyright: ignore[reportMissingImports]
+
+from horilab_msgs import Pose, Steps, run
+from horilab_robot import (
+    Attach,
+    Blocked,
+    Box,
+    Chain,
+    Checked,
+    Detach,
+    Done,
+    Grip,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Moved,
+    PathTo,
+    ReadState,
+    RobotState,
+    SceneSet,
+    StepChecked,
+    Unlocked,
+    WaitUnlock,
+)
+from jenga_game.module import load_rule_sets
+from jenga_msgs import Block, GameStart, Look, Seen, StartGame
+from jenga_skills import Reach
+from jenga_skills.pull import grab_tool
+from jenga_tower import TowerGeometry, load_params
+from jenga_tower.params import TowerPlace
+
+ROOT = Path(__file__).resolve().parents[2]
+P = tp.real_params(tp.grip_at(load_params(ROOT / "params" / "jenga.toml"), 9.0))
+RULES = load_rule_sets(ROOT / "params" / "rules")
+PLACES = [
+    f"jenga/놓기/{layer}/{index}/{sign}/{eta}"
+    for layer in (14, 15)
+    for index in ("+1", "0", "-1")
+    for sign in "+-"
+    for eta in "+-"
+]
+
+
+def game(params=P) -> tp.ToolGame:
+    g = tp.ToolGame(params, RULES, Reach.from_names(PLACES))
+    g.state = g.leveled(g.state)
+    return g
+
+
+# ---- 놓을 자리 ----
+
+
+@pytest.mark.parametrize(("grip_mm", "side_mm", "middle_mm"), [(9.0, 11.0, 5.0), (14.0, 8.5, 2.5)])
+def test_block_goes_deep_enough_for_the_real_arm(
+    grip_mm: float, side_mm: float, middle_mm: float
+) -> None:
+    """지금까지는 어느 자리든 35 mm 나오게 놓아, 무게 중심이 받침 끝에서 2.5 mm 안이었다 (실물 팔은 3 ~ 8 mm 틀렸다)."""
+    g = game(tp.grip_at(P, grip_mm))
+    seen = set()
+    for eta in (1, -1):
+        for spot, e in g.place_options(None, eta):
+            if spot.layer != 14:
+                continue
+            seen.add((spot.index, spot.sign, e))
+            outside = spot.index != 0 and e * spot.sign * spot.index < 0
+            inside_mm = spot.margin * 1e3
+            assert inside_mm == pytest.approx(side_mm if outside else middle_mm, abs=0.2)
+            # 그리퍼와 탑 옆면 사이도 같은 만큼 떨어진다
+            out = (spot.T_block[:3, 3] - g.geom.slot_center(14, spot.index)) @ spot.T_block[:3, 0]
+            reach = tp.FINGER_MM if outside else tp.HOUSING_MM
+            assert out * 1e3 - grip_mm - reach == pytest.approx(inside_mm, abs=0.2)
+    assert len(seen) == 12
+
+
+def test_first_choice_is_the_side_slot_reached_from_outside() -> None:
+    g = game()
+    for eta in (1, -1):
+        spot, e = next(iter(g.place_options(None, eta)))
+        assert spot.layer == 14 and spot.index != 0 and e * spot.sign * spot.index < 0
+
+
+def test_spots_follow_the_grip_and_the_fallback() -> None:
+    g = game()
+    first = next(iter(g.place_options(None, 1)))[0]
+    g.p = tp.grip_at(g.p, 14.0)
+    assert next(iter(g.place_options(None, 1)))[0].margin < first.margin - 2e-3
+    g.shallow = True
+    assert next(iter(g.place_options(None, 1)))[0].margin == pytest.approx(2.5e-3, abs=2e-4)
+
+
+# ---- 닿을 때까지 내려가기 ----
+
+
+class Air:
+    """놓을 자리 위의 손: 블록이 touch_mm 높이에서 탑에 닿고, 그 전에 false_mm 높이들에서는 한 번씩 헛걸린다."""
+
+    def __init__(
+        self, touch_mm: float | None, false_mm: tuple[float, ...] = (), way_back: bool = True
+    ) -> None:
+        self.touch_mm = touch_mm
+        self.way_back = way_back
+        self.false_mm = list(false_mm)
+        self.z = 0.0
+        self.log: list[object] = []
+        self.released_mm: float | None = None
+
+    def answer(self, q):
+        self.log.append(q)
+        if isinstance(q, GuardedLine):
+            end = q.to.xyz_mm[2]
+            stops = [h for h in self.false_mm if end <= h < self.z]
+            if self.touch_mm is not None and end <= self.touch_mm < self.z:
+                stops.append(self.touch_mm)
+            stop = max(stops, default=None)
+            if stop is not None and stop in self.false_mm:
+                self.false_mm.remove(stop)
+            self.z = end if stop is None else stop
+            tcp = Pose(xyz_mm=[0.0, 0.0, self.z], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
+            return Guarded(tcp=tcp, tripped=stop is not None)
+        if isinstance(q, Line):
+            self.z = q.to.xyz_mm[2]
+            return Moved(tcp=q.to)
+        if isinstance(q, PathTo):
+            return Moved()
+        if isinstance(q, Chain):
+            why = None if self.way_back else "위팔과 카메라가 3 mm"
+            return Checked(
+                passed=self.way_back, steps=[StepChecked(ok=self.way_back, why=why)] * len(q.steps)
+            )
+        if isinstance(q, Grip):
+            self.released_mm = self.z
+            return Gripped(holding=False, width_mm=30.0)
+        return Done()
+
+
+def drive(steps, answer):
+    try:
+        q = next(steps)
+        while True:
+            q = steps.send(answer(q))
+    except StopIteration as end:
+        return end.value
+
+
+@pytest.mark.parametrize("touch", [4.0, 1.2, -3.0])
+def test_descent_stops_where_the_block_touches(touch: float) -> None:
+    air = Air(touch)
+    air.z = tp.NEAR_MM
+    assert drive(tp.touch_down(np.eye(4), None), air.answer) == pytest.approx(touch)
+    assert sum(isinstance(q, GuardedLine) for q in air.log) == 2  # 같은 높이에서 두 번
+
+
+def test_false_trip_in_the_air_is_not_a_touch() -> None:
+    """실물에서는 빈 공중을 내려가는 동안에도 부하가 흔들린다: 한 번 걸린 것으로 놓으면 공중에서 떨어뜨린다."""
+    air = Air(-1.0, false_mm=(6.0,))
+    air.z = tp.NEAR_MM
+    assert drive(tp.touch_down(np.eye(4), None), air.answer) == pytest.approx(-1.0)
+
+
+def place_with(air: Air) -> float | None:
+    g = game()
+    spot, eta = next(iter(g.place_options(None, 1)))
+    spot = replace(spot, T_block=np.eye(4))
+    return drive(
+        tp.put_down(g.p, spot, eta, "블록", np.eye(4), Pose.from_matrix(np.eye(4)), lambda _: None),
+        air.answer,
+    )
+
+
+def test_block_is_let_go_without_pressing_on_it() -> None:
+    """누른 채 손가락을 벌리면 탑 밖으로 나온 끝이 눌려 블록이 뒤집힌다."""
+    air = Air(1.0)
+    assert place_with(air) == pytest.approx(1.0)
+    assert air.released_mm == pytest.approx(1.0 + tp.RELIEF_MM)
+
+
+def test_block_is_let_go_near_the_computed_height_when_no_touch_is_felt() -> None:
+    air = Air(None)
+    assert place_with(air) is None
+    assert air.released_mm == pytest.approx(tp.NO_TOUCH_MM)
+
+
+def test_block_is_not_lowered_where_the_hand_cannot_leave() -> None:
+    """놓은 뒤에야 물러날 길이 없는 것을 알면 손가락이 블록을 둘러싼 채 갇힌다."""
+    air = Air(1.0, way_back=False)
+    with pytest.raises(Blocked, match="물러날 길이 없다"):
+        run(
+            tp.put_down(
+                game().p,
+                replace(next(iter(game().place_options(None, 1)))[0], T_block=np.eye(4)),
+                1,
+                "블록",
+                np.eye(4),
+                Pose.from_matrix(np.eye(4)),
+                lambda _: None,
+            ),
+            air.answer,
+        )
+    assert air.released_mm is None
+    assert not any(isinstance(q, GuardedLine) for q in air.log)
+
+
+def test_guards_are_above_the_load_noise_of_the_real_arm() -> None:
+    """12-12·13 실물 기록: 빈 공중에서 15 ~ 67 mm 곧게 가면 부하가 7.6 ~ 12.4 %, 5 mm/s 밑 8초 토막은 10.8 %까지 바뀐다."""
+    assert P.extract.guard_load_change_percent > 1.5 * 12.4
+    assert tp.TOUCH_PERCENT > 10.8
+    ratio = 0.5  # 실물 컨트롤러의 속도 비율
+    assert (tp.NEAR_MM + tp.LOW_MM) / (tp.SLOW_MM_S * ratio) <= 8.0
+
+
+# ---- 탑의 높이 ----
+
+
+def test_heights_come_from_the_measured_thickness_not_from_the_photo() -> None:
+    """실물 둘러보기의 블록 높이는 ±3 mm, 어떤 보기에서는 6 mm까지 틀린다: 그대로 밀면 도구 끝이 이웃 층에 닿는다."""
+    g = game()
+    slots = list(g.state.slots)
+    T = slots[34].pose.to_matrix()
+    T[2, 3] -= 5.0e-3
+    tilt = math.radians(2.4)
+    T[:3, :3] = T[:3, :3] @ np.array(
+        [[1, 0, 0], [0, math.cos(tilt), -math.sin(tilt)], [0, math.sin(tilt), math.cos(tilt)]]
+    )
+    slots[34] = slots[34].model_copy(update={"pose": Pose.from_matrix(T)})
+    above = g.geom.T_cell_slot(14, 1)
+    above[2, 3] += 6.0e-3
+    seen = g.state.model_copy(
+        update={"slots": slots, "top": [Block(pose=Pose.from_matrix(above), confidence=0.5)]}
+    )
+    fixed = g.leveled(seen)
+    for b in fixed.slots:
+        assert b.slot is not None
+        M = b.pose.to_matrix()
+        assert M[2, 3] * 1e3 == pytest.approx((b.slot.layer - 0.5) * 18.17, abs=0.01)
+        assert M[2, 2] == pytest.approx(1.0)
+        nominal = g.geom.T_cell_slot(b.slot.layer, b.slot.index)
+        assert np.allclose(M[:2, 3], nominal[:2, 3]) and np.allclose(M[:3, 0], nominal[:3, 0])
+    assert fixed.top[0].pose.xyz_mm[2] == pytest.approx(13.5 * 18.17, abs=0.01)
+    assert any(spot.layer == 14 for spot, _ in g.place_options(None, 1))
+
+
+# ---- 밀 블록 ----
+
+
+def test_block_the_fingers_cannot_push_stays_a_candidate() -> None:
+    """12-13 실물 자리 하나(-3.74°)에서는 손가락으로 미는 자세가 짝수 층에 하나도 남지 않는다. 미는 것은 도구라, 물어 빼는
+    자세만 있으면 후보다."""
+    grabs = [f"jenga/잡기/12/0/+/옆{eta}" for eta in "+-"]
+    g = tp.ToolGame(P, RULES, Reach.from_names([*PLACES, *grabs]))
+    assert not g.reach.removable()
+    run(g.accept(g.state), lambda q: Done())
+    assert g.reach.removable() == {(12, 0)}
+    assert g.ways(12, 0)
+
+
+# ---- 민 뒤 다시 보기 ----
+
+
+def test_recheck_looks_at_four_places_and_measures_the_tower_shift() -> None:
+    names = [*PLACES, *(f"jenga/보기/둘레/{k:02d}" for k in range(1, 9))]
+    g = tp.ToolGame(P, RULES, Reach.from_names(names))
+    there = TowerGeometry(
+        replace(P, tower=replace(P.tower, center=(P.tower.center[0] + 3e-3, P.tower.center[1])))
+    )
+    blocks = [
+        Block(pose=Pose.from_matrix(there.T_cell_slot(k, i)), confidence=0.6)
+        for k in (12, 13)
+        for i in (-1, 0, 1)
+    ]
+    views = []
+
+    def answer(q):
+        if isinstance(q, Look):
+            views.append(q.view)
+            return Seen(t_ms=1, blocks=blocks)
+        return Moved()
+
+    found = drive(g.recheck(), answer)
+    assert [v[-2:] for v in views] == ["01", "03", "04", "06"]
+    assert found is not None
+    assert found[0] == pytest.approx(3.0, abs=0.1) and found[1] == pytest.approx(0.0, abs=0.1)
+    assert (
+        drive(g.recheck(), lambda q: Seen(t_ms=1, blocks=[]) if isinstance(q, Look) else Moved())
+        is None
+    )
+    # 탑이 -10° 돌면 둘레 자세 01, 03, 08이 빠진다: 남은 것으로 네 곳을 채운다
+    left = [*PLACES, *(f"jenga/보기/둘레/{k:02d}" for k in (2, 4, 5, 6, 7))]
+    turned = tp.ToolGame(P, RULES, Reach.from_names(left))
+    views.clear()
+    assert drive(turned.recheck(), answer) is not None
+    assert [v[-2:] for v in views] == ["02", "04", "05", "06"]
+
+
+# ---- 실물에서 본 블록으로 ----
+
+
+def records() -> list[Path]:
+    """이 PC에 남은 실물 판의 물음과 답 (git 밖). 없으면 비어 있다."""
+    for folder in ROOT.parents:
+        found = sorted(folder.glob("records/games/2026-12-1[23]_*_real-*/moves.jsonl"))
+        if found:
+            return found
+    return []
+
+
+@pytest.mark.parametrize("path", records(), ids=lambda p: p.parent.name)
+def test_real_looks_give_blocks_to_push_and_deep_spots(path: Path) -> None:
+    import replay_look as rl  # pyright: ignore[reportMissingImports]
+
+    heard = rl.replies(path)
+    if heard is None:
+        pytest.skip("둘러보기를 마치지 못한 판")
+    g, play = rl.play_of(heard, ROOT / "params")
+    todo = play.candidates()
+    assert len(todo) >= 3
+    for layer, index, sign in todo:
+        T = g.believed((layer, index))
+        assert T is not None
+        options = [
+            next(iter(g.place_options(g.expected_held(layer, index, s, eta, T), eta)))[0]
+            for s, eta in g.ways(layer, index)
+            if s == sign
+        ]
+        assert max(o.margin for o in options) >= 8e-3
+
+
+def test_play_keeps_the_grip_that_was_used_until_the_block_is_down(tmp_path: Path) -> None:
+    """14 mm를 물고 9 mm로 셈하면 놓는 자리가 5 mm 어긋난다."""
+    g = game()
+    grips: list[float] = []
+
+    class Tool:
+        def note(self, text: str) -> None:
+            pass
+
+    class Stub(tp.ToolGame):
+        def extract(self) -> Steps[None]:
+            if self.p.extract.grip_from_end > 10e-3:
+                self.hand = "블록"
+            yield from ()
+
+        def place(self) -> Steps[bool]:
+            grips.append(self.p.extract.grip_from_end * 1e3)
+            self.hand = None
+            self.move.placed = (14, 1, 1)
+            yield from ()
+            return True
+
+    stub = Stub(g.p, RULES, g.reach)
+    play = pt.Play(stub, Tool(), lambda steps: list(steps))  # type: ignore[arg-type]
+    play.new_turn()
+    stub.pending = (11, 0, 1)
+    assert play.take_out("11층 +0")
+    assert grips == [14.0]
+    assert stub.p.extract.grip_from_end * 1e3 == pytest.approx(9.0)
+
+
+# ---- 리허설의 가짜 탑 ----
+
+
+@pytest.mark.parametrize("layer_mm", [18.17, 18.35])
+def test_rehearsal_tower_stands_as_high_as_its_blocks(layer_mm: float) -> None:
+    """가짜 사람은 시작할 때 탑을 반듯이 한다: 그때 층 두께 18 mm로 되돌아가, 12-22 16:53 리허설 둘은 13층에서 2.1 mm 낮은
+    탑을 돌았다."""
+    args = argparse.Namespace(
+        misses=0,
+        arm_off=(0.0, 0.0, 0.0),
+        seat=(0.0, 0.0),
+        rehearse=(180.5, 167.0, 1.9),
+        slips="",
+        drags="",
+        layer_mm=layer_mm,
+    )
+    answer, world = pt.rehearsal(args, P, RULES, real=None)
+    answer(StartGame(rules=["normal@1"]))
+    heights = sorted({round(float(T[2, 3]) * 1e3, 2) for T in world.blocks.values()})
+    assert len(world.blocks) == 39 and len(heights) == 13
+    assert heights[-1] == pytest.approx(12.5 * layer_mm, abs=0.05)
+
+
+# ---- 못 물었거나 문 뒤에 막혔을 때 ----
+
+TOUR = [f"jenga/보기/둘레/{k:02d}" for k in range(1, 9)]
+GRABS = [f"jenga/잡기/11/0/{sign}/옆{eta}" for sign in "+-" for eta in "+-"]
+GRABS += [f"jenga/밀기/11/0/{sign}" for sign in "+-"]
+
+
+class Arm:
+    """묻는 대로 움직이는 로봇. 문 뒤의 지킴이 직선은 처음 blocked번 길이 막힌다."""
+
+    def __init__(self, blocked: int = 0) -> None:
+        self.blocked = blocked
+        self.tcp = Pose.from_matrix(np.eye(4))
+        self.holding = False
+        self.log: list[object] = []
+
+    def answer(self, q):
+        self.log.append(q)
+        if isinstance(q, GuardedLine):
+            if self.holding and self.blocked:
+                self.blocked -= 1
+                raise Blocked(q, "쥔 블록이 걸린다")
+            self.tcp = q.to
+            return Guarded(tcp=q.to, tripped=False)
+        if isinstance(q, Line):
+            self.tcp = q.to
+            return Moved(tcp=q.to)
+        if isinstance(q, PathTo):
+            return Moved()
+        if isinstance(q, Grip):
+            self.holding = q.action == "close"
+            return Gripped(holding=self.holding, width_mm=18.0)
+        if isinstance(q, ReadState):
+            return RobotState(
+                tcp=self.tcp,
+                holding=self.holding,
+                temp_c=[None] * 7,
+                temp_warn_c=60.0,
+                temp_rest_c=70.0,
+            )
+        return Done()
+
+
+class Notes:
+    def note(self, text: str) -> None:
+        pass
+
+
+class Down(tp.ToolGame):
+    """놓기는 늘 되는 게임."""
+
+    def place(self) -> Steps[bool]:
+        self.hand = None
+        self.move.placed = (14, 1, 1)
+        yield from ()
+        return True
+
+
+def test_block_is_put_back_when_the_way_out_is_blocked_after_the_grip() -> None:
+    """문 채로 다음 길을 찾으면 든 블록이 탑에 걸려 모든 길이 막히고, 판이 블록을 문 채 끝난다."""
+    g = Down(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+    g.state = g.leveled(g.state)
+    arm = Arm(blocked=1)
+    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play.new_turn()
+    g.pending = (11, 0, 1)
+    assert play.take_out("11층 +0")
+    stuck = next(i for i, q in enumerate(arm.log) if isinstance(q, GuardedLine))
+    then = [q for q in arm.log[stuck + 1 :] if not isinstance(q, ReadState)]
+    assert isinstance(then[0], Grip) and then[0].action == "release"
+    assert isinstance(then[1], Detach) and isinstance(then[2], Line)
+    assert isinstance(then[3], PathTo)
+    # 다음에는 더 안쪽을 문다
+    grabs = [
+        arm.log[i - 1] for i, q in enumerate(arm.log) if isinstance(q, Grip) and q.action == "close"
+    ]
+    T = g.geom.axis(11)
+    along = [float(np.asarray(q.to.xyz_mm) @ T) for q in grabs if isinstance(q, Line)]
+    assert len(along) == 2 and along[0] - along[1] == pytest.approx(5.0, abs=0.01)
+
+
+def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> None:
+    """다 밀어 낸 블록을 두 번 다 못 물면, 다시 둘러본 자리로 한 번 더 빼 본다. 도구를 또 끼우고 다른 블록을 미는 것보다 먼저다."""
+    log: list[str] = []
+
+    class Stub(tp.ToolGame):
+        def extract(self) -> Steps[None]:
+            log.append(f"빼기 {self.p.extract.grip_from_end * 1e3:.0f}")
+            if log.count("둘러보기") > 1:
+                assert self.pending is not None
+                self.took(self.pending[:2])
+            else:
+                self.pending = None
+            yield from ()
+
+        def place(self) -> Steps[bool]:
+            self.hand = None
+            self.move.placed = (14, 1, 1)
+            yield from ()
+            return True
+
+    class Tool:
+        def note(self, text: str) -> None:
+            pass
+
+        def take(self) -> None:
+            log.append("도구")
+
+        def give_back(self) -> None:
+            pass
+
+    class Play(pt.Play):
+        def look(self) -> None:
+            log.append("둘러보기")
+
+        def candidates(self) -> list[tuple[int, int, int]]:
+            return [(11, 0, 1)]
+
+        def push_some(self, todo, tries):
+            self.result.tries += 1
+            self.g.engine.touch(self.g.turn, (11, 0), self.g.state)
+            return pt.Attempt(11, 0, 1, "out")
+
+        def look_after_push(self, key) -> None:
+            pass
+
+    replies: dict[type, object] = {
+        StartGame: GameStart(rules="normal@1", first="robot", t_ms=0),
+        WaitUnlock: Unlocked(t_ms=0),
+        ReadState: RobotState(
+            tcp=None, holding=False, temp_c=[None] * 7, temp_warn_c=60.0, temp_rest_c=70.0
+        ),
+    }
+    stub = Stub(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+    stub.state = stub.leveled(stub.state)
+    play = Play(stub, Tool(), lambda steps: run(steps, lambda q: replies.get(type(q), Moved())))  # type: ignore[arg-type]
+    play.play(tries=1, blocks=1)
+    assert log == ["둘러보기", "도구", "빼기 9", "빼기 14", "둘러보기", "빼기 9"]
+    assert play.result.tries == 1 and play.result.placed == ["11층 +0"]
+
+
+def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
+    """가짜 사람이 받지 않으면 가짜 손가락이 그 블록을 문 채라, 그 뒤로는 어떤 블록도 물리지 않는다 (12-22 리허설)."""
+    from types import SimpleNamespace as Space
+
+    args = argparse.Namespace(
+        rehearse=[175.0, 169.0, 0.91],
+        layer_mm=18.17,
+        slips="",
+        drags="",
+        misses=0,
+        arm_off=(0.0, 0.0, 0.0),
+        seat=(0.0, 0.0),
+    )
+    silent = Space(answer=lambda q: None, bot=Space(answer=lambda q: None))
+    answer, world = pt.rehearsal(args, P, RULES, real=silent)
+    answer(StartGame(rules=["normal@1"]))
+    g = game()
+    place = TowerPlace(center=(0.175, 0.169), yaw=math.radians(0.91), layers=13)
+    there = TowerGeometry(replace(P, tower=place))
+
+    def grip(layer: int) -> object:
+        T = there.T_cell_slot(layer, 0)
+        T[2, 3] = (layer - 0.5) * 18.17e-3
+        tcp = grab_tool(P, there, layer, 1, 1, T, None)
+        answer(Line(to=Pose.from_matrix(tcp)))
+        return answer(Grip(action="close", width_mm=0.0))
+
+    first = grip(11)
+    assert isinstance(first, Gripped) and first.holding
+    answer(
+        Attach(
+            name="블록", box=Box(pose=Pose.from_matrix(np.eye(4)), size_mm=[1, 1, 1]), mass_g=1.0
+        )
+    )
+    g.hand = "블록"
+    play = pt.Play(g, Notes(), lambda steps: run(steps, answer))  # type: ignore[arg-type]
+    play.run(play.hand_block())
+    assert len(world.blocks) == 38
+    second = grip(9)
+    assert isinstance(second, Gripped) and second.holding
+
+
+def test_block_seen_again_after_a_miss_keeps_the_counted_height() -> None:
+    """못 문 뒤 다시 본 사진 한 장의 높이는 3 mm쯤 틀린다: 그 높이로 물면 위나 아래 블록에 손가락이 걸린다."""
+    g = tp.ToolGame(P, RULES, Reach.from_names([*PLACES, *TOUR]))
+    g.state = g.leveled(g.state)
+    before = g.believed((11, 0))
+    assert before is not None
+    T = before.copy()
+    T[:3, 3] += g.geom.axis(11) * 4e-3 + np.array([0.0, 0.0, 3e-3])
+    seen = Seen(t_ms=1, blocks=[Block(pose=Pose.from_matrix(T))])
+    replies: dict[type, object] = {Look: seen, SceneSet: Done()}
+    found = run(g.look_again((11, 0), 1), lambda q: replies.get(type(q), Moved()))
+    assert found is not None
+    assert found[2, 3] == pytest.approx(before[2, 3], abs=1e-6)
+    assert (found[:3, 3] - before[:3, 3]) @ g.geom.axis(11) * 1e3 == pytest.approx(4.0, abs=0.1)
+    assert g.believed((11, 0)) == pytest.approx(found)
+
+
+def test_photos_for_the_model_and_for_the_record_have_their_own_exposure(tmp_path: Path) -> None:
+    """빼는 동안의 장은 탑 앞에서 고른 짧은 노출로 남긴다: 그 노출로 인식 모델이 보면 어두워 블록을 못 찾는다."""
+    log: list[object] = []
+
+    class Sight:
+        def exposure(self, us: float, gain: float = 16.0) -> None:
+            log.append(us)
+
+        def shots(self, count: int, tag: str) -> None:
+            log.append("장")
+
+    tool = pt.ToolArm(None, None, Sight(), P, {}, tmp_path, lambda: False)  # type: ignore[arg-type]
+    tool.near_us = 5000.0
+    answer = pt.watched(lambda q: log.append(type(q).__name__), tool)
+    answer(Look(view=TOUR[0], what="whole"))
+    answer(Look(view=TOUR[1], what="whole"))
+    answer(Grip(action="close", width_mm=0.0))
+    answer(Look(view=TOUR[0], what="whole"))
+    near, far = 5000.0, pt.LOOK_EXPOSURE_US
+    assert log == [far, "Look", "Look", near, "장", "Grip", "장", far, "Look"]
+    tool.close()

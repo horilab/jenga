@@ -1,0 +1,481 @@
+"""맨 손가락으로 빼서 탑 위에 놓기 (갈래 007, 2026-12-22): 실물 기록에서 잰 틀림에 맞춘 게임.
+
+실물에서 빼기와 놓기는 아직 한 번도 돌지 않았다 (12-13까지 물기에서 멈췄다). 12-12·13 실물 판의 기록에 지금 값을 대 보니 그대로는
+빼지도 놓지도 못할 까닭이 넷이라, 이 갈래에서만 고쳐 쓴다 (`ToolGame`, `put_down`, `real_params`). 실물에서 되면 제자리
+(`jenga_tower.top`, `jenga_skills.top`, params)로 옮긴다.
+
+1. 부하 지킴이: 빈 공중에서 곧게 15 ~ 67 mm 가기만 해도 관절 부하가 출발 때보다 7.6 ~ 12.4 % 바뀐다. 빼기는 8 %에 서게 되어 있어
+   빼다가 서서 블록을 놓고, 놓기는 10 %에 서게 되어 있어 공중에서 선다. → 빼기 25 %(부딪힘만 막는 그물), 놓기는 닿기 직전 12 mm만
+   13 %로 보고 같은 높이에서 두 번 서야 닿은 것으로 본다 (`touch_down`).
+2. 놓을 자리: 어느 자리든 탑 밖으로 35 mm 나오게 놓아 무게 중심이 받침 끝에서 1.2 ~ 5.4 mm 안이다 (실물에서 본 블록으로 셈). 실물
+   팔은 3 ~ 8 mm 틀렸다. → 자리마다 무게 중심이 든 길이와 그리퍼가 탑에서 떨어진 길이가 같게 놓는다 (`overhang_mm`).
+3. 탑의 높이: 사진으로 읽은 블록 높이는 ±3 mm, 어떤 보기에서는 6 mm까지 틀리고, 셈의 층 두께 18 mm는 실제(18.17)보다 얇아 13층에서
+   2.2 mm 낮다. → 높이는 층 수 × 잰 두께로 둔다 (`ToolGame.leveled`). 12-08 실물 쌓기에서 이 셈과 닿은 높이는 0.2 ~ 0.6 mm 안이었다.
+4. 민 뒤 다시 보기: 밀며 잰 블록 자리를 한 장 사진의 틀린 자리가 덮을 수 있다. → 네 곳에서 탑이 옮겨졌는지만 본다
+   (`ToolGame.recheck`). 실물 아홉 판에서 네 곳으로 찾은 탑 자리는 아홉 곳을 다 본 것과 0.8 mm·0.5° 안이다.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from itertools import islice
+
+import numpy as np
+from numpy.typing import NDArray
+
+from horilab_msgs import Pose, Steps, ask
+from horilab_robot import (
+    Blocked,
+    Chain,
+    Checked,
+    Contact,
+    Detach,
+    Done,
+    Grip,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Margin,
+    Moved,
+    Named,
+    PathTo,
+    ReadState,
+    RobotState,
+    ToPose,
+)
+from jenga_game.game import LOOK_AGAIN_VIEWS, OUT_ACROSS_MM, OUT_ALONG_MM, _Game
+from jenga_msgs import Block, TowerState
+from jenga_skills import TOUR_MARGINS, TOWER, LookFailed, go_wait, look, place_start, place_tool
+from jenga_skills.scene import game_scene
+from jenga_skills.top import HOVER, RETREAT_CLEAR
+from jenga_tower import JengaParams, TopSpot, Z, locate_tower, moved, moved_by, top_spots
+
+F = NDArray[np.float64]
+MM = 1e-3
+
+# ---- 실물에 맞춘 값 ----
+PULL_GUARD_PERCENT = 25.0
+"""빼는 동안의 지킴이: 부딪힘만 막는 그물이다. 블록 하나의 마찰은 팔 부하로 느껴지지 않는다 (12-12·13 빈 공중에서 12.4 %까지 바뀜)"""
+PULL_MM_S = 10.0
+REAL_THICKNESS_MM = 18.17
+"""잰 블록 두께의 평균 (0006의 배경, 12-08 실물 쌓기에서 쓴 값)"""
+SUPPORT_MM = 4.0
+"""받치는 면의 높이가 층 두께 18 mm로 셈한 놓을 높이와 이만큼 안이면 받친다고 본다 (18.17 mm면 13층 위에서 2.2 mm 높다)"""
+
+# ---- 놓을 자리 ----
+FINGER_MM = 6.5
+"""무는 가운데에서 탑 쪽으로 손가락이 나온 길이 (12-22 시뮬레이션 로봇의 부딪힘 검사로 잰 것: 틈 = 나옴 − 무는 자리 − 이 값)"""
+HOUSING_MM = 18.4
+"""그리퍼 랙 집이 나온 길이 (같은 재기): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
+PLACE_TRIES = 3
+
+# ---- 내려놓기 ----
+NEAR_MM, LOW_MM = 7.0, 5.0
+"""닿음을 보며 천천히 내려가는 구간: 셈한 높이의 위와 아래 (12-13 실물 팔 높이는 명령에서 1.3 mm 안)"""
+FAST_MM_S, SLOW_MM_S = 10.0, 3.0
+TOUCH_PERCENT = 13.0
+"""닿음으로 보는 부하 바뀜: 12-12·13 실물에서 빈 공중을 5 mm/s 밑으로 간 4초 토막 27개와 8초 토막 9개는 10.8 %까지 바뀌었다.
+실물 로봇은 속도 비율 50 %라 (12-12·13도 같다) 이 구간 12 mm에 8초가 든다"""
+BACK_MM = 3.0
+SAME_MM = 2.0
+"""BACK_MM 올라갔다 다시 내려와 이 안에서 또 서면 닿은 것이다"""
+TOUCHES = 5
+RELIEF_MM = 1.5
+"""놓기 전에 닿은 높이에서 들어 올리는 양: 누르는 힘을 뺀다. 누른 채 손가락을 벌리면 탑 밖으로 나온 끝이 눌려 블록이 뒤집힌다"""
+NO_TOUCH_MM = 1.0
+"""끝까지 닿음을 못 느꼈을 때 놓는 높이 (셈한 높이에서 위로)"""
+
+# ---- 다시 보기 ----
+CHECK_VIEWS = ("01", "03", "04", "06")
+"""민 뒤 탑이 옮겨졌는지 볼 둘레 자세 (12-12·13 실물 아홉 판: 이 넷으로 찾은 자리가 다 본 것과 0.8 mm·0.5° 안)"""
+AGAIN_TURN_DEG = 10.0
+"""못 문 뒤 다시 본 블록이 믿는 블록보다 이만큼 넘게 돌아 있으면 그 블록이 아니다"""
+
+
+def real_params(params: JengaParams) -> JengaParams:
+    """실물 기록에 맞춘 값으로 바꾼 값 묶음."""
+    return replace(
+        params,
+        extract=replace(
+            params.extract, guard_load_change_percent=PULL_GUARD_PERCENT, speed=PULL_MM_S * MM
+        ),
+        top=replace(params.top, support=SUPPORT_MM * MM),
+    )
+
+
+def grip_at(params: JengaParams, from_end_mm: float) -> JengaParams:
+    """나온 끝을 블록 끝에서 from_end_mm 자리에서 무는 값 묶음."""
+    return replace(params, extract=replace(params.extract, grip_from_end=from_end_mm * MM))
+
+
+def layer_of(T: F) -> int:
+    """본 높이에서 가장 가까운 층."""
+    return round(float(T[2, 3]) / (REAL_THICKNESS_MM * MM) + 0.5)
+
+
+def lying(T: F) -> bool:
+    return abs(float(T[2, 2])) > 0.9
+
+
+def level(T: F, layer: int) -> F:
+    """블록 자세를 수평으로 눕히고 높이를 층 수 × 잰 두께로 둔다 (자리와 도는 각은 그대로)."""
+    out = np.eye(4)
+    x = np.array([T[0, 0], T[1, 0], 0.0])
+    out[:3, 0] = x / np.linalg.norm(x)
+    out[:3, 1] = np.cross(Z, out[:3, 0])
+    out[:2, 3] = T[:2, 3]
+    out[2, 3] = (layer - 0.5) * REAL_THICKNESS_MM * MM
+    return out
+
+
+def from_outside(index: int, sign: int, eta: int) -> bool:
+    """옆 자리를 탑 바깥에서 들어가 놓는다: 탑 가까이 오는 것이 손가락뿐이다."""
+    return index != 0 and eta * sign * index < 0
+
+
+def overhang_mm(params: JengaParams, outside: bool) -> float:
+    """문 끝이 탑 밖으로 나오게 놓는 길이: 무게 중심이 탑 안으로 든 길이(블록 반 − 나옴)와 그리퍼가 탑에서 떨어진 길이(나옴 − 무는
+    자리 − 그리퍼가 나온 길이)를 같게 둔다. 팔이 어느 쪽으로 틀려도 같은 만큼 견딘다."""
+    half, grip = params.block.length / 2 / MM, params.extract.grip_from_end / MM
+    return (half + grip + (FINGER_MM if outside else HOUSING_MM)) / 2
+
+
+class ToolGame(_Game):
+    """차례를 사람에게 넘기지 않는 게임 (놓은 뒤 대기 자세로 가고, 탑은 다음 둘러보기가 본다). 놓을 자리·내려놓기·탑 높이는 실물
+    기록에 맞춘 것이다 (위)."""
+
+    see: Callable[[str], None] = staticmethod(lambda tag: None)
+    """손목 장을 남긴다 (놓기를 보며 고칠 때 쓸 데이터)"""
+    say: Callable[[str], None] = staticmethod(lambda text: None)
+    shallow = False
+    """참이면 설계한 나옴(params [top])으로 놓는다: 깊이 놓는 길이 다 막혔을 때"""
+    _deep: tuple[tuple[object, ...], dict[int, list[TopSpot]]] | None = None
+    """놓을 자리를 셈한 상태와 그 답 (도구 축마다)"""
+
+    def end_turn(self) -> Steps[bool]:
+        yield from go_wait()
+        return True
+
+    # ---- 믿는 탑 ----
+
+    def leveled(self, state: TowerState) -> TowerState:
+        """블록의 높이를 층 수 × 잰 두께로, 기울기를 수평으로 둔다 (자리와 도는 각은 본 것 그대로)."""
+
+        def flat(block: Block, layer: int) -> Block:
+            T = level(block.pose.to_matrix(), layer)
+            return block.model_copy(update={"pose": Pose.from_matrix(T)})
+
+        top = []
+        for block in state.top:
+            T = block.pose.to_matrix()
+            # 눕혀 놓은 블록만: 세운 블록은 본 그대로 둔다
+            up = lying(T) and layer_of(T) > self.geom.layers
+            top.append(flat(block, layer_of(T)) if up else block)
+        slots = [flat(b, b.slot.layer) if b.slot is not None else b for b in state.slots]
+        return state.model_copy(update={"slots": slots, "top": top})
+
+    def accept(
+        self,
+        state: TowerState,
+        drop: frozenset[tuple[int, int]] = frozenset(),
+        complete: bool | None = None,
+    ) -> Steps[None]:
+        yield from super().accept(state, drop, complete)
+        # 미는 것은 손가락이 아니라 도구다: 손가락으로 미는 자세가 이 탑 자리에 없어도, 물어 빼는 자세가 있으면 밀 수 있는 쪽으로
+        # 둔다 (도구로 설 수 있는지는 `ToolArm.stands`가 그 자리에서 로봇에 묻는다)
+        ways = frozenset((layer, index, sign) for layer, index, sign, _ in self.reach.grab)
+        if not ways <= self.reach.push:
+            self.reach = replace(self.reach, push=self.reach.push | ways)
+        self.state = self.leveled(self.state)
+        yield from ask(game_scene(self.state, self.p), Done)
+
+    def recheck(self) -> Steps[tuple[float, float] | None]:
+        """탑이 믿는 자리에서 얼마나 옮겨졌는지 네 곳에서만 본다: (거리 [mm], 각 [°]). 믿는 탑은 고치지 않는다. 탑을 못 찾으면
+        None이다. 탑이 돌아가 CHECK_VIEWS 가운데 빠진 자세가 있으면 남은 둘레 자세로 채운다."""
+        best = sorted(self.reach.tour, key=lambda v: v.rsplit("/", 1)[-1] not in CHECK_VIEWS)
+        blocks: list[Block] = []
+        for view in sorted(best[: len(CHECK_VIEWS)]):
+            try:
+                seen = yield from look(view, "whole", margins=TOUR_MARGINS)
+            except (Blocked, LookFailed) as error:
+                self.report.look_errors.append(f"다시 보기 {view}: {error}")
+                continue
+            self.t_ms = max(self.t_ms, seen.t_ms)
+            blocks.extend(seen.blocks)
+        found = locate_tower(self.p, blocks)
+        if found is None:
+            return None
+        d, turn = moved_by(self.p.tower, found.place)
+        return d / MM, math.degrees(turn)
+
+    # ---- 물기 ----
+
+    def look_again(self, key: tuple[int, int], sign: int) -> Steps[F | None]:
+        """못 문 뒤 나온 끝을 가까운 보기 자세 LOOK_AGAIN_VIEWS곳에서 다시 본다. 사진에서는 자리와 도는 각만 고치고 높이는 세어 둔
+        층에서 온다: 사진 한 장의 높이는 ±3 mm 틀려, 그 높이로 물면 손가락이 위나 아래 블록에 걸린다. 못 보면 None이다."""
+        believed = self.believed(key)
+        if believed is None:
+            return None
+        axis, across = self.geom.axis(key[0]), self.geom.across(key[0])
+        end = believed[:3, 3] + axis * sign * self.p.block.length / 2
+
+        def distance(view: str) -> float:
+            tcp = self.tcps.get(view)
+            return math.inf if tcp is None else float(np.linalg.norm(tcp.to_matrix()[:3, 3] - end))
+
+        margins = TOUR_MARGINS if self.tower_scene else None
+        found: list[tuple[float, float, float]] = []
+        for view in sorted(self.reach.tour, key=distance)[:LOOK_AGAIN_VIEWS]:
+            where = f"{key[0]}층 {key[1]:+d} {view}"
+            try:
+                seen = yield from look(view, "whole", margins=margins)
+            except (Blocked, LookFailed) as error:
+                self.report.looks_again.append(f"{where}: {error}")
+                continue
+            self.t_ms = max(self.t_ms, seen.t_ms)
+            near: list[tuple[float, float, float]] = []
+            for T in (b.pose.to_matrix() for b in seen.blocks):
+                d = (T[:3, 3] - believed[:3, 3]) / MM
+                along, side = float(d @ axis), float(d @ across)
+                turn = math.remainder(
+                    math.atan2(T[1, 0], T[0, 0]) - math.atan2(believed[1, 0], believed[0, 0]),
+                    math.pi,
+                )
+                if (
+                    lying(T)
+                    and layer_of(T) == key[0]
+                    and abs(along) <= OUT_ALONG_MM
+                    and abs(side) <= OUT_ACROSS_MM
+                    and abs(math.degrees(turn)) <= AGAIN_TURN_DEG
+                ):
+                    near.append((along, side, turn))
+            if not near:
+                self.report.looks_again.append(f"{where}: 안 보임")
+                continue
+            found.append(min(near, key=lambda n: abs(n[0]) + abs(n[1])))
+            self.report.looks_again.append(
+                f"{where}: 길이 {found[-1][0]:+.1f}, 가로 {found[-1][1]:+.1f} mm"
+            )
+        if not found:
+            return None
+        along, side, turn = (float(v) for v in np.median(np.array(found), axis=0))
+        c, s = math.cos(turn), math.sin(turn)
+        T = believed.copy()
+        T[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ T[:3, :3]
+        T[:3, 3] += (axis * along + across * side) * MM
+        slots = []
+        for b in self.state.slots:
+            if b.slot is not None and b.slot.key() == key:
+                out = (b.protrusion_mm or 0.0) + along
+                b = b.model_copy(update={"pose": Pose.from_matrix(T), "protrusion_mm": out})
+            slots.append(b)
+        self.state = self.state.model_copy(update={"slots": slots})
+        yield from ask(game_scene(self.state, self.p), Done)
+        return T
+
+    def let_go(self, name: str) -> Steps[None]:
+        """블록을 문 뒤 길이 막혔다: 그 자리에 풀어 놓고 들어온 길로 물러난다. 쥔 것이 없으면 아무것도 하지 않는다."""
+        state = yield from ask(ReadState(), RobotState)
+        if not state.holding or state.tcp is None:
+            return
+        e = self.p.extract
+        yield from ask(Grip(action="release", width_mm=e.open / MM), Gripped)
+        yield from ask(Detach(name=name, group=TOWER), Done)
+        T = state.tcp.to_matrix()
+        back = Pose.from_matrix(moved(T, -T[:3, 2] * e.approach))
+        fingers = [Contact(part="fingers", other=name)]
+        yield from ask(Line(to=back, speed_mm_s=e.speed / MM, allowed=fingers, exit_to=back), Moved)
+
+    # ---- 놓기 ----
+
+    def spots_for(self, eta: int) -> list[TopSpot]:
+        """도구 축 eta로 놓을 수 있는 자리: 낮은 층부터, 같은 층은 여유가 큰 것부터. 믿는 탑이나 값이 바뀌면 다시 셈한다."""
+        key = (self.state, self.p, self.reach, self.shallow)
+        if self._deep is None or any(a is not b for a, b in zip(self._deep[0], key, strict=True)):
+            self._deep = (key, {})
+        known = self._deep[1]
+        if eta not in known:
+            place = self.reach.place
+            found: list[TopSpot] = []
+            for outside in (True, False):
+                deep = self.p.top.overhang / MM if self.shallow else overhang_mm(self.p, outside)
+
+                def allowed(layer: int, index: int, sign: int, outside: bool = outside) -> bool:
+                    there = (layer, index, sign, eta) in place
+                    return there and from_outside(index, sign, eta) == outside
+
+                found += top_spots(
+                    self.geom, self.p, self.state, overhang=deep * MM, allowed=allowed
+                )
+            known[eta] = sorted(found, key=lambda s: (s.layer, -round(s.margin / MM, 1)))
+        return known[eta]
+
+    def place_options(self, held: F | None, eta: int) -> Iterator[tuple[TopSpot, int]]:
+        """든 블록을 놓을 (자리, 놓기 도구 축): 낮은 층부터, 같은 층은 여유가 큰 것부터. 문 관계(held)를 알면 출발 자세에서 그
+        관계로 놓을 수 있는 것만이다 (`_Game.place_options`와 같다)."""
+        found = [
+            (spot, e)
+            for e in ((eta,) if held is None else (eta, -eta))
+            for spot in self.spots_for(e)
+        ]
+        for spot, e in sorted(found, key=lambda f: (f[0].layer, -round(f[0].margin / MM, 1))):
+            tcp = self.tcps.get(place_start(spot.layer, spot.index, spot.sign, e))
+            if held is None or tcp is None:
+                yield spot, e
+            elif place_tool(spot.T_block, held, tcp.to_matrix()) is not None:
+                yield spot, e
+
+    def place(self) -> Steps[bool]:
+        """든 블록을 탑 위에 놓는다. 깊이 놓는 자리부터 PLACE_TRIES곳, 다 막히면 설계한 나옴으로 다시 해 본다."""
+        assert self.hand is not None and self.held is not None
+        for shallow in (False, True):
+            self.shallow = shallow
+            for spot, eta in islice(self.place_options(self.held, self.eta), PLACE_TRIES):
+                where = f"{spot.layer}층 {spot.index:+d} (여유 {spot.margin / MM:.1f} mm)"
+                start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
+                try:
+                    touch = yield from put_down(
+                        self.p, spot, eta, self.hand, self.held, start, self.see
+                    )
+                except Blocked as error:
+                    if not (yield from self.still_holding()):
+                        raise  # 놓은 뒤 물러나다 막혔다: 손가락이 블록에 걸린 채라 사람이 본다
+                    self.report.blocked.append(f"놓기 {where}: {error}")
+                    self.say(self.report.blocked[-1])
+                    continue
+                felt = "못 느낌" if touch is None else f"셈한 높이에서 {touch:+.1f} mm"
+                self.say(f"놓기 {where}: 닿음 {felt}")
+                self.shallow = False
+                self.hand = self.held = None
+                self.move.placed = (spot.layer, spot.index, spot.sign)
+                top = [*self.state.top, Block(pose=Pose.from_matrix(spot.T_block))]
+                self.state = self.state.model_copy(update={"top": top})
+                return (yield from self.end_turn())
+        self.shallow = False
+        self.lose("robot", "no_place")
+        return True
+
+
+def touch_down(T_place: F, exit_to: Pose | None) -> Steps[float | None]:
+    """쥔 블록이 탑에 닿을 때까지 천천히 내려간다: 닿은 높이 (T_place에서 위로 [mm]). 끝까지 가도 닿지 않으면 None이다.
+
+    지킴이가 한 번 선 것은 헛걸림일 수 있다: BACK_MM 올라갔다 다시 내려와, 같은 높이에서 또 서야 닿은 것이다."""
+    touching = [Contact(part="held", other=TOWER)]
+
+    def at(up_mm: float) -> Pose:
+        return Pose.from_matrix(moved(T_place, Z * up_mm * MM))
+
+    first: float | None = None
+    for _ in range(TOUCHES):
+        down = yield from ask(
+            GuardedLine(
+                to=at(-LOW_MM),
+                speed_mm_s=SLOW_MM_S,
+                load_change_percent=TOUCH_PERCENT,
+                allowed=touching,
+                margins=[Margin(other=TOWER, mm=0.5)],
+                exit_to=exit_to,
+            ),
+            Guarded,
+        )
+        if not down.tripped:
+            return None
+        rise = down.tcp.xyz_mm[2] - float(T_place[2, 3]) / MM
+        if first is not None and abs(rise - first) <= SAME_MM:
+            return rise
+        first = rise
+        yield from ask(
+            Line(
+                to=at(rise + BACK_MM),
+                speed_mm_s=FAST_MM_S,
+                allowed=touching,
+                margins=[Margin(other=TOWER, mm=0.5)],
+                exit_to=exit_to,
+            ),
+            Moved,
+        )
+    return None
+
+
+def way_back(params: JengaParams, down: Pose, name: str) -> Steps[Pose]:
+    """탑 위 자리 앞에 띄워 서서, 내려놓고(down) 손가락을 벌린 뒤 도구 축 뒤로 물러날 수 있는지 움직이지 않고 묻는다: 물러난 자세를 낸다.
+    길이 없으면 Blocked다. 놓은 뒤에 알면 손가락이 블록을 둘러싼 채 갇힌다."""
+    touching = [Contact(part="held", other=TOWER)]
+    tower = [Margin(other=TOWER, mm=params.top.tower_margin / MM)]
+    T = down.to_matrix()
+    why = ""
+    for retreat in (params.top.retreat, RETREAT_CLEAR):
+        back = Pose.from_matrix(moved(T, -T[:3, 2] * retreat))
+        q = Chain(
+            steps=[
+                Line(to=down, allowed=touching, margins=tower),
+                Grip(action="release", width_mm=params.extract.open / MM),
+                Detach(name=name, group=TOWER),
+                Line(to=back, allowed=[Contact(part="fingers", other=name)], margins=tower),
+            ]
+        )
+        checked = yield from ask(q, Checked)
+        if checked.passed:
+            return back
+        last = checked.steps[-1]
+        why = f"{retreat / MM:.0f} mm 물러나는 길의 {len(checked.steps)}번째 걸음: {last.why}"
+    raise Blocked(q, f"놓은 뒤 물러날 길이 없다 ({why})")
+
+
+def put_down(
+    params: JengaParams,
+    spot: TopSpot,
+    eta: int,
+    name: str,
+    held: F,
+    start_tcp: Pose,
+    see: Callable[[str], None],
+) -> Steps[float | None]:
+    """문 블록(장면에 붙인 name, 도구와의 관계 held)을 탑 위 spot에 놓고 물러난다 (`jenga_skills.place_top`과 같은 길, 내려가기만
+    다르다). 닿은 높이(셈한 높이에서 위로 [mm])를 낸다. 닿음을 못 느꼈으면 셈한 높이 가까이에서 놓고 None이다."""
+    touching = [Contact(part="held", other=TOWER)]
+    tower = [Margin(other=TOWER, mm=params.top.tower_margin / MM)]
+    start_name = place_start(spot.layer, spot.index, spot.sign, eta)
+    go = PathTo(to=Named(name=start_name))
+    T_place = place_tool(spot.T_block, held, start_tcp.to_matrix())
+    if T_place is None:
+        raise Blocked(go, "놓기 출발 자세의 손가락 쪽이 든 블록과 반대다 (도구 축 둘레 반 바퀴)")
+    hover = Pose.from_matrix(moved(start_tcp.to_matrix(), Z * HOVER))
+    try:
+        yield from ask(PathTo(to=ToPose(pose=hover, near=start_name)), Moved)
+    except Blocked:
+        yield from ask(go, Moved)
+
+    def at(up_mm: float) -> Pose:
+        return Pose.from_matrix(moved(T_place, Z * up_mm * MM))
+
+    above = at(params.top.lift / MM)
+    yield from ask(Line(to=above, allowed=touching, margins=tower, exit_to=above), Moved)
+    yield from way_back(params, at(NO_TOUCH_MM), name)
+    see("놓기-위")
+    yield from ask(
+        Line(to=at(NEAR_MM), speed_mm_s=FAST_MM_S, allowed=touching, margins=tower, exit_to=above),
+        Moved,
+    )
+    touch = yield from touch_down(T_place, above)
+    let_go = at(NO_TOUCH_MM if touch is None else touch + RELIEF_MM)
+    yield from ask(
+        Line(to=let_go, speed_mm_s=SLOW_MM_S, allowed=touching, margins=tower, exit_to=above),
+        Moved,
+    )
+    yield from ask(Grip(action="release", width_mm=params.extract.open / MM), Gripped)
+    yield from ask(Detach(name=name, group=TOWER), Done)
+    T_down = let_go.to_matrix()
+    fingers = [Contact(part="fingers", other=name)]
+    for retreat in (params.top.retreat, RETREAT_CLEAR):
+        back = Pose.from_matrix(moved(T_down, -T_down[:3, 2] * retreat))
+        try:
+            yield from ask(Line(to=back, allowed=fingers, margins=tower, exit_to=back), Moved)
+            break
+        except Blocked:
+            if retreat == RETREAT_CLEAR:
+                raise
+    return touch

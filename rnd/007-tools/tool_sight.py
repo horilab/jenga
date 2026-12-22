@@ -131,6 +131,40 @@ def render_depth(
     return np.where(np.isfinite(z), z, 0.0).astype(np.float32)
 
 
+def paint_tower(
+    image: NDArray[np.uint8], boxes: Sequence[Cuboid], K: F, T_cam: F, shown: NDArray[np.bool_]
+) -> NDArray[np.uint8]:
+    """회색이나 색 그림에 블록들을 그려 넣는다: 먼 것부터 면마다 밝기를 달리해 칠하고 모서리를 어둡게 긋는다 (층 사이 줄).
+    shown: 탑이 앞을 가리는 것 없이 보이는 화소."""
+    h, w = shown.shape
+    layer = np.zeros((h, w), np.uint8)
+    T_inv = np.linalg.inv(T_cam)
+    eye = T_cam[:3, 3]
+    for T, half in sorted(boxes, key=lambda b: -float(np.linalg.norm(b[0][:3, 3] - eye))):
+        for axis, light in ((0, 170), (1, 200), (2, 225)):
+            for s in (1.0, -1.0):
+                n = T[:3, axis] * s
+                c = T[:3, 3] + n * half[axis]
+                if float(n @ (c - eye)) >= 0.0:
+                    continue
+                a, b = ((axis + 1) % 3, (axis + 2) % 3)
+                ea, eb = T[:3, a] * half[a], T[:3, b] * half[b]
+                corners = np.array([c + ea + eb, c + ea - eb, c - ea - eb, c - ea + eb])
+                cam = corners @ T_inv[:3, :3].T + T_inv[:3, 3]
+                if cam[:, 2].min() <= 0.02:
+                    continue
+                uv = cam @ K.T
+                at = np.rint(uv[:, :2] / uv[:, 2:] * 8.0)
+                if np.abs(at).max() > 1e5:
+                    continue
+                points = at.astype(np.int32)
+                cv2.fillConvexPoly(layer, points, light, cv2.LINE_AA, 3)
+                cv2.polylines(layer, [points], True, 90, 1, cv2.LINE_AA, 3)
+    out = image.copy()
+    out[shown] = layer[shown] if image.ndim == 2 else layer[shown][:, None]
+    return out
+
+
 @dataclass
 class ToolWorld:
     """도구 끝과 가짜 세상의 블록: 끝이 블록 끝면을 지나가면 휨이 그 블록의 미끄러지는 휨까지 오르고, 그 뒤로는 블록이
@@ -145,19 +179,25 @@ class ToolWorld:
     """자리 → 미끄러지는 휨 [mm] (없으면 1.0)"""
     drags: set[tuple[int, int]] = field(default_factory=set)
     """밀면 위층이 다 같이 가는 자리"""
+    arm_off_m: F = field(default_factory=lambda: np.zeros(3))
+    """팔이 셈한 자리에서 벗어나 선 양 [m] (셀): 도구와 카메라가 같이 벗어난다"""
+    seat_m: F = field(default_factory=lambda: np.zeros(3))
+    """도구가 손가락에 어긋나게 물려 끝이 벗어난 양 [m] (도구 x, y, z)"""
     flex_mm: float = 0.0
     tip: F | None = None
-    """도구 끝 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
+    """도구 끝의 실제 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
 
     def move(self, tip: F) -> None:
-        """도구 끝이 tip에 왔다."""
+        """팔 셈으로 도구 끝이 tip에 왔다."""
+        tip = tip.copy()
+        tip[:3, 3] += self.arm_off_m + tip[:3, :3] @ self.seat_m
         self.tip = tip
         self.flex_mm = 0.0
-        d = tip[:3, 2]
         for i, T in self.blocks.items():
-            along = float(T[:3, 0] @ d)
-            if abs(along) < 0.99:
+            along = float(T[:3, 0] @ tip[:3, 2])
+            if abs(along) < 0.95:
                 continue
+            d = T[:3, 0] * np.sign(along)  # 비튼 도구로 밀어도 블록은 제 길이 방향으로 미끄러진다
             p = np.linalg.inv(T)[:3, :3] @ (tip[:3, 3] - T[:3, 3])
             depth = (float(p[0]) * np.sign(along) + self.half[0]) * 1e3
             if abs(p[1]) > self.half[1] or abs(p[2]) > self.half[2]:
@@ -176,6 +216,23 @@ class ToolWorld:
                         moved[:3, 3] += d * gone * 1e-3
                         self.blocks[j] = moved
             return
+
+
+def tool_view(
+    world: ToolWorld, K: F, eye: F, shape: tuple[int, int] = (720, 1280)
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    """실제 카메라 자리 eye에서 본 탑과 도구의 깊이, 그리고 탑이 보이는 화소."""
+    tower = render_depth([(T, world.half) for T in world.blocks.values()], K, eye, shape)
+    if world.tip is None:
+        return tower, tower > 0.0
+    parts: list[Cuboid] = []
+    for size, back in (((8.0, 8.0, 45.0), 22.5), ((73.0, 8.0, 52.0), 71.0)):
+        P = world.tip.copy()
+        P[:3, 3] -= P[:3, 2] * back * 1e-3
+        parts.append((P, np.asarray(size) / 2e3))
+    tool = render_depth(parts, K, eye, shape)
+    front = (tool > 0.0) & ((tower == 0.0) | (tool < tower))
+    return np.where(front, tool, tower).astype(np.float32), (tower > 0.0) & ~front
 
 
 class FakeSight:
@@ -209,27 +266,22 @@ class FakeSight:
         from horibot_bus.calibration import camera_from_links
 
         T_cam = np.asarray(camera_from_links(self.links(), self.values), float)  # type: ignore[arg-type]
-        boxes: list[Cuboid] = [(T, self.world.half) for T in self.world.blocks.values()]
-        tip = self.world.tip
-        if tip is not None:
-            for size, back in (((8.0, 8.0, 45.0), 22.5), ((73.0, 8.0, 52.0), 71.0)):
-                P = tip.copy()
-                P[:3, 3] -= tip[:3, 2] * back * 1e-3
-                boxes.append((P, np.asarray(size) / 2e3))
-        clean = render_depth(boxes, self.K, T_cam)
+        eye = T_cam.copy()
+        eye[:3, 3] += self.world.arm_off_m
+        clean, tower = tool_view(self.world, self.K, eye)
+        blocks: list[Cuboid] = [(T, self.world.half) for T in self.world.blocks.values()]
         priors = fr.load_priors(self.j6())
         images, depths = [], []
         for _ in range(count):
             self.n += 1
-            images.append(
-                fr.synth(
-                    priors,
-                    deflection_mm=self.world.flex_mm,
-                    shift=MARKS_SHIFT_PX,
-                    seed=self.n,
-                    inked=self.marks,
-                )
+            plain = fr.synth(
+                priors,
+                deflection_mm=self.world.flex_mm,
+                shift=MARKS_SHIFT_PX,
+                seed=self.n,
+                inked=self.marks,
             )
+            images.append(paint_tower(plain, blocks, self.K, eye, tower))
             noise = self.rng.normal(0.0, 0.5e-3, clean.shape).astype(np.float32)
             keep = self.rng.random(clean.shape) > 0.2
             depths.append(np.where((clean > 0) & keep, clean + noise, 0.0).astype(np.float32))
