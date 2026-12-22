@@ -56,7 +56,7 @@ def T_block_push(params: JengaParams, s: float, side: int) -> NDArray[np.float64
 
 
 def T_block_side(params: JengaParams, eta: int) -> NDArray[np.float64]:
-    """블록 틀의 +x 쪽 끝을 옆에서 문 도구 끝점을 블록 틀에서 본 자세."""
+    """블록 틀의 +x 쪽 끝을 옆에서 문 도구 끝점을 블록 틀에서 본 자세. [extract]의 turn만큼 손등을 바깥(+x)으로 돌린다."""
     if eta not in (-1, 1):
         raise ValueError(f"eta는 -1이나 1이다: {eta}")
     e = params.extract
@@ -69,6 +69,13 @@ def T_block_side(params: JengaParams, eta: int) -> NDArray[np.float64]:
         eta * (e.reach_past - params.grip.tip_beyond_tcp),
         0.0,
     ]
+    if e.turn:
+        # 도구 축이 블록의 가운데 선과 만나는 점 둘레로
+        c, s = np.cos(eta * e.turn), np.sin(eta * e.turn)
+        R = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        at = np.array([T[0, 3], 0.0, 0.0])
+        T[:3, :3] = R @ T[:3, :3]
+        T[:3, 3] = at + R @ (T[:3, 3] - at)
     return T
 
 

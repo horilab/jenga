@@ -1,5 +1,6 @@
 """밀기와 옆에서 물기의 끝점 (0003의 3): horibot studies/jenga.py(push_poses, side_grab_poses)와 같은 셈이다."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,21 @@ def test_the_side_grab_holds_the_end_from_above_and_below() -> None:
         assert tip(T, 0.0) == pytest.approx([end, eta * P.extract.reach_past, 0.0])
         assert T[:3, 0] == pytest.approx([0.0, 0.0, 1.0])  # 손가락이 위아래로 벌어진다
         assert T[:3, 2] == pytest.approx([0.0, eta, 0.0])
+
+
+def test_a_turned_side_grab_leans_the_back_of_the_hand_away_from_the_tower() -> None:
+    """돌려 물면 도구 축이 블록의 가운데 선을 같은 자리에서 지나고, 손끝은 탑 쪽(-x), 손등은 바깥쪽을 본다."""
+    turn = np.radians(8.0)
+    turned = replace(P, extract=replace(P.extract, turn=turn))
+    for eta in (1, -1):
+        T, S = T_block_side(turned, eta), T_block_side(P, eta)
+        end = P.block.length / 2 - P.extract.grip_from_end
+        on_line = T[:3, 3] - T[:3, 2] * (T[1, 3] / T[1, 2])
+        assert on_line == pytest.approx([end, 0.0, 0.0])
+        assert T[:3, 0] == pytest.approx([0.0, 0.0, 1.0])  # 손가락은 그대로 위아래로 벌어진다
+        assert T[:3, 2] == pytest.approx([-np.sin(turn), eta * np.cos(turn), 0.0])
+        back = (T @ np.array([0.0, 0.0, -0.1, 1.0]))[0] - (S @ np.array([0.0, 0.0, -0.1, 1.0]))[0]
+        assert back > 0.013
 
 
 def test_side_and_eta_follow_the_start_pose() -> None:
