@@ -273,6 +273,39 @@ def test_block_the_fingers_cannot_push_stays_a_candidate() -> None:
     assert g.ways(12, 0)
 
 
+# ---- 탑 속의 헛것 ----
+
+
+def test_block_read_inside_the_tower_is_not_an_obstacle() -> None:
+    """12-22 실물 판 1: 둘레 03 장이 9·10층 속에 12°·18° 기운 블록 둘을 냈다. 그 자리 블록을 이번 둘러보기에서 못 봐(믿던 블록으로 둠)
+    겹침 거르기(본 블록하고만 견줌)를 지나, 장면에서 빼는 길을 막는 블록이 됐다. 책상에 놓인 블록과 탑에 기댄 블록은 남는다."""
+    place = replace(P.tower, center=(0.1694, 0.1960), yaw=math.radians(0.12))
+    g = tp.ToolGame(replace(P, tower=place), RULES, Reach.from_names(PLACES))
+
+    def tilted(xyz_mm: list[float], deg: float) -> Block:
+        c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        T = np.eye(4)
+        T[:3, :3] = np.array([[0.0, -1.0, 0.0], [c, 0.0, -s], [s, 0.0, c]])
+        T[:3, 3] = np.array(xyz_mm) * 1e-3
+        return Block(pose=Pose.from_matrix(T), confidence=0.2)
+
+    ghosts = [tilted([145.6, 198.2, 165.9], 12.3), tilted([170.0, 198.5, 162.9], 17.7)]
+    desk = tilted([240.0, 196.0, 9.0], 0.0)
+    leaning = tilted([169.4, 254.0, 34.0], 65.0)
+    seen = g.state.model_copy(update={"slots": [], "off_tower": [*ghosts, desk, leaning]})
+    scenes: list[SceneSet] = []
+
+    def answer(q):
+        if isinstance(q, SceneSet):
+            scenes.append(q)
+        return Done()
+
+    run(g.accept(seen, complete=False), answer)
+    assert len(g.state.slots) == 39
+    assert g.state.off_tower == [desk, leaning]
+    assert sum("떨어진" in name for name in scenes[-1].boxes) == 2
+
+
 # ---- 민 뒤 다시 보기 ----
 
 
@@ -317,7 +350,7 @@ def test_recheck_looks_at_four_places_and_measures_the_tower_shift() -> None:
 def records() -> list[Path]:
     """이 PC에 남은 실물 판의 물음과 답 (git 밖). 없으면 비어 있다."""
     for folder in ROOT.parents:
-        found = sorted(folder.glob("records/games/2026-12-1[23]_*_real-*/moves.jsonl"))
+        found = sorted(folder.glob("records/games/2026-12-[12][23]_*_real-*/moves.jsonl"))
         if found:
             return found
     return []
@@ -331,6 +364,7 @@ def test_real_looks_give_blocks_to_push_and_deep_spots(path: Path) -> None:
     if heard is None:
         pytest.skip("둘러보기를 마치지 못한 판")
     g, play = rl.play_of(heard, ROOT / "params")
+    assert all(tp.buried(g.p, g.state.slots, b) < 0.1 for b in g.state.off_tower)
     todo = play.candidates()
     assert len(todo) >= 3
     for layer, index, sign in todo:

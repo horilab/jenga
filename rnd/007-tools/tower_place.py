@@ -13,6 +13,10 @@
    2.2 mm 낮다. → 높이는 층 수 × 잰 두께로 둔다 (`ToolGame.leveled`). 12-08 실물 쌓기에서 이 셈과 닿은 높이는 0.2 ~ 0.6 mm 안이었다.
 4. 민 뒤 다시 보기: 밀며 잰 블록 자리를 한 장 사진의 틀린 자리가 덮을 수 있다. → 네 곳에서 탑이 옮겨졌는지만 본다
    (`ToolGame.recheck`). 실물 아홉 판에서 네 곳으로 찾은 탑 자리는 아홉 곳을 다 본 것과 0.8 mm·0.5° 안이다.
+
+탑 속의 헛것 (12-22 실물 판 1): 사진 한 장이 9·10층 속에 기운 블록 둘을 냈다. 겹침 거르기(`jenga_tower.tower_state`)는 이번에 본
+블록하고만 견주는데, 그 자리는 이번에 못 봐 믿던 블록으로 둔 곳이라 지나갔다. → 믿는 탑의 블록 속에 든 것은 버린다 (`buried`).
+제자리는 `jenga_tower.believe`다.
 """
 
 from __future__ import annotations
@@ -93,6 +97,8 @@ CHECK_VIEWS = ("01", "03", "04", "06")
 """민 뒤 탑이 옮겨졌는지 볼 둘레 자세 (12-12·13 실물 아홉 판: 이 넷으로 찾은 자리가 다 본 것과 0.8 mm·0.5° 안)"""
 AGAIN_TURN_DEG = 10.0
 """못 문 뒤 다시 본 블록이 믿는 블록보다 이만큼 넘게 돌아 있으면 그 블록이 아니다"""
+BURIED = 0.5
+"""떨어진 블록의 몸이 이 몫 넘게 믿는 탑의 블록 속이면 헛것이다: 블록 둘이 한곳에 있을 수 없다"""
 
 
 def real_params(params: JengaParams) -> JengaParams:
@@ -129,6 +135,21 @@ def level(T: F, layer: int) -> F:
     out[:2, 3] = T[:2, 3]
     out[2, 3] = (layer - 0.5) * REAL_THICKNESS_MM * MM
     return out
+
+
+def buried(params: JengaParams, slots: list[Block], block: Block) -> float:
+    """블록 몸 가운데 탑의 블록(slots) 속에 든 몫: 몸을 고르게 나눈 점 가운데 어느 블록 속에 든 것. 블록 사이 틈의 점은 속으로 센다."""
+    size = np.array([params.block.length, params.block.width, params.block.thickness])
+    cells = [(np.arange(n) + 0.5) / n - 0.5 for n in (15, 5, 5)]
+    grid = np.stack(np.meshgrid(*cells, indexing="ij"), axis=-1).reshape(-1, 3) * size
+    T = block.pose.to_matrix()
+    points = grid @ T[:3, :3].T + T[:3, 3]
+    inside = np.zeros(len(points), dtype=bool)
+    for slot in slots:
+        S = slot.pose.to_matrix()
+        local = (points - S[:3, 3]) @ S[:3, :3]
+        inside |= np.all(np.abs(local) <= size / 2 + params.stack.gap, axis=1)
+    return float(inside.mean())
 
 
 def from_outside(index: int, sign: int, eta: int) -> bool:
@@ -189,8 +210,20 @@ class ToolGame(_Game):
         ways = frozenset((layer, index, sign) for layer, index, sign, _ in self.reach.grab)
         if not ways <= self.reach.push:
             self.reach = replace(self.reach, push=self.reach.push | ways)
-        self.state = self.leveled(self.state)
+        self.state = self.without_ghosts(self.leveled(self.state))
         yield from ask(game_scene(self.state, self.p), Done)
+
+    def without_ghosts(self, state: TowerState) -> TowerState:
+        """탑 속에 든 "떨어진 블록"을 뺀다: 그대로 두면 장면에서 빼는 길과 미는 길을 막는다."""
+        real = []
+        for block in state.off_tower:
+            share = buried(self.p, state.slots, block)
+            if share <= BURIED:
+                real.append(block)
+                continue
+            where = [round(v, 1) for v in block.pose.xyz_mm]
+            self.say(f"헛것을 버린다: {where} mm의 블록은 몸의 {share:.0%}가 탑의 블록 속이다")
+        return state.model_copy(update={"off_tower": real})
 
     def recheck(self) -> Steps[tuple[float, float] | None]:
         """탑이 믿는 자리에서 얼마나 옮겨졌는지 네 곳에서만 본다: (거리 [mm], 각 [°]). 믿는 탑은 고치지 않는다. 탑을 못 찾으면
