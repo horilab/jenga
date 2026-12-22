@@ -11,7 +11,8 @@
 | `frames:N` | N번째로 찍는 장이 오지 않는다 | 카메라 파이의 끊김 |
 | `move:N` | N번째 움직임의 길이 막힌다 | 거의 모든 판 |
 | `refuse:N` | N번째 움직임이 거절된다 | |
-| `drop:N` | N번째로 문 것이 문 채가 아니라고 나온다 | 12-13·12-22 판이 여기서 끝났다 |
+| `drop:N` | N번째로 문 도구를 못 물었다고 나온다 (손가락에는 걸려 있다) | 12-22 판이 여기서 도구를 떨어뜨렸다 |
+| `miss:N` | N번째 건네받기에서 사람이 도구를 끼우지 않고 누른다 | |
 | `slow` | 고장이 아니라, 사진마다 실물만큼 걸리게 한다 (LOOK_S, SHOT_S) | 한 판의 시간을 잴 때 |
 """
 
@@ -23,7 +24,7 @@ from collections.abc import Callable
 from typing import Any
 
 from horilab_msgs import Pose
-from horilab_robot import Blocked, Grip, Gripped, GuardedLine, Line, PathTo, Refused, Wake
+from horilab_robot import Blocked, GuardedLine, Line, PathTo, Refused, Wake
 from jenga_msgs import Block, Look, Seen
 from jenga_skills import LookFailed
 
@@ -63,11 +64,7 @@ class Faults:
                     raise Blocked(q, "일부러 막음")
                 if refused:
                     raise Refused(q, "failed", "일부러 거절함")
-            reply = answer(q)
-            if isinstance(q, Grip) and q.action in ("close", "expand") and self.due("drop"):
-                assert isinstance(reply, Gripped)
-                return reply.model_copy(update={"holding": False})
-            return reply
+            return answer(q)
 
         return respond
 

@@ -317,7 +317,7 @@ class Bench:
         eyes = Eyes(self.world, lambda: self.robot.T)
         bot: Any = self.robot
         self.arm = pt.ToolArm(bot, bot, eyes, P, {}, tmp_path, lambda: False, world=self.world)
-        self.arm.holding, self.arm.tuned = True, True
+        self.arm.on = self.arm.holding = self.arm.tuned = True
         self.stand = pt.Stand([0.0] * 6, 1, 0.0, goal + 6.0)
         self.attempt = pt.Attempt(key[0], key[1], 1, "go", goal_mm=goal, room_mm=goal + 6.0)
         self.closest = -math.inf
@@ -458,7 +458,7 @@ class Laid:
         self.arm = arm = pt.ToolArm(
             bot, bot, eyes, real, {}, tmp_path, lambda: False, world=self.world
         )
-        arm.holding, arm.tuned = True, True
+        arm.on = arm.holding = arm.tuned = True
 
         def stands(frame, *_: Any, far: float = pt.STAND_FAR_MM, **__: Any):
             self.robot.T = pt.tool_pose(arm.aimed(frame), -far, 1, P.block.length)

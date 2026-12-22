@@ -63,6 +63,7 @@ cmd = ["python", "-m", "horilab_record"]
 name = "push-tower"
 cmd = {cmd}
 start_timeout_s = 60.0
+stop_timeout_s = 300.0
 """
 
 

@@ -547,14 +547,14 @@ class ToolGame(_Game):
 
     def step_back(self, mm: float, held: bool = False) -> Steps[None]:
         """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록이나 쥔 것이 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다. held:
-        도구를 쥐고 있다 (컨트롤러가 못 물었다고 보아도 손가락에 걸려 있을 수 있다)."""
+        장면에서 손에 붙인 것(도구나 블록)이 있다."""
         state = yield from ask(ReadState(), RobotState)
         if state.tcp is None:
             return
         T = state.tcp.to_matrix()
         back = Pose.from_matrix(moved(T, -T[:3, 2] * mm * MM))
         touching = [Contact(part="fingers", other=TOWER)]
-        if state.holding or held:
+        if held:
             touching.append(Contact(part="held", other=TOWER))
         yield from ask(Line(to=back, speed_mm_s=20.0, allowed=touching, exit_to=back), Moved)
 
@@ -587,14 +587,16 @@ class ToolGame(_Game):
     def secure(self, layer: int, index: int, sign: int, pushed: bool = True) -> bool:
         return True
 
-    def let_go(self, name: str) -> Steps[None]:
-        """블록을 문 뒤 길이 막혔다: 그 자리에 풀어 놓고 들어온 길로 물러난다. 쥔 것이 없으면 아무것도 하지 않는다."""
+    def let_go(self, name: str, attached: bool = True) -> Steps[None]:
+        """블록을 문 뒤 길이 막혔다: 그 자리에 풀어 놓고 들어온 길로 물러난다. 쥔 것이 없으면 아무것도 하지 않는다. attached: 문 블록을
+        장면에서도 손에 붙였다."""
         state = yield from ask(ReadState(), RobotState)
         if not state.holding or state.tcp is None:
             return
         e = self.p.extract
         yield from ask(Grip(action="release", width_mm=e.open / MM), Gripped)
-        yield from ask(Detach(name=name, group=TOWER), Done)
+        if attached:
+            yield from ask(Detach(name=name, group=TOWER), Done)
         T = state.tcp.to_matrix()
         back = Pose.from_matrix(moved(T, -T[:3, 2] * e.approach))
         fingers = [Contact(part="fingers", other=name)]
@@ -713,14 +715,22 @@ class ToolGame(_Game):
                     f" {aside:+.1f} mm, 여유 {spot.margin / MM:.1f} mm)"
                 )
                 start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
+
+                def freed(spot: TopSpot = spot) -> None:
+                    """손가락을 벌렸다: 그 뒤로 물러나다 막혀도 블록은 손이 아니라 탑 위에 있다."""
+                    self.hand = self.held = None
+                    self.move.placed = (spot.layer, spot.index, spot.sign)
+                    top = [*self.state.top, Block(pose=Pose.from_matrix(spot.T_block))]
+                    self.state = self.state.model_copy(update={"top": top})
+
                 try:
                     come = self.near_first(spot, bool(sure)) if self.nearly else None
                     touch = yield from put_down(
-                        self.p, spot, eta, self.hand, self.held, start, self.see, come
+                        self.p, spot, eta, self.hand, self.held, start, self.see, come, freed
                     )
                 except Blocked as error:
-                    if not (yield from self.still_holding()):
-                        raise  # 놓은 뒤 물러나다 막혔다: 손가락이 블록에 걸린 채라 사람이 본다
+                    if self.hand is None or not (yield from self.still_holding()):
+                        raise  # 놓은 뒤 물러나다 막혔다: 물러난 다음 이어 간다 (`Play.back_off`)
                     self.report.blocked.append(f"놓기 {where}: {error}")
                     self.say(self.report.blocked[-1])
                     if isinstance(error.during, Line | GuardedLine):
@@ -729,10 +739,6 @@ class ToolGame(_Game):
                 felt = "못 느낌" if touch is None else f"셈한 높이에서 {touch:+.1f} mm"
                 self.say(f"놓기 {where}: 닿음 {felt}")
                 self.shallow = False
-                self.hand = self.held = None
-                self.move.placed = (spot.layer, spot.index, spot.sign)
-                top = [*self.state.top, Block(pose=Pose.from_matrix(spot.T_block))]
-                self.state = self.state.model_copy(update={"top": top})
                 return (yield from self.end_turn())
         self.shallow = False
         self.lose("robot", "no_place")
@@ -820,10 +826,11 @@ def put_down(
     start_tcp: Pose,
     see: Callable[[str], None],
     come: Callable[[F, str], Steps[bool]] | None = None,
+    freed: Callable[[], None] = lambda: None,
 ) -> Steps[float | None]:
     """문 블록(장면에 붙인 name, 도구와의 관계 held)을 탑 위 spot에 놓고 물러난다 (`jenga_skills.place_top`과 같은 길, 내려가기만
     다르다). 닿은 높이(셈한 높이에서 위로 [mm])를 낸다. 닿음을 못 느꼈으면 셈한 높이 가까이에서 놓고 None이다. come: 내려놓을 자리 위에
-    뜬 곳으로 가는 다른 길 (`ToolGame.near_first`). 거짓이면 길을 찾아 간다."""
+    뜬 곳으로 가는 다른 길 (`ToolGame.near_first`). 거짓이면 길을 찾아 간다. freed: 손가락을 벌린 바로 뒤에 부른다."""
     touching = [Contact(part="held", other=TOWER)]
     tower = [Margin(other=TOWER, mm=params.top.tower_margin / MM)]
     start_name = place_start(spot.layer, spot.index, spot.sign, eta)
@@ -863,6 +870,7 @@ def put_down(
         Moved,
     )
     yield from ask(Grip(action="release", width_mm=params.extract.open / MM), Gripped)
+    freed()
     yield from ask(Detach(name=name, group=TOWER), Done)
     T_down = let_go.to_matrix()
     fingers = [Contact(part="fingers", other=name)]

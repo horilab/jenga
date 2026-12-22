@@ -58,6 +58,7 @@ from arm_error import (  # pyright: ignore[reportMissingImports]
 )
 from faults import Faults  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
+from real_hand import RealHand  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
     RealSight,
@@ -78,7 +79,7 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
     slots_of,
 )
 
-from horilab_msgs import Ask, Pose, StepRecord, Steps, ask, run
+from horilab_msgs import Ask, Pose, StepRecord, Steps, ask
 from horilab_robot import (
     Attach,
     Blocked,
@@ -238,7 +239,11 @@ NEAR_EXPOSURE_US = 10000.0
 BUMPED_MM, BUMPED_DEG = 4.0, 1.5
 """도구를 돌려준 뒤 본 탑이 믿는 자리에서 이보다 옮겨졌으면 다시 다 둘러본다. 안이면 밀며 잰 자리를 그대로 쓴다 (12-12·13 실물 아홉
 판: 네 곳으로 찾은 자리는 0.8 mm·0.5° 안으로 되풀이되고, 게임은 2 mm·0.7° 안의 차를 고치지 않는다)"""
-HAND_BLOCK = "놓을 곳이 없습니다. 로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 주세요. 풀면 손가락을 엽니다"
+HAND_BLOCK = "로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 주세요. 풀면 손가락을 엽니다"
+PUT_ON = "도구 머리 홈을 손가락 끝에 끝까지 끼우고, 잡은 채로 잠금을 풀어 주세요"
+CATCH = "도구를 잡고 잠금을 풀어 주세요: 손가락을 모아 놓습니다"
+TAKE_OFF = "도구를 손가락에서 빼고 잠금을 풀어 주세요: 그다음에 팔이 움직입니다"
+"""사람에게 하는 말. 도구가 떨어지지 않으려면 이 차례여야 한다: 잡기 → 손가락 모으기 → 빼기 → 팔 움직이기"""
 MOVED_MM = 1.0
 """믿는 자리를 고칠 만큼 간 것 (깊이의 틀림보다 크게)"""
 AGAIN, AGAIN_S = 6, 1.0
@@ -405,7 +410,12 @@ class ToolArm:
         b = params.block
         self.half = np.array([b.length, b.width, b.thickness]) / 2
         self.holding = False
-        self.gripped = False
+        """도구를 물어 장면에도 붙였다: 길 찾기가 도구까지 피해 간다"""
+        self.on = False
+        """도구가 손가락에 물려 있을 수 있다: 벌려 물기 직전부터, 사람이 잡았다고 알린 뒤 손가락을 모을 때까지. 그 사이에 손가락을 모으거나
+        쉬러 가면 (컨트롤러가 그리퍼를 닫는다) 도구가 떨어진다 (`careful`)"""
+        self.caught = False
+        """사람이 도구를 잡았다고 알렸다: 손가락을 모아도 된다"""
         self.found: fr.Reader | None = None
         """건네받은 자리(책상 위)에서 표식을 찾은 읽개"""
         self.reader: fr.Reader | None = None
@@ -436,6 +446,8 @@ class ToolArm:
         """미는 쪽(축) → 앞에서 배운 옮길 양. 같은 면에서는 비슷하게 틀리므로 다음 블록은 여기서 시작한다"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
+        self.changed: Callable[[], None] = lambda: None
+        """도구를 물거나 놓았을 때 부른다: 이어받을 것을 적는다 (`resume`)"""
         self.saved = 0
         self.notes: list[str] = []
         self.attempts: list[Attempt] = []
@@ -451,7 +463,7 @@ class ToolArm:
     def ask(self, q: Ask) -> Any:
         r = self.bot.answer(q)
         tcp = getattr(r, "tcp", None)
-        if self.world is not None and self.holding and tcp is not None:
+        if self.world is not None and self.on and tcp is not None:
             tip = tcp.to_matrix()
             tip[:3, 3] += tip[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
             self.world.move(tip, tcp.to_matrix())
@@ -477,52 +489,85 @@ class ToolArm:
         """사람 확인 잠금이 걸려 있다: 사람이 아직 누르지 않았다."""
         return self.robot.state.controller.lock is not None
 
+    def careful(self, answer: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        """마지막 울타리: 어느 길로 왔든, 도구가 손가락에 있으면 사람에게 돌려준 뒤에만 손가락을 모으거나 쉬러 간다. 12-22 실물 판은 못
+        물었다고 보고 손가락부터 모아 도구를 떨어뜨렸다."""
+
+        def respond(q: Any) -> Any:
+            closes = isinstance(q, Rest) or (isinstance(q, Grip) and q.action != "expand")
+            if closes and self.on and not self.caught:
+                self.hand_over()
+            return answer(q)
+
+        return respond
+
     def take(self, meanwhile: Callable[[], None] = lambda: None) -> None:
-        """도구를 건네받는다. 사람이 끼우는 동안 meanwhile을 한다 (움직이지 않는 일만: 먼저 누른 것은 잠금이 기억한다)."""
+        """도구를 건네받는다. 사람이 끼우는 동안 meanwhile을 한다 (움직이지 않는 일만: 먼저 누른 것은 잠금이 기억한다). 끝나면 도구를 쥐고
+        있고, 틀어졌으면 사람이 도구를 빼 간 뒤다: 어정쩡하게 걸린 채 다음 일로 넘어가지 않는다."""
         q = self.hand_joints()
         self.ask(Grip(action="move", width_mm=INSERT_MM))
         self.ask(PathTo(to=Joints(q_deg=q)))
+        try:
+            self.grip(meanwhile)
+            self.attach()
+        except Stopped:
+            raise  # 팔이 섰다: 손가락도 움직이지 못한다
+        except Exception:
+            if self.on:
+                self.hand_over()
+            raise
+        self.find_marks(q[5])
+
+    def grip(self, meanwhile: Callable[[], None]) -> None:
+        """사람이 도구를 끼우기를 기다려 홈 안에서 벌려 문다. 못 물었으면 몇 번이고 다시 받는다."""
         for attempt in count():
-            self.ask(Grip(action="move", width_mm=INSERT_MM))
             again = "" if attempt == 0 else " (다시)"
             self.note(f"도구를 기다린다{again}")
-            self.ask(
-                Lock(
-                    reason=f"도구 머리 홈을 손가락 끝에 끝까지 끼우고, 잡은 채로 잠금을 풀어 주세요{again}"
-                )
-            )
+            self.ask(Lock(reason=f"{PUT_ON}{again}"))
             if attempt == 0:
                 meanwhile()
             self.ask(WaitUnlock())
-            if self.stopping():
-                raise Interrupted("끄기 신호")
+            self.may_quit()
+            self.on = True
+            self.changed()
             g = self.ask(Grip(action="expand", width_mm=EXPAND_MM))
             assert isinstance(g, Gripped)
             # 폭은 적기만 한다: 셈한 폭은 재지 않은 값이라 쥔 것을 놓는 까닭으로 쓰지 않는다 (12-13)
             self.note(f"벌려 잡기: 쥠 {g.holding}, 폭 {g.width_mm:.1f} mm (실물 블록 16.1)")
-            self.gripped = g.holding
-            if self.world is not None or g.holding:
-                break
-            # 못 물었다고 보아도 도구가 손가락에 걸려 있을 수 있다. 사람이 잡기 전에 오므리면 떨어진다 (12-22)
-            self.note("못 물었다: 벌린 채로 사람이 도구를 잡기를 기다린다")
-            self.ask(
-                Lock(
-                    reason="도구를 못 물었습니다. 도구를 잡고 잠금을 풀어 주세요: 손가락을 오므립니다"
-                )
-            )
-            self.ask(WaitUnlock())
-        self.holding = True
+            if g.holding:
+                return
+            # 못 물었다고 보아도 도구가 손가락에 걸려 있을 수 있다. 사람이 잡기 전에 모으면 떨어진다 (12-22)
+            self.loosen("못 물었다: 벌린 채로 사람이 도구를 잡기를 기다린다")
+            self.may_quit()
+
+    def may_quit(self) -> None:
+        """끄기 신호를 받았으면 그만둔다. 닫힌 손가락에 도구가 끼워져 있을 수 있어, 사람이 빼낸 뒤에 움직인다."""
+        if self.stopping():
+            self.slip_off()
+            raise Interrupted("끄기 신호")
+
+    def attach(self) -> None:
+        """쥔 도구를 장면에 붙인다: 이 뒤로 길 찾기가 도구까지 피해 간다."""
         T = self.robot_tcp()
         T[:3, 3] += T[:3, 2] * ((TIP_BELOW_TCP_MM - TCP_BELOW_TOP_MM) / 2) * 1e-3
         box = Box(pose=Pose.from_matrix(T), size_mm=list(TOOL_BOX_MM))
         self.ask(Attach(name=TOOL, box=box, mass_g=TOOL_G))
-        self.found = self.reader = None
+        self.holding = True
+
+    def find_marks(self, j6: float) -> None:
+        """건네받은 자리에서 표식과, 도구가 비스듬히 물린 양을 찾는다. 사람 손이 가렸으면 비키기를 기다려 다시 본다. 끝내 못 찾거나 장이 안
+        와도 그대로 간다: 도구는 이미 물었고, 휨은 깊이로도 본다."""
+        self.found = self.reader = self.seat = None
         self.tuned = False
         for k in range(HAND_TRIES):
-            if self.tune(q[5]):
-                break
+            try:
+                if self.tune(j6):
+                    break
+                why = "표식이 다 보이지 않는다"
+            except Exception as error:
+                self.reader, why = None, f"장을 못 받았다 ({type(error).__name__} {error})"
             if self.world is None and k + 1 < HAND_TRIES:
-                self.note("표식이 다 보이지 않는다: 손이 비키기를 기다려 다시 본다")
+                self.note(f"{why}: 손이 비키기를 기다려 다시 본다")
                 time.sleep(HAND_WAIT_S)
         self.found = self.reader
 
@@ -590,18 +635,39 @@ class ToolArm:
                 self.note(f"선 자리가 막혔다: 곧게 물러난다 ({error})")
 
     def give_back(self) -> None:
+        """건네받는 자리로 가서 도구를 돌려준다."""
         self.path_to(self.hand_joints())
-        self.note("도구를 돌려준다")
-        self.ask(Lock(reason="도구를 잡고 잠금을 풀어 주세요: 손가락을 모아 놓습니다"))
+        self.hand_over()
+
+    def hand_over(self) -> None:
+        """선 자리에서 도구를 사람에게 넘긴다: 사람이 잡았다고 알린 뒤에 손가락을 모으고, 빼냈다고 알린 뒤에 끝난다."""
+        if self.on:
+            self.loosen("도구를 돌려준다")
+        self.slip_off()
+        if self.holding:
+            self.ask(Detach(name=TOOL, group="flex"))
+            self.ask(SceneSet(group="flex"))
+            self.holding = False
+
+    def loosen(self, why: str) -> None:
+        """사람이 도구를 잡았다고 알린 뒤에 손가락을 모은다. 도구가 물린 손가락을 모으는 곳은 여기뿐이다."""
+        self.note(why)
+        self.ask(Lock(reason=CATCH))
         self.ask(WaitUnlock())
-        self.ask(Grip(action="release" if self.gripped else "move", width_mm=INSERT_MM))
-        self.ask(Detach(name=TOOL, group="flex"))
-        self.ask(SceneSet(group="flex"))
-        self.holding = self.gripped = False
+        self.caught = True
+        try:
+            self.ask(Grip(action="move", width_mm=INSERT_MM))
+        finally:
+            self.caught = False
+        self.on = False
+        self.changed()
         if self.world is not None:
             self.world.tip = None
+
+    def slip_off(self) -> None:
+        """모은 손가락에서 사람이 도구를 빼내기를 기다린다. 그 전에 팔이 움직이면 떨어진다."""
         self.note("손가락을 모았다: 도구를 빼기를 기다린다")
-        self.ask(Lock(reason="도구를 빼셨으면 잠금을 풀어 주세요: 탑을 다시 봅니다"))
+        self.ask(Lock(reason=TAKE_OFF))
         self.ask(WaitUnlock())
 
     def expose(self, us: float) -> None:
@@ -1486,13 +1552,37 @@ class Play:
             self.back_off()
             return None
 
+    def sort_hand(self) -> None:
+        """손에 든 것을 로봇에 물어 맞춘다. 사람에게 건네는 것은 빼내서 든 블록뿐이다: 물었지만 아직 탑에 있는 블록은 그 자리에 풀어 놓고, 벌써
+        놓은 블록은 달라고 하지 않는다."""
+        g, tool = self.g, self.tool
+        if tool.on or tool.holding:
+            return  # 도구다: 따로 돌려준다 (`return_tool`)
+        held = tool.bot.held
+
+        def forget(name: str) -> Steps[None]:
+            yield from ask(Detach(name=name, group=TOWER), Done)
+
+        if not self.run(g.still_holding()):
+            g.hand = g.held = None
+            if held is not None:
+                self.run(forget(held))
+        elif g.hand is None:
+            name = held or (slot_name(*g.pending[:2]) if g.pending else TOWER)
+            tool.note(f"문 블록을 그 자리에 풀어 놓는다 ({name})")
+            try:
+                self.run(g.let_go(name, attached=held is not None))
+            except Blocked as error:
+                tool.note(f"풀어 놓고 물러나는 길이 막힘: {error}")
+
     def back_off(self) -> None:
         """대기 자세로 물러난다. 길이 없으면 도구 축 뒤로 조금씩 물러나 다시 찾는다. 든 블록이 있으면 사람에게 건넨다."""
         g = self.g
+        self.sort_hand()
         for k, back in enumerate(BACK_MM):
             try:
                 if back:
-                    self.run(g.step_back(back, held=self.tool.holding))
+                    self.run(g.step_back(back, held=self.tool.bot.held is not None))
                 elif g.hand is not None:
                     self.run(g.lift_off())
                 self.run(go_wait())
@@ -1548,6 +1638,7 @@ class Play:
             self.tool.note("더 밀 수 있는 블록이 없다")
             return False
         if self.one("도구 받기", lambda: self.tool.take(more)) is None:
+            self.return_tool()
             self.dropped += 1
             return self.dropped < TAKES
         pushed = self.push_some(todo, tries, need)
@@ -1555,10 +1646,7 @@ class Play:
         if not pushed:
             self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
             return self.result.tries < tries
-        self.result.pushed += [slot_name(a.layer, a.index) for a in pushed]
-        self.stuck.update((a.layer, a.index) for a in pushed)
-        first, *rest = pushed
-        self.left += [(a.layer, a.index, a.sign) for a in rest]
+        first = pushed[0]
         key, name = (first.layer, first.index), f"{first.layer}층 {first.index:+d}"
         keys = [(a.layer, a.index) for a in pushed]
         self.one("다시 보기", lambda: self.look_after_push(keys))
@@ -1567,14 +1655,20 @@ class Play:
         g.pending = (*key, first.sign)
         if self.one(name, lambda: self.take_out(name)) is not True:
             self.fails[key] += 1
-            if g.believed(key) is not None:
-                self.left.append((*key, first.sign))
         return True
 
     def return_tool(self) -> None:
-        """도구를 돌려준다. 길이 막히면 대기 자세로 물러난 뒤 한 번 더 한다: 쥔 채로는 아무것도 이어 갈 수 없다."""
-        if self.one("도구 돌려주기", self.tool.give_back) is None and self.tool.holding:
-            self.tool.give_back()
+        """쥔 도구를 돌려준다. 길이 막히면 대기 자세로 물러난 뒤 한 번 더 하고, 그래도 막히면 선 자리에서 돌려준다: 쥔 채로는 아무것도 이어 갈
+        수 없다."""
+        tool = self.tool
+        if not (tool.on or tool.holding):
+            return
+        try:
+            if self.one("도구 돌려주기", tool.give_back) is None and (tool.on or tool.holding):
+                tool.give_back()
+        except (Blocked, Refused) as error:
+            tool.note(f"돌려줄 자리로 가지 못한다: 여기서 돌려준다 ({error})")
+            tool.hand_over()
 
     def pull_left(self, block: tuple[int, int, int]) -> bool:
         """나와 있는 블록을 본 자리로 도구 없이 빼서 놓는다."""
@@ -1610,11 +1704,14 @@ class Play:
         self, todo: list[tuple[int, int, int]], tries: int, need: int = 1
     ) -> list[Attempt]:
         """차례대로 밀어, 맨 손가락으로 물 수 있을 만큼 나온 블록을 need개까지 낸다 (다 밀지 못하고 그쳤어도). 도중에 그친 것은 한 번 더
-        민다: 미끄러지던 것은 바로, 꿈쩍 안 한 것은 다른 블록을 다 해 본 뒤에. 도구는 쥔 채다."""
+        민다: 미끄러지던 것은 바로, 꿈쩍 안 한 것은 다른 블록을 다 해 본 뒤에. 도구는 쥔 채다. 나온 블록은 그때그때 적어 둔다: 판이 거기서
+        꺼져도 로봇이 민 것이고, 다음에 뺄 것이다."""
         g = self.g
         queue, again = deque(todo), set[tuple[int, int]]()
         done: list[Attempt] = []
         while queue and self.result.tries < tries and len(done) < need:
+            if self.tool.stopping():
+                raise Interrupted("끄기 신호")
             layer, index, sign = block = queue.popleft()
             key, name = (layer, index), f"{layer}층 {index:+d}"
             if g.engine.attempts_left(g.turn) <= 1:
@@ -1633,6 +1730,9 @@ class Play:
                 if verdict != "out":
                     self.tool.note(f"{name}: 다 밀지는 못했지만 {out:.0f} mm 나왔다: 뺀다")
                 done.append(a)
+                self.result.pushed.append(slot_name(layer, index))
+                self.stuck.add(key)
+                self.left.append(block)
                 continue
             self.stuck.add(key)
             if tried and verdict in CUT_SHORT and key not in again:
@@ -1660,7 +1760,8 @@ class Play:
             except (Blocked, Refused, LookFailed, RuntimeError) as error:
                 tool.note(f"{name} 빼기 막힘: {error}")
                 try:
-                    self.run(g.let_go(slot_name(*pending[:2])))
+                    held = tool.bot.held is not None
+                    self.run(g.let_go(slot_name(*pending[:2]), attached=held))
                 except Blocked as stuck:
                     tool.note(f"{name}: 풀어 놓고 물러나는 길이 막힘: {stuck}")
             if g.hand is not None:
@@ -1674,30 +1775,34 @@ class Play:
             return False
         self.result.extracted.append(name)
         tool.note(f"{name}: 뺐다")
-        self.run(g.place())
-        g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
+        try:
+            self.run(g.place())
+        finally:  # 놓은 뒤 물러나다 막히거나 꺼져도 놓은 것이다
+            g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
+            if g.move.placed is not None:
+                self.result.placed.append(name)
+                if g.state.top:
+                    self.laid[name] = g.state.top[-1].pose
+                tool.note(f"{name}: 탑 위 {g.move.placed}에 놓았다")
         if g.hand is not None:
             tool.note(f"{name}: 못 놓았다 ({g.report.result}, {g.report.blocked[-2:]})")
             self.run(self.hand_block())
             return False
-        assert g.move.placed is not None
-        self.result.placed.append(name)
-        if g.state.top:
-            self.laid[name] = g.state.top[-1].pose
-        tool.note(f"{name}: 탑 위 {g.move.placed}에 놓았다")
         return True
 
     def hand_block(self) -> Steps[None]:
-        """놓을 곳이 없어 쥔 블록을 사람에게 건넨다."""
+        """든 블록을 대기 자세에서 사람에게 건넨다."""
         g = self.g
         assert g.hand is not None
         yield from go_wait()
-        self.tool.note("놓을 곳이 없는 블록을 건넨다: 손으로 받쳐 쥐기를 기다린다")
+        self.tool.note("든 블록을 건넨다: 손으로 받쳐 쥐기를 기다린다")
         yield from g.lock(HAND_BLOCK)
         yield from ask(WaitUnlock(), Unlocked)
         yield from ask(Grip(action="release", width_mm=g.p.extract.open * 1e3), Gripped)
         yield from ask(Detach(name=g.hand, group=TOWER), Done)
         g.hand = g.held = None
+        # 뗀 블록은 장면에서 손가락 둘레에 남는다: 그대로 두면 거기서는 어느 길도 시작하지 못한다
+        yield from ask(game_scene(g.state, g.p), Done)
 
 
 def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], object]:
@@ -1955,6 +2060,9 @@ def main() -> int:
     from horibot_bus.camera import Camera
     from horibot_bus.robot import Robot
 
+    def say(text: str) -> None:
+        print(text, flush=True)
+
     with Module.from_env() as m:
         run_dir = m.run_dir
         if run_dir is None:
@@ -1997,16 +2105,21 @@ def main() -> int:
                     return 0
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
+            faults = Faults(args.faults, say)
+            hand: RealHand | None = None
+            if args.rehearse is not None:
+                hand = RealHand(
+                    bot.answer, say, lambda: faults.due("miss"), lambda: faults.due("drop")
+                )
+                bot.answer = hand  # type: ignore[method-assign]
             bot.answer = not_the_end(bot.answer)  # type: ignore[method-assign]
-            faults: Faults | None = None
-            if args.rehearse is not None and args.faults:
-                faults = Faults(args.faults, lambda text: print(text, flush=True))
+            if args.rehearse is not None:
                 bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
-            bot.answer = asked_again(bot.answer, lambda text: print(text, flush=True))  # type: ignore[method-assign]
+            bot.answer = asked_again(bot.answer, say)  # type: ignore[method-assign]
             bot.answer(TakeControl())
             for name, q_deg in table.poses_deg.items():
                 robot.pose_set(name, list(q_deg))
-            wake_up(bot, robot, lambda text: print(text, flush=True))
+            wake_up(bot, robot, say)
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
             real = QuickAnswers(m.session, m.app, bot, robot, table, params, screen)
@@ -2018,7 +2131,9 @@ def main() -> int:
                 calibration = Calibration(m.session, sender=m.name, cameras=("wrist",))
                 sight = RealSight(Camera(m.session, "wrist", sender=m.name), calibration)
             else:
-                respond, world = rehearsal(args, params, rule_sets, real)
+                respond, world, fakes = rehearsal(args, params, rule_sets, real)
+                assert hand is not None
+                hand.block = lambda: fakes.world.held is not None
 
                 def links() -> object:
                     return robot.state.controller.links  # type: ignore[union-attr]
@@ -2039,13 +2154,13 @@ def main() -> int:
                     tcp=tcp,
                     tower=args.errors or 0,
                 )
-                if faults is not None:
-                    respond = faults.look(respond)
-                    sight.shots = faults.shots(sight.shots)  # type: ignore[method-assign]
+                respond = faults.look(respond)
+                sight.shots = faults.shots(sight.shots)  # type: ignore[method-assign]
             g = QuickGame(params, rule_sets, reach)
             tool = ToolArm(
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
+            bot.answer = tool.careful(bot.answer)  # type: ignore[method-assign]
             with (run_dir / MOVES_FILE).open("a", encoding="utf-8") as moves:
 
                 def record(step: StepRecord) -> None:
@@ -2083,9 +2198,12 @@ def main() -> int:
                 finally:
                     tool.summary["result"] = asdict(play.result)
                     tool.summary["top"] = len(g.state.top)
+                    executor.stopping = None  # 끄는 중에도 치우기는 끝까지 한다
                     try:
-                        put_away(tool, g, bot, play)
+                        put_away(tool, bot, play)
                     finally:
+                        if hand is not None:
+                            tool.note(f"[참] 도구를 떨어뜨린 것 {len(hand.drops)}번 {hand.drops}")
                         tool.note(f"결과: {asdict(play.result)}, 탑 위 {len(g.state.top)}개")
                         tool.close()
                         info = info.model_copy(update={"ended": ended})
@@ -2097,22 +2215,25 @@ def main() -> int:
     return 0
 
 
-def put_away(tool: ToolArm, g: ToolGame, bot: BusRobot, play: Play) -> None:
-    """판을 마치거나 막혀 멈춘 뒤: 도구를 쥐었으면 돌려주고, 블록을 쥐었으면 들고 물러나 건넨 뒤 쉬는 자세로 가 토크를 끈다. 팔이 서
-    버렸으면(보호 정지, 조종권을 잃음) 움직이지 않는다."""
-    try:
-        if tool.holding:
-            play.return_tool()
-        if g.hand is not None:
-            try:
-                play.back_off()
-            except Interrupted:  # 끄는 중이면 사람을 기다리지 않는다: 들고 물러나 쥔 채 쉰다
-                run(g.lift_off(), bot.answer)
-        persist(lambda: bot.answer(PathTo(to=Named(name=WAIT))), tool.note)
+def put_away(tool: ToolArm, bot: BusRobot, play: Play) -> None:
+    """판을 마치거나 막혀 멈춘 뒤: 도구를 쥐었으면 돌려주고, 든 블록은 사람에게 건넨 뒤 쉬는 자세로 가 토크를 끈다. 실물 컨트롤러는 무엇을 쥔
+    채로는 쉬러 가지 않는다. 하나가 틀어져도 나머지는 한다. 팔이 서 버렸으면(보호 정지, 조종권을 잃음) 움직이지 않는다."""
+    if tool.robot.state.controller.phase == "off":
+        return  # 일어난 적이 없다
+
+    def rest() -> None:
         persist(lambda: bot.answer(Rest()), tool.note)
-        tool.note("쉬는 자세")
-    except (Stopped, Refused, Blocked) as error:
-        tool.note(f"치우기 막힘: {type(error).__name__} {error}")
+
+    rested = False
+    for do in (play.return_tool, play.back_off, rest):
+        try:
+            do()
+            rested = do is rest
+        except Exception as error:
+            tool.note(f"치우기 막힘: {type(error).__name__} {error}")
+            if isinstance(error, Stopped):
+                break
+    tool.note("쉬는 자세" if rested else "치우기 막힘: 팔이 선 채다 (토크가 켜져 있다)")
 
 
 def rehearsal(
@@ -2120,8 +2241,9 @@ def rehearsal(
     params: JengaParams,
     rule_sets: dict[str, Any],
     real: Any,
-) -> tuple[Callable[[Ask], object], ToolWorld]:
-    """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다."""
+) -> tuple[Callable[[Ask], object], ToolWorld, Any]:
+    """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다. 답하는 함수와 가짜 탑, 가짜 세상을
+    낸다."""
     from jenga_game import TAKE_BLOCK
     from jenga_game.fake import GameFakes
     from jenga_game.rehearse import Rehearsal, move_tower
@@ -2202,7 +2324,7 @@ def rehearsal(
         truth.went(q, None if tcp is None else tcp.to_matrix())
         return reply
 
-    return answer, world
+    return answer, world, fakes
 
 
 if __name__ == "__main__":

@@ -17,23 +17,39 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+from real_hand import HOLDS  # pyright: ignore[reportMissingImports]
+from test_tower_look import NAMES  # pyright: ignore[reportMissingImports]
+from test_tower_place import RULES, P  # pyright: ignore[reportMissingImports]
+from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 
-from horilab_msgs import Pose
+from horilab_msgs import Pose, run
 from horilab_robot import (
     Blocked,
     Checked,
+    Detach,
+    Done,
     Grip,
+    Gripped,
     Line,
+    Lock,
+    Locked,
     Moved,
     Named,
     PathTo,
+    ReadState,
     Refused,
     Rest,
+    RobotState,
+    SceneSet,
     StepChecked,
     Stopped,
+    Unlocked,
+    WaitUnlock,
     Wake,
 )
 from horilab_runtime import Interrupted
+from jenga_skills import Reach
+from jenga_skills.names import slot_name
 
 BROKEN = "상태를 읽지 못했다: j1: 서보 1: 응답이 깨졌다"
 """12-22 22:56:36 실물 컨트롤러의 답"""
@@ -107,19 +123,114 @@ def test_one_broken_reply_in_the_middle_is_asked_again(monkeypatch: pytest.Monke
     assert bot.asked == [q, q] and len(said) == 1
 
 
-def test_run_switched_off_with_a_block_in_hand_goes_to_rest() -> None:
-    """끄는 중에는 사람을 기다리지 않는다: 블록을 쥔 채라도 탑에서 들어 올리고 쉬는 자세로 간다. 전에는 쥔 채 서서 토크가 켜져 있었다."""
-    bot: Any = Sleepy(broken=0, phase="ready")
+class Palm:
+    """블록을 쥐었는지 아는 로봇. 실물 컨트롤러처럼 쥔 채로는 쉬러 가지 않고, 쥔 것 없이 풀지 않고, 붙이지 않은 것을 떼지 않는다."""
 
-    def lift() -> Any:
-        yield Line.model_construct(to=None)
+    def __init__(self, holding: bool = False, held: str | None = None, phase: str = "ready"):
+        self.holding = holding
+        self.held = held
+        """장면에서 손에 붙인 것"""
+        self.phase = phase
+        self.stuck = 0
+        """대기 자세나 쉬는 자세로 가는 길이 이만큼 막힌다"""
+        self.asked: list[Any] = []
 
-    def back_off() -> None:
-        raise Interrupted("끄기 신호")
+    @property
+    def state(self):
+        return Space(controller=Space(phase=self.phase))
 
-    tool: Any = Space(holding=False, note=lambda _: None)
-    pt.put_away(tool, Space(hand="블록", lift_off=lift), bot, Space(back_off=back_off))  # type: ignore[arg-type]
-    assert [type(q) for q in bot.asked] == [Line, PathTo, Rest]
+    def answer(self, q):
+        self.asked.append(q)
+        if isinstance(q, PathTo | Rest) and self.stuck > 0:
+            self.stuck -= 1
+            raise Blocked(q, "막힘")
+        if isinstance(q, Rest):
+            if self.holding:
+                raise Refused(q, "bad_state", HOLDS)
+            self.phase = "off"
+            return Done()
+        if isinstance(q, Grip):
+            if q.action == "release" and not self.holding:
+                raise Refused(q, "bad_state", "잡은 것이 없다")
+            self.holding = False
+            return Gripped(holding=False, width_mm=q.width_mm)
+        if isinstance(q, Detach):
+            if self.held != q.name:
+                raise Refused(q, "bad_value", "붙이지 않은 것이다")
+            self.held = None
+            return Done()
+        if isinstance(q, ReadState):
+            temps: Any = {"temp_c": [30.0] * 7, "temp_warn_c": 45.0, "temp_rest_c": 50.0}
+            return RobotState(tcp=OVER, holding=self.holding, **temps)
+        if isinstance(q, WaitUnlock):
+            return Unlocked(t_ms=0)
+        if isinstance(q, Lock):
+            return Locked(t_ms=0)
+        return Done() if isinstance(q, SceneSet) else Moved(tcp=OVER)
+
+
+OVER = Pose(xyz_mm=[170.0, 100.0, 260.0], quat_xyzw=[0.5, 0.5, 0.5, 0.5])
+BLOCK = slot_name(11, 0)
+
+
+def switched_off(bot: Any, hand: str | None = None, pending: Any = None) -> list[str]:
+    """블록을 다루던 판을 그 자리에서 끈다: 물은 차례 (Grip은 한 일로, PathTo는 갈 곳으로 적는다)."""
+    g: Any = QuickGame(P, RULES, Reach.from_names(NAMES))
+    g.hand, g.pending = hand, pending
+    said: list[str] = []
+    tool: Any = Space(on=False, holding=False, note=said.append, bot=bot, robot=bot)
+    play = pt.Play(g, tool, lambda steps: run(steps, bot.answer))
+    pt.put_away(tool, bot, play)
+    bot.said = said
+    return [q.action if isinstance(q, Grip) else type(q).__name__ for q in bot.asked]
+
+
+def test_block_in_the_hand_is_given_to_the_person_before_the_arm_rests() -> None:
+    """실물 컨트롤러는 쥔 채로 쉬러 가지 않는다: 전에는 블록을 든 채 끄면 팔이 토크를 켠 채 서 있었고, 리허설의 그리퍼는 아무것도 쥐지 않아
+    몰랐다. 블록은 사람이 받쳐 쥐고 누른 뒤에 놓는다."""
+    bot: Any = Palm(holding=True, held=BLOCK)
+    did = switched_off(bot, hand=BLOCK)
+    assert bot.phase == "off" and bot.held is None
+    order = [did.index(name) for name in ("Line", "Lock", "WaitUnlock", "release", "Rest")]
+    assert order == sorted(order)
+
+
+@pytest.mark.parametrize("held", [None, BLOCK])
+def test_block_still_in_the_tower_is_let_go_where_it_is(held: str | None) -> None:
+    """빼는 도중에 끄면 (물기만 했거나, 장면에 붙여 당기던 중) 그 자리에 풀어 놓고 물러난다. 사람을 부르지 않는다."""
+    bot: Any = Palm(holding=True, held=held)
+    did = switched_off(bot, pending=(11, 0, 1))
+    assert bot.phase == "off" and bot.held is None and "Lock" not in did
+    assert did.index("release") < did.index("Line") < did.index("Rest")
+
+
+@pytest.mark.parametrize("held", [None, BLOCK])
+def test_block_already_laid_is_not_asked_for(held: str | None) -> None:
+    """놓은 바로 뒤에 끄면 손에는 아무것도 없다: 없는 블록을 받으라고 사람을 부르지 않는다."""
+    bot: Any = Palm(holding=False, held=held)
+    did = switched_off(bot, hand=BLOCK)
+    assert bot.phase == "off" and bot.held is None and "Lock" not in did and "release" not in did
+
+
+def test_way_to_rest_is_looked_for_from_further_back() -> None:
+    """손가락이 블록을 둘러싼 채면 거기서는 어느 길도 시작하지 못한다: 곧게 물러난 뒤 다시 찾는다. 끄기도 같다."""
+    bot: Any = Palm()
+    bot.stuck = 2
+    did = switched_off(bot)
+    assert bot.phase == "off" and did.count("Line") == 2
+
+
+def test_arm_that_never_woke_is_left_at_rest() -> None:
+    bot: Any = Palm(phase="off")
+    assert switched_off(bot) == []
+
+
+def test_arm_that_stays_up_is_told() -> None:
+    """끝내 못 쉬면 팔이 토크를 켠 채 서 있는 것을 말한다: 사용자에게 바로 알려야 한다."""
+    bot: Any = Palm()
+    bot.stuck = 99
+    switched_off(bot)
+    assert bot.phase == "ready" and any("팔이 선 채다" in text for text in bot.said)
 
 
 def test_run_ends_when_the_stop_file_appears(tmp_path: Path) -> None:
@@ -133,20 +244,6 @@ def test_run_ends_when_the_stop_file_appears(tmp_path: Path) -> None:
     assert stopping.wait(2.0)
     thread.join(2.0)
     assert not thread.is_alive()
-
-
-def test_tool_is_not_gripped_when_the_run_is_being_stopped() -> None:
-    """도구를 기다리는 동안 그만두기로 했으면, 사람이 눌러도 물지 않는다."""
-    asked: list[Any] = []
-    arm: Any = Space(
-        hand_joints=lambda: [0.0] * 6,
-        ask=asked.append,
-        note=lambda _: None,
-        stopping=lambda: True,
-    )
-    with pytest.raises(Interrupted):
-        pt.ToolArm.take(arm)
-    assert [q.action for q in asked if isinstance(q, Grip)] == ["move", "move"]
 
 
 class Hunt(pt.Play):
@@ -223,6 +320,8 @@ class Bench(pt.Play):
     def __init__(self, ends: dict[tuple[int, int], list[tuple[str, float]]]) -> None:
         self.ends = {k: list(v) for k, v in ends.items()}
         self.outs = {k: 0.0 for k in ends}
+        self.gone: set[tuple[int, int]] = set()
+        """뺀 블록"""
         self.log: list[str] = []
         self.checked: list[tuple[int, int]] = []
         self.waits = True
@@ -234,14 +333,21 @@ class Bench(pt.Play):
             engine=Space(attempts_left=lambda turn: 3),
             secure=self.secure,
             out_mm=lambda layer, index, sign: self.outs[(layer, index)],
-            believed=lambda key: 1,
+            believed=lambda key: None if key in self.gone else 1,
+            still_holding=lambda: None,
             ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 32.0],
         )
+        self.off = False
+        """끄기 신호가 왔다"""
         tool: Any = Space(
             note=lambda _: None,
             attempts=[],
+            on=False,
+            holding=False,
+            bot=Space(held=None),
+            stopping=lambda: self.off,
             take=self.take,
-            give_back=lambda: self.log.append("돌려줌"),
+            give_back=self.give_back,
             push=self.push,
             waiting=lambda: self.waits,
         )
@@ -256,7 +362,12 @@ class Bench(pt.Play):
 
     def take(self, meanwhile: Any) -> None:
         self.log.append(f"받음 {len(self.checked)}")
+        self.tool.on = True
         meanwhile()
+
+    def give_back(self) -> None:
+        self.log.append("돌려줌")
+        self.tool.on = False
 
     def push(self, g: Any, layer: int, index: int, sign: int) -> pt.Attempt:
         verdict, out = self.ends[(layer, index)].pop(0)
@@ -273,6 +384,7 @@ class Bench(pt.Play):
     def take_out(self, name: str) -> bool:
         assert self.g.pending is not None
         self.log.append(f"빼기 {self.g.pending[0]}")
+        self.gone.add(self.g.pending[:2])
         return True
 
 
@@ -317,6 +429,23 @@ def test_block_pushed_with_another_is_pulled_though_the_next_picture_misses_it()
     assert play.tool_turn(tries=5, need=2)
     play.g.ready_blocks = lambda: []
     assert play.ready() == [(8, 0, 1)]
+
+
+def test_block_pushed_before_the_run_was_switched_off_is_the_robots_own() -> None:
+    """둘째를 미는 동안 꺼져도, 먼저 밀어 낸 것은 로봇이 민 블록이고 다음에 뺄 것이다. 도구를 쥔 채 다음 블록으로 가지 않는다."""
+    play = Bench({(12, 0): [("out", 38.0)], (8, 0): [("out", 38.0)]})
+    push = play.tool.push
+
+    def last(*args: Any) -> pt.Attempt:
+        play.off = True
+        return push(*args)
+
+    play.tool.push = last  # type: ignore[method-assign]
+    with pytest.raises(Interrupted):
+        play.tool_turn(tries=5, need=2)
+    assert play.log == ["받음 1", "밀기 12"]
+    assert play.result.pushed == ["jenga/탑/12/0"] and play.result.tries == 1
+    assert play.ready() == [(12, 0, 1)] and not play.result.given
 
 
 def test_untried_blocks_are_worth_a_second_hand_over() -> None:

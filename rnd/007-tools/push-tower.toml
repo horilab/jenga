@@ -67,6 +67,9 @@ start_timeout_s = 180.0
 
 # --gate: 모듈을 다 띄워 둔 채 팔은 움직이지 않는다. 사용자가 시작하자고 하면 판 폴더에 go 파일을 만든다 (띄우는 데 드는 30초 ~ 2분을
 # 사용자가 기다리지 않게 한다)
+#
+# stop_timeout_s: 끄라는 말을 듣고도 쥔 도구나 블록을 사람에게 건네고 팔을 쉬러 보낸다. 그 전에 끄면 팔이 토크를 켠 채 서 있다
 [[process]]
 name = "push-tower"
 cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--gate", "--tries", "5", "--blocks", "2"]
+stop_timeout_s = 300.0

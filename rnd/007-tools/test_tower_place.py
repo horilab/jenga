@@ -10,6 +10,7 @@ import math
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace as Space
 from typing import Any
 
 import numpy as np
@@ -683,7 +684,7 @@ def test_rehearsal_tower_stands_as_high_as_its_blocks(layer_mm: float) -> None:
         drags="",
         layer_mm=layer_mm,
     )
-    answer, world = pt.rehearsal(args, P, RULES, real=None)
+    answer, world, _ = pt.rehearsal(args, P, RULES, real=None)
     answer(StartGame(rules=["normal@1"]))
     heights = sorted({round(float(T[2, 3]) * 1e3, 2) for T in world.blocks.values()})
     assert len(world.blocks) == 39 and len(heights) == 13
@@ -704,10 +705,17 @@ class Arm:
         self.blocked = blocked
         self.tcp = Pose.from_matrix(np.eye(4))
         self.holding = False
+        self.held: str | None = None
+        """장면에서 손에 붙인 것"""
         self.log: list[object] = []
 
     def answer(self, q) -> Any:
         self.log.append(q)
+        if isinstance(q, Attach):
+            self.held = q.name
+        if isinstance(q, Detach):
+            assert self.held == q.name, "붙이지 않은 것을 떼라고 했다"
+            self.held = None
         if isinstance(q, GuardedLine):
             if self.holding and self.blocked:
                 self.blocked -= 1
@@ -734,6 +742,13 @@ class Arm:
 
 
 class Notes:
+    """도구를 쥐지 않은 팔 (bot이 로봇이다)."""
+
+    on = holding = False
+
+    def __init__(self, bot: Any = None) -> None:
+        self.bot = bot
+
     def note(self, text: str) -> None:
         pass
 
@@ -756,7 +771,7 @@ def test_block_is_put_back_when_the_way_out_is_blocked_after_the_grip() -> None:
     g = Down(P, RULES, Reach.from_names([*PLACES, *GRABS]))
     g.state = g.leveled(g.state)
     arm = Arm(blocked=1)
-    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play = pt.Play(g, Notes(arm), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
     play.new_turn()
     g.pending = (11, 0, 1)
     assert play.take_out("11층 +0")
@@ -780,7 +795,7 @@ class Sticky(Arm):
 
     def __init__(self, g: tp.ToolGame) -> None:
         super().__init__()
-        self.holding = True
+        self.holding, self.held = True, g.hand
         self.stuck = 1
         self.touching = False
 
@@ -874,9 +889,40 @@ def test_block_in_hand_is_lifted_and_handed_over_when_the_work_is_given_up() -> 
     g = holding_game()
     arm = Sticky(g)
     arm.touching, arm.stuck = True, 0
-    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play = pt.Play(g, Notes(arm), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
     play.back_off()
     assert g.hand is None and not arm.holding
+    # 건넨 블록은 장면에서도 뺀다: 손가락 둘레에 남으면 거기서는 어느 길도 시작하지 못한다
+    scene = arm.log[-1]
+    assert isinstance(scene, SceneSet) and "블록" not in scene.boxes
+
+
+def test_block_that_was_laid_counts_though_the_way_back_is_blocked() -> None:
+    """손가락을 벌린 뒤 물러나다 막히면 블록은 손이 아니라 탑 위에 있다. 전에는 놓은 것을 세지 않고, 손에 없는 블록을 받으라고 사람을 불렀다."""
+    g = holding_game()
+    arm = Sticky(g)
+    arm.stuck = 0
+    answer = arm.answer
+
+    def walled(q: Any) -> Any:
+        fingers = isinstance(q, Line) and any(c.part == "fingers" for c in q.allowed)
+        if fingers and q.speed_mm_s is None:
+            arm.log.append(q)
+            raise Blocked(q, "그리퍼 ↔ 이웃")
+        return answer(q)
+
+    play = pt.Play(g, Notes(arm), lambda steps: run(steps, walled))  # type: ignore[arg-type]
+    play.new_turn()
+    g.hand, g.held, g.pending = "블록", np.eye(4), (11, 0, 1)
+
+    def extract() -> Steps[None]:
+        yield from ()
+
+    g.extract = extract  # type: ignore[method-assign]
+    assert play.one("11층 +0", lambda: play.take_out("11층 +0")) is None
+    assert play.result.placed == ["11층 +0"] and len(g.state.top) == 1
+    assert g.hand is None and not any(isinstance(q, Lock) for q in arm.log)
+    assert isinstance(arm.log[-1], PathTo)  # 물러나 대기 자세로 갔다
 
 
 @pytest.mark.parametrize("out_mm", [22.0, 38.0, 50.0])
@@ -892,7 +938,7 @@ def test_block_is_pulled_all_the_way_out_however_far_it_was_pushed(out_mm: float
     ]
     g.state = g.leveled(g.state.model_copy(update={"slots": slots}))
     arm = Arm()
-    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play = pt.Play(g, Notes(arm), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
     g.pending = (11, 0, 1)
     assert play.take_out("11층 +0")
     grab = next(q for q in arm.log if isinstance(q, Line) and q.speed_mm_s is not None).to
@@ -921,10 +967,7 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
             yield from ()
             return True
 
-    class Tool:
-        def note(self, text: str) -> None:
-            pass
-
+    class Tool(Notes):
         def waiting(self) -> bool:
             return True
 
@@ -944,6 +987,7 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
 
         def push_some(self, todo, tries, need=1):
             self.result.tries += 1
+            self.left.append((11, 0, 1))
             self.g.engine.touch(self.g.turn, (11, 0), self.g.state)
             return [pt.Attempt(11, 0, 1, "out")]
 
@@ -959,7 +1003,8 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
     }
     stub = Stub(P, RULES, Reach.from_names([*PLACES, *GRABS]))
     stub.state = stub.leveled(stub.state)
-    play = Play(stub, Tool(), lambda steps: run(steps, lambda q: replies.get(type(q), Moved())))  # type: ignore[arg-type]
+    tool: Any = Tool(Space(held=None))
+    play = Play(stub, tool, lambda steps: run(steps, lambda q: replies.get(type(q), Moved())))
     play.play(tries=1, blocks=1)
     assert log == ["둘러보기", "도구", "빼기 9", "빼기 14", "둘러보기", "빼기 9", "둘러보기"]
     assert play.result.tries == 1 and play.result.placed == ["11층 +0"]
@@ -967,8 +1012,6 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
 
 def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
     """가짜 사람이 받지 않으면 가짜 손가락이 그 블록을 문 채라, 그 뒤로는 어떤 블록도 물리지 않는다 (12-22 리허설)."""
-    from types import SimpleNamespace as Space
-
     args = argparse.Namespace(
         rehearse=[175.0, 169.0, 0.91],
         layer_mm=18.17,
@@ -980,7 +1023,7 @@ def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
         seat=(0.0, 0.0),
     )
     silent = Space(answer=lambda q: None, bot=Space(answer=lambda q: None))
-    answer, world = pt.rehearsal(args, P, RULES, real=silent)
+    answer, world, _ = pt.rehearsal(args, P, RULES, real=silent)
     answer(StartGame(rules=["normal@1"]))
     g = game()
     place = TowerPlace(center=(0.175, 0.169), yaw=math.radians(0.91), layers=13)
