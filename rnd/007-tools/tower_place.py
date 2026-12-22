@@ -99,6 +99,8 @@ AGAIN_TURN_DEG = 10.0
 """못 문 뒤 다시 본 블록이 믿는 블록보다 이만큼 넘게 돌아 있으면 그 블록이 아니다"""
 BURIED = 0.5
 """떨어진 블록의 몸이 이 몫 넘게 믿는 탑의 블록 속이면 헛것이다: 블록 둘이 한곳에 있을 수 없다"""
+TOP_BURIED = 0.35
+"""위에 놓인 블록은 둘레가 비어 있어 더 낮게 둔다 (사진으로 읽은 자리가 3 mm씩 틀려도 나란한 두 블록은 0.3을 넘지 않는다)"""
 
 
 def real_params(params: JengaParams) -> JengaParams:
@@ -215,16 +217,26 @@ class ToolGame(_Game):
         yield from ask(game_scene(self.state, self.p), Done)
 
     def without_ghosts(self, state: TowerState) -> TowerState:
-        """탑 속에 든 "떨어진 블록"을 뺀다: 그대로 두면 장면에서 빼는 길과 미는 길을 막는다."""
-        real = []
-        for block in state.off_tower:
-            share = buried(self.p, state.slots, block)
-            if share <= BURIED:
-                real.append(block)
-                continue
-            where = [round(v, 1) for v in block.pose.xyz_mm]
-            self.say(f"헛것을 버린다: {where} mm의 블록은 몸의 {share:.0%}가 탑의 블록 속이다")
-        return state.model_copy(update={"off_tower": real})
+        """다른 블록 속에 든 "떨어진 블록"과 "위에 놓인 블록"을 뺀다: 그대로 두면 장면에서 빼는 길과 미는 길을 막고, 위에 놓은 수를 더
+        센다."""
+
+        def sureness(block: Block) -> float:
+            return 1.0 if block.confidence is None else block.confidence
+
+        def real(blocks: list[Block], among: list[Block], limit: float) -> list[Block]:
+            kept: list[Block] = []
+            for block in sorted(blocks, key=sureness, reverse=True):
+                share = buried(self.p, [*among, *kept], block)
+                if share <= limit:
+                    kept.append(block)
+                    continue
+                where = [round(v, 1) for v in block.pose.xyz_mm]
+                self.say(f"헛것을 버린다: {where} mm의 블록은 몸의 {share:.0%}가 다른 블록 속이다")
+            return [b for b in blocks if any(b is k for k in kept)]
+
+        top = real(state.top, state.slots, TOP_BURIED)
+        off = real(state.off_tower, [*state.slots, *top], BURIED)
+        return state.model_copy(update={"top": top, "off_tower": off})
 
     def recheck(self) -> Steps[tuple[float, float] | None]:
         """탑이 믿는 자리에서 얼마나 옮겨졌는지 네 곳에서만 본다: (거리 [mm], 각 [°]). 믿는 탑은 고치지 않는다. 탑을 못 찾으면

@@ -78,3 +78,41 @@ def test_rest_is_asked_again_too(monkeypatch: pytest.MonkeyPatch) -> None:
     bot: Any = Sleepy(broken=1, phase="ready")
     pt.persist(lambda: bot.answer(Rest()), lambda _: None)
     assert [type(q) for q in bot.asked] == [Rest] * 2
+
+
+class Hunt(pt.Play):
+    """둘러보기와 빼기만 하는 판: 장마다 보이는 나온 블록(sights)을 차례로 준다."""
+
+    def __init__(self, sights: list[list[tuple[int, int, int]]]) -> None:
+        self.gone: set[tuple[int, int]] = set()
+        self.looks: list[bool] = []
+        self.pulled: list[tuple[int, int, int]] = []
+        g: Any = Space(
+            hunting=True,
+            ready_blocks=lambda: sights[len(self.looks) - 1],
+            believed=lambda k: None if k in self.gone else 1,
+        )
+        super().__init__(g, Space(note=lambda _: None), lambda steps: None)  # type: ignore[arg-type]
+
+    def look(self) -> None:
+        self.looks.append(self.g.hunting)
+
+    def new_turn(self) -> None:
+        pass
+
+    def pull_left(self, block: tuple[int, int, int]) -> bool:
+        self.pulled.append(block)
+        self.gone.add(block[:2])
+        return True
+
+    def tool_turn(self, tries: int) -> bool:
+        return False
+
+
+def test_known_blocks_are_not_forgotten_and_two_places_are_looked_at_only_when_needed() -> None:
+    """둘째 블록이 한 곳의 장에서 안 보여도 뺀다. 두 곳에서 보는 것은 처음과, 알던 것을 다 뺀 뒤 (아래에 가려 있던 9층이 드러난다)뿐이다."""
+    a, b, hidden = (11, 0, 1), (10, 0, 1), (9, 0, 1)
+    play = Hunt([[a, b], [], [hidden], []])
+    play.play(tries=5, blocks=2)
+    assert play.pulled == [a, b, hidden]
+    assert play.looks == [True, False, True, True]

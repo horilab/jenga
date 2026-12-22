@@ -2,6 +2,8 @@
 
     uv run python -X utf8 build/wt/007-tools/rnd/007-tools/rehearse_many.py 이름="push_tower.py 옵션" …
 
+--real-pace는 실물과 같은 빠르기(속도 비율 50 %)로 돌아 한 판에 드는 시간을 잰다. 사진에 드는 시간은 `--faults slow`로 넣는다.
+
 판마다 라우터·시뮬레이션 서버·컨트롤러의 문을 따로 연다 (그래서 실물 판과 같이 돌 수도 있다). 기록은 build/rehearse/<이름>.log, 판 폴더는
 records/games/…_sim-<이름>이다.
 """
@@ -48,7 +50,7 @@ ready = {{ key = "robot/horibot/info" }}
 
 [[process]]
 name = "sim-human"
-cmd = ["python", "-c", "import subprocess, time\\nwhile True:\\n    subprocess.run(['../horibot/target/release/horibot-remote.exe', '--url', 'ws://127.0.0.1:{api}/api', 'unlock'], capture_output=True)\\n    time.sleep(2)"]
+cmd = ["python", "-c", "import subprocess, time\\ndo = lambda *a: subprocess.run(['../horibot/target/release/horibot-remote.exe', '--url', 'ws://127.0.0.1:{api}/api', *a], capture_output=True)\\ntime.sleep(1)\\ndo('speed', '{speed}')\\nwhile True:\\n    do('unlock')\\n    time.sleep(2)"]
 ready = "started"
 
 [[process]]
@@ -63,9 +65,9 @@ start_timeout_s = 60.0
 
 
 def main(cases: list[str]) -> int:
-    pace = "fast"
+    pace, speed = "fast", 100
     if cases and cases[0] == "--real-pace":
-        pace, cases = "real", cases[1:]
+        pace, speed, cases = "real", 50, cases[1:]
     OUT.mkdir(parents=True, exist_ok=True)
     running = []
     for k, case in enumerate(cases):
@@ -77,6 +79,7 @@ def main(cases: list[str]) -> int:
             sim=5610 + k,
             api=5710 + k,
             pace=pace,
+            speed=speed,
             cmd=json.dumps(cmd, ensure_ascii=False),
         )
         (OUT / f"{name}.toml").write_text(text, encoding="utf-8")

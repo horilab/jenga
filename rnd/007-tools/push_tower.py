@@ -1142,6 +1142,8 @@ class Play:
         """다 밀어 냈지만 못 뺀 블록: 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다"""
         self.fails: Counter[tuple[int, int]] = Counter()
         """블록마다 빼다 못 뺀 횟수"""
+        self.known: dict[tuple[int, int], tuple[int, int, int]] = {}
+        """나와 있는 것을 본 적이 있는 블록: 다음 장에서 안 보여도 뺄 때까지 잊지 않는다"""
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
@@ -1231,6 +1233,8 @@ class Play:
             if ready:
                 name = f"{ready[0][0]}층 {ready[0][1]:+d}"
                 self.one(name, lambda block=ready[0]: self.pull_left(block))
+                # 두 곳에서 찾는 것은 처음과, 알던 것을 다 뺀 뒤(가려 있던 것이 드러난다)뿐이다
+                self.g.hunting = len(ready) == 1
                 continue
             self.g.hunting = False
             mine = [n for n in self.result.placed if n not in self.result.given]
@@ -1273,11 +1277,13 @@ class Play:
         """나와 있어 도구 없이 뺄 블록: 깊이로 본 것과, 밀어 냈지만 못 뺀 것 (안 보였어도). PULLS번 못 뺀 것은 뺀다."""
         seen = self.g.ready_blocks()
         keys = {b[:2] for b in seen}
+        self.known.update({b[:2]: b for b in seen})
         for layer, index, _ in seen:
             name = f"{layer}층 {index:+d}"
             if slot_name(layer, index) not in self.result.pushed and name not in self.result.given:
                 self.result.given.append(name)
-        more = [b for b in self.left if b[:2] not in keys and self.g.believed(b[:2]) is not None]
+        before = {b[:2]: b for b in [*self.known.values(), *self.left]}
+        more = [b for k, b in before.items() if k not in keys and self.g.believed(k) is not None]
         return [b for b in seen + more if self.fails[b[:2]] < PULLS]
 
     def tool_turn(self, tries: int) -> bool:

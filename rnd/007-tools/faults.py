@@ -12,10 +12,12 @@
 | `move:N` | N번째 움직임의 길이 막힌다 | 거의 모든 판 |
 | `refuse:N` | N번째 움직임이 거절된다 | |
 | `drop:N` | N번째로 문 것이 문 채가 아니라고 나온다 | 12-13·12-22 판이 여기서 끝났다 |
+| `slow` | 고장이 아니라, 사진마다 실물만큼 걸리게 한다 (LOOK_S, SHOT_S) | 한 판의 시간을 잴 때 |
 """
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 from collections.abc import Callable
 from typing import Any
@@ -26,6 +28,10 @@ from jenga_msgs import Block, Look, Seen
 from jenga_skills import LookFailed
 
 BROKEN = "상태를 읽지 못했다: j1: 서보 1: 응답이 깨졌다"
+LOOK_S = 3.3
+"""보기 한 번 (장과 인식): 12-13·12-22 실물 판의 가운데 값"""
+SHOT_S = 1.0
+"""깊이·표식 장 한 번. 어림이다: 실물에서 잰 적이 없다 (장은 1초에 5장이고 한 번에 2장 남짓 받는다)"""
 
 
 class Faults:
@@ -69,6 +75,8 @@ class Faults:
         def respond(q: Any) -> Any:
             if not isinstance(q, Look):
                 return answer(q)
+            if "slow" in self.at:
+                time.sleep(LOOK_S)
             if self.due("look"):
                 raise LookFailed("일부러 못 봄")
             seen = answer(q)
@@ -84,6 +92,8 @@ class Faults:
 
     def shots(self, take: Callable[[int, str], Any]) -> Callable[[int, str], Any]:
         def shoot(count: int, tag: str) -> Any:
+            if "slow" in self.at:
+                time.sleep(SHOT_S)
             if self.due("frames"):
                 raise RuntimeError(f"장이 오지 않았다: {tag} (일부러)")
             return take(count, tag)

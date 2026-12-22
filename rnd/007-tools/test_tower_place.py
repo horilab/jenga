@@ -309,6 +309,23 @@ def test_block_read_inside_the_tower_is_not_an_obstacle() -> None:
 # ---- 민 뒤 다시 보기 ----
 
 
+def test_block_read_inside_a_placed_block_is_not_counted_on_top() -> None:
+    """위에 놓은 블록 속에 하나를 더 읽으면 놓은 수가 하나 늘어, 되지 않은 판이 된 것으로 적힌다 (12-22 리허설)."""
+    g = game()
+    T = g.geom.T_cell_slot(14, 1, 11e-3)
+    T[2, 3] = 13.5 * tp.REAL_THICKNESS_MM * 1e-3
+    ghost = T.copy()
+    ghost[:3, 3] += T[:3, 1] * 9e-3 + [0.0, 0.0, 5e-3]
+    placed = Block(pose=Pose.from_matrix(T), confidence=0.9)
+    said: list[str] = []
+    g.say = said.append
+    state = g.state.model_copy(
+        update={"top": [Block(pose=Pose.from_matrix(ghost), confidence=0.2), placed]}
+    )
+    assert g.without_ghosts(state).top == [placed]
+    assert len(said) == 1
+
+
 def test_recheck_looks_at_four_places_and_measures_the_tower_shift() -> None:
     names = [*PLACES, *(f"jenga/보기/둘레/{k:02d}" for k in range(1, 9))]
     g = tp.ToolGame(P, RULES, Reach.from_names(names))
