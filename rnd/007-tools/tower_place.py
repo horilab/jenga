@@ -55,7 +55,16 @@ from jenga_msgs import Block, TowerState
 from jenga_skills import TOUR_MARGINS, TOWER, LookFailed, go_wait, look, place_start, place_tool
 from jenga_skills.scene import game_scene
 from jenga_skills.top import HOVER, RETREAT_CLEAR
-from jenga_tower import JengaParams, TopSpot, Z, locate_tower, moved, moved_by, top_spots
+from jenga_tower import (
+    JengaParams,
+    TopSpot,
+    TowerGeometry,
+    Z,
+    locate_tower,
+    moved,
+    moved_by,
+    top_spots,
+)
 
 F = NDArray[np.float64]
 MM = 1e-3
@@ -77,6 +86,13 @@ FINGER_MM = 6.5
 """무는 가운데에서 탑 쪽으로 손가락이 나온 길이 (12-22 시뮬레이션 로봇의 부딪힘 검사로 잰 것: 틈 = 나옴 − 무는 자리 − 이 값)"""
 HOUSING_MM = 18.4
 """그리퍼 랙 집이 나온 길이 (같은 재기): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
+SPREAD_MM = 3.0
+"""새 층의 옆 블록을 붙는 자리보다 바깥에 놓는 길이: 둘 다 2 mm 안쪽으로 어긋나도 가운데 블록의 양옆에 1 mm가 남고, 블록의 무게 중심은 탑
+옆면에서 9.5 mm 안이다"""
+APART_MM = 1.5
+"""먼저 놓인 블록 옆에 놓을 때 남기는 틈"""
+FOLLOW_MM = 2.0
+"""맨 위층이 제자리에서 이만큼 넘게 끌려가 있으면 놓을 자리도 그만큼 옮긴다 (그 안은 본 자리의 흔들림이다)"""
 PLACE_TRIES = 3
 
 # ---- 내려놓기 ----
@@ -177,6 +193,55 @@ def overhang_mm(params: JengaParams, outside: bool) -> float:
     return (half + grip + (FINGER_MM if outside else HOUSING_MM)) / 2
 
 
+def top_drift(geom: TowerGeometry, state: TowerState) -> F:
+    """맨 위층이 제자리에서 끌려간 양 (블록들의 가운데 값) [m, 셀의 x, y, 0]."""
+    off = [
+        b.pose.to_matrix()[:3, 3] - geom.slot_center(*b.slot.key())
+        for b in state.slots
+        if b.slot is not None and b.slot.layer == geom.layers
+    ]
+    return np.median(off, axis=0) * (1.0, 1.0, 0.0) if off else np.zeros(3)
+
+
+class NewLayer(TowerGeometry):
+    """새로 짓는 층의 자리: 맨 위층이 끌려간 만큼 같이 옮기고, 옆 블록은 SPREAD_MM 바깥에, 가운데 블록은 먼저 놓인 두 블록의 한가운데에
+    둔다. 설계한 자리는 셋이 틈 없이 붙어(±25 mm), 하나만 1 mm 안쪽으로 놓여도 셋째가 들어갈 곳이 없다 (12-23 리허설)."""
+
+    def __init__(self, params: JengaParams, state: TowerState) -> None:
+        super().__init__(params)
+        drift = top_drift(TowerGeometry(params), state)
+        self.center = self.center + drift * (np.linalg.norm(drift) > FOLLOW_MM * MM)
+        self.laid: dict[int, list[float]] = {}
+        """층마다 그 층의 길이 방향으로 누운 블록의 옆 자리 (탑 가운데에서) [m]"""
+        for block in state.top:
+            T = block.pose.to_matrix()
+            layer = layer_of(T)
+            if lying(T) and layer > self.layers and abs(float(T[:3, 0] @ self.axis(layer))) > 0.9:
+                side = float((T[:3, 3] - self.center) @ self.across(layer))
+                self.laid.setdefault(layer, []).append(side)
+
+    def slot_center(self, layer: int, index: int) -> F:
+        at = super().slot_center(layer, index)
+        if layer <= self.layers:
+            return at
+        return at + self.across(layer) * (self.aside(layer, index) - self.block.width * index)
+
+    def aside(self, layer: int, index: int) -> float:
+        """그 자리의 블록 가운데가 탑 가운데에서 옆으로 간 거리 [m]."""
+        room = self.block.width + APART_MM * MM
+        laid = self.laid.get(layer, [])
+        if index:
+            inner = [u * index for u in laid if abs(u) < self.block.width / 2]
+            return index * max([self.block.width + SPREAD_MM * MM, *(u + room for u in inner)])
+        low = max((u for u in laid if u < 0.0), default=None)
+        high = min((u for u in laid if u > 0.0), default=None)
+        if low is not None and high is not None:
+            return (low + high) / 2
+        if high is not None:
+            return min(0.0, high - room)
+        return 0.0 if low is None else max(0.0, low + room)
+
+
 class ToolGame(_Game):
     """차례를 사람에게 넘기지 않는 게임 (놓은 뒤 대기 자세로 가고, 탑은 다음 둘러보기가 본다). 놓을 자리·내려놓기·탑 높이는 실물
     기록에 맞춘 것이다 (위)."""
@@ -194,6 +259,9 @@ class ToolGame(_Game):
         return True
 
     # ---- 믿는 탑 ----
+
+    def top_drift(self) -> F:
+        return top_drift(self.geom, self.state)
 
     def leveled(self, state: TowerState) -> TowerState:
         """블록의 높이를 층 수 × 잰 두께로, 기울기를 수평으로 둔다 (자리와 도는 각은 본 것 그대로)."""
@@ -404,6 +472,7 @@ class ToolGame(_Game):
         known = self._deep[1]
         if eta not in known:
             place = self.reach.place
+            layers = NewLayer(self.p, self.state)
             found: list[TopSpot] = []
             for outside in (True, False):
                 deep = self.p.top.overhang / MM if self.shallow else overhang_mm(self.p, outside)
@@ -413,9 +482,7 @@ class ToolGame(_Game):
                     first = layer == self.geom.layers + 1
                     return there and from_outside(index, sign, eta, first) == outside
 
-                found += top_spots(
-                    self.geom, self.p, self.state, overhang=deep * MM, allowed=allowed
-                )
+                found += top_spots(layers, self.p, self.state, overhang=deep * MM, allowed=allowed)
             known[eta] = sorted(found, key=lambda s: (s.layer, -round(s.margin / MM, 1)))
         return known[eta]
 

@@ -127,7 +127,7 @@ from jenga_skills.names import TOWER, slot_name
 from jenga_skills.scene import game_scene
 from jenga_tower import JengaParams, carried, load_params, push_frame
 from jenga_tower.params import TowerPlace
-from jenga_tower.rules import Turn
+from jenga_tower.rules import RuleEngine, Turn
 
 F = NDArray[np.float64]
 HERE = Path(__file__).parent
@@ -228,6 +228,8 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
+LOOKS, TAKES = 2, 2
+"""첫 둘러보기와 도구 받기가 틀어지면 이만큼까지 해 본다"""
 AT_LEAST, ENOUGH = 3, 6
 """도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 3초쯤 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이 벌써
 끼웠으면 AT_LEAST개에서 그친다"""
@@ -1164,6 +1166,10 @@ class Play:
         """다 밀어 냈지만 못 뺀 블록: 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다"""
         self.fails: Counter[tuple[int, int]] = Counter()
         """블록마다 빼다 못 뺀 횟수"""
+        self.seen_drift: F = np.zeros(3)
+        """마지막으로 둘러봤을 때 맨 위층이 끌려가 있던 양 [m]"""
+        self.dropped = 0
+        """도구를 받지 못하고 접은 횟수"""
         self.known: dict[tuple[int, int], tuple[int, int, int]] = {}
         """나와 있는 것을 본 적이 있는 블록: 다음 장에서 안 보여도 뺄 때까지 잊지 않는다"""
 
@@ -1205,6 +1211,7 @@ class Play:
             yield from g.accept(seen)
 
         self.run(steps())
+        self.seen_drift = g.top_drift()
         stacked = getattr(g, "stacked", None)
         self.tool.note(
             f"탑: 자리 {np.round(np.array(g.p.tower.center) * 1e3, 1).tolist()} mm,"
@@ -1214,13 +1221,17 @@ class Play:
         )
 
     def look_after_push(self, key: tuple[int, int]) -> None:
-        """도구를 돌려준 뒤: 네 곳에서 탑이 그 사이 옮겨졌는지만 본다. 옮겨지지 않았으면 밀며 잰 자리를 그대로 쓰고, 옮겨졌으면
-        (사람 손이 건드렸다) 다 둘러본 뒤 민 블록은 잰 자리를 탑과 같이 옮긴다: 사진 한 장의 틀린 읽기로 바꾸지 않는다."""
+        """도구를 돌려준 뒤: 탑이 그 사이 옮겨졌는지만 본다. 밀며 위층을 끌고 간 만큼은 이미 재어 넣었으니 그만큼 더 달라 보여도 된다.
+        옮겨지지 않았으면 밀며 잰 자리를 그대로 쓰고, 옮겨졌으면 (사람 손이 건드렸다) 다 둘러본 뒤 민 블록은 잰 자리를 탑과 같이 옮긴다: 사진 한
+        장의 틀린 읽기로 바꾸지 않는다."""
         g = self.g
         shift = self.run(g.recheck())
-        if shift is not None and shift[0] <= BUMPED_MM and shift[1] <= BUMPED_DEG:
+        ours = float(np.linalg.norm(g.top_drift() - self.seen_drift)) * 1e3
+        if shift is not None and shift[0] <= BUMPED_MM + ours and shift[1] <= BUMPED_DEG:
+            self.seen_drift = g.top_drift()
+            dragged = f", 밀며 위층이 {ours:.1f} mm 끌려감" if ours > MOVED_MM else ""
             self.tool.note(
-                f"탑은 그대로다 (네 곳에서 본 차 {shift[0]:.1f} mm, {shift[1]:.1f}°): 밀며 잰 자리로 뺀다"
+                f"탑은 그대로다 (다시 본 차 {shift[0]:.1f} mm, {shift[1]:.1f}°{dragged}): 밀며 잰 자리로 뺀다"
             )
         else:
             self.tool.note(f"탑이 옮겨졌거나 안 보인다 ({shift}): 다 둘러본다")
@@ -1239,17 +1250,22 @@ class Play:
 
     def play(self, tries: int, blocks: int) -> None:
         """나와 있는 블록을 다 빼서 놓은 뒤, 도구로 민 블록을 blocks개 위에 놓거나 tries번 밀어 볼 때까지."""
+        g = self.g
 
         def start() -> Steps[None]:
-            yield from ask(StartGame(rules=["normal@1"]), GameStart)
+            game = yield from ask(StartGame(rules=["normal@1"]), GameStart)
+            g.engine = RuleEngine(g.rulesets[game.rules])
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
-        looked = False
+        looked, blind = False, 0
         while True:
-            looked = self.one("둘러보기", self.look) is not None or looked
-            if not looked:
-                return  # 탑을 한 번도 못 봤다
+            if self.one("둘러보기", self.look) is None and not looked:
+                blind += 1
+                if blind == LOOKS:
+                    return  # 탑을 한 번도 못 봤다
+                continue
+            looked = True
             self.new_turn()
             ready = self.ready()
             if ready:
@@ -1316,8 +1332,8 @@ class Play:
         return [b for b in self.candidates() if b[:2] not in self.stuck]
 
     def tool_turn(self, tries: int) -> bool:
-        """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 해 볼 것이 없으면 거짓이다: 아직 안 밀어 본 블록과 시도가 남았으면
-        하나도 안 나왔어도 참이다."""
+        """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 해 볼 것이 없으면 거짓이다. 하나도 안 나왔어도 시도가 남았으면
+        참이다: 위층이 끌려갔을 수 있어, 남은 블록이 있는지는 다시 보고 정한다."""
         g = self.g
         # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
         picks = (b for b in self.untried() if g.secure(*b))
@@ -1339,12 +1355,13 @@ class Play:
             self.tool.note("더 밀 수 있는 블록이 없다")
             return False
         if self.one("도구 받기", lambda: self.tool.take(more)) is None:
-            return False
+            self.dropped += 1
+            return self.dropped < TAKES
         pushed = self.push_some(todo, tries)
         self.tool.give_back()
         if pushed is None:
             self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
-            return self.result.tries < tries and bool(self.untried())
+            return self.result.tries < tries
         self.result.pushed.append(slot_name(pushed.layer, pushed.index))
         key, name = (pushed.layer, pushed.index), f"{pushed.layer}층 {pushed.index:+d}"
         self.one("다시 보기", lambda: self.look_after_push(key))

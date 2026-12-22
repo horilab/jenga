@@ -198,6 +198,8 @@ class Bench(pt.Play):
         g: Any = Space(
             turn=None,
             pending=None,
+            hand=None,
+            held=None,
             engine=Space(attempts_left=lambda turn: 3),
             secure=self.secure,
             out_mm=lambda layer, index, sign: self.outs[(layer, index)],
@@ -278,12 +280,65 @@ def test_untried_blocks_are_worth_a_second_hand_over() -> None:
     assert play.log == ["받음 4", "밀기 9", "밀기 8", "돌려줌", "빼기 8"]
 
 
+def test_what_is_left_is_decided_after_looking_again() -> None:
+    """12-23 리허설 k4: 세 블록이 위층을 끌고 간 뒤, 다시 보기 전의 탑으로 남은 후보를 세어 시도 두 번을 남기고 끝났다."""
+    play = Bench({(12, 0): [("dragged", 4.0)], (9, 0): [("out", 38.0)]})
+    seen: list[tuple[int, int, int]] = [(12, 0, 1)]
+    play.candidates = lambda: [b for b in seen if b[:2] not in play.carried]  # type: ignore[method-assign]
+    assert play.tool_turn(tries=5)
+    seen.append((9, 0, 1))  # 다시 둘러봤다
+    assert play.tool_turn(tries=5)
+    assert play.log[-3:] == ["밀기 9", "돌려줌", "빼기 9"]
+
+
+def test_hand_over_that_failed_is_tried_once_more() -> None:
+    """도구를 받으러 가는 길이 한 번 막혔다고 남은 시도를 버리지 않는다. 두 번 안 되면 그만둔다."""
+
+    class Dropped(Bench):
+        broken = 1
+
+        def take(self, meanwhile: Any) -> None:
+            if self.broken:
+                self.broken -= 1
+                raise Blocked(PathTo(to=Named(name="x")), "막힘")
+            super().take(meanwhile)
+
+    play = Dropped({(12, 0): [("out", 38.0)]})
+    assert play.tool_turn(tries=5)
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 2", "밀기 12", "돌려줌", "빼기 12"]
+    never = Dropped({(12, 0): [("out", 38.0)]})
+    never.broken = 9
+    assert never.tool_turn(tries=5) and not never.tool_turn(tries=5)
+
+
+@pytest.mark.parametrize(("broken", "pushes"), [(1, 1), (2, 0)])
+def test_first_look_that_failed_is_tried_once_more(broken: int, pushes: int) -> None:
+    """첫 둘러보기가 한 번 틀어졌다고 (장이 늦다, 답이 깨졌다) 판을 끝내지 않는다. 잇달아 두 번이면 탑을 못 본 것이다."""
+
+    class Blink(Bench):
+        blinks = broken
+
+        def look(self) -> None:
+            if self.blinks:
+                self.blinks -= 1
+                raise RuntimeError("장을 못 받았다")
+
+        def new_turn(self) -> None:
+            pass
+
+    play = Blink({(12, 0): [("out", 38.0)]})
+    play.play(tries=1, blocks=1)
+    assert play.result.tries == pushes
+
+
 def test_push_cut_short_is_tried_once_more_after_the_others() -> None:
     play = Bench({(12, 0): [("blocked", 3.0), ("out", 38.0)], (11, 0): [("tight", 1.0)]})
     assert play.tool_turn(tries=5)
     assert play.log == ["받음 1", "밀기 12", "밀기 11", "밀기 12", "돌려줌", "빼기 12"]
 
     play = Bench({(12, 0): [("blocked", 3.0)] * 9})
+    assert play.tool_turn(tries=5)  # 더 없는지는 다시 보고 정한다
     assert not play.tool_turn(tries=5)
     assert play.log == ["받음 1", "밀기 12", "밀기 12", "돌려줌"]
 
@@ -297,7 +352,7 @@ def test_tries_are_never_more_than_asked() -> None:
 def test_block_that_carries_the_tower_is_left_alone_even_when_it_sticks_out() -> None:
     """위층을 끌고 온 블록은 물 만큼 나와 있어도 뽑지 않는다: 뽑으면 위층이 같이 온다."""
     play = Bench({(12, 0): [("dragged", 34.0)], (11, 0): [("tight", 1.0)]})
-    assert not play.tool_turn(tries=5)
+    assert play.tool_turn(tries=5)
     assert play.ready() == [] and play.candidates() == []
 
 

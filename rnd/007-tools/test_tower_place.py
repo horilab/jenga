@@ -77,7 +77,8 @@ def game(params=P) -> tp.ToolGame:
 def test_block_goes_deep_enough_for_the_real_arm(
     grip_mm: float, side_mm: float, middle_mm: float
 ) -> None:
-    """지금까지는 어느 자리든 35 mm 나오게 놓아, 무게 중심이 받침 끝에서 2.5 mm 안이었다 (실물 팔은 3 ~ 8 mm 틀렸다)."""
+    """지금까지는 어느 자리든 35 mm 나오게 놓아, 무게 중심이 받침 끝에서 2.5 mm 안이었다 (실물 팔은 3 ~ 8 mm 틀렸다). 옆 자리는 셋째가 들어갈
+    틈을 두느라 바깥으로 옮겨, 옆면에서는 9.5 mm 안이다."""
     g = game(tp.grip_at(P, grip_mm))
     seen = set()
     for eta in (1, -1):
@@ -86,12 +87,13 @@ def test_block_goes_deep_enough_for_the_real_arm(
                 continue
             seen.add((spot.index, spot.sign, e))
             outside = spot.index != 0 and e * spot.sign * spot.index < 0
-            inside_mm = spot.margin * 1e3
-            assert inside_mm == pytest.approx(side_mm if outside else middle_mm, abs=0.2)
-            # 그리퍼와 탑 옆면 사이도 같은 만큼 떨어진다
+            along_mm = side_mm if outside else middle_mm
+            across_mm = 9.5 if spot.index else 37.5
+            assert spot.margin * 1e3 == pytest.approx(min(along_mm, across_mm), abs=0.2)
+            # 그리퍼와 탑 옆면 사이도 길이 방향의 여유와 같은 만큼 떨어진다
             out = (spot.T_block[:3, 3] - g.geom.slot_center(14, spot.index)) @ spot.T_block[:3, 0]
             reach = tp.FINGER_MM if outside else tp.HOUSING_MM
-            assert out * 1e3 - grip_mm - reach == pytest.approx(inside_mm, abs=0.2)
+            assert out * 1e3 - grip_mm - reach == pytest.approx(along_mm, abs=0.2)
     assert len(seen) == 12
 
 
@@ -106,9 +108,99 @@ def test_spots_follow_the_grip_and_the_fallback() -> None:
     g = game()
     first = next(iter(g.place_options(None, 1)))[0]
     g.p = tp.grip_at(g.p, 14.0)
-    assert next(iter(g.place_options(None, 1)))[0].margin < first.margin - 2e-3
+    assert next(iter(g.place_options(None, 1)))[0].margin < first.margin - 0.8e-3
     g.shallow = True
     assert next(iter(g.place_options(None, 1)))[0].margin == pytest.approx(2.5e-3, abs=2e-4)
+
+
+def lay(g: tp.ToolGame, index: int, inside_mm: float) -> float:
+    """새 층의 옆 자리에 블록을 놓되 가운데 쪽으로 inside_mm 어긋나게 둔다: 놓인 옆 자리 [mm]."""
+    spot = next(
+        s for e in (1, -1) for s, _ in g.place_options(None, e) if (s.layer, s.index) == (14, index)
+    )
+    T = spot.T_block.copy()
+    T[:3, 3] -= g.geom.across(14) * index * inside_mm * 1e-3
+    g.state = g.state.model_copy(update={"top": [*g.state.top, tp.Block(pose=Pose.from_matrix(T))]})
+    return aside(g, T)
+
+
+def aside(g: tp.ToolGame, T: np.ndarray) -> float:
+    return float((T[:3, 3] - g.geom.slot_center(14, 0)) @ g.geom.across(14)) * 1e3
+
+
+@pytest.mark.parametrize("inside_mm", [(0.0, 0.0), (2.0, 2.0), (3.0, 0.0), (0.0, 3.0)])
+def test_third_block_fits_between_two_that_were_put_down_a_little_inside(
+    inside_mm: tuple[float, float],
+) -> None:
+    """12-23 리허설 k3: 옆 블록 둘을 틈이 없는 자리(±25 mm)에 놓아, 1 mm만 안쪽으로 어긋나도 가운데 블록이 들어갈 곳이 없었다. 셋째는
+    15층으로 갔고 넷째는 놓을 곳이 없어 판이 끝났다."""
+    g = game()
+    right = lay(g, 1, inside_mm[0])
+    left = lay(g, -1, inside_mm[1])
+    middle = [
+        aside(g, s.T_block)
+        for e in (1, -1)
+        for s, _ in g.place_options(None, e)
+        if (s.layer, s.index) == (14, 0)
+    ]
+    width = g.p.block.width * 1e3
+    assert middle
+    for at in middle:
+        assert min(right - at, at - left) - width >= 0.99
+
+
+def drag(g: tp.ToolGame, lowest: int, x_mm: float, y_mm: float) -> None:
+    """lowest층부터 위가 다 같이 끌려갔다."""
+    slots = []
+    for b in g.state.slots:
+        assert b.slot is not None
+        T = b.pose.to_matrix()
+        if b.slot.layer >= lowest:
+            T[:2, 3] += np.array([x_mm, y_mm]) * 1e-3
+        slots.append(b.model_copy(update={"pose": Pose.from_matrix(T)}))
+    g.state = g.state.model_copy(update={"slots": slots})
+
+
+@pytest.mark.parametrize(
+    ("drag_mm", "follow_mm"),
+    [((1.0, 4.0), (1.0, 4.0)), ((8.0, -3.0), (8.0, -3.0)), ((0.8, -1.0), (0.0, 0.0))],
+)
+def test_new_layer_goes_where_the_dragged_top_is(
+    drag_mm: tuple[float, float], follow_mm: tuple[float, float]
+) -> None:
+    """12-23 리허설 m2: 12층이 위층을 4 mm 끌고 가자, 제자리에 맞춘 놓는 자리에서는 그리퍼 랙 집이 맨 위층에 닿아 가운데에 못 놓았다. 본
+    자리의 흔들림(1 mm쯤)은 따라가지 않는다."""
+
+    def spots(g: tp.ToolGame) -> dict[tuple[int, int, int], np.ndarray]:
+        return {
+            (s.index, s.sign, e): s.T_block[:2, 3] * 1e3
+            for eta in (1, -1)
+            for s, e in g.place_options(None, eta)
+            if s.layer == 14
+        }
+
+    g = game()
+    before = spots(g)
+    drag(g, 12, *drag_mm)
+    after = spots(g)
+    assert before.keys() == after.keys() and len(after) == 12
+    for k, at in after.items():
+        assert at - before[k] == pytest.approx(follow_mm, abs=0.05)
+
+
+def test_side_block_keeps_away_from_a_middle_block_that_is_off() -> None:
+    g = game()
+    T = g.geom.T_cell_slot(14, 0)
+    T[:3, 3] += g.geom.across(14) * 4e-3
+    g.state = g.state.model_copy(update={"top": [tp.Block(pose=Pose.from_matrix(T))]})
+    g.state = g.leveled(g.state)
+    right = [
+        aside(g, s.T_block)
+        for e in (1, -1)
+        for s, _ in g.place_options(None, e)
+        if (s.layer, s.index) == (14, 1)
+    ]
+    assert right and all(at - 4.0 - g.p.block.width * 1e3 >= 1.0 for at in right)
 
 
 # ---- 닿을 때까지 내려가기 ----
@@ -512,6 +604,9 @@ class Notes:
     def note(self, text: str) -> None:
         pass
 
+    def ask(self, q: object) -> None:
+        pass
+
 
 class Down(tp.ToolGame):
     """놓기는 늘 되는 게임."""
@@ -786,3 +881,48 @@ def test_photos_for_the_model_and_for_the_record_have_their_own_exposure(tmp_pat
     # 첫 보기는 두 노출로 보고, 블록이 더 잘 보인 노출(여기서는 둘째)을 그 뒤로 쓴다
     assert log == [first, "Look", second, "Look", "Look", near, "장", "Grip", "장", second, "Look"]
     tool.close()
+
+
+def test_run_is_played_with_the_rules_it_asked_for() -> None:
+    """12-23 리허설 k4: 노말 규칙(한 차례 다섯 번)으로 시작한다고 묻고는 목록의 첫 규칙(하드, 한 번)으로 두었다. 민 블록이 하나라도 안
+    나오면 남은 후보가 없는 줄 알고 시도를 남긴 채 판을 끝냈다."""
+    g = game()
+
+    def answer(q):
+        if isinstance(q, StartGame):
+            return GameStart(rules="normal@1", first="robot", t_ms=0)
+        assert isinstance(q, WaitUnlock)
+        return Unlocked(t_ms=0)
+
+    tool = argparse.Namespace(note=lambda _: None)
+    play = pt.Play(g, tool, lambda steps: run(steps, answer))  # type: ignore[arg-type]
+    play.one = lambda name, do: None  # type: ignore[method-assign] (탑을 못 봤다: 판이 바로 끝난다)
+    play.play(tries=5, blocks=2)
+    assert g.engine.rules.label == "normal@1"
+    for key in ((12, 0), (11, 0), (10, 0)):
+        g.engine.touch(g.turn, key, g.state)
+    assert (9, 0) in g.engine.candidates(g.turn, g.state)
+
+
+@pytest.mark.parametrize(("bumped_mm", "tours"), [(0.0, 0), (6.0, 1)])
+def test_tower_we_dragged_ourselves_is_not_toured_again(bumped_mm: float, tours: int) -> None:
+    """12-23 리허설 m1: 미는 동안 위층이 5 mm 끌려간 것을 재어 두고도, 돌려준 뒤 "탑이 옮겨졌다"며 아홉 곳을 다시 둘러봤다. 끌고 간 만큼은
+    빼고 본다. 그보다 더 옮겨졌으면(사람 손) 다 둘러본다."""
+    g = game()
+    toured: list[int] = []
+
+    class Play(pt.Play):
+        def look(self) -> None:
+            toured.append(1)
+
+    play = Play(g, Notes(), lambda steps: run(steps, lambda q: Done()))  # type: ignore[arg-type]
+    play.seen_drift = g.top_drift()
+    drag(g, 9, 0.0, 5.0)
+
+    def recheck():
+        yield from ()
+        return (5.0 + bumped_mm, 0.1)
+
+    g.recheck = recheck  # type: ignore[method-assign]
+    play.look_after_push((9, 0))
+    assert len(toured) == tours
