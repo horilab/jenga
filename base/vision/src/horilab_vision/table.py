@@ -9,11 +9,12 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+
+from horilab_vision.depth import median_depth
 
 
 @dataclass(frozen=True)
@@ -25,12 +26,7 @@ class Plane:
 
 def stacked_depth(depths: Sequence[np.ndarray]) -> np.ndarray:
     """버티기 장들의 깊이 가운데 값 (0은 빼고, 한 장이라도 있으면 그 값)."""
-    stack = np.stack(list(depths)).astype(np.float32)
-    stack[stack <= 0] = np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        out = np.nanmedian(stack, axis=0)
-    return np.nan_to_num(out, nan=0.0).astype(np.float32)
+    return median_depth(depths, least=1)
 
 
 def cloud(depth: np.ndarray, K: np.ndarray) -> np.ndarray:

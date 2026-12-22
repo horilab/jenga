@@ -5,23 +5,25 @@
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 
-def median_depth(frames: Sequence[np.ndarray]) -> np.ndarray:
-    """장마다의 깊이를 화소마다 가운데 값으로 겹친다. 깊이가 없는(0) 장은 빼고, 절반 넘게 빈 화소는 0이다."""
-    stack = np.stack([np.asarray(f, np.float32) for f in frames])
-    filled = stack > 0
-    stack[~filled] = np.nan
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)  # 모두 빈 화소
-        middle = np.nanmedian(stack, axis=0)
-    keep = filled.sum(axis=0) * 2 > len(frames)
-    return np.where(keep, middle, 0.0).astype(np.float32)
+def median_depth(frames: Sequence[np.ndarray], least: int | None = None) -> np.ndarray:
+    """장마다의 깊이를 화소마다 가운데 값으로 겹친다. 깊이가 없는(0) 장은 빼고, 읽힌 장이 least보다 적은 화소는 0이다 (없으면 절반
+    넘게).
+
+    `np.nanmedian`은 모두 빈 화소마다 경고를 하나씩 만들어 1280 × 720 넉 장에 0.7초를 쓴다: 줄을 세워 빈 장(0) 다음부터 고른다."""
+    n = len(frames)
+    stack = np.sort(np.stack([np.asarray(f, np.float32) for f in frames]), axis=0)
+    filled = (stack > 0).sum(axis=0)
+    out = np.zeros(stack.shape[1:], np.float32)
+    for k in range(n // 2 + 1 if least is None else least, n + 1):
+        low, high = stack[n - k + (k - 1) // 2], stack[n - k + k // 2]
+        np.copyto(out, (low + high) / 2, where=filled == k)
+    return out
 
 
 def rays(K: np.ndarray, shape: tuple[int, int]) -> np.ndarray:

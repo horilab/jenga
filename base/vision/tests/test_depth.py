@@ -1,6 +1,8 @@
 import numpy as np
+import pytest
 
 from horilab_vision.depth import fit_plane, in_box, median_depth, moved, points_of
+from horilab_vision.table import stacked_depth
 
 K = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]])
 
@@ -15,6 +17,19 @@ def test_median_depth_skips_empty_frames_and_needs_half() -> None:
     assert np.isclose(out[0, 0], 0.205)
     assert out[0, 1] == 0.0
     assert np.isclose(out[1, 1], 0.21)
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 6, 7])
+def test_median_depth_is_the_middle_of_what_was_read(count: int) -> None:
+    rng = np.random.default_rng(count)
+    frames = rng.uniform(0.1, 0.5, (count, 40, 50)).astype(np.float32)
+    frames[rng.random(frames.shape) < 0.4] = 0.0
+    out, any_read = median_depth(list(frames)), stacked_depth(list(frames))
+    for y, x in np.ndindex(40, 50):
+        read = frames[:, y, x][frames[:, y, x] > 0]
+        want = float(np.median(read)) if len(read) else 0.0
+        assert any_read[y, x] == pytest.approx(want, abs=1e-6)
+        assert out[y, x] == pytest.approx(want if 2 * len(read) > count else 0.0, abs=1e-6)
 
 
 def test_points_round_trip_through_the_lens() -> None:
