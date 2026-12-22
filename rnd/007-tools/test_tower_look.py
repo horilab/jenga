@@ -52,6 +52,9 @@ class World:
         self.closed: set[str] = set()
         """길까지 보면 못 가는 자세"""
 
+    dropped: tuple[str, ...] = ()
+    """탑에 맞춰 옮기지 못한 자세"""
+
     def answer(self, q: Any) -> Any:
         self.log.append(q)
         if isinstance(q, Look):
@@ -63,7 +66,8 @@ class World:
             ]
             return Seen(t_ms=1, blocks=[] if self.blind else blocks)
         if isinstance(q, PlaceTower):
-            return TowerPlaced(kept=NAMES)
+            kept = [n for n in NAMES if n not in self.dropped]
+            return TowerPlaced(kept=kept, dropped=list(self.dropped))
         if isinstance(q, ToolPoses):
             return Posed(tcp={})
         return Done() if isinstance(q, SceneSet) else Moved()
@@ -135,6 +139,19 @@ def test_first_look_is_two_places_and_later_looks_one() -> None:
     assert not any(
         isinstance(q, PlaceTower) for q in world.log
     )  # 그대로면 자세를 다시 옮기지 않는다
+
+
+def test_view_that_cannot_follow_the_tower_is_used_as_it_was() -> None:
+    """12-22 탑 자리에서는 가장 잘 보이는 둘레/03을 탑에 맞춰 옮길 수 없다. 옮기지 않은 자세로도 탑이 다 보인다."""
+    world = World()
+    world.dropped = (TOUR[2], "jenga/잡기/12/0/+/옆+")
+    g = quick(world)
+    look(g, world)
+    assert TOUR[2] in g.reach.tour and (12, 0, 1, 1) not in g.reach.grab
+    world.log.clear()
+    g.hunting = False
+    look(g, world)
+    assert world.views == ["03"]
 
 
 def test_model_that_sees_nothing_is_replaced_by_depth() -> None:

@@ -48,6 +48,7 @@ import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, 
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
+from faults import Faults  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
     RealSight,
@@ -226,6 +227,8 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
+ENOUGH = 6
+"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수"""
 BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
@@ -1281,7 +1284,8 @@ class Play:
     def tool_turn(self, tries: int) -> bool:
         """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 밀 것이 없으면 거짓이다."""
         g = self.g
-        todo = self.candidates()
+        # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
+        todo = [b for b in self.candidates()[:ENOUGH] if g.secure(*b)]
         self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
         if not todo or self.one("도구 받기", self.tool.take) is None:
             return False
@@ -1336,9 +1340,6 @@ class Play:
             if self.g.engine.attempts_left(self.g.turn) <= 1:
                 self.g.turn = Turn("robot")  # 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
             name = f"{layer}층 {index:+d}"
-            if not self.g.secure(layer, index, sign):
-                self.tool.note(f"{name}: 밀어도 빼서 놓을 길이 없다")
-                continue
             before = len(self.tool.attempts)
             a = self.one(
                 f"{name} 밀기",
@@ -1523,6 +1524,7 @@ def main() -> int:
     ap.add_argument(
         "--ready", default="", help='리허설: 사람이 미리 밀어 둔 블록 "11/0:38,9/0:-40" [mm]'
     )
+    ap.add_argument("--faults", default="", help="리허설: 일부러 넣는 고장 (faults.py)")
     ap.add_argument("--drags", default="", help='리허설: 밀면 위층이 다 같이 가는 자리 "11/0"')
     ap.add_argument("--no-marks", action="store_true", help="리허설: 표식이 안 보이는 도구")
     ap.add_argument("--misses", type=int, default=0, help="리허설: 처음 이만큼 물기를 놓친다")
@@ -1601,6 +1603,10 @@ def main() -> int:
                     return 0
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
+            faults: Faults | None = None
+            if args.rehearse is not None and args.faults:
+                faults = Faults(args.faults, lambda text: print(text, flush=True))
+                bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
             bot.answer(TakeControl())
             for name, q_deg in table.poses_deg.items():
                 robot.pose_set(name, list(q_deg))
@@ -1625,6 +1631,9 @@ def main() -> int:
                     return float(robot.state.controller.q_deg[5])  # type: ignore[union-attr,index,arg-type]
 
                 sight = FakeSight(world, args.calibration, links, j6, marks=not args.no_marks)
+                if faults is not None:
+                    respond = faults.look(respond)
+                    sight.shots = faults.shots(sight.shots)  # type: ignore[method-assign]
             g = QuickGame(params, rule_sets, reach)
             tool = ToolArm(
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world

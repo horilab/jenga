@@ -200,7 +200,9 @@ class QuickGame(ToolGame):
             PlaceTower(center_mm=[x / MM, y / MM], yaw_deg=math.degrees(found.place.yaw)),
             TowerPlaced,
         )
-        self.reach = Reach.from_names(placed.kept)
+        # 탑에 맞춰 옮기지 못한 보기 자세는 표의 자세 그대로 쓴다: 탑이 25 mm 옆에 있어도 거기서 다 보인다 (12-22 실물 판 1의 둘레/03)
+        views = [n for n in placed.dropped if n in self.reach.tour]
+        self.reach = Reach.from_names([*placed.kept, *views])
         self.tcps = {}
         self._spots = None
         self.secured = set()

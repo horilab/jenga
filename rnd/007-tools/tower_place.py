@@ -152,9 +152,10 @@ def buried(params: JengaParams, slots: list[Block], block: Block) -> float:
     return float(inside.mean())
 
 
-def from_outside(index: int, sign: int, eta: int) -> bool:
-    """옆 자리를 탑 바깥에서 들어가 놓는다: 탑 가까이 오는 것이 손가락뿐이다."""
-    return index != 0 and eta * sign * index < 0
+def from_outside(index: int, sign: int, eta: int, first: bool = True) -> bool:
+    """옆 자리를 탑 바깥에서 들어가 놓는다: 탑 가까이 오는 것이 손가락뿐이다. 새로 짓는 첫 층(first)에서만 그렇다: 그 위층은 바깥에도
+    아래 블록이 나와 있어, 그리퍼 몸이 그 위로 온다 (12-23 리허설: 2.0 mm로 막혔다)."""
+    return first and index != 0 and eta * sign * index < 0
 
 
 def overhang_mm(params: JengaParams, outside: bool) -> float:
@@ -358,7 +359,8 @@ class ToolGame(_Game):
 
                 def allowed(layer: int, index: int, sign: int, outside: bool = outside) -> bool:
                     there = (layer, index, sign, eta) in place
-                    return there and from_outside(index, sign, eta) == outside
+                    first = layer == self.geom.layers + 1
+                    return there and from_outside(index, sign, eta, first) == outside
 
                 found += top_spots(
                     self.geom, self.p, self.state, overhang=deep * MM, allowed=allowed
