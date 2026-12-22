@@ -81,6 +81,8 @@ class Near:
     """옆 모서리를 읽은 층 수"""
     seams: int = 0
     """읽은 층 사이 줄 수"""
+    tool_here: bool = False
+    """도구를 이 장에서 읽었다. 거짓이면 건네받은 자리에서 잰 값(seat)이거나, 그것도 없다"""
 
     def tower(self, now: F) -> F:
         """탑이 벗어난 양 (옆, 위, 앞) [mm]. 못 읽은 것은 지금 옮겨 겨누는 양(now)과 같다고 본다."""
@@ -104,9 +106,11 @@ def look(
     d: F,
     layer: int,
     tip: F | None = None,
+    seat: tuple[float, float] | None = None,
 ) -> Near:
     """depth_m: 깊이 [m] (0은 없음), image: 같은 렌즈의 회색 그림, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, d: 미는 쪽
-    (단위, 수평), layer: 미는 층, tip: 팔 셈의 도구 끝 자세 (z가 도구 축, x가 세로인 넓은 몸)."""
+    (단위, 수평), layer: 미는 층, tip: 팔 셈의 도구 끝 자세 (z가 도구 축, x가 세로인 넓은 몸), seat: 건네받은
+    자리에서 잰 도구의 벗어남 (`tool_offset`). 여기서 목을 못 읽을 때 쓴다."""
     if image.ndim == 3:
         image = np.asarray(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), np.uint8)
     edges, ahead = edge_offsets(depth_m, K, T_cam, blocks, half_m, d)
@@ -116,14 +120,15 @@ def look(
     up, seams = seam_offset(
         depth_m, image, K, T_cam, blocks, half_m, d, layer, side or 0.0, forward or 0.0
     )
-    tool = tool_offset(depth_m, K, T_cam, tip) if tip is not None else None
+    here = tool_offset(depth_m, K, T_cam, tip) if tip is not None else None
+    tool = seat if here is None else here
     tool_side = tool_up = None
     if tool is not None and tip is not None:
         # 도구 좌표(x 세로, y 옆) → 미는 쪽에서 본 옆과 위
         side_axis = np.cross(UP, d)
         shift = tip[:3, 0] * tool[0] + tip[:3, 1] * tool[1]
         tool_side, tool_up = float(shift @ side_axis), float(shift @ UP)
-    return Near(side, up, tool_side, tool_up, forward, len(close), seams)
+    return Near(side, up, tool_side, tool_up, forward, len(close), seams, here is not None)
 
 
 def _middle(values: list[float]) -> float | None:

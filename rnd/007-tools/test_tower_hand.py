@@ -53,26 +53,41 @@ class Fingers:
         return Unlocked(t_ms=0) if isinstance(q, WaitUnlock) else Done()
 
 
-def taken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: int = 0):
+def taken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: int = 0, covered: int = 0):
+    """covered: 사람 손이 표식을 가린 채인 노출 훑기 수."""
     bot: Any = Fingers(missing)
+    looks: list[bool] = []
+
+    def tune(j6: float) -> bool:
+        looks.append(len(looks) >= covered)
+        return looks[-1]
+
     sight: Any = None
     arm = pt.ToolArm(bot, bot, sight, P, {}, tmp_path, lambda: False)
     monkeypatch.setattr(arm, "hand_joints", lambda: [0.0] * 6)
-    monkeypatch.setattr(arm, "tune", lambda j6: None)
+    monkeypatch.setattr(arm, "tune", tune)
+    monkeypatch.setattr(pt, "HAND_WAIT_S", 0.0)
     arm.take()
-    return arm, bot.asked
+    return arm, bot.asked, looks
 
 
 def test_tool_in_the_fingers_is_seen_as_held(tmp_path: Path, monkeypatch) -> None:
     """12-22 실물: 14 mm를 향해 벌려, 문 도구를 세 번 다 "못 잡았다"로 보고 쉬러 가며 떨어뜨렸다."""
-    arm, asked = taken(tmp_path, monkeypatch)
+    arm, asked, looks = taken(tmp_path, monkeypatch)
     assert arm.holding and arm.gripped
     assert [q.action for q in asked if isinstance(q, Grip)].count("expand") == 1
+    assert looks == [True]
+
+
+def test_marks_are_looked_for_again_until_the_hand_is_away(tmp_path: Path, monkeypatch) -> None:
+    """12-22 실물 영상: 물고 난 뒤 몇 초는 사람 손가락이 표식을 가린다. 끝내 안 보여도 판은 이어 간다 (깊이로 본다)."""
+    assert taken(tmp_path, monkeypatch, covered=2)[2] == [False, False, True]
+    assert taken(tmp_path, monkeypatch, covered=99)[2] == [False] * pt.HAND_TRIES
 
 
 def test_fingers_do_not_close_before_the_person_holds_the_tool(tmp_path: Path, monkeypatch) -> None:
     """못 물었다고 보았을 때도 도구는 손가락에 걸려 있을 수 있다. 사람이 잡았다고 알릴 때까지 벌린 채 기다리고, 몇 번이고 다시 받는다."""
-    arm, asked = taken(tmp_path, monkeypatch, missing=5)
+    arm, asked, _ = taken(tmp_path, monkeypatch, missing=5)
     assert arm.holding and arm.gripped
     opened = False
     for before, q in zip([None, *asked], asked, strict=False):

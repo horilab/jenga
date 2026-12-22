@@ -98,8 +98,11 @@ def off_of(d: np.ndarray, side_mm: float, up_mm: float, ahead_mm: float = 0.0) -
     return (side * side_mm + np.array([0.0, 0.0, up_mm]) + d * ahead_mm) * 1e-3
 
 
-def stood(key: tuple[int, int], sign: int, up: int, twist: float, off, seat, neck: bool = True):
-    """key 블록 앞 10 mm에 선 팔이 off만큼 어긋나 있고 도구 끝이 seat만큼 어긋나 물렸을 때의 장과 읽은 어긋남."""
+def stood(
+    key: tuple[int, int], sign: int, up: int, twist: float, off, seat, neck: bool = True, known=None
+):
+    """key 블록 앞 10 mm에 선 팔이 off만큼 어긋나 있고 도구 끝이 seat만큼 어긋나 물렸을 때의 장과 읽은 어긋남. known: 건네받은 자리에서
+    재 둔 seat."""
     blocks = tower()
     frame = push_frame(GEOM, key[0], sign, blocks[key])
     d = frame[:3, 0]
@@ -116,7 +119,7 @@ def stood(key: tuple[int, int], sign: int, up: int, twist: float, off, seat, nec
     world.move(tip)
     shots = Eyes(world, lambda: tcp, neck).shots(6, "")
     depth = pt.median_depth(shots.depths)
-    near = tn.look(depth, shots.images[-1], K, shots.T_cam, blocks, HALF, d, key[0], tip)
+    near = tn.look(depth, shots.images[-1], K, shots.T_cam, blocks, HALF, d, key[0], tip, known)
     return near, d, tip
 
 
@@ -174,6 +177,35 @@ def test_tool_that_depth_cannot_see_is_left_to_the_joints() -> None:
     near, _, _ = stood((11, 0), 1, 1, 0.0, (5.0, 0.0), (0.0, 2.0), neck=False)
     assert near.tool_side_mm is None and near.tool_up_mm is None
     assert near.nudge(np.zeros(3))[0] == pytest.approx(-5.0, abs=0.8)
+
+
+def test_seat_measured_at_the_hand_over_is_used_when_the_neck_is_not_read() -> None:
+    """12-22 실물: 도구가 1.8°쯤 비스듬히 걸려 끝이 3 ~ 4 mm 벗어나 보였다 (끝면 여유는 위아래 5 mm)."""
+    seat = (2.5, -2.0)
+    real, d, tip = stood((11, 0), 1, 1, 0.0, (3.0, -1.0), seat, known=(9.0, 9.0))
+    blind, _, _ = stood((11, 0), 1, 1, 0.0, (3.0, -1.0), seat, neck=False, known=seat)
+    want = tip[:3, 0] * seat[0] + tip[:3, 1] * seat[1]
+    side = np.cross((0.0, 0.0, 1.0), d)
+    assert real.tool_here and not blind.tool_here
+    for near in (real, blind):
+        assert near.tool_side_mm == pytest.approx(float(want @ side), abs=0.8)
+        assert near.tool_up_mm == pytest.approx(float(want[2]), abs=0.6)
+
+
+def test_seat_is_measured_over_the_desk_after_the_hand_over(tmp_path: Path) -> None:
+    desk = {}
+    for i, (x, y) in enumerate((x, y) for x in range(-150, 500, 75) for y in range(-500, 200, 25)):
+        desk[i] = np.eye(4)
+        desk[i][:3, 3] = np.array([x, y, -9.0]) * 1e-3
+    world = ts.ToolWorld(desk, HALF, lambda i: None, seat_m=np.array([2.5, -2.0, 0.0]) * 1e-3)
+    robot: Any = Exact()
+    robot.T = pt.down_pose(*pt.AT_MM, pt.TIP_BELOW_TCP_MM + pt.HAND_TIP_MM, pt.HAND_YAW_DEG)
+    arm = pt.ToolArm(
+        robot, robot, Eyes(world, lambda: robot.T), P, {}, tmp_path, lambda: False, world=world
+    )
+    world.move(arm.robot_tip())
+    assert not arm.tune(0.0), "표식을 그리지 않은 장이다"
+    assert arm.seat == pytest.approx((2.5, -2.0), abs=0.8)
 
 
 def test_what_was_not_read_keeps_the_nudge_learned_before() -> None:

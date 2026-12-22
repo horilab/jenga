@@ -129,6 +129,8 @@ INSERT_MM, EXPAND_MM = 0.0, 20.0
 """홈에 넣을 때의 폭과, 벌려 잡을 때 향하는 폭. 홈 안에서는 16 ~ 17 mm에서 막힌다 (12-07 실물 블록. 셈은 10). 14 mm를 향하면
 그 1 mm 안에 와서 문 것도 "못 잡았다"가 된다 (12-07 블록, 12-22 도구)"""
 TOOL = "flex_tool"
+HAND_TRIES, HAND_WAIT_S = 3, 1.5
+"""물고 난 바로 뒤에는 사람 손이 표식을 가린다 (12-22 실물 영상): 다 보일 때까지 이만큼 다시 본다"""
 
 # ---- 건네받는 곳 ----
 AT_MM = (170.0, -165.0)
@@ -350,6 +352,8 @@ class ToolArm:
         """건네받은 자리(책상 위)에서 표식을 찾은 읽개"""
         self.reader: fr.Reader | None = None
         """지금 쓰는 읽개 (표식을 못 찾았으면 없다: 깊이로만 본다)"""
+        self.seat: tuple[float, float] | None = None
+        """건네받은 자리에서 잰, 도구 끝이 팔 셈의 자리에서 벗어난 양 [mm] (도구 x, y): 비스듬히 물렸거나 카메라가 돌아가 있으면 몇 mm다"""
         self.tuned = False
         """이번에 쥔 뒤 탑 앞에서 노출을 골랐다"""
         self.near_us = NEAR_EXPOSURE_US
@@ -435,7 +439,12 @@ class ToolArm:
         self.ask(Attach(name=TOOL, box=box, mass_g=TOOL_G))
         self.found = self.reader = None
         self.tuned = False
-        self.tune(q[5])
+        for k in range(HAND_TRIES):
+            if self.tune(q[5]):
+                break
+            if self.world is None and k + 1 < HAND_TRIES:
+                self.note("표식이 다 보이지 않는다: 손이 비키기를 기다려 다시 본다")
+                time.sleep(HAND_WAIT_S)
         self.found = self.reader
 
     def robot_tcp(self) -> F:
@@ -513,14 +522,15 @@ class ToolArm:
 
     # ---- 표식 ----
 
-    def tune(self, j6: float, tower: tuple[dict[tuple[int, int], F], F] | None = None) -> None:
+    def tune(self, j6: float, tower: tuple[dict[tuple[int, int], F], F] | None = None) -> bool:
         """고정 노출마다 두 장을 찍어 쓸 노출과 읽개를 고른다. 책상 위(tower 없음)에서는 표식을 넓게 찾고, 여섯 줄 가운데
         가장 흐린 줄이 가장 어둡게 갈리는 노출(같으면 짧은 것)을 쓴다. 탑 앞(tower = 블록들과 미는 쪽)에서는 책상 위에서
         찾은 자리 둘레만 보고, 표식이 읽히는 노출 가운데 탑의 깊이가 가장 많이 읽히는 것을 쓴다. 표식이 어느 노출에서도 안
-        읽히면 읽개를 비운다: 깊이로만 본다."""
+        읽히면 읽개를 비운다: 깊이로만 본다. 책상 위에서는 도구가 비스듬히 물린 양(seat)도 잰다. 표식 여섯이 다 읽혔으면 참이다."""
         rows: list[dict[str, Any]] = []
         best: tuple[float, float, fr.Reader | None] | None = None
         """(점수, 노출, 읽개)"""
+        seats: list[tuple[float, float]] = []
         for us in EXPOSURES_US:
             self.expose(us)
             shots = self.sight.shots(2, f"tool/marks-{len(self.attempts):02d}-{us:.0f}")
@@ -536,6 +546,11 @@ class ToolArm:
                     d,
                 )
                 points = sum(f.points for f in seen.values())
+            else:
+                off = tn.tool_offset(
+                    median_depth(shots.depths), shots.K, shots.T_cam, self.robot_tip()
+                )
+                seats += [] if off is None else [off]
             reader: fr.Reader | None = None
             worst, why = 0.0, "표식 없음"
             if tower is None or self.found is not None:
@@ -569,12 +584,18 @@ class ToolArm:
         self.expose(us)
         if tower is not None:
             self.near_us = us
+        else:
+            middle = np.median(np.array(seats), axis=0) if seats else None
+            self.seat = None if middle is None else (float(middle[0]), float(middle[1]))
+            where = "못 읽음" if middle is None else f"{np.round(middle, 1).tolist()} mm"
+            self.note(f"물린 도구가 셈한 자리에서 벗어난 양 (도구 x, y): {where}, {len(seats)}장")
         row = next((r for r in rows if r["us"] == us), {})
         self.note(
             f"노출 {us:.0f} µs: 표식 {'읽힘' if self.reader is not None else '안 읽힘 (깊이로만 본다)'},"
             f" 어두움 {row.get('worst')}, 탑 깊이 점 {row.get('points')},"
             f" 옮김 {self.reader.registered if self.reader is not None else None}"
         )
+        return self.reader is not None and not row.get("why")
 
     # ---- 밀기 ----
 
@@ -887,6 +908,7 @@ class ToolArm:
                 d,
                 a.layer,
                 self.robot_tip(),
+                self.seat,
             )
             now = axes @ self.nudge * 1e3
             want = near.nudge(now)
