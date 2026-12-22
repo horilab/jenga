@@ -110,7 +110,7 @@ def test_deep_block_is_read_through_its_tunnel() -> None:
 
 
 def push_through(world: ToolWorld, marks: bool = True) -> tuple[tf.Judge, str]:
-    """가짜 탑을 1 mm씩 밀며 읽고 판단한다 (로봇 없이, 실제 판단 코드)."""
+    """가짜 탑을 실제 걸음 폭으로 밀며 읽고 판단한다 (로봇 없이, 실제 판단 코드)."""
     blocks = tower()
     frame = push_frame(GEOM, KEY[0], 1, blocks[KEY])
     d = frame[:3, 0]
@@ -122,7 +122,7 @@ def push_through(world: ToolWorld, marks: bool = True) -> tuple[tf.Judge, str]:
     verdict = "go"
     at = -pt.STAND_MM
     while verdict == "go":
-        at += pt.STEP_MM
+        at += judge.next_mm(at)
         tip = pt.tool_pose(frame, at, 1, P.block.length)
         tip[:3, 3] += tip[:3, 2] * pt.TIP_BELOW_TCP_MM * 1e-3
         world.move(tip)
@@ -134,6 +134,35 @@ def push_through(world: ToolWorld, marks: bool = True) -> tuple[tf.Judge, str]:
         flex = world.flex_mm + float(rng.normal(0.0, 0.03)) if marks else None
         verdict = judge.add(tf.step_of(at, flex, *KEY, adv))
     return judge, verdict
+
+
+def test_steps_are_wide_where_nothing_can_happen() -> None:
+    """블록 하나를 미는 110초 가운데 25초는 닿기 전, 55초는 이미 미끄러지는 블록이었다 (12-22 실물 빠르기 리허설)."""
+    judge = tf.Judge(tf.PushLimits(goal_mm=38.0))
+    assert judge.next_mm(-10.0) == pytest.approx(10.0 - tf.CLOSE_MM)  # 재어 둔 끝면 앞까지 한 번에
+    at = -tf.CLOSE_MM
+    widths = []
+    while True:
+        gone = max(at - 1.0, 0.0)
+        verdict = judge.add(tf.PushStep(at, min(max(at, 0.0), 1.0), gone, 0.0, 0.0, 0.0, 0.0))
+        if verdict != "go":
+            break
+        widths.append(judge.next_mm(at))
+        at += widths[-1]
+    assert verdict == "out"
+    where = judge.block_at(judge.steps[-1])
+    assert where == pytest.approx(38.0, abs=0.01)  # 더 밀지 않는다
+    assert set(widths[:9]) == {tf.STEP_MM}  # 닿고 떨어지는 동안은 1 mm씩
+    assert max(widths) == tf.SLIDE_STEP_MM and len(widths) < 20
+
+
+def test_steps_are_narrow_again_when_the_layers_above_move() -> None:
+    judge = tf.Judge(tf.PushLimits(goal_mm=38.0))
+    for at in range(-3, 12):
+        judge.add(tf.PushStep(float(at), 0.5, max(at - 0.5, 0.0), 0.0, 0.0, 0.0, 0.0))
+    assert judge.next_mm(11.0) == tf.SLIDE_STEP_MM
+    judge.add(tf.PushStep(15.0, 0.5, 14.5, 1.2, 0.0, 0.0, 0.0))
+    assert judge.next_mm(15.0) == tf.STEP_MM
 
 
 def world_of(slips: dict, drags: set | None = None) -> ToolWorld:

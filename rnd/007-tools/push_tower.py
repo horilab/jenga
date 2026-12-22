@@ -10,7 +10,7 @@
 3. 규칙이 허락하고, 도구로 밀 자세(tool_poses.json)와 물어 빼는 길이 있는 블록을 가운데·위층부터 --tries개까지 민다.
    - 믿는 끝면 STAND_FAR_MM 앞에 서서 도구 끝과 탑의 어긋남(옆, 위, 앞뒤)을 그 자리에서 재고, 그만큼 옮긴 자리의 STAND_MM 앞으로
      가서 다시 잰다 (`tower_near`).
-   - 휨의 영점과 탑의 앞 장을 잡고, 1 mm씩 나아가며 걸음마다 휨(표식)과 층마다 간 양(깊이)을 읽는다. 판단은 `tower_feel.Judge`다: 다 밀면 물러나고, 빡빡하거나 위층이 같이 가면 물러나 다음 블록으로 간다.
+   - 휨의 영점과 탑의 앞 장을 잡고, 조금씩 나아가며 걸음마다 휨(표식)과 층마다 간 양(깊이)을 읽는다. 판단은 `tower_feel.Judge`다: 다 밀면 물러나고, 빡빡하거나 위층이 같이 가면 물러나 다음 블록으로 간다.
    - 밀고 난 뒤 본 만큼 탑의 믿는 자리와 장면을 고친다.
 4. 돌려주기: 사람이 도구를 받으면 네 곳에서 탑이 그 사이 옮겨졌는지 보고, 맨 손가락으로 물어 빼서 위에 놓는다 (`tower_place`:
    실물 기록에서 잰 틀림에 맞춘 빼기와 놓기).
@@ -163,11 +163,9 @@ HAND_NEAR_DEG = [-64.8, 38.4, 80.0, 152.3, 89.3, 0.0]
 STAND_FAR_MM = 30.0
 STAND_MM = 10.0
 """믿는 끝면에서 이만큼 앞에 서서 영점과 앞 장을 잡는다"""
-STEP_MM = 1.0
-SLIDE_STEP_MM = 2.0
-SLIDING_MM = 6.0
-"""블록이 이만큼 미끄러져 나갔고 위층이 가만하면 걸음을 SLIDE_STEP_MM로 넓힌다"""
 STEP_SPEED_MM_S = 3.0
+SLIDE_SPEED_MM_S = 8.0
+"""걸음의 빠르기: 닿고 떨어지는 동안과, 미끄러지는 것을 본 뒤"""
 GUARD_PERCENT = 15.0
 """걸음의 지킴이 (안전 그물): 12-09·12-13 밀기와 같다. 젠가 닿음은 못 느낀다"""
 MIN_GOAL_MM = 34.0
@@ -854,7 +852,7 @@ class ToolArm:
         s: Stand,
         blocks: dict[tuple[int, int], F],
     ) -> tf.Advances | None:
-        """STAND_FAR_MM 앞에서 도구 끝을 끝면에 맞추고(centre), 영점과 앞 장을 잡아 판단이 그칠 때까지 1 mm씩 민다. 마지막
+        """STAND_FAR_MM 앞에서 도구 끝을 끝면에 맞추고(centre), 영점과 앞 장을 잡아 판단이 그칠 때까지 조금씩(`Judge.next_mm`) 민다. 마지막
         걸음의 층마다 간 양을 낸다."""
         tag = f"{len(self.attempts):02d}-{a.layer:02d}{a.index:+d}"
         d = frame[:3, 0]
@@ -896,7 +894,9 @@ class ToolArm:
             if self.stopping():
                 verdict = "stopping"
                 break
-            step = SLIDE_STEP_MM if judge.sliding(SLIDING_MM) else STEP_MM
+            step = judge.next_mm(at)
+            if at + tf.STEP_MM <= a.room_mm < at + step:
+                step = a.room_mm - at  # 들어갈 수 있는 끝까지는 간다
             if at + step > a.room_mm:
                 # 도구 몸이 탑이나 옆 블록에 닿는다: 여기까지 나온 것으로 물 수 있는지 본다
                 where = judge.block_at(judge.steps[-1]) if judge.steps else None
@@ -912,7 +912,7 @@ class ToolArm:
                 g = self.ask(
                     GuardedLine(
                         to=next_step.to,
-                        speed_mm_s=STEP_SPEED_MM_S,
+                        speed_mm_s=SLIDE_SPEED_MM_S if step > tf.STEP_MM else STEP_SPEED_MM_S,
                         load_change_percent=GUARD_PERCENT,
                         allowed=next_step.allowed,
                         margins=next_step.margins,

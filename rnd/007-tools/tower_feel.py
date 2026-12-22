@@ -154,6 +154,13 @@ def advances(
 
 # ---- 걸음마다의 판단 ----
 
+CLOSE_MM = 3.0
+"""가까이서 잰 끝면의 이만큼 앞까지는 한 걸음에 간다 (잰 자리의 틀림보다 크게)"""
+STEP_MM = 1.0
+"""닿고 떨어지는 동안의 걸음"""
+SLIDING_MM = 6.0
+SLIDE_STEP_MM = 4.0
+"""블록이 SLIDING_MM 미끄러져 나갔고 위층이 가만하면 걸음을 이만큼 넓힌다. 위층이 STILL_MM 가면 다시 STEP_MM다"""
 STILL_MM = 1.0
 STILL_SHARE = 0.35
 """탑이 가만하다고 볼 양: 끝이 간 양의 이 몫과 STILL_MM 가운데 큰 것 안"""
@@ -307,6 +314,16 @@ class Judge:
                 x is not None and y is not None and y - x >= lim.ride_share * gone for x, y in pairs
             )
         return False
+
+    def next_mm(self, at_mm: float) -> float:
+        """도구 끝이 at_mm에 있을 때 다음 걸음의 폭."""
+        if not self.steps:
+            return max(-CLOSE_MM - at_mm, STEP_MM)
+        if not self.sliding(SLIDING_MM):
+            return STEP_MM
+        where = self.block_at(self.steps[-1])
+        assert where is not None
+        return min(SLIDE_STEP_MM, max(self.limits.goal_mm - where, STEP_MM))
 
     def sliding(self, mm: float) -> bool:
         """블록이 믿는 자리에서 mm 넘게 나아갔고, 멈춤턱 앞이며, 위층이 가만하다: 걸음을 넓혀도 된다."""
