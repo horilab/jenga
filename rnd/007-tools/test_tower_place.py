@@ -659,8 +659,12 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
         def note(self, text: str) -> None:
             pass
 
-        def take(self) -> None:
+        def waiting(self) -> bool:
+            return True
+
+        def take(self, meanwhile) -> None:
             log.append("도구")
+            meanwhile()
 
         def give_back(self) -> None:
             pass

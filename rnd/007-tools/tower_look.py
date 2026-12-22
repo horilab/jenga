@@ -248,9 +248,13 @@ class QuickGame(ToolGame):
 
     # ---- 나와 있는 블록 ----
 
+    def need_mm(self) -> float:
+        """맨 손가락으로 물려면 나와 있어야 하는 길이 [mm]."""
+        return self.p.extract.grip_from_end / MM + FINGER_MM + ROOM_MM
+
     def ready_blocks(self) -> list[tuple[int, int, int]]:
         """이미 나와 있어 도구 없이 뺄 수 있는 블록 (층, 자리, 나온 쪽): 위층부터. 뺄 수 없는 것은 까닭을 말한다."""
-        need = self.p.extract.grip_from_end / MM + FINGER_MM + ROOM_MM
+        need = self.need_mm()
         legal = self.engine.candidates(self.turn, self.state)
         found = []
         for key, out in sorted(self.outs.items(), reverse=True):

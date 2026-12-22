@@ -30,7 +30,7 @@ import math
 import shutil
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -227,8 +227,13 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
-ENOUGH = 3
-"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하는 동안 팔이 서 있다"""
+AT_LEAST, ENOUGH = 3, 6
+"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 3초쯤 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이 벌써
+끼웠으면 AT_LEAST개에서 그친다"""
+CARRIED = ("tight", "dragged", "slid")
+"""위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다"""
+CUT_SHORT = ("blocked", "guard", "blind")
+"""블록이 아니라 로봇이나 사진 탓에 도중에 그친 판정: 다른 블록을 다 해 본 뒤 한 번 더 민다"""
 BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
@@ -436,7 +441,12 @@ class ToolArm:
             raise RuntimeError(f"건네받는 자세가 없다: {best}")
         return best[1]
 
-    def take(self) -> None:
+    def waiting(self) -> bool:
+        """사람 확인 잠금이 걸려 있다: 사람이 아직 누르지 않았다."""
+        return self.robot.state.controller.lock is not None
+
+    def take(self, meanwhile: Callable[[], None] = lambda: None) -> None:
+        """도구를 건네받는다. 사람이 끼우는 동안 meanwhile을 한다 (움직이지 않는 일만: 먼저 누른 것은 잠금이 기억한다)."""
         q = self.hand_joints()
         self.ask(Grip(action="move", width_mm=INSERT_MM))
         self.ask(PathTo(to=Joints(q_deg=q)))
@@ -449,6 +459,8 @@ class ToolArm:
                     reason=f"도구 머리 홈을 손가락 끝에 끝까지 끼우고, 잡은 채로 잠금을 풀어 주세요{again}"
                 )
             )
+            if attempt == 0:
+                meanwhile()
             self.ask(WaitUnlock())
             g = self.ask(Grip(action="expand", width_mm=EXPAND_MM))
             assert isinstance(g, Gripped)
@@ -1141,6 +1153,8 @@ class Play:
         self.result = Result()
         self.stuck: set[tuple[int, int]] = set()
         """밀어 보았지만 다 나오지 않은 블록: 다음에는 다른 것을 먼저 민다"""
+        self.carried: set[tuple[int, int]] = set()
+        """밀 때 위층이나 탑을 끌고 간 블록: 다시 건드리지 않는다"""
         self.left: list[tuple[int, int, int]] = []
         """다 밀어 냈지만 못 뺀 블록: 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다"""
         self.fails: Counter[tuple[int, int]] = Counter()
@@ -1152,7 +1166,7 @@ class Play:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
         놓이는 것부터, 맨 위층부터 (위에 얹힌 무게가 가볍다)."""
         g = self.g
-        reachable = {k for k in g.reach.removable() if g.ways(*k)}
+        reachable = {k for k in g.reach.removable() if g.ways(*k)} - self.carried
         legal = g.engine.candidates(g.turn, g.state, reachable)
         out = []
         order = sorted(legal, key=lambda k: (k in self.stuck, k[1] != 0, self.lands(*k), -k[0]))
@@ -1279,7 +1293,8 @@ class Play:
         g.pending = g.held = None
 
     def ready(self) -> list[tuple[int, int, int]]:
-        """나와 있어 도구 없이 뺄 블록: 깊이로 본 것과, 밀어 냈지만 못 뺀 것 (안 보였어도). PULLS번 못 뺀 것은 뺀다."""
+        """나와 있어 도구 없이 뺄 블록: 깊이로 본 것과, 밀어 냈지만 못 뺀 것 (안 보였어도). PULLS번 못 뺀 것과 밀 때 위층을 끌고 간
+        것(빼면 위층이 같이 온다)은 뺀다."""
         seen = self.g.ready_blocks()
         keys = {b[:2] for b in seen}
         self.known.update({b[:2]: b for b in seen})
@@ -1289,20 +1304,36 @@ class Play:
                 self.result.given.append(name)
         before = {b[:2]: b for b in [*self.known.values(), *self.left]}
         more = [b for k, b in before.items() if k not in keys and self.g.believed(k) is not None]
-        return [b for b in seen + more if self.fails[b[:2]] < PULLS]
+        return [b for b in seen + more if self.fails[b[:2]] < PULLS and b[:2] not in self.carried]
 
     def tool_turn(self, tries: int) -> bool:
         """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 밀 것이 없으면 거짓이다."""
         g = self.g
         # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
-        todo = list(islice((b for b in self.candidates() if g.secure(*b)), ENOUGH))
-        self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
-        if not todo or self.one("도구 받기", self.tool.take) is None:
+        picks = (b for b in self.candidates() if g.secure(*b))
+        todo = list(islice(picks, 1))
+
+        def more() -> None:
+            try:
+                for block in picks:
+                    todo.append(block)
+                    if len(todo) >= (AT_LEAST if not self.tool.waiting() else ENOUGH):
+                        break
+            except (Stopped, Interrupted):
+                raise
+            except Exception as error:  # 여기서 접으면 사람이 끼운 도구를 두고 물러난다
+                self.tool.note(f"다음 블록들을 다 확인하지 못했다: {type(error).__name__} {error}")
+            self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
+
+        if not todo:
+            self.tool.note("더 밀 수 있는 블록이 없다")
+            return False
+        if self.one("도구 받기", lambda: self.tool.take(more)) is None:
             return False
         pushed = self.push_some(todo, tries)
         self.tool.give_back()
         if pushed is None:
-            self.tool.note("다 민 블록이 없다")
+            self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
             return False
         self.result.pushed.append(slot_name(pushed.layer, pushed.index))
         key, name = (pushed.layer, pushed.index), f"{pushed.layer}층 {pushed.index:+d}"
@@ -1343,28 +1374,34 @@ class Play:
         g.retries = 0
 
     def push_some(self, todo: list[tuple[int, int, int]], tries: int) -> Attempt | None:
-        """차례대로 밀어, 다 나온 첫 블록을 낸다. 도구는 쥔 채다."""
-        for layer, index, sign in todo:
-            if self.result.tries >= tries:
-                return None
-            if self.g.engine.attempts_left(self.g.turn) <= 1:
-                self.g.turn = Turn("robot")  # 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
-            name = f"{layer}층 {index:+d}"
+        """차례대로 밀어, 맨 손가락으로 물 수 있을 만큼 나온 첫 블록을 낸다 (다 밀지 못하고 그쳤어도). 도중에 그친 것은 다른 블록을 다 해 본
+        뒤 한 번 더 민다. 도구는 쥔 채다."""
+        g = self.g
+        queue, again = deque(todo), set[tuple[int, int]]()
+        while queue and self.result.tries < tries:
+            layer, index, sign = block = queue.popleft()
+            key, name = (layer, index), f"{layer}층 {index:+d}"
+            if g.engine.attempts_left(g.turn) <= 1:
+                g.turn = Turn("robot")  # 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
             before = len(self.tool.attempts)
-            a = self.one(
-                f"{name} 밀기",
-                lambda key=(layer, index, sign): self.tool.push(self.g, *key),
-            )
-            if any(t.steps for t in self.tool.attempts[before:]):
-                self.result.tries += 1
-            if not isinstance(a, Attempt):
-                self.stuck.add((layer, index))
-                continue
-            if a.verdict == "stopping":
+            a = self.one(f"{name} 밀기", lambda b=block: self.tool.push(g, *b))
+            tried = any(t.steps for t in self.tool.attempts[before:])
+            self.result.tries += tried
+            verdict = a.verdict if isinstance(a, Attempt) else "blocked"
+            if verdict == "stopping":
                 raise Interrupted("끄기 신호")
-            if a.verdict == "out":
-                return a
-            self.stuck.add((layer, index))
+            if verdict in CARRIED:
+                self.carried.add(key)
+            elif isinstance(a, Attempt) and tried:
+                out = g.out_mm(layer, index, sign)
+                if verdict == "out" or out >= g.need_mm():
+                    if verdict != "out":
+                        self.tool.note(f"{name}: 다 밀지는 못했지만 {out:.0f} mm 나왔다: 뺀다")
+                    return a
+            self.stuck.add(key)
+            if tried and verdict in CUT_SHORT and key not in again:
+                again.add(key)
+                queue.append(block)
         return None
 
     def take_out(self, name: str) -> bool:
