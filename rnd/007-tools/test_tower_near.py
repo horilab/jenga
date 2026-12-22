@@ -216,6 +216,51 @@ def test_seat_is_measured_over_the_desk_after_the_hand_over(tmp_path: Path) -> N
     assert arm.seat == pytest.approx((2.5, -2.0), abs=0.8)
 
 
+@pytest.mark.parametrize(
+    ("grip", "other", "rest", "loose", "want"),
+    [
+        # 두 모서리가 제 폭만큼 떨어져 있으면 둘의 가운데. 블록 사이가 벌어진 층은 제 폭보다 넓다 (문 끝은 +쪽이다)
+        (4.0, 5.0, 9.0, False, (4.5, 3)),
+        (8.0, 4.0, 9.0, False, (6.0, 3)),
+        (4.0, 8.0, 5.0, False, (4.0, 2)),
+        # 폭이 다르면 하나는 잘못 읽은 것이다 (12-05 실물 장에서 86층 가운데 12층, 3 ~ 12 mm): 다른 층들과 가까운 쪽
+        (4.0, 11.0, 3.0, False, (4.0, 2)),
+        (11.0, 4.0, 3.0, False, (4.0, 1)),
+        (11.0, 4.0, None, False, None),
+        # 하나만 읽혔으면, 다른 층들과 아주 다르지 않을 때만
+        (4.0, None, 3.0, False, (4.0, 2)),
+        (None, 4.0, 3.0, False, (4.0, 1)),
+        (4.0, None, None, False, (4.0, 2)),
+        (4.0, None, -2.0, False, None),
+        (None, None, 3.0, False, None),
+        # 따로 놓인 블록들은 하나하나 따로 벗어나 있다: 문 끝 쪽 블록의 모서리
+        (4.0, 5.0, 3.0, True, (4.0, 3)),
+        (4.0, 9.0, 3.0, True, (4.0, 3)),
+        (None, 4.0, 3.0, True, (4.0, 1)),
+    ],
+)
+@pytest.mark.parametrize("camera", [1.0, -1.0])
+def test_layer_that_carries_the_block_is_read_by_its_own_corners(
+    monkeypatch, camera: float, grip, other, rest, loose: bool, want
+) -> None:
+    d = np.array([1.0, 0.0, 0.0])
+    side = np.cross((0.0, 0.0, 1.0), d)
+    blocks = {(13, i): T for (k, i), T in tower().items() if k == 13}
+    T_cam = np.eye(4)
+    T_cam[:3, 3] = np.array([*GEOM.center[:2], 0.25]) - d * 0.16 + side * camera * 0.02
+
+    def read(depth_m, K, T_cam, blocks, half_m, d, far=False):
+        # 문 끝은 +side 쪽이다: 카메라가 그쪽이면 가까운 모서리가 문 끝 쪽이다
+        mm = grip if (camera > 0) != far else other
+        return ({}, {}) if mm is None else ({13: mm}, {13: 1.0})
+
+    monkeypatch.setattr(tn, "edge_offsets", read)
+    got = tn.carrier_offset(
+        np.zeros((2, 2), np.float32), K, T_cam, tn.Carrier(blocks, side, loose), HALF, d, rest
+    )
+    assert (None if got is None else (got[0], got[2])) == want
+
+
 def test_what_was_not_read_keeps_the_nudge_learned_before() -> None:
     now = np.array([4.0, -1.0, 2.0])
     near = tn.Near(side_mm=None, up_mm=-2.0, tool_side_mm=1.0, tool_up_mm=0.5, ahead_mm=None)

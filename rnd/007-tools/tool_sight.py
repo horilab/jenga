@@ -262,6 +262,10 @@ def paint_tower(
     return out
 
 
+SAME_M = 0.02
+"""믿는 자리에서 이 안에 있는 가장 가까운 블록이 그 블록이다"""
+
+
 def no_hand(tcp: F) -> tuple[int | None, list[Cuboid]]:
     """그리지 않는 손."""
     return None, []
@@ -297,14 +301,17 @@ class ToolWorld:
         """팔 셈의 끝점 tcp에 섰을 때 실제로 벗어난 양 [m]."""
         return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp))
 
-    def apart(self, believed: Mapping[tuple[int, int], F], layer: int, tcp: F) -> F | None:
-        """팔 셈의 끝점 tcp에 섰을 때, 그 층 가까이의 탑이 믿는 자리(believed)에서 벗어나 보여야 하는 양 [m, 셀]: 가까이서 잰 값의 참값."""
-        keys = ((self.slot_of(i), T) for i, T in self.blocks.items())
-        off = [
-            T[:3, 3] - believed[k][:3, 3]
-            for k, T in keys
-            if k is not None and k in believed and abs(k[0] - layer) < 4
-        ]
+    def apart(self, believed: Mapping[tuple[int, int], F], tcp: F) -> F | None:
+        """팔 셈의 끝점 tcp에 섰을 때, 블록들이 믿는 자리(believed)에서 벗어나 보여야 하는 양 [m, 셀]: 가까이서 잰 값의 참값. 믿는 자리마다 가장
+        가까운 진짜 블록과 견준다."""
+        held, _ = self.hand(tcp)
+        there = [T[:3, 3] for i, T in self.blocks.items() if i != held]
+        off = []
+        for B in believed.values():
+            ways = [at - B[:3, 3] for at in there]
+            near = min(ways, key=lambda v: float(np.linalg.norm(v)), default=None)
+            if near is not None and np.linalg.norm(near) < SAME_M:
+                off.append(near)
         return np.median(off, axis=0) - self.off(tcp) if off else None
 
     def eye(self, T_cam: F, tcp: F) -> F:

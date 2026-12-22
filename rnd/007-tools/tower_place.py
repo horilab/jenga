@@ -32,6 +32,7 @@ from tower_aim import (  # pyright: ignore[reportMissingImports] (같은 폴더,
     Found,
     behind,
 )
+from tower_near import Carrier  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
@@ -102,17 +103,19 @@ FOLLOW_MM = 2.0
 PLACE_TRIES = 3
 
 # ---- 놓기 전에 가까이서 재기 ----
-PEEKS_MM = ((45.0, 60.0), (45.0, 75.0), (45.0, 45.0))
-"""재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
-안 보인다. 든 블록이 화면 가운데 띠를 가리고 믿을 만한 끝면은 한 층 걸러 있어, 60 mm 낮게 서야 그런 층 둘이 띠 밑에 다 보인다.
-- 보이나: 리허설에서 놓은 16곳에, 탑이 옆으로 11, 앞뒤로 9 mm까지 벗어난 장을 실물만큼 못 보는 카메라로 그려 48번 재면 첫 자리에서 48번
-  읽혔고 (43번은 끝면 층 둘 넘게) 틀림은 1.7 mm까지였다. 15 mm 더 낮으면 47번이 둘 넘게, 더 높으면 11번이다 (12-23)
-- 설 수 있나: 시뮬레이션 로봇에 탑 자리 다섯 곳마다 물으니, 놓을 수 있는 자리는 첫 자리에 다 설 수 있었다. 틈이 60 mm면 로봇 쪽 자리는
-  벽에, 15층은 팔끼리 걸려 거의 못 섰고, 15 mm 더 낮은 곳은 로봇 쪽만 못 섰다 (12-23)
+PEEKS_MM = ((45.0, 15.0), (45.0, 75.0), (45.0, 60.0))
+"""재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑에 너무 가깝고, 든
+블록이 화면 가운데 띠를 가린다. 블록을 받칠 층은 15 mm 낮게 서면 그 띠 밑으로, 75 mm 낮게 서면 띠 위로 두 모서리가 다 보인다.
+- 보이나: 손으로 쌓은 만큼 흩뜨린 탑이 옆과 앞뒤로 9 mm까지 벗어난 장을 실물만큼 못 보는 카메라로 그려 48번 재면, 첫 자리에서 13층의 두
+  모서리가 47번 읽혔고 옆 틀림은 0.9, 앞뒤는 0.8 mm까지였다. 둘째 자리는 46번에 1.1, 0.6 mm다. 60 mm 낮게 서면 13층은 모서리 하나만
+  보이거나 (넷에 셋) 다 가린다. 틈이 55 mm면 반만 읽혔다 (12-23)
+- 15층에 놓을 때 받치는 것은 먼저 놓은 블록들이라 하나하나 따로 벗어나 있다: 그 가운데 문 끝 쪽 블록과 1.8 mm까지 달랐다
+- 설 수 있나: 시뮬레이션 로봇에 탑 자리 다섯 곳마다 물으니, 놓을 수 있는 자리는 첫 자리와 셋째 자리에 다 설 수 있었다. 둘째 자리는 도구가
+  로봇 쪽을 보고 놓을 때 위팔이 손목에 걸려 다섯 가운데 셋은 못 섰다 (12-23)
 - 카메라에서 탑까지: TURN_DEG만큼 돌려 물었으면 112 ~ 160 mm다. 곧게 물었으면 99 mm라 실물 카메라가 못 읽어, 읽힐 만큼 더 물러난다
   (`tower_aim.behind`)"""
 AIMS = 2
-"""재러 서는 곳의 수: 한 곳에서 못 재거나 반만 재면 다른 곳에서 한 번 더 재어 합친다"""
+"""재러 서는 곳의 수: 한 곳에서 받칠 층을 다 못 읽으면 다른 곳에서 한 번 더 재어 합친다"""
 SURE_TRIES = 5
 """탑을 재러 설 수 있는 자리를 찾아 보는 수"""
 CLEAR_MM = 5.0
@@ -206,6 +209,18 @@ def place_in(geom: TowerGeometry, T: F) -> tuple[float, float]:
 def slots_of(g: _Game) -> dict[tuple[int, int], F]:
     """믿는 탑의 블록들."""
     return {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
+
+
+def carrying(g: _Game, layer: int) -> dict[tuple[int, int], F]:
+    """믿는 탑의 한 층: 탑의 블록들이나, 그 위에 놓은 블록들."""
+    laid = (b.pose.to_matrix() for b in g.state.top)
+    on_top = {(layer, 10 + i): T for i, T in enumerate(laid) if layer_of(T) == layer}
+    return {k: T for k, T in slots_of(g).items() if k[0] == layer} | on_top
+
+
+def middle_seen(geom: TowerGeometry) -> int:
+    """놓기 앞에서 보이는 탑의 층들 가운데 (여기서 `tower_near.NEAR_LAYERS` 안의 층들을 본다)."""
+    return geom.layers - 2
 
 
 def layer_of(T: F) -> int:
@@ -328,11 +343,11 @@ class ToolGame(_Game):
     see: Callable[[str], None] = staticmethod(lambda tag: None)
     """손목 장을 남긴다 (놓기를 보며 고칠 때 쓸 데이터)"""
     say: Callable[[str], None] = staticmethod(lambda text: None)
-    aim: Callable[[F, int, Found | None], Found | None] = staticmethod(
-        lambda d, layer, before: None
+    aim: Callable[[F, Carrier, Found | None], Found | None] = staticmethod(
+        lambda d, under, before: None
     )
     """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 재어 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim.Aim.look`): (도구가 보는 탑 면의
-    안쪽, 볼 층, 앞 자리에서 잰 것)"""
+    안쪽, 블록을 받칠 층, 앞 자리에서 잰 것)"""
     nearly = True
     """거짓이면 놓기 전에 재러 서지 않는다"""
     shallow = False
@@ -644,10 +659,14 @@ class ToolGame(_Game):
             found: Found | None = None
             stuck: Blocked | None = None
             looks = 0
-            layer = self.geom.layers - 2
+            out = spot.T_block[:3, 0]
+            grip = out * math.copysign(1.0, float((hover[:3, 3] - spot.T_block[:3, 3]) @ out))
+            loose = spot.layer - 1 > self.geom.layers
+            under = Carrier(carrying(self, spot.layer - 1), grip, loose)
+            seen = slots_of(self) | dict(under.blocks)
             for gap, down in PEEKS_MM:
                 there = moved(hover, -d * (back + gap * MM) - Z * down * MM)
-                there = behind(there, slots_of(self), half, d, layer)
+                there = behind(there, seen, half, d, middle_seen(self.geom))
                 try:
                     to = ToPose(pose=Pose.from_matrix(there), near=start_name)
                     yield from ask(PathTo(to=to), Moved)
@@ -655,7 +674,7 @@ class ToolGame(_Game):
                     stuck = error
                     continue
                 above, looks = moved(there, Z * down * MM), looks + 1
-                found = self.aim(d, layer, found) or found
+                found = self.aim(d, under, found) or found
                 if looks == AIMS or (found is not None and found.whole):
                     break
             if above is None:

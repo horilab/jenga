@@ -33,7 +33,7 @@ import threading
 import time
 import traceback
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import count, islice
@@ -72,6 +72,7 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
     ToolGame,
     facing,
     grip_at,
+    middle_seen,
     pull_at,
     real_params,
     slots_of,
@@ -693,29 +694,30 @@ class ToolArm:
             off = error.off
             way = "셈한 자리로 간다" if off is None else "잰 만큼 옮긴다"
             self.note(f"{tag}: 다시 둘러봐도 같다: {way}")
-        self.check_near(g, layer, off, tag)
+        close = {k: T for k, T in slots_of(g).items() if abs(k[0] - layer) <= tn.NEAR_LAYERS}
+        self.check_near(close, off, tag)
         return off
 
     def before_place(
-        self, g: ToolGame, d: F, layer: int, before: ta.Found | None = None
+        self, g: ToolGame, d: F, under: tn.Carrier, before: ta.Found | None = None
     ) -> ta.Found | None:
         """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 (before와 합친 것). 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크면 쓰지
         않는다."""
         tag = f"놓기-{len(g.state.top) + 1}"
-        seen = None if before is None else before.near
+        seen, layer = None if before is None else before.near, middle_seen(g.geom)
         try:
-            found = ta.measure(self, slots_of(g), d, layer, tag, seen, alone=True)
+            found = ta.measure(self, slots_of(g), d, layer, tag, seen, under)
         except ta.Elsewhere as error:
             assert error.near is not None
             found = ta.Found(error.near, error.off)
-        self.check_near(g, layer, None if found is None else found.off, tag)
+        self.check_near(under.blocks, None if found is None else found.off, tag)
         return found
 
-    def check_near(self, g: ToolGame, layer: int, off: F | None, tag: str) -> None:
-        """리허설: 가까이서 잰 벗어남이 참값과 얼마나 다른지 적는다."""
+    def check_near(self, blocks: Mapping[tuple[int, int], F], off: F | None, tag: str) -> None:
+        """리허설: 가까이서 잰 벗어남이, 그 블록들이 참으로 벗어나 보일 양과 얼마나 다른지 적는다."""
         if self.world is None or off is None:
             return
-        true = self.world.apart(slots_of(g), layer, self.robot_tcp())
+        true = self.world.apart(blocks, self.robot_tcp())
         if true is not None:
             wrong = np.round((off - true) * 1e3, 1).tolist()
             self.note(f"[참] {tag}: 가까이서 잰 것이 참값과 {wrong} mm 다르다")
@@ -2059,7 +2061,7 @@ def main() -> int:
                     lambda: game_scene(g.state, g.p),
                     lambda name: None if args.far else tool.grab_from(g, name),
                     lambda tcp: tool.before_grab(g, tcp),
-                    lambda d, layer, before: tool.before_place(g, d, layer, before),
+                    lambda d, under, before: tool.before_place(g, d, under, before),
                 )
                 g.aim = aim.look
                 executor = Executor(

@@ -65,7 +65,7 @@ SHOTS = 4
 EXPOSURES_US = (20000.0, 45848.0, 5000.0)
 """앞에서 잘 읽힌 노출로 못 읽으면 차례대로 해 보는 노출"""
 ENOUGH_LAYERS, ENOUGH_SEAMS = 2, 3
-"""이만큼 읽히면 다른 노출을 해 보지 않는다 (놓기 앞에서는 끝면이 보이는 층이 둘쯤이다)"""
+"""이만큼 읽히거나, 놓기 앞에서 받칠 층이 두 모서리로 읽히면 다른 노출을 해 보지 않는다"""
 
 
 class Elsewhere(Exception):
@@ -88,16 +88,17 @@ class Found:
 
     @property
     def whole(self) -> bool:
-        """옆과 앞뒤를 다, 끝면이 보이는 층 둘 넘게에서 읽었다: 다른 곳에서 더 볼 것이 없다."""
-        both = self.near.side_mm is not None and self.near.ahead_mm is not None
-        return self.off is not None and both and self.near.ends >= tn.MIN_LAYERS
+        """블록을 받칠 층을 두 모서리로 읽었다: 다른 곳에서 더 볼 것이 없다."""
+        return self.off is not None and self.near.grade == 3
 
 
 def joined(before: tn.Near | None, now: tn.Near) -> tn.Near:
-    """앞 자리에서 잰 것과 지금 잰 것을 합친다: 옆과 앞뒤는 끝면이 더 많은 층에서 읽힌 쪽을 쓰고, 거기서 못 읽은 것은 다른 쪽으로 채운다."""
+    """앞 자리에서 잰 것과 지금 잰 것을 합친다: 옆과 앞뒤는 블록을 받칠 층을 더 잘 읽은 쪽, 같으면 끝면이 더 많은 층에서 읽힌 쪽을 쓰고, 거기서
+    못 읽은 것은 다른 쪽으로 채운다."""
     if before is None:
         return now
-    first, second = (before, now) if before.ends > now.ends else (now, before)
+    earlier = (before.grade, before.ends) > (now.grade, now.ends)
+    first, second = (before, now) if earlier else (now, before)
 
     def pick(a: float | None, b: float | None) -> float | None:
         return b if a is None else a
@@ -110,6 +111,7 @@ def joined(before: tn.Near | None, now: tn.Near) -> tn.Near:
         layers=first.layers,
         ends=first.ends,
         seams=max(now.seams, before.seams),
+        grade=first.grade,
     )
 
 
@@ -180,7 +182,7 @@ class Aim:
         scene: Callable[[], SceneSet],
         start: Callable[[str], Pose | None],
         grab: Callable[[F], F | None],
-        front: Callable[[F, int, Found | None], Found | None],
+        front: Callable[[F, tn.Carrier, Found | None], Found | None],
     ) -> None:
         self.answer = answer
         self.scene = scene
@@ -190,7 +192,7 @@ class Aim:
         self.grab = grab
         """물 블록 앞(끝점)에 섰을 때 탑이 벗어나 보이는 양 [m]. 못 재면 None이다"""
         self.front = front
-        """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 볼 층, 앞 자리에서 잰 것)"""
+        """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 받칠 층, 앞 자리에서 잰 것)"""
         self.off: F = np.zeros(3)
         """지금 자리에서 탑이 믿는 자리보다 벗어나 보이는 양 [m] (셀, 팔 셈의 좌표)"""
 
@@ -200,9 +202,9 @@ class Aim:
         self.off = off_m
         self.answer(shifted(self.scene(), off_m))
 
-    def look(self, d: F, layer: int, before: Found | None = None) -> Found | None:
+    def look(self, d: F, under: tn.Carrier, before: Found | None = None) -> Found | None:
         """놓을 탑 앞에 섰다: 재어 (before와 합쳐) 그 뒤의 움직임을 그만큼 옮긴다. 못 재면 앞에서 잰 것을 그대로 둔다."""
-        found = self.front(d, layer, before)
+        found = self.front(d, under, before)
         if found is not None and found.off is not None:
             self.set(found.off)
         return found
@@ -258,13 +260,13 @@ def measure(
     layer: int,
     tag: str,
     before: tn.Near | None = None,
-    alone: bool = False,
+    under: tn.Carrier | None = None,
 ) -> Found | None:
     """선 자리에서 찍어, 탑이 믿는 자리(blocks)보다 벗어나 보이는 양을 잰다. tool은 `push_tower.ToolArm`(settle, expose, sight, note,
-    half, bare_us), d는 도구가 보는 탑 면의 안쪽, layer는 볼 층, before는 앞 자리에서 잰 것이다. alone이면 끝면이 한 층에서만 읽혀도 쓴다.
-    탑이 딴 데 있으면 `Elsewhere`이고, 어떤 까닭으로든 못 찍으면 None이다."""
+    half, bare_us), d는 도구가 보는 탑 면의 안쪽, layer는 볼 층, before는 앞 자리에서 잰 것, under는 든 블록을 받칠 층이다
+    (`tower_near.look`). 탑이 딴 데 있으면 `Elsewhere`이고, 어떤 까닭으로든 못 찍으면 None이다."""
     try:
-        return _measure(tool, blocks, d, layer, tag, before, alone)
+        return _measure(tool, blocks, d, layer, tag, before, under)
     except Elsewhere:
         raise
     except Exception as error:
@@ -279,19 +281,20 @@ def _measure(
     layer: int,
     tag: str,
     before: tn.Near | None,
-    alone: bool,
+    under: tn.Carrier | None,
 ) -> Found:
     tool.settle()
-    best: tuple[int, float, tn.Near] | None = None
+    best: tuple[tuple[int, int], float, tn.Near] | None = None
     for us in dict.fromkeys((tool.bare_us, *EXPOSURES_US)):
         tool.expose(us)
         shots = tool.sight.shots(SHOTS, f"tool/aim/{tag}-{us / 1e3:.0f}ms")
         depth = median_depth(shots.depths)
         image = shots.images[-1]
-        near = tn.look(depth, image, shots.K, shots.T_cam, blocks, tool.half, d, layer, alone=alone)
-        if best is None or near.layers + near.seams > best[0]:
-            best = (near.layers + near.seams, us, near)
-        if near.layers >= ENOUGH_LAYERS and near.seams >= ENOUGH_SEAMS:
+        near = tn.look(depth, image, shots.K, shots.T_cam, blocks, tool.half, d, layer, under=under)
+        well = (near.grade, near.layers + near.seams)
+        if best is None or well > best[0]:
+            best = (well, us, near)
+        if near.grade == 3 or (near.layers >= ENOUGH_LAYERS and near.seams >= ENOUGH_SEAMS):
             break
     assert best is not None
     _, tool.bare_us, now = best
@@ -299,6 +302,7 @@ def _measure(
     seen = {"side": near.side_mm, "up": near.up_mm, "ahead": near.ahead_mm}
     row = {k: None if v is None else round(v, 1) for k, v in seen.items()}
     row |= {"layers": near.layers, "ends": near.ends, "seams": near.seams}
+    row |= {} if under is None else {"grade": near.grade}
     both = "" if before is None else ", 앞 자리와 합침"
     text = f"{json.dumps(row, ensure_ascii=False)} (노출 {tool.bare_us / 1e3:.0f} ms{both})"
     try:

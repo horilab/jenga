@@ -14,6 +14,9 @@
   재지 않는다 (CLEAR_MM).
 - 되풀이: 12-05 실물 장에서 탑 면 119 mm 앞에 20° 비스듬히 선 51자리 모두 읽혔고, 옆 -10.0 ~ -8.9, 위 1.1 ~ 1.8, 앞뒤 6.4 ~ 7.8 mm
   (10 ~ 90 %)로 고르다. 그 자세의 팔은 그만큼 벗어나 서 있었다.
+- 놓을 자리를 받칠 층: 층 하나의 두 모서리(카메라 쪽과 반대쪽)를 다 읽고, 둘 사이가 제 폭이면 그 층만으로 정한다 (`carrier_offset`). 손으로 쌓은
+  탑은 층마다 옆으로 다르다. 12-05 실물 장에서 50° 안으로 비스듬히 본 86층은 폭이 73층에서 1.8 mm 안으로 맞았고, 12층은 3.3 ~ 11.8 mm
+  달랐다: 거의 모서리 하나를 잘못 읽은 것이고, 폭으로 걸러진다.
 - 탑의 위: 층 사이 줄을 왼쪽 눈 그림에서 찾는다. 줄마다 옆으로 평균한 밝기가 위아래로 가장 크게 바뀌는 자리다. 12-13 실물
   장에서 같은 자리의 장끼리 0.3 mm 안으로 되풀이됐다.
 - 도구: 목(8 × 8 mm)의 카메라 쪽 옆면을 깊이에서 찾아, 팔 셈의 자리에서 벗어난 양을 낸다. 도구가 손가락에 비스듬히 물리거나
@@ -61,6 +64,13 @@ SPREAD_MM = 3.0
 """층마다 잰 옆이나 앞뒤가 가운데 값에서 이보다 벗어나면 (벗어난 양의 가운데 값) 쓰지 않는다: 깊이가 군데군데 빈 곳을 모서리로 본
 것이다 (12-13 실물 장: 옆 0.2 ~ 2.4, 앞뒤 0.3 ~ 1.3이고 잘못 읽은 한 장은 3.7 mm)"""
 
+# ---- 놓을 자리를 받칠 층 (깊이) ----
+NARROW_MM, WIDE_MM = 2.5, 5.0
+"""받칠 층의 두 모서리 사이가 믿는 폭보다 이만큼 좁거나 넓은 데까지는 둘 다 바로 읽은 것이다. 넓은 쪽을 더 받는다: 손으로 쌓은 층은 블록 사이가
+2 mm쯤까지 벌어져 있고, 모서리도 바깥으로 1 mm씩 넓게 읽힐 때가 있다 (12-23 리허설 w2: 5 mm 넓었다)"""
+APART_MM = 5.0
+"""모서리를 하나만 믿을 수 있으면, 탑의 다른 층들과 이만큼 안에서 같아야 쓴다"""
+
 # ---- 층 사이 줄 (그림) ----
 SEAM_MM = 8.0
 SEAM_STEP_MM = 0.25
@@ -83,6 +93,18 @@ NECK_OFF_MM = 6.0
 
 
 @dataclass(frozen=True)
+class Carrier:
+    """든 블록을 놓을 자리를 받치는 층."""
+
+    blocks: Mapping[Slot, F]
+    """믿는 블록 자세"""
+    grip: F
+    """문 끝이 나갈 쪽 (단위, 수평). 놓은 블록은 이쪽으로 넘어가므로 이쪽 모서리가 자리를 정한다"""
+    loose: bool = False
+    """먼저 놓은 블록들이라 하나하나 따로 벗어나 있다. 거짓이면 한데 붙은 탑의 층이다"""
+
+
+@dataclass(frozen=True)
 class Near:
     """선 자리에서 본 어긋남 [mm]. 옆은 미는 쪽을 보고 왼쪽(위 × 미는 쪽)이 +, 위가 +. 못 읽은 것은 None이다."""
 
@@ -102,6 +124,9 @@ class Near:
     """읽은 층 사이 줄 수"""
     tool_here: bool = False
     """도구를 이 장에서 읽었다. 거짓이면 건네받은 자리에서 잰 값(seat)이거나, 그것도 없다"""
+    grade: int = 0
+    """옆과 앞뒤를 블록을 받칠 층에서 잰 정도: 3은 두 모서리가 제 폭만큼 떨어져 읽힌 것 (따로 놓인 블록들이면 문 끝이 나갈 쪽 모서리), 2는 문
+    끝이 나갈 쪽 모서리만, 1은 반대쪽 모서리만이고, 0은 그 층을 못 읽어 탑의 다른 층들로 정한 것이다"""
 
     def tower(self, now: F) -> F:
         """탑이 벗어난 양 (옆, 위, 앞) [mm]. 못 읽은 것은 지금 옮겨 겨누는 양(now)과 같다고 본다."""
@@ -126,17 +151,23 @@ def look(
     layer: int,
     tip: F | None = None,
     seat: tuple[float, float] | None = None,
-    alone: bool = False,
+    under: Carrier | None = None,
 ) -> Near:
     """depth_m: 깊이 [m] (0은 없음), image: 같은 렌즈의 회색 그림, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, d: 미는 쪽
     (단위, 수평), layer: 미는 층, tip: 팔 셈의 도구 끝 자세 (z가 도구 축, x가 세로인 넓은 몸), seat: 건네받은
-    자리에서 잰 도구의 벗어남 (`tool_offset`). 여기서 목을 못 읽을 때 쓴다. alone: 끝면이 한 층에서만 읽혀도 그 값을 낸다."""
+    자리에서 잰 도구의 벗어남 (`tool_offset`). 여기서 목을 못 읽을 때 쓴다. under: 든 블록을 놓을 때, 그것을 받칠 층. 옆과 앞뒤를 그 층에서
+    먼저 재고, 안 읽히면 탑의 다른 층들로 정한다 (끝면이 한 층에서만 읽혀도 그 값을 낸다)."""
     if image.ndim == 3:
         image = np.asarray(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), np.uint8)
     edges, ahead = edge_offsets(depth_m, K, T_cam, blocks, half_m, d)
     grooved = {k for (k, _), T in blocks.items() if abs(float(T[:3, 0] @ d)) > 0.7}
-    side, layers = _settle(edges, layer, grooved, alone)
-    forward, _ = _settle(ahead, layer, grooved, alone)
+    side, layers = _settle(edges, layer, grooved, under is not None)
+    forward, _ = _settle(ahead, layer, grooved, under is not None)
+    grade = 0
+    if under is not None:
+        carried = carrier_offset(depth_m, K, T_cam, under, half_m, d, side)
+        if carried is not None:
+            side, forward, grade = carried
     ends = sum(k in grooved and abs(k - layer) <= NEAR_LAYERS for k in edges)
     up, seams = seam_offset(
         depth_m, image, K, T_cam, blocks, half_m, d, layer, side or 0.0, forward or 0.0
@@ -149,7 +180,8 @@ def look(
         side_axis = np.cross(UP, d)
         shift = tip[:3, 0] * tool[0] + tip[:3, 1] * tool[1]
         tool_side, tool_up = float(shift @ side_axis), float(shift @ UP)
-    return Near(side, up, tool_side, tool_up, forward, layers, ends, seams, here is not None)
+    found = here is not None
+    return Near(side, up, tool_side, tool_up, forward, layers, ends, seams, found, grade)
 
 
 def _settle(
@@ -240,10 +272,10 @@ def corner_mm(T_cam: F, blocks: Mapping[Slot, F], half_m: F, d: F, layer: int) -
     return min(out, default=math.inf)
 
 
-def _corner(faces: list[tuple[F, float]], T_cam: F, side: F) -> tuple[F, float]:
-    """한 층의 앞면들에서 카메라 쪽 옆 모서리와, 그쪽 (옆 축의 부호)."""
+def _corner(faces: list[tuple[F, float]], T_cam: F, side: F, far: bool = False) -> tuple[F, float]:
+    """한 층의 앞면들에서 카메라 쪽 옆 모서리와, 그쪽 (옆 축의 부호). far면 반대쪽 모서리다."""
     middle = float(np.mean([f[0] @ side for f in faces]))
-    toward = 1.0 if float(T_cam[:3, 3] @ side) > middle else -1.0
+    toward = 1.0 if (float(T_cam[:3, 3] @ side) > middle) != far else -1.0
     center, wide = faces[-1] if toward > 0 else faces[0]
     return center + side * toward * wide, toward
 
@@ -264,16 +296,17 @@ def edge_offsets(
     blocks: Mapping[Slot, F],
     half_m: F,
     d: F,
+    far: bool = False,
 ) -> tuple[dict[int, float], dict[int, float]]:
-    """층마다 카메라 쪽 옆 모서리가 믿는 자리에서 벗어난 옆 [mm]와, 그 면이 벗어난 앞뒤 [mm]. 면이 찾는 폭의 끝까지 이어지면 그 폭만큼이다:
-    탑이 그보다도 더 벗어나 있다."""
+    """층마다 카메라 쪽 옆 모서리(far면 반대쪽 모서리)가 믿는 자리에서 벗어난 옆 [mm]와, 그 면이 벗어난 앞뒤 [mm]. 면이 찾는 폭의 끝까지
+    이어지면 그 폭만큼이다: 탑이 그보다도 더 벗어나 있다."""
     side = np.cross(UP, d)
     edges: dict[int, float] = {}
     ahead: dict[int, float] = {}
     rows = np.arange(-5.0, 5.01, 1.0) * 1e-3
     s = np.arange(-EDGE_IN_MM, EDGE_OUT_MM + 0.01, EDGE_STEP_MM)
     for k, faces in _front(blocks, half_m, d, side).items():
-        corner, toward = _corner(faces, T_cam, side)
+        corner, toward = _corner(faces, T_cam, side, far)
         if float((corner - T_cam[:3, 3]) @ T_cam[:3, 2]) < CLEAR_MM * 1e-3:
             continue
 
@@ -309,6 +342,38 @@ def edge_offsets(
             edges[k] = float(at * toward)
             break
     return edges, ahead
+
+
+def carrier_offset(
+    depth_m: NDArray[np.float32],
+    K: F,
+    T_cam: F,
+    under: Carrier,
+    half_m: F,
+    d: F,
+    side_mm: float | None,
+) -> tuple[float, float, int] | None:
+    """든 블록을 받칠 층 하나로 잰 (옆, 앞뒤) [mm]과 그 정도(`Near.grade`). 두 모서리가 제 폭만큼 떨어져 읽혔으면 둘의 가운데다. 하나만 읽혔거나,
+    폭이 다르거나, 따로 놓인 블록들이면 문 끝이 나갈 쪽 모서리를 먼저 쓴다. 그때는 탑의 다른 층들에서 잰 옆(side_mm)과 APART_MM 안이어야
+    한다. 어느 것이 맞는지 모르면 None이다."""
+    side = np.cross(UP, d)
+    faces = _front(under.blocks, half_m, d, side)
+    out = math.copysign(1.0, float(under.grip @ side))
+    seen: dict[int, tuple[float, float]] = {}
+    for far in (False, True):
+        edges, ahead = edge_offsets(depth_m, K, T_cam, under.blocks, half_m, d, far)
+        for k in edges:
+            _, toward = _corner(faces[k], T_cam, side, far)
+            seen[2 if toward == out else 1] = (edges[k], ahead[k])
+    if not under.loose and len(seen) == 2:
+        if -NARROW_MM <= (seen[2][0] - seen[1][0]) * out <= WIDE_MM:
+            return (seen[1][0] + seen[2][0]) / 2, (seen[1][1] + seen[2][1]) / 2, 3
+        if side_mm is None:
+            return None
+    for grade in (2, 1):
+        if grade in seen and (side_mm is None or abs(seen[grade][0] - side_mm) <= APART_MM):
+            return (*seen[grade], 3 if under.loose and grade == 2 else grade)
+    return None
 
 
 def seam_offset(
