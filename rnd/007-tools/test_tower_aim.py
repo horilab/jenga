@@ -23,13 +23,15 @@ import tower_place as tp  # pyright: ignore[reportMissingImports]
 from arm_error import ArmError, Truth  # pyright: ignore[reportMissingImports]
 from test_tower_near import K, hand_eye, speckle  # pyright: ignore[reportMissingImports]
 
-from horilab_msgs import Ask, Pose
+from horilab_msgs import Ask, Pose, run
 from horilab_robot import (
     Attach,
+    Blocked,
     Box,
     Chain,
     Checked,
     Done,
+    Grip,
     Guarded,
     GuardedLine,
     Line,
@@ -43,8 +45,10 @@ from horilab_robot import (
 )
 from horilab_vision.depth import median_depth
 from jenga_skills.fake import FakeWorld
+from jenga_skills.names import TOWER
 from jenga_skills.pull import grab_tool
 from jenga_tower import TowerGeometry, load_params, moved
+from jenga_tower.top import Box3, overlap
 
 ROOT = Path(__file__).resolve().parents[2]
 P = tp.real_params(tp.grip_at(load_params(ROOT / "params" / "jenga.toml"), 9.0))
@@ -99,6 +103,17 @@ class Tower:
                 break
         return moved(G, -G[:3, 2] * P.extract.approach)
 
+    def table_start(self, eta: int, inside_mm: float) -> np.ndarray:
+        """표의 물기 출발 자세: 도구 축은 블록에 곧게 서고, 끝점은 블록 끝에서 inside_mm 안쪽, 블록 가운데 선의 46 mm 앞이다 (12-23 리허설
+        h2 ~ h11의 열여섯 번: 안쪽 15.5 ~ 25, 앞 39 ~ 54, 밑 0 ~ 5.5 mm)."""
+        T = self.world.blocks[self.ids[self.key]]
+        out = self.geom.axis(self.key[0]) * self.sign
+        z, y = self.geom.across(self.key[0]) * eta, -out
+        G = np.eye(4)
+        G[:3, :3] = np.stack([np.cross(y, z), y, z], axis=1)
+        G[:3, 3] = T[:3, 3] + out * (HALF[0] - inside_mm * 1e-3) - z * 46e-3 - UP * 3e-3
+        return G
+
 
 @pytest.mark.parametrize("key, sign", [((11, 0), 1), ((10, 0), 1), ((12, 0), -1), ((9, -1), 1)])
 @pytest.mark.parametrize("eta", [1, -1])
@@ -116,6 +131,28 @@ def test_block_before_the_fingers_is_measured_directly(key, sign, eta, out) -> N
         got = end * seen.along_mm + UP * seen.up_mm + seen.into * seen.ahead_mm
         # 팔이 +로 벗어나 서면 블록은 팔 셈의 좌표로 -에 있다
         assert got == pytest.approx(-np.array(off), abs=0.7)
+
+
+@pytest.mark.parametrize("opened", [0.0, 5.0, 12.0, 30.0])
+@pytest.mark.parametrize("inside", [15.5, 20.0, 25.0])
+@pytest.mark.parametrize("eta", [1, -1])
+def test_end_hidden_by_the_fingers_is_not_taken_for_the_end(opened, inside, eta) -> None:
+    """표의 물기 출발 자세에서 오므린 손가락은 블록의 끝을 가린다: 가려진 곳을 끝으로 읽어 첫 블록만 길이로 3 ~ 5 mm 틀렸다 (12-23 리허설
+    h4·h5·h9). 30 mm 벌리면 다 보인다."""
+    for off in ((-6.0, 3.0, 2.0), (0.0, 0.0, 0.0), (5.0, -5.0, -2.0)):
+        t = Tower((11, 0), 1, 45.0, fixed(off))
+        t.opened = opened
+        tcp = t.table_start(eta, inside)
+        s = t.shots(tcp)
+        T = t.world.blocks[t.ids[(11, 0)]]
+        end = t.geom.axis(11)
+        seen = tn.block_offset(median_depth(s.depths), K, s.T_cam, T, HALF, tcp[:3, 2], end, 45.0)
+        if opened == 30.0:
+            assert seen is not None and seen.along_mm is not None and seen.up_mm is not None
+        if seen is not None and seen.along_mm is not None:
+            assert seen.along_mm == pytest.approx(-off[0] * float(end[0]), abs=1.0)
+        if seen is not None and seen.up_mm is not None:
+            assert seen.up_mm == pytest.approx(-off[2], abs=1.0)
 
 
 def test_turn_of_the_block_is_told() -> None:
@@ -185,7 +222,7 @@ class Robot:
 def aim(grab=lambda tcp: OFF, front=lambda d, layer: OFF) -> tuple[ta.Aim, Robot]:
     robot = Robot()
     boxes = {"jenga/탑/01/0": Box(pose=at(1.0, 2.0, 3.0), size_mm=[75.0, 25.0, 18.0])}
-    return ta.Aim(robot, lambda: SceneSet(group="jenga/탑", boxes=boxes), grab, front), robot
+    return ta.Aim(robot, lambda: SceneSet(group="jenga/탑", boxes=boxes), grab, front, 30.0), robot
 
 
 def go(name: str) -> PathTo:
@@ -246,8 +283,23 @@ def test_what_was_measured_ends_at_the_next_view() -> None:
 def test_nothing_measured_means_going_where_it_was_computed() -> None:
     a, robot = aim(grab=lambda tcp: None, front=lambda d, layer: None)
     a(go(GRAB))
-    assert len(robot.asked) == 1 and (a.off == 0.0).all()
-    assert not a.look(UP, 12) and len(robot.asked) == 1
+    assert not any(isinstance(q, SceneSet) for q in robot.asked) and (a.off == 0.0).all()
+    n = len(robot.asked)
+    assert not a.look(UP, 12) and len(robot.asked) == n
+
+
+def test_fingers_are_opened_before_measuring() -> None:
+    """오므린 손가락은 물 블록의 끝을 가린다 (12-23 리허설: 첫 블록 앞에서는 폭이 0이었다)."""
+    seen: list[Ask] = []
+
+    def grab(tcp: np.ndarray) -> np.ndarray:
+        seen.extend(robot.asked)
+        return OFF
+
+    a, robot = aim(grab=grab)
+    a(go(GRAB))
+    assert [type(q) for q in seen] == [PathTo, Grip]
+    assert isinstance(seen[1], Grip) and seen[1].action == "move" and seen[1].width_mm == 30.0
 
 
 def test_measuring_before_putting_down_replaces_the_one_from_the_grab() -> None:
@@ -402,9 +454,57 @@ def test_tower_is_measured_past_the_block_in_the_hand(laid: int, pick: int) -> N
         assert t.truth.touched(stand.to.pose.to_matrix()) == ""
 
 
-def test_no_way_to_stand_before_the_tower_means_going_as_before() -> None:
-    from horilab_robot import Blocked
+@pytest.mark.parametrize("laid", [2, 3])
+@pytest.mark.parametrize("pick", [0, 1, 2, 3])
+def test_way_from_the_measuring_place_does_not_scrape_the_laid_blocks(laid: int, pick: int) -> None:
+    """재고 나서 놓을 자리 위로 가는 길에 든 블록이 먼저 놓은 블록에 가까이 가지 않는다 (12-23 리허설 g2·g4·g5: 15층에 놓으러 비스듬히
+    올라가다 14층 블록을 쳤다)."""
+    t, g, spot, G, _ = held_over(laid, pick)
+    held = np.linalg.inv(G) @ spot.T_block
+    tower = [Box3(T, HALF) for T in t.world.blocks.values()]
+    tcp = np.eye(4)
+    nearest: list[float] = []
 
+    def gap(T: np.ndarray) -> float:
+        """든 블록과 탑 사이의 틈 [mm]: 20 mm까지만 본다"""
+        box = Box3(T @ held, HALF)
+        return next(
+            (
+                mm
+                for mm in np.arange(0.0, 20.0, 0.5)
+                if any(overlap(box, b, -mm / 2e3) for b in tower)
+            ),
+            20.0,
+        )
+
+    def answer(q: Ask) -> object:
+        nonlocal tcp
+        if isinstance(q, PathTo):
+            assert isinstance(q.to, ToPose)
+            tcp = q.to.pose.to_matrix()
+            return Moved()
+        assert isinstance(q, Line)
+        end = q.to.to_matrix()
+        run_mm = np.linalg.norm(end[:3, 3] - tcp[:3, 3]) * 1e3
+        steps = np.linspace(0.0, 1.0, max(2, int(run_mm / 3.0)))
+        least = min(gap(moved(tcp, (end[:3, 3] - tcp[:3, 3]) * k)) for k in steps)
+        # 컨트롤러처럼: 닿아도 된다고 하지 않은 길은 여유 안으로 들지 못한다
+        free = any(c.part == "held" and c.other == TOWER for c in q.allowed)
+        room = next((m.mm for m in q.margins if m.other == TOWER), 5.0)
+        if not free and least < room:
+            raise Blocked(q, "쥔 블록이 탑에 가깝다")
+        nearest.append(least)
+        tcp = end
+        return Moved(tcp=q.to)
+
+    g.aim = lambda d, layer: True
+    hover = tp.hover_over(P, G).to_matrix()
+    assert run(g.near_first(spot)(hover, "jenga/놓기/14/0/+/+"), answer) is True
+    assert tcp == pytest.approx(hover)
+    assert min(nearest) >= 4.0
+
+
+def test_no_way_to_stand_before_the_tower_means_going_as_before() -> None:
     _, g, spot, G, _ = held_over(0, 0)
     asked: list[Ask] = []
 
@@ -413,7 +513,5 @@ def test_no_way_to_stand_before_the_tower_means_going_as_before() -> None:
         raise Blocked(q, "벽")
 
     steps = g.near_first(spot)(tp.hover_over(P, G).to_matrix(), "jenga/놓기/14/0/+/+")
-    from horilab_msgs import run
-
     assert run(steps, answer) is False
     assert len(asked) == len(tp.PEEKS_MM)

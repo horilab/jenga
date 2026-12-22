@@ -655,14 +655,14 @@ class ToolArm:
         if T is None or self.grabs[(layer, index)] % 2 == 0:
             return None
         end = g.geom.axis(layer) * sign
-        grip = ta.Grip(T, end, g.out_mm(layer, index, sign), tcp[:3, 2])
+        pick = ta.Pick(T, end, g.out_mm(layer, index, sign), tcp[:3, 2])
         return ta.measure(
             self,
             slots_of(g),
             facing(g.geom, tcp[:3, 2]),
             layer,
             f"물기-{layer:02d}{index:+d}",
-            grip,
+            pick,
         )
 
     def before_place(self, g: ToolGame, d: F, layer: int) -> F | None:
@@ -1969,6 +1969,7 @@ def main() -> int:
                     lambda: game_scene(g.state, g.p),
                     lambda tcp: None if args.far else tool.before_grab(g, tcp),
                     lambda d, layer: tool.before_place(g, d, layer),
+                    params.extract.open * 1e3,
                 )
                 g.aim = aim.look
                 executor = Executor(

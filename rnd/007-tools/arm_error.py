@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from tower_place import place_in  # pyright: ignore[reportMissingImports] (같은 폴더)
 
 from horilab_msgs import Pose
 from horilab_robot import Attach, GuardedLine, Line, PathTo
@@ -174,6 +175,16 @@ class Truth:
         self.say(f"[참] 물었다: 위아래로 {off:+.1f} mm 어긋남")
         return float(size.thickness)
 
+    def held_wrong(self, believed: F) -> None:
+        """문 블록이 손 안에서 믿는 자리(도구에서 본 자세)보다 얼마나 벗어나 있는가: 놓을 때 그대로 비낀다."""
+        true = self.world._tool_block
+        assert true is not None
+        off = believed[:3, :3].T @ (true[:3, 3] - believed[:3, 3]) / MM
+        turn = math.degrees(math.asin(float(np.clip(believed[:3, 1] @ true[:3, 0], -1.0, 1.0))))
+        self.say(
+            f"[참] 문 블록이 믿는 것보다: 길이로 {off[0]:+.1f}, 폭으로 {off[1]:+.1f} mm, {turn:+.1f}°"
+        )
+
     def held_at(self, tcp: F) -> F | None:
         """팔 셈의 끝점이 tcp일 때 든 블록의 진짜 자세."""
         w = self.world
@@ -215,8 +226,10 @@ class Truth:
         margin = depth_inside(hull(np.array(points)), flat[:2, 3]) / MM if points else -99.0
         ok = margin >= STAY_MM and hit <= HIT_MM
         self.landed.append((ok, margin, hit))
+        along, aside = place_in(w.geom, flat)
         self.say(
-            f"[참] 놓음: 무게 중심 여유 {margin:.1f} mm, 이웃과 겹침 {hit:.1f} mm,"
+            f"[참] 놓음: 탑에서 길이로 {along:+.1f}, 옆으로 {aside:+.1f} mm,"
+            f" 무게 중심 여유 {margin:.1f} mm, 이웃과 겹침 {hit:.1f} mm,"
             f" {(bottom - height) / MM:.1f} mm 위에서 놓음 → {'앉았다' if ok else '떨어졌다'}"
         )
         if ok:
@@ -236,6 +249,8 @@ class Truth:
     def went(self, q: object, tcp: F | None) -> None:
         """움직임 q가 tcp(팔 셈)에서 끝났다: 곧은 길은 가는 동안, 길 찾은 길은 끝에서만, 든 블록과 손가락이 진짜 블록을 쳤는지 본다. 빼는
         길(`GuardedLine`)은 탑 속이라 보지 않는다."""
+        if isinstance(q, Attach) and self.world.held is not None and self.before is not None:
+            self.held_wrong(np.linalg.inv(self.before) @ q.box.pose.to_matrix())
         if isinstance(q, Attach) or tcp is None:
             return
         before, self.before = self.before, tcp

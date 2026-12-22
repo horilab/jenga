@@ -49,6 +49,8 @@ BLOCK_SEEN_MM = 12.0
 """물 블록의 옆면이 길이로 이만큼은 보여야 잰다: 탑의 옆 블록이 카메라를 가려 나온 길이보다 6 ~ 10 mm 덜 보인다"""
 BLOCK_OUT_MM, BLOCK_UP_MM, BLOCK_AHEAD_MM = 15.0, 7.0, 15.0
 """믿는 테두리에서 바깥으로 찾는 폭 (끝 쪽, 위아래)과, 옆면을 찾는 앞뒤"""
+HIDES_MM, BEYOND_MM, HIDDEN_SHARE = 10.0, 5.0, 0.3
+"""면이 끝난 곳의 바로 바깥 BEYOND_MM에서 이 몫 넘게가 옆면보다 HIDES_MM 넘게 앞에 있으면, 끝난 것이 아니라 가려진 것이다"""
 TALL_MM = 4.0
 """읽은 두께가 믿는 두께와 이보다 다르면 위아래 테두리를 잘못 본 것이다 (깊이는 앞의 물체를 0 ~ 3 mm 넓게 읽는다)"""
 
@@ -340,6 +342,12 @@ def _longest(good: NDArray[np.bool_]) -> NDArray[np.bool_]:
     return out
 
 
+def _hidden(s: F, near: NDArray[np.bool_], at: float) -> bool:
+    """s(near의 첫 축)의 at에서 면이 끝난 것이 앞의 것(손가락, 든 블록)에 가려서인가: 그 바로 바깥이 더 가까운 것으로 읽힌다."""
+    beyond = (s > at) & (s <= at + BEYOND_MM)
+    return bool(beyond.any()) and float(near[beyond].mean()) > HIDDEN_SHARE
+
+
 def block_offset(
     depth_m: NDArray[np.float32],
     K: F,
@@ -383,13 +391,20 @@ def block_offset(
     # 테두리를 찾을 때 바깥쪽 끝은 비워 둔다: 끝이 어디인지는 아직 모른다
     inner[np.flatnonzero(inner)[-int(4.0 / EDGE_STEP_MM) :]] = False
     core = np.ix_(inner, middle)
+    hides = got & (r < r0 - HIDES_MM)
     along = _where_it_ends(u, on[:, middle].mean(axis=1), inner)
+    if along is not None and _hidden(u, hides[:, middle], along):
+        along = None
     if along is not None:
         along -= _seen_past(T_cam[:3, 3] - corner, end, into, along)
     columns = on[inner]
     share = columns.mean(axis=0)
     top = _where_it_ends(v, share, middle)
     bottom = _where_it_ends(-v[::-1], share[::-1], middle[::-1])
+    if top is not None and _hidden(v, hides[inner].T, top):
+        top = None
+    if bottom is not None and _hidden(-v, hides[inner].T, bottom):
+        bottom = None
     up = tall = None
     if top is not None and bottom is not None:
         tall = top + bottom

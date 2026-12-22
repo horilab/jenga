@@ -98,6 +98,8 @@ PLACE_TRIES = 3
 PEEKS_MM = ((60.0, 45.0), (40.0, 54.0), (80.0, 28.0), (15.0, 40.0))
 """재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
 안 보인다. 든 블록이 화면 가운데 띠를 가리므로, 조금 떨어져 낮게 서야 층 넷과 층 사이 줄 셋이 보인다 (마지막 것은 위아래를 못 잰다)"""
+CLEAR_MM = 5.0
+"""재고 나서 놓을 자리 위로 가는 동안 든 블록과 탑의 틈: 비스듬히 올라가다 먼저 놓은 블록을 스쳤다 (12-23 리허설 g2·g4·g5)"""
 
 # ---- 내려놓기 ----
 NEAR_MM, LOW_MM = 7.0, 5.0
@@ -162,6 +164,17 @@ def reach_back(boxes: list[F], half_m: F, d: F) -> float:
     """블록들의 가장 앞(d의 반대쪽) 자리 [m]."""
     signs = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float)
     return min(float(((T[:3, 3] + (signs * half_m) @ T[:3, :3].T) @ d).min()) for T in boxes)
+
+
+def place_in(geom: TowerGeometry, T: F) -> tuple[float, float]:
+    """탑 한가운데에서 본 블록 T의 가운데 [mm]: (제 길이 방향으로, 그 옆으로). 두 방향 모두 셀의 +쪽이 +다."""
+    from_center = T[:3, 3] - geom.T_cell_slot(1, 0)[:3, 3]
+    layer = 1 if abs(float(T[:3, 0] @ geom.axis(1))) > 0.7 else 2
+    ways = []
+    for way in (geom.axis(layer), geom.across(layer)):
+        k = int(np.argmax(np.abs(way)))
+        ways.append(float(from_center @ way) * math.copysign(1.0, way[k]) / MM)
+    return ways[0], ways[1]
 
 
 def layer_of(T: F) -> int:
@@ -564,16 +577,17 @@ class ToolGame(_Game):
                 except Blocked:
                     continue
                 self.aim(d, self.geom.layers - 1)
-                touching = [Contact(part="held", other=TOWER)]
-                tower = [Margin(other=TOWER, mm=self.p.top.tower_margin / MM)]
                 up = moved(there.to_matrix(), Z * down * MM)
-                # 곧장 가고, 먼저 놓은 블록에 걸리면 위로 올린 다음 간다
+                # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
                 why = ""
-                for path in ((hover,), (up, hover)):
+                for path, mm in (
+                    ((hover,), CLEAR_MM),
+                    ((up, hover), self.p.top.tower_margin / MM),
+                ):
                     try:
                         for T in path:
-                            to = Pose.from_matrix(T)
-                            yield from ask(Line(to=to, allowed=touching, margins=tower), Moved)
+                            clear = [Margin(other=TOWER, mm=mm)]
+                            yield from ask(Line(to=Pose.from_matrix(T), margins=clear), Moved)
                         return True
                     except Blocked as error:
                         why = str(error)
@@ -589,7 +603,11 @@ class ToolGame(_Game):
         for shallow in (False, True):
             self.shallow = shallow
             for spot, eta in islice(self.place_options(self.held, self.eta), PLACE_TRIES):
-                where = f"{spot.layer}층 {spot.index:+d} (여유 {spot.margin / MM:.1f} mm)"
+                along, aside = place_in(self.geom, spot.T_block)
+                where = (
+                    f"{spot.layer}층 {spot.index:+d} (탑에서 길이로 {along:+.1f}, 옆으로"
+                    f" {aside:+.1f} mm, 여유 {spot.margin / MM:.1f} mm)"
+                )
                 start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
                 try:
                     come = self.near_first(spot) if self.nearly else None

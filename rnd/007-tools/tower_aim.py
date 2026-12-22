@@ -29,6 +29,7 @@ from horilab_robot import (
     Box,
     Chain,
     Go,
+    Grip,
     Guarded,
     GuardedLine,
     Line,
@@ -104,6 +105,7 @@ class Aim:
         scene: Callable[[], SceneSet],
         grab: Callable[[F], F | None],
         front: Callable[[F, int], F | None],
+        open_mm: float,
     ) -> None:
         self.answer = answer
         self.scene = scene
@@ -112,6 +114,8 @@ class Aim:
         """물기 출발 자세(끝점)에 섰을 때 탑이 벗어나 보이는 양 [m]. 못 재면 None이다"""
         self.front = front
         """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 볼 층)"""
+        self.open_mm = open_mm
+        """물러 갈 때 손가락을 벌리는 폭. 재기 전에 벌린다: 오므린 손가락은 물 블록의 끝을 가린다 (12-23 리허설)"""
         self.off: F = np.zeros(3)
         """지금 자리에서 탑이 믿는 자리보다 벗어나 보이는 양 [m] (셀, 팔 셈의 좌표)"""
 
@@ -133,6 +137,7 @@ class Aim:
         reply = self.answer(shifted(q, self.off))
         if isinstance(q, PathTo) and isinstance(q.to, Named) and isinstance(reply, Moved):
             if q.to.name.startswith(GRAB):
+                self.answer(Grip(action="move", width_mm=self.open_mm))
                 off = None if reply.tcp is None else self.grab(reply.tcp.to_matrix())
                 self.set(np.zeros(3) if off is None else off)
             elif not q.to.name.startswith(PLACE):
@@ -141,7 +146,7 @@ class Aim:
 
 
 @dataclass(frozen=True)
-class Grip:
+class Pick:
     """물 블록."""
 
     T_block: F
@@ -183,12 +188,12 @@ def measure(
     d: F,
     layer: int,
     tag: str,
-    grip: Grip | None = None,
+    pick: Pick | None = None,
 ) -> F | None:
     """선 자리에서 찍어, 탑이 믿는 자리(blocks)보다 벗어나 보이는 양 [m, 셀]. tool은 `push_tower.ToolArm`(settle, expose, sight, note,
     half, bare_us), d는 도구가 보는 탑 면의 안쪽, layer는 볼 층이다. 어떤 까닭으로든 못 재면 None이다: 판은 셈한 자리로 이어 간다."""
     try:
-        return _measure(tool, blocks, d, layer, tag, grip)
+        return _measure(tool, blocks, d, layer, tag, pick)
     except Exception as error:
         tool.note(f"{tag}: 가까이서 재지 못했다 ({type(error).__name__} {error})")
         return None
@@ -200,7 +205,7 @@ def _measure(
     d: F,
     layer: int,
     tag: str,
-    grip: Grip | None,
+    pick: Pick | None,
 ) -> F | None:
     tool.settle()
     best: tuple[int, float, tn.Near, tn.BlockSeen | None] | None = None
@@ -210,26 +215,26 @@ def _measure(
         depth = median_depth(shots.depths)
         near = tn.look(depth, shots.images[-1], shots.K, shots.T_cam, blocks, tool.half, d, layer)
         block = None
-        if grip is not None:
+        if pick is not None:
             block = tn.block_offset(
                 depth,
                 shots.K,
                 shots.T_cam,
-                grip.T_block,
+                pick.T_block,
                 tool.half,
-                grip.look,
-                grip.end,
-                grip.out_mm,
+                pick.look,
+                pick.end,
+                pick.out_mm,
             )
         score = near.layers + near.seams + 3 * (block is not None)
         if best is None or score > best[0]:
             best = (score, us, near, block)
         clear = near.layers >= ENOUGH_LAYERS and near.seams >= ENOUGH_SEAMS
-        if clear and (grip is None or block is not None):
+        if clear and (pick is None or block is not None):
             break
     assert best is not None
     _, tool.bare_us, near, block = best
-    off = agreed(near, block, d, None if grip is None else grip.end)
+    off = agreed(near, block, d, None if pick is None else pick.end)
     row: dict[str, Any] = {
         "side": near.side_mm,
         "up": near.up_mm,
