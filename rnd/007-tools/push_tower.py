@@ -1623,7 +1623,8 @@ class Play:
             return False
         assert g.move.placed is not None
         self.result.placed.append(name)
-        self.laid[name] = g.state.top[-1].pose
+        if g.state.top:
+            self.laid[name] = g.state.top[-1].pose
         tool.note(f"{name}: 탑 위 {g.move.placed}에 놓았다")
         return True
 

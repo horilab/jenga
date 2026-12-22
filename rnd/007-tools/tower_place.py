@@ -104,10 +104,12 @@ CLEAR_MM = 5.0
 # ---- 내려놓기 ----
 NEAR_MM, LOW_MM = 7.0, 5.0
 """닿음을 보며 천천히 내려가는 구간: 셈한 높이의 위와 아래 (12-13 실물 팔 높이는 명령에서 1.3 mm 안)"""
-FAST_MM_S, SLOW_MM_S = 10.0, 3.0
+FAST_MM_S, SLOW_MM_S = 10.0, 6.0
 TOUCH_PERCENT = 13.0
 """닿음으로 보는 부하 바뀜: 12-12·13 실물에서 빈 공중을 5 mm/s 밑으로 간 4초 토막 27개와 8초 토막 9개는 10.8 %까지 바뀌었다.
-실물 로봇은 속도 비율 50 %라 (12-12·13도 같다) 이 구간 12 mm에 8초가 든다"""
+실물 로봇은 속도 비율 50 %라 (12-12·13도 같다) 천천히 내려가는 것은 3 mm/s이고, 이 구간 12 mm에 4초가 든다"""
+TRUST_MM = 2.0
+"""셈한 높이에서 이만큼 안에서 걸렸으면 바로 닿은 것으로 본다: 헛걸림이었어도 이만큼 위에서 놓을 뿐이다"""
 BACK_MM = 3.0
 SAME_MM = 2.0
 """BACK_MM 올라갔다 다시 내려와 이 안에서 또 서면 닿은 것이다"""
@@ -638,7 +640,7 @@ class ToolGame(_Game):
 def touch_down(T_place: F, exit_to: Pose | None) -> Steps[float | None]:
     """쥔 블록이 탑에 닿을 때까지 천천히 내려간다: 닿은 높이 (T_place에서 위로 [mm]). 끝까지 가도 닿지 않으면 None이다.
 
-    지킴이가 한 번 선 것은 헛걸림일 수 있다: BACK_MM 올라갔다 다시 내려와, 같은 높이에서 또 서야 닿은 것이다."""
+    셈한 높이에서 먼 곳에 지킴이가 한 번 선 것은 헛걸림일 수 있다: BACK_MM 올라갔다 다시 내려와, 같은 높이에서 또 서야 닿은 것이다."""
     touching = [Contact(part="held", other=TOWER)]
 
     def at(up_mm: float) -> Pose:
@@ -660,7 +662,7 @@ def touch_down(T_place: F, exit_to: Pose | None) -> Steps[float | None]:
         if not down.tripped:
             return None
         rise = down.tcp.xyz_mm[2] - float(T_place[2, 3]) / MM
-        if first is not None and abs(rise - first) <= SAME_MM:
+        if abs(rise) <= TRUST_MM or (first is not None and abs(rise - first) <= SAME_MM):
             return rise
         first = rise
         yield from ask(

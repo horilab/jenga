@@ -314,12 +314,14 @@ def drive(steps, answer):
         return end.value
 
 
-@pytest.mark.parametrize("touch", [4.0, 1.2, -3.0])
-def test_descent_stops_where_the_block_touches(touch: float) -> None:
+@pytest.mark.parametrize("touch, downs", [(4.0, 2), (1.2, 1), (-1.6, 1), (-3.0, 2)])
+def test_descent_stops_where_the_block_touches(touch: float, downs: int) -> None:
+    """셈한 높이 가까이에서 걸렸으면 그것으로 되고, 멀면 같은 높이에서 한 번 더 걸려야 닿은 것이다. 늘 두 번 내려가면 블록마다 8초를 더 쓴다
+    (12-23 실물 빠르기 리허설 t3)."""
     air = Air(touch)
     air.z = tp.NEAR_MM
     assert drive(tp.touch_down(np.eye(4), None), air.answer) == pytest.approx(touch)
-    assert sum(isinstance(q, GuardedLine) for q in air.log) == 2  # 같은 높이에서 두 번
+    assert sum(isinstance(q, GuardedLine) for q in air.log) == downs
 
 
 def test_false_trip_in_the_air_is_not_a_touch() -> None:
