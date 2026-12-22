@@ -174,7 +174,7 @@ class Hunt(pt.Play):
         self.gone.add(block[:2])
         return True
 
-    def tool_turn(self, tries: int) -> bool:
+    def tool_turn(self, tries: int, need: int = 1) -> bool:
         return False
 
 
@@ -268,7 +268,7 @@ class Bench(pt.Play):
         self.tool.attempts.append(a)
         return a
 
-    def look_after_push(self, key: tuple[int, int]) -> None:
+    def look_after_push(self, keys: list[tuple[int, int]]) -> None:
         pass
 
     def take_out(self, name: str) -> bool:
@@ -283,7 +283,7 @@ def test_block_that_came_out_far_enough_is_pulled_though_the_push_was_cut_short(
 
 
 def test_block_that_was_sliding_is_pushed_on_at_once() -> None:
-    """12-23 리허설 e4: 10층이 25.9 mm 나온 채 밀기가 막히자 버리고 판이 끝났다. 그만큼으로는 맨 손가락이 못 문다 (32 mm부터): 도구를 쥔
+    """12-23 리허설 e4: 10층이 25.9 mm 나온 채 밀기가 막히자 버리고 판이 끝났다. 그만큼으로는 맨 손가락이 못 문다 (26 mm부터): 도구를 쥔
     채 이어서 더 민다."""
     play = Bench({(10, 0): [("blocked", 25.9), ("out", 38.0)], (9, 0): [("out", 38.0)]})
     assert play.tool_turn(tries=5)
@@ -297,6 +297,26 @@ def test_three_tight_blocks_do_not_end_the_run() -> None:
     assert play.tool_turn(tries=5)
     assert play.log == ["받음 1", *(f"밀기 {k}" for k in (12, 11, 10, 9)), "돌려줌", "빼기 9"]
     assert play.result.tries == 4
+
+
+def test_blocks_that_are_needed_are_all_pushed_in_one_hand_over() -> None:
+    """도구를 건네받을 때마다 사람이 세 번 누른다: 놓을 블록이 둘이면 둘 다 밀어 낸 뒤 돌려준다. 나머지는 다음 보기 뒤에 도구 없이 뺀다."""
+    ends = {(12, 0): [("out", 38.0)], (9, 0): [("tight", 1.0)], (8, 0): [("out", 38.0)]}
+    play = Bench({**ends, (7, 0): [("out", 38.0)]})
+    assert play.tool_turn(tries=5, need=2)
+    assert play.log == ["받음 1", "밀기 12", "밀기 9", "밀기 8", "돌려줌", "빼기 12"]
+    assert play.result.pushed == ["jenga/탑/12/0", "jenga/탑/08/0"]
+    play.outs[(12, 0)] = 0.0  # 뺐다
+    assert play.ready() == [(8, 0, 1)] and not play.result.given
+    # 나와 있는 블록을 도구로 다시 밀지 않는다
+    assert [b[0] for b in play.untried()] == [7]
+
+
+def test_block_pushed_with_another_is_pulled_though_the_next_picture_misses_it() -> None:
+    play = Bench({(12, 0): [("out", 38.0)], (8, 0): [("out", 38.0)]})
+    assert play.tool_turn(tries=5, need=2)
+    play.g.ready_blocks = lambda: []
+    assert play.ready() == [(8, 0, 1)]
 
 
 def test_untried_blocks_are_worth_a_second_hand_over() -> None:

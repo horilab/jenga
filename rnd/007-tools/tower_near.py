@@ -306,7 +306,8 @@ def seam_offset(
         pair = [f for j in (k, k + 1) for f in faces[j]]
         lo = max(min(float(f[0] @ side) - f[1] for f in faces[j]) for j in (k, k + 1))
         hi = min(max(float(f[0] @ side) + f[1] for f in faces[j]) for j in (k, k + 1))
-        front = float(np.mean([f[0] @ d for f in pair])) + ahead_mm * 1e-3
+        # 밀려 있는 블록 하나가 앞면의 자리를 끌고 가지 않게 가운데 값으로 한다 (평균이면 12 mm 틀린 곳에서 줄을 찾는다)
+        front = float(np.median([f[0] @ d for f in pair])) + ahead_mm * 1e-3
         s = np.arange(lo + 2e-3, hi - 2e-3, 1e-3) + side_mm * 1e-3
         z = (heights[k] + heights[k + 1]) / 2 + offs * 1e-3
         pts = d * front + s[None, :, None] * side + z[:, None, None] * UP

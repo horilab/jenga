@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -295,6 +295,16 @@ class ToolWorld:
     def off(self, tcp: F) -> F:
         """팔 셈의 끝점 tcp에 섰을 때 실제로 벗어난 양 [m]."""
         return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp))
+
+    def apart(self, believed: Mapping[tuple[int, int], F], layer: int, tcp: F) -> F | None:
+        """팔 셈의 끝점 tcp에 섰을 때, 그 층 가까이의 탑이 믿는 자리(believed)에서 벗어나 보여야 하는 양 [m, 셀]: 가까이서 잰 값의 참값."""
+        keys = ((self.slot_of(i), T) for i, T in self.blocks.items())
+        off = [
+            T[:3, 3] - believed[k][:3, 3]
+            for k, T in keys
+            if k in believed and abs(k[0] - layer) < 4
+        ]
+        return np.median(off, axis=0) - self.off(tcp) if off else None
 
     def eye(self, T_cam: F, tcp: F) -> F:
         """팔 셈의 카메라 자리 T_cam일 때 실제 카메라 자리."""

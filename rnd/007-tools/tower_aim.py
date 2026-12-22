@@ -56,6 +56,8 @@ SPARE_MM = 3.0
 """재러 설 때 모서리를 읽히는 거리(`tower_near.CLEAR_MM`)보다 이만큼 더 멀리 둔다"""
 LIMIT_MM = 12.0
 """탑이 옆이나 앞뒤로 이보다 크게 벗어나 보이면 믿는 자리가 틀렸다 (팔만으로는 12-13 실물에서 가장 큰 것이 9 mm)"""
+SURE_MM = 14.0
+"""여기까지는 크게 벗어나 보여도 그 양은 맞다. 더 크면 재는 폭(`tower_near`: 옆 20, 앞뒤 15 mm)의 끝이라 얼마나 벗어났는지 모른다"""
 UP_LIMIT_MM = 6.0
 """위아래로 이보다 크면 잘못 잰 것이다: 쓰지 않는다 (12-13 실물에서 가장 큰 것이 3 mm)"""
 SHOTS = 4
@@ -67,6 +69,11 @@ ENOUGH_LAYERS, ENOUGH_SEAMS = 2, 3
 
 class Elsewhere(Exception):
     """탑이 믿는 자리에 없다: 그대로 들어가면 손가락으로 탑을 친다. 다시 둘러본다."""
+
+    def __init__(self, why: str, off: F | None = None) -> None:
+        super().__init__(why)
+        self.off = off
+        """잰 벗어남 [m, 셀]: 다시 둘러봐도 같으면 이만큼 옮긴다. 얼마나인지도 모르면 None이다"""
 
 
 def hand_eye() -> F:
@@ -196,13 +203,16 @@ def offset_of(near: tn.Near, d: F) -> F | None:
     """탑이 벗어나 보이는 양 [m, 셀]. 못 읽은 것은 0으로 둔다. 옆도 앞뒤도 못 읽었으면 None이다: 층 사이 줄은 탑이 옆으로 25 mm 옮겨져
     있어도 제자리로 읽힌다."""
     side, up, ahead = near.side_mm, near.up_mm, near.ahead_mm
-    if any(v is not None and abs(v) > LIMIT_MM for v in (side, ahead)):
-        raise Elsewhere(f"탑이 믿는 자리에서 옆으로 {side}, 앞뒤로 {ahead} mm 벗어나 보인다")
     if up is not None and abs(up) > UP_LIMIT_MM:
         up = None
     if side is None and ahead is None:
         return None
-    return (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
+    off = (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
+    most = max(abs(side or 0.0), abs(ahead or 0.0))
+    if most > LIMIT_MM:
+        far = f"탑이 믿는 자리에서 옆으로 {side}, 앞뒤로 {ahead} mm 벗어나 보인다"
+        raise Elsewhere(far, off if most <= SURE_MM else None)
+    return off
 
 
 def measure(tool: Any, blocks: Mapping[tuple[int, int], F], d: F, layer: int, tag: str) -> F | None:

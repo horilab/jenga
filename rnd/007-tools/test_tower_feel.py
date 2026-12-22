@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -442,12 +443,13 @@ def test_grip_nearer_to_the_end_keeps_the_gripper_farther_from_the_tower() -> No
 
 
 class Posed:
-    """잰 끝점을 정해 준 로봇."""
+    """잰 끝점을 정해 준 로봇. 관절 각 q는 5 ms마다 다음 것이 된다 (읽은 수로 세면 PC가 바쁠 때 덜 움직인 것처럼 보인다)."""
 
     def __init__(self, T: np.ndarray, q: list[list[float]] | None = None) -> None:
         self.T = T
         self.q = q or [[0.0] * 6]
-        self.reads = 0
+        self.start = time.monotonic()
+        self.at = 0
 
     @property
     def state(self):
@@ -456,8 +458,8 @@ class Posed:
         from horilab_msgs import Pose
 
         pose = Pose.from_matrix(self.T)
-        q = self.q[min(self.reads, len(self.q) - 1)]
-        self.reads += 1
+        self.at = min(int((time.monotonic() - self.start) / 5e-3), len(self.q) - 1)
+        q = self.q[self.at]
         tcp = Space(xyz_mm=pose.xyz_mm, quat_xyzw=pose.quat_xyzw)
         return Space(controller=Space(tcp=tcp, q_deg=q))
 
@@ -478,6 +480,6 @@ def test_settle_waits_until_the_joints_stop(tmp_path: Path) -> None:
     robot = Posed(np.eye(4), creep)
     arm = tool_arm(robot, tmp_path)
     assert arm.settle(window_s=0.05, limit_s=2.0, poll_s=0.005)
-    assert robot.reads > len(creep)
+    assert robot.at == len(creep) - 1
     moving = Posed(np.eye(4), [[0.0, 0.2 * k, 0.0, 0.0, 0.0, 0.0] for k in range(10_000)])
     assert not tool_arm(moving, tmp_path).settle(window_s=0.05, limit_s=0.2, poll_s=0.005)

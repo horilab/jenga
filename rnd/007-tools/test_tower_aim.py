@@ -64,15 +64,23 @@ def fixed(off_mm: Any) -> ArmError:
 
 
 class Tower:
-    """13층 탑에서 블록 하나가 나와 있다."""
+    """13층 탑에서 블록 하나(와 beside의 블록들)가 나와 있다."""
 
-    def __init__(self, key: tuple[int, int], sign: int, out_mm: float, error: ArmError) -> None:
+    def __init__(
+        self,
+        key: tuple[int, int],
+        sign: int,
+        out_mm: float,
+        error: ArmError,
+        beside: tuple[tuple[int, int], ...] = (),
+    ) -> None:
         self.world = FakeWorld(P)
         self.geom = TowerGeometry(P)
         self.key, self.sign = key, sign
         self.ids: dict[tuple[int, int], int] = {}
         for layer, index in self.geom.slots():
-            T = self.geom.T_cell_slot(layer, index, sign * out_mm * 1e-3 * ((layer, index) == key))
+            out = sign * out_mm * 1e-3 if (layer, index) in (key, *beside) else 0.0
+            T = self.geom.T_cell_slot(layer, index, out)
             self.ids[(layer, index)] = self.world.add(tp.level(T, layer))
         self.opened = 30.0
         self.taken = 0
@@ -142,6 +150,19 @@ def test_tower_is_measured_from_behind_the_grab_start(key, sign, eta, opened) ->
         assert near.side_mm == pytest.approx(float(want @ np.cross(UP, d)), abs=1.0)
         assert near.up_mm == pytest.approx(want[2], abs=1.0)
         assert near.ahead_mm == pytest.approx(float(want @ d), abs=2.0)
+
+
+@pytest.mark.parametrize("key", [(11, 0), (10, 0)])
+@pytest.mark.parametrize("eta", [1, -1])
+def test_other_blocks_that_stick_out_do_not_hide_the_height(key, eta) -> None:
+    """여러 층에서 가운데 블록이 밀려 있으면 그 층의 끝면 하나는 45 mm 뒤에 있다: 앞면의 자리를 평균으로 셈해 층 사이 줄이 둘만 읽혔고, 11층을
+    위아래로 재지 못한 채 물었다 (12-23 리허설 v2·v4·v5·v9)."""
+    beside = tuple((k, 0) for k in (11, 10, 9, 8) if k != key[0])
+    for off in OFFS:
+        t = Tower(key, 1, 45.0, fixed(off), beside=beside)
+        near = see(t, standing(t, eta))
+        assert near.up_mm == pytest.approx(-off[2], abs=1.0)
+        assert near.layers >= 2 and near.seams >= 3
 
 
 @pytest.mark.parametrize("key", [(11, 0), (10, 0)])
@@ -371,7 +392,12 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
     eye = Eye(tower, tcp)
     vars(arm).update(vars(eye))
     vars(arm).update(
-        grabs=Counter({tower.key: 1}), away=set(), unread=False, half=HALF, bare_us=20000.0
+        grabs=Counter({tower.key: 1}),
+        away=set(),
+        unread=False,
+        half=HALF,
+        bare_us=20000.0,
+        world=None,
     )
     vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
     slots = [
@@ -393,6 +419,24 @@ def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:
     # 다시 둘러본 뒤에도 잴 차례다 (건드리지 않았으니 한 번으로 치지 않는다)
     assert arm.grabs[t.key] == 0
     assert arm.before_grab(g, tcp) is None
+
+
+@pytest.mark.parametrize("off", [(13.0, 0.0), (0.0, -13.0)])
+def test_offset_that_is_still_there_after_looking_again_is_followed(off) -> None:
+    """다시 둘러봐도 그만큼 벗어나 보이면 팔이 그 자세에서 그만큼 틀리게 선 것이다: 셈한 자리로 가면 그만큼 어긋나게 문다. 재는 폭의 끝에
+    걸린 것(위의 25 mm)은 얼마나 벗어났는지 모르므로 따르지 않는다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    d = tp.facing(t.geom, tcp[:3, 2])
+    away = np.cross(UP, d) * off[0] + d * off[1]
+    for T in t.world.blocks.values():
+        T[:3, 3] += away * 1e-3
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    found = arm.before_grab(g, tcp)
+    assert found is not None
+    assert (found * 1e3)[:2] == pytest.approx(away[:2], abs=1.8)
 
 
 def test_tower_that_cannot_be_read_is_looked_at_again_once_in_a_run() -> None:

@@ -33,8 +33,10 @@ BY_PLACE_MM = (1.2, 1.2, 0.4)
 """자리가 100 mm 바뀌며 달라지는 양"""
 TILT_DEG = 0.3
 """손목 카메라가 캘리브레이션과 다르게 돌아가 있는 양"""
-SEEN_MM, SEEN_DEG = 1.5, 0.7
-"""사진 한 장으로 읽은 블록 하나의 흔들림"""
+SEEN_MM, SEEN_DEG = 2.0, 0.7
+"""사진 한 장으로 읽은 블록 하나의 흔들림 (실물 판 열 개에서 213번 읽어, 손으로 쌓은 탑의 어긋남까지 넣어 σ 2.1 ~ 2.4 mm)"""
+STACK_LAYER_MM, STACK_BLOCK_MM = 1.0, 0.5
+"""손으로 쌓은 탑에서 층마다, 블록마다 제자리에서 어긋난 양 (표준편차)"""
 
 FINGER_HALF_MM = 4.0
 FINGER_BACK_MM, FINGER_TIP_MM, FINGER_THICK_MM = 40.0, 5.0, 8.0
@@ -53,6 +55,18 @@ def rotation(axis: F, angle: float) -> F:
     n = axis / np.linalg.norm(axis)
     K = np.array([[0.0, -n[2], n[1]], [n[2], 0.0, -n[0]], [-n[1], n[0], 0.0]])
     return np.eye(3) + math.sin(angle) * K + (1.0 - math.cos(angle)) * K @ K
+
+
+def stacked_by_hand(
+    blocks: dict[int, F], slot_of: Callable[[int], tuple[int, int] | None], seed: int
+) -> None:
+    """가짜 탑을 사람이 쌓은 만큼 흩뜨린다: 층마다, 또 블록마다 옆으로 조금씩."""
+    rng = np.random.default_rng(seed + 2000)
+    layers = rng.normal(0.0, STACK_LAYER_MM * MM, (64, 2))
+    for i in sorted(blocks):
+        slot = slot_of(i)
+        if slot is not None:
+            blocks[i][:2, 3] += layers[slot[0]] + rng.normal(0.0, STACK_BLOCK_MM * MM, 2)
 
 
 @dataclass(frozen=True)

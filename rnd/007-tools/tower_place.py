@@ -95,9 +95,10 @@ FOLLOW_MM = 2.0
 PLACE_TRIES = 3
 
 # ---- 놓기 전에 가까이서 재기 ----
-PEEKS_MM = ((60.0, 45.0), (40.0, 54.0), (80.0, 28.0), (15.0, 40.0))
+PEEKS_MM = ((60.0, 60.0), (80.0, 60.0), (60.0, 45.0), (15.0, 40.0))
 """재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
-안 보인다. 든 블록이 화면 가운데 띠를 가리므로, 조금 떨어져 낮게 서야 층 넷과 층 사이 줄 셋이 보인다 (마지막 것은 위아래를 못 잰다)"""
+안 보인다. 든 블록이 화면 가운데 띠를 가리고 믿을 만한 끝면은 한 층 걸러 있어, 60 mm 낮게 서야 그런 층 둘이 띠 밑에 다 보인다: 리허설에서 선
+자리 15곳에 실물만큼 못 보는 카메라로 두 번씩 재어 30번 다 됐고, 45 mm 낮게는 21번이었다 (12-23)"""
 AIMS = 2
 """재러 서는 곳의 수: 한 곳에서 못 재면 다른 곳에서 한 번 더 잰다"""
 CLEAR_MM = 5.0
@@ -126,6 +127,13 @@ CHECK_VIEWS = ("01", "03", "04", "06")
 """민 뒤 탑이 옮겨졌는지 볼 둘레 자세 (12-12·13 실물 아홉 판: 이 넷으로 찾은 자리가 다 본 것과 0.8 mm·0.5° 안)"""
 AGAIN_TURN_DEG = 10.0
 """못 문 뒤 다시 본 블록이 믿는 블록보다 이만큼 넘게 돌아 있으면 그 블록이 아니다"""
+READ_MM = 10.0
+"""한 번 읽은 블록 자리가 믿던 자리에서 이보다 벗어나야 정말 옮겨진 것으로 본다. 그 안은 읽기의 흔들림이다: 실물 판 열 개에서 213번 읽어 σ 2.1 ~
+2.4 mm였고, 10 mm 넘게 벗어난 둘은 정말 밀려 있던 블록과 헛것이다"""
+LAYER_READ_MM = 5.0
+"""한 층에서 블록 둘 이상이 같은 쪽으로 이만큼 벗어나 읽히면 그 층이 옮겨진 것이다"""
+ENOUGH_READ = 4
+"""이만큼은 읽어야 이번 보기의 치우침(모든 블록이 같이 벗어난 양)을 뺀다"""
 BURIED = 0.5
 """떨어진 블록의 몸이 이 몫 넘게 믿는 탑의 블록 속이면 헛것이다: 블록 둘이 한곳에 있을 수 없다"""
 TOP_BURIED = 0.35
@@ -336,13 +344,49 @@ class ToolGame(_Game):
         slots = [flat(b, b.slot.layer) if b.slot is not None else b for b in state.slots]
         return state.model_copy(update={"slots": slots, "top": top})
 
+    def steady(self, seen: TowerState) -> TowerState:
+        """본 블록의 자리를 믿던 자리로 되돌린다. 정말 옮겨졌다고 할 만큼 벗어난 것만 읽은 자리로 둔다. 읽은 자리를 그대로 믿으면 층마다 자리가
+        2 ~ 4 mm씩 달라지고, 가까이서 잰 벗어남이 그만큼 틀린다 (12-23 리허설 w4·w9: 놓기 앞에서 4.7, 6.1 mm). 탑 전체의 자리는 본 블록을
+        다 모아 풀고 (`locate_tower`), 밀며 끌려간 층은 밀 때 가까이서 잰다."""
+        before = {b.slot.key(): b.pose.to_matrix() for b in self.state.slots if b.slot is not None}
+        was = {k: b for b in seen.slots if b.slot is not None for k in (b.slot.key(),)}
+
+        def believed(k: tuple[int, int]) -> F:
+            """믿던 자리. 없던 블록이면 그 층의 다른 블록들만큼 끌려간 제자리다."""
+            if k in before:
+                return before[k]
+            T = self.geom.T_cell_slot(*k)
+            beside = [before[j][:3, 3] - self.geom.slot_center(*j) for j in before if j[0] == k[0]]
+            T[:2, 3] += np.median(beside, axis=0)[:2] if beside else 0.0
+            return T
+
+        home = {k: believed(k) for k in was}
+        off = {k: (b.pose.to_matrix() - home[k])[:2, 3] / MM for k, b in was.items()}
+        if len(off) >= ENOUGH_READ:
+            same = np.median(list(off.values()), axis=0)
+            off = {k: v - same for k, v in off.items()}
+        moved = {k for k, v in off.items() if float(np.linalg.norm(v)) > READ_MM}
+        for layer in {k[0] for k in off}:
+            beside = {k: v for k, v in off.items() if k[0] == layer and k not in moved}
+            together = np.median(list(beside.values()), axis=0) if len(beside) > 1 else np.zeros(2)
+            if float(np.linalg.norm(together)) > LAYER_READ_MM:
+                moved |= beside.keys()
+
+        def kept(k: tuple[int, int], block: Block) -> Block:
+            out = float((home[k][:3, 3] - self.geom.slot_center(*k)) @ self.geom.axis(k[0])) / MM
+            pose = Pose.from_matrix(home[k])
+            return block.model_copy(update={"pose": pose, "protrusion_mm": out})
+
+        slots = [b if k in moved else kept(k, b) for k, b in was.items()]
+        return seen.model_copy(update={"slots": slots})
+
     def accept(
         self,
         state: TowerState,
         drop: frozenset[tuple[int, int]] = frozenset(),
         complete: bool | None = None,
     ) -> Steps[None]:
-        yield from super().accept(state, drop, complete)
+        yield from super().accept(self.steady(state), drop, complete)
         # 미는 것은 손가락이 아니라 도구다: 손가락으로 미는 자세가 이 탑 자리에 없어도, 물어 빼는 자세가 있으면 밀 수 있는 쪽으로
         # 둔다 (도구로 설 수 있는지는 `ToolArm.stands`가 그 자리에서 로봇에 묻는다)
         ways = frozenset((layer, index, sign) for layer, index, sign, _ in self.reach.grab)

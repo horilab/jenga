@@ -426,6 +426,77 @@ def test_heights_come_from_the_measured_thickness_not_from_the_photo() -> None:
     assert any(spot.layer == 14 for spot, _ in g.place_options(None, 1))
 
 
+# ---- 읽은 자리의 흔들림 ----
+
+
+def reading(g: tp.ToolGame, offs_mm: dict[tuple[int, int], tuple[float, float]]) -> tp.TowerState:
+    """본 블록들: 지금 믿는 자리에서 그만큼 벗어나 읽혔다."""
+    slots = []
+    for b in g.state.slots:
+        assert b.slot is not None
+        if b.slot.key() in offs_mm:
+            T = b.pose.to_matrix()
+            T[:2, 3] += np.array(offs_mm[b.slot.key()]) * 1e-3
+            slots.append(b.model_copy(update={"pose": Pose.from_matrix(T), "confidence": 0.5}))
+    return g.state.model_copy(update={"slots": slots, "top": [], "off_tower": []})
+
+
+def places(g: tp.ToolGame) -> dict[tuple[int, int], np.ndarray]:
+    return {
+        b.slot.key(): np.asarray(b.pose.xyz_mm, float) for b in g.state.slots if b.slot is not None
+    }
+
+
+@pytest.mark.parametrize("drag_mm", [(0.0, 0.0), (0.0, 5.0)])
+@pytest.mark.parametrize("bias_mm", [(0.0, 0.0), (1.4, -1.2)])
+def test_shaky_readings_do_not_bend_the_tower(
+    drag_mm: tuple[float, float], bias_mm: tuple[float, float]
+) -> None:
+    """실물 판 열 개에서 한 번 읽은 블록 자리는 반듯한 탑에서 σ 2.1 ~ 2.4 mm로 흔들렸다. 그것을 그대로 믿는 탑에 넣으면 층마다 자리가 달라져,
+    가까이서 잰 벗어남이 6 mm까지 틀렸다 (12-23 리허설 w4·w9). 밀며 끌려간 층은 밀 때 잰 만큼 옮겨진 채다."""
+    g = game()
+    drag(g, 9, *drag_mm)
+    before = places(g)
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        keys = rng.permutation(sorted(before))[:8]
+        noise = np.clip(rng.normal(0.0, 2.3, (8, 2)), -6.0, 6.0) + bias_mm
+        seen = {
+            (int(k), int(i)): (float(a), float(b))
+            for (k, i), (a, b) in zip(keys, noise, strict=True)
+        }
+        run(g.accept(reading(g, seen), complete=False), lambda q: Done())
+    after = places(g)
+    assert before.keys() == after.keys()
+    for k, at in after.items():
+        assert at == pytest.approx(before[k], abs=0.01), k
+
+
+def test_block_that_really_moved_is_where_it_is_read() -> None:
+    g = game()
+    before = places(g)
+    seen = {(9, 0): (14.0, 1.0), (7, 1): (0.5, 6.5), (7, -1): (-1.0, 7.0), (11, 1): (2.0, -4.0)}
+    still = {(13, 0): (1.0, -1.5), (12, 1): (-2.0, 0.5), (10, -1): (0.5, 1.0), (8, 0): (-1.0, 0.0)}
+    run(g.accept(reading(g, seen | still), complete=False), lambda q: Done())
+    after = places(g)
+    # 홀로 14 mm, 한 층에서 둘이 같은 쪽으로 6.5 mm 벗어나 읽힌 것은 옮겨진 것이고, 홀로 4 mm는 흔들림이다
+    moved = {k: seen[k] for k in ((9, 0), (7, 1), (7, -1))}
+    for k, at in after.items():
+        assert (at - before[k])[:2] == pytest.approx(moved.get(k, (0.0, 0.0)), abs=0.01), k
+
+
+def test_block_read_where_none_was_believed_stands_with_its_layer() -> None:
+    g = game()
+    drag(g, 9, 0.0, 5.0)
+    seen = reading(g, {(11, 0): (2.0, -2.5)})
+    want = places(g)[(11, 0)]
+    g.state = g.state.model_copy(
+        update={"slots": [b for b in g.state.slots if b.slot is None or b.slot.key() != (11, 0)]}
+    )
+    run(g.accept(seen, complete=False), lambda q: Done())
+    assert places(g)[(11, 0)] == pytest.approx(want, abs=0.01)
+
+
 # ---- 밀 블록 ----
 
 
@@ -559,8 +630,8 @@ def test_real_looks_give_blocks_to_push_and_deep_spots(path: Path) -> None:
             for s, eta in g.ways(layer, index)
             if s == sign
         ]
-        # 먼저 놓는 가운데 자리: 셈으로는 8.2 mm이고, 실물에서 본 탑은 맨 위층이 고르지 않아 7.1 ~ 7.5 mm다
-        assert max(o.margin for o in options) >= 7e-3
+        # 가운데 자리는 8.2, 옆 자리는 6.2 mm다 (이 기록들은 가운데에 놓는 자세가 없는 탑 자리도 있던 옛 자세 표로 돌았다)
+        assert max(o.margin for o in options) >= 6.2e-3
 
 
 def test_play_keeps_the_grip_that_was_used_until_the_block_is_down(tmp_path: Path) -> None:
@@ -833,12 +904,12 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
         def candidates(self) -> list[tuple[int, int, int]]:
             return [(11, 0, 1)]
 
-        def push_some(self, todo, tries):
+        def push_some(self, todo, tries, need=1):
             self.result.tries += 1
             self.g.engine.touch(self.g.turn, (11, 0), self.g.state)
-            return pt.Attempt(11, 0, 1, "out")
+            return [pt.Attempt(11, 0, 1, "out")]
 
-        def look_after_push(self, key) -> None:
+        def look_after_push(self, keys) -> None:
             pass
 
     replies: dict[type, object] = {
