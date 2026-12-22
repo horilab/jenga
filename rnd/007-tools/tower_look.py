@@ -23,7 +23,6 @@ import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더
 from dry_run import grab_steps, place_steps  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 from tower_place import (  # pyright: ignore[reportMissingImports]
-    FINGER_MM,
     ToolGame,
     level,
     pull_at,
@@ -57,8 +56,11 @@ VIEWS = ("03", "04", "01", "05", "08", "06", "02", "07")
 """보는 차례: 둘레/03은 실물 판 열 개에서 블록이 늘 가장 많이 보인 곳(6 ~ 9개), 둘레/04는 03에서 안 보이는 두 쪽이 보이는 곳이다"""
 AGREE_MM, AGREE_DEG = 6.0, 4.0
 """두 방법으로 푼 탑 자리가 이 안이면 맞은 것이다 (실물 판 열 개의 둘레/03·04: 4.9 mm·3.1° 안)"""
-ROOM_MM = 6.0
-"""나온 끝을 물 때 손가락과 탑 옆면 사이에 남길 틈"""
+NEED_MM = 32.0
+"""맨 손가락으로 물어 빼려면 나와 있어야 하는 길이. 이보다 짧으면 물러 들어가는 그리퍼 몸(랙 집)이 두 층 아래 블록에 걸린다: 11층과 10층
+가운데 둘 다 29 mm는 안 되고 32 ~ 59 mm는 된다 (12-23 시뮬레이션 컨트롤러에 물음, 실물 탑 자리)"""
+SEEN_MM = 2.0
+"""깊이로 잰 나온 길이의 틀림 (12-05 실물 사진: 40 mm를 40 ~ 41로 읽음). 짧은 것은 길을 볼 때(`secure`) 걸러진다"""
 OUT_MM = 38.0
 """아직 안 민 블록은 이만큼 밀려 나온 것으로 두고 무는 길을 본다"""
 
@@ -93,8 +95,8 @@ class QuickGame(ToolGame):
         """보기 자세 → 거기서 마지막으로 깊이로 푼 탑 자리"""
         self.stacked: float | None = None
         """마지막 깊이 장에서 센, 탑 위에 놓인 블록 수"""
-        self.secured: set[str] = set()
-        """탑이 지금 그대로일 때 되는 것을 확인한 자세"""
+        self.secured: set[tuple[str, int]] = set()
+        """탑이 지금 그대로일 때 되는 것을 확인한 (자세, 블록이 나온 길이 [mm])"""
         self.secured_for: object = None
 
     # ---- 보기 ----
@@ -249,8 +251,8 @@ class QuickGame(ToolGame):
     # ---- 나와 있는 블록 ----
 
     def need_mm(self) -> float:
-        """맨 손가락으로 물려면 나와 있어야 하는 길이 [mm]."""
-        return self.p.extract.grip_from_end / MM + FINGER_MM + ROOM_MM
+        """맨 손가락으로 물어 빼려면 나와 있어야 하는 길이 [mm]."""
+        return NEED_MM
 
     def ready_blocks(self) -> list[tuple[int, int, int]]:
         """이미 나와 있어 도구 없이 뺄 수 있는 블록 (층, 자리, 나온 쪽): 위층부터. 뺄 수 없는 것은 까닭을 말한다."""
@@ -261,7 +263,7 @@ class QuickGame(ToolGame):
             why = ""
             if self.believed(key) is None:
                 continue
-            if out.out_mm < need:
+            if out.out_mm < need - SEEN_MM:
                 why = f"{need:.0f} mm는 나와야 문다"
             elif key not in legal:
                 why = "규칙이 허락하지 않는 층이다"
@@ -287,27 +289,39 @@ class QuickGame(ToolGame):
         self.tcps = {k: v for k, v in self.tcps.items() if k not in gone}
         self._spots = None
 
-    def check(self, name: str, dry: Callable[[], str]) -> bool:
-        if name in self.secured:
+    def check(self, name: str, out: float, dry: Callable[[], str]) -> bool:
+        key = (name, round(out))
+        if key in self.secured:
             return True
         why = dry()
         if why:
             self.say(f"{name.removeprefix('jenga/')}: 지금 탑에서는 안 된다 ({why})")
             self.lose_poses([name])
             return False
-        self.secured.add(name)
+        self.secured.add(key)
         return True
 
-    def secure(self, layer: int, index: int, sign: int) -> bool:
+    def secure(self, layer: int, index: int, sign: int, pushed: bool = True) -> bool:
         """이 블록을 sign 쪽에서 물어 빼 위에 놓기까지를 움직이지 않고 해 본다 (`dry_run`): 되는 길이 하나는 있어야 참이다. 안 되는
-        자세는 이 탑 자리에서 뺀다."""
+        자세는 이 탑 자리에서 뺀다. pushed가 참이면 도구로 다 민 다음을 보고, 거짓이면 지금 나온 만큼으로 본다 (사람이 짧게 밀어 둔 블록은
+        그리퍼가 아래층에 걸린다). 거짓으로 봐서 안 되면 자세는 그대로 둔다: 더 밀면 되는 것이다."""
+        before = self.reach, self.tcps
+        out = self.out_mm(layer, index, sign)
+        if self.secure_at(layer, index, sign, max(OUT_MM, out) if pushed else out):
+            return True
+        if not pushed:
+            self.reach, self.tcps = before
+            self._spots = None
+        return False
+
+    def secure_at(self, layer: int, index: int, sign: int, out: float) -> bool:
+        """out [mm] 나와 있을 때."""
         now = (self.p.tower, tuple(tuple(b.pose.xyz_mm) for b in self.state.top))
         if now != self.secured_for:
             self.secured, self.secured_for = set(), now
         T = self.believed((layer, index))
         if T is None:
             return False
-        out = max(OUT_MM, self.out_mm(layer, index, sign))
         T = moved(T, self.geom.axis(layer) * (sign * (out - self.out_mm(layer, index, sign)) * MM))
         params = pull_at(self.p, out)
         for eta in (1, -1):
@@ -317,7 +331,7 @@ class QuickGame(ToolGame):
                 tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
                 name = slot_name(layer, index)
                 steps = grab_steps(params, self.geom, layer, sign, eta, T, tool_x, name)
-                if not self.check(grab, lambda g=grab, s=steps: self.dry_grab(g, s)):
+                if not self.check(grab, out, lambda g=grab, s=steps: self.dry_grab(g, s)):
                     break
                 held = self.expected_held(layer, index, sign, eta, T)
                 spot, e = next(iter(self.place_options(held, eta)))
@@ -325,7 +339,9 @@ class QuickGame(ToolGame):
                 tcp = self.tcps.get(start)
                 known = None if tcp is None else place_steps(self.p, spot, held, tcp)
                 hover, steps = (None, []) if known is None else known
-                if self.check(start, lambda n=start, h=hover, s=steps: self.dry_place(n, h, s)):
+                if self.check(
+                    start, out, lambda n=start, h=hover, s=steps: self.dry_place(n, h, s)
+                ):
                     return True
         return False
 

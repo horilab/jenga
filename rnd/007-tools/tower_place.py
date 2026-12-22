@@ -378,7 +378,7 @@ class ToolGame(_Game):
     def ready_blocks(self) -> list[tuple[int, int, int]]:
         return []
 
-    def secure(self, layer: int, index: int, sign: int) -> bool:
+    def secure(self, layer: int, index: int, sign: int, pushed: bool = True) -> bool:
         return True
 
     def let_go(self, name: str) -> Steps[None]:

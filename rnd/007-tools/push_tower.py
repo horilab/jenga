@@ -233,7 +233,7 @@ AT_LEAST, ENOUGH = 3, 6
 CARRIED = ("tight", "dragged", "slid")
 """위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다"""
 CUT_SHORT = ("blocked", "guard", "blind")
-"""블록이 아니라 로봇이나 사진 탓에 도중에 그친 판정: 다른 블록을 다 해 본 뒤 한 번 더 민다"""
+"""블록이 아니라 로봇이나 사진 탓에 도중에 그친 판정: 한 번 더 민다"""
 BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
@@ -1152,7 +1152,7 @@ class Play:
         """게임의 단계 생성기를 끝까지 돌린다 (물음마다 moves.jsonl에 남는다)"""
         self.result = Result()
         self.stuck: set[tuple[int, int]] = set()
-        """밀어 보았지만 다 나오지 않은 블록: 다음에는 다른 것을 먼저 민다"""
+        """밀어 보았지만 다 나오지 않았거나, 밀어 냈지만 못 뺀 블록: 도구로 다시 밀지 않는다"""
         self.carried: set[tuple[int, int]] = set()
         """밀 때 위층이나 탑을 끌고 간 블록: 다시 건드리지 않는다"""
         self.left: list[tuple[int, int, int]] = []
@@ -1169,7 +1169,7 @@ class Play:
         reachable = {k for k in g.reach.removable() if g.ways(*k)} - self.carried
         legal = g.engine.candidates(g.turn, g.state, reachable)
         out = []
-        order = sorted(legal, key=lambda k: (k in self.stuck, k[1] != 0, self.lands(*k), -k[0]))
+        order = sorted(legal, key=lambda k: (k[1] != 0, self.lands(*k), -k[0]))
         for layer, index in order:
             signs = {s for s, _ in g.ways(layer, index)}
             sign = next(
@@ -1306,11 +1306,16 @@ class Play:
         more = [b for k, b in before.items() if k not in keys and self.g.believed(k) is not None]
         return [b for b in seen + more if self.fails[b[:2]] < PULLS and b[:2] not in self.carried]
 
+    def untried(self) -> list[tuple[int, int, int]]:
+        """도구로 아직 밀어 보지 않은 후보."""
+        return [b for b in self.candidates() if b[:2] not in self.stuck]
+
     def tool_turn(self, tries: int) -> bool:
-        """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 밀 것이 없으면 거짓이다."""
+        """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 해 볼 것이 없으면 거짓이다: 아직 안 밀어 본 블록과 시도가 남았으면
+        하나도 안 나왔어도 참이다."""
         g = self.g
         # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
-        picks = (b for b in self.candidates() if g.secure(*b))
+        picks = (b for b in self.untried() if g.secure(*b))
         todo = list(islice(picks, 1))
 
         def more() -> None:
@@ -1334,7 +1339,7 @@ class Play:
         self.tool.give_back()
         if pushed is None:
             self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
-            return False
+            return self.result.tries < tries and bool(self.untried())
         self.result.pushed.append(slot_name(pushed.layer, pushed.index))
         key, name = (pushed.layer, pushed.index), f"{pushed.layer}층 {pushed.index:+d}"
         self.one("다시 보기", lambda: self.look_after_push(key))
@@ -1354,8 +1359,9 @@ class Play:
         layer, index, sign = block
         name = f"{layer}층 {index:+d}"
         self.fails[(layer, index)] += 1
-        if (layer, index) not in g.engine.candidates(g.turn, g.state) or not g.secure(*block):
-            self.tool.note(f"{name}: 이 탑 자리에서는 빼서 놓을 길이 없다")
+        legal = (layer, index) in g.engine.candidates(g.turn, g.state)
+        if not legal or not g.secure(*block, pushed=False):
+            self.tool.note(f"{name}: 이만큼 나온 채로는 빼서 놓을 길이 없다")
             self.fails[(layer, index)] = PULLS
             return False
         g.engine.touch(g.turn, (layer, index), g.state)
@@ -1374,8 +1380,8 @@ class Play:
         g.retries = 0
 
     def push_some(self, todo: list[tuple[int, int, int]], tries: int) -> Attempt | None:
-        """차례대로 밀어, 맨 손가락으로 물 수 있을 만큼 나온 첫 블록을 낸다 (다 밀지 못하고 그쳤어도). 도중에 그친 것은 다른 블록을 다 해 본
-        뒤 한 번 더 민다. 도구는 쥔 채다."""
+        """차례대로 밀어, 맨 손가락으로 물 수 있을 만큼 나온 첫 블록을 낸다 (다 밀지 못하고 그쳤어도). 도중에 그친 것은 한 번 더 민다:
+        미끄러지던 것은 바로, 꿈쩍 안 한 것은 다른 블록을 다 해 본 뒤에. 도구는 쥔 채다."""
         g = self.g
         queue, again = deque(todo), set[tuple[int, int]]()
         while queue and self.result.tries < tries:
@@ -1388,20 +1394,23 @@ class Play:
             tried = any(t.steps for t in self.tool.attempts[before:])
             self.result.tries += tried
             verdict = a.verdict if isinstance(a, Attempt) else "blocked"
+            out = g.out_mm(layer, index, sign)
             if verdict == "stopping":
                 raise Interrupted("끄기 신호")
             if verdict in CARRIED:
                 self.carried.add(key)
-            elif isinstance(a, Attempt) and tried:
-                out = g.out_mm(layer, index, sign)
-                if verdict == "out" or out >= g.need_mm():
-                    if verdict != "out":
-                        self.tool.note(f"{name}: 다 밀지는 못했지만 {out:.0f} mm 나왔다: 뺀다")
-                    return a
+            elif isinstance(a, Attempt) and tried and (verdict == "out" or out >= g.need_mm()):
+                if verdict != "out":
+                    self.tool.note(f"{name}: 다 밀지는 못했지만 {out:.0f} mm 나왔다: 뺀다")
+                return a
             self.stuck.add(key)
             if tried and verdict in CUT_SHORT and key not in again:
                 again.add(key)
-                queue.append(block)
+                if out >= tf.SLIDING_MM:
+                    self.tool.note(f"{name}: {out:.0f} mm 나온 채 그쳤다: 이어서 민다")
+                    queue.appendleft(block)
+                else:
+                    queue.append(block)
         return None
 
     def take_out(self, name: str) -> bool:

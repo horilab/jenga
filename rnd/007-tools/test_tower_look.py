@@ -197,7 +197,7 @@ def test_block_pushed_out_by_hand_is_ready_to_pull() -> None:
 
 
 def test_block_the_robot_cannot_take_is_told_and_left() -> None:
-    world = World({(8, 0): -38.0, (11, 0): 18.0})
+    world = World({(8, 0): -38.0, (11, 0): 27.0})
     g = quick(world)
     look(g, world)
     assert g.ready_blocks() == []
@@ -244,6 +244,28 @@ def test_pose_that_cannot_be_reached_is_replaced_before_the_block_is_in_the_hand
     world.closed = {"jenga/잡기/11/0/+/옆-"}
     g.secured.clear()
     assert not g.secure(11, 0, 1)
+
+
+def test_block_pushed_by_hand_is_checked_as_far_as_it_is_out() -> None:
+    """12-23 리허설 e1: 24 mm 나온 블록을 도구로 민 것처럼 38 mm로 보고 된다고 했다. 실제로는 그리퍼가 아래층에 걸려 두 번 헛손질했다."""
+    world = World({(11, 0): 24.0, (10, 0): 38.0})
+    g = quick(world)
+    look(g, world)
+    outs: list[float] = []
+
+    def dry_grab(name: str, steps: Any) -> str:
+        bite = steps[1].to.to_matrix()[:3, 3]
+        face = g.geom.slot_center(11, 0) + g.geom.axis(11) * P.block.length / 2
+        outs.append(round(float((bite - face) @ g.geom.axis(11)) * 1e3))
+        return "걸린다" if outs[-1] < 20 else ""
+
+    g.dry_grab = dry_grab
+    ways = g.ways(11, 0)
+    assert not g.secure(11, 0, 1, pushed=False)
+    assert all(out < 20 for out in outs)
+    # 지금 길이로 안 되는 것이지 자세가 못 쓰는 것이 아니다: 도구로 더 밀어 내면 된다
+    assert g.ways(11, 0) == ways and g.secure(11, 0, 1)
+    assert outs[-1] == pytest.approx(29.0, abs=1.5)  # 38 mm 나온 블록의 끝에서 9 mm
 
 
 # ---- 다시 보기 ----

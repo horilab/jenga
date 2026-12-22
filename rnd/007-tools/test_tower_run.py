@@ -171,9 +171,9 @@ class Bench(pt.Play):
             engine=Space(attempts_left=lambda turn: 3),
             secure=self.secure,
             out_mm=lambda layer, index, sign: self.outs[(layer, index)],
-            need_mm=lambda: 22.0,
+            need_mm=lambda: 32.0,
             believed=lambda key: 1,
-            ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 22.0],
+            ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 32.0],
         )
         tool: Any = Space(
             note=lambda _: None,
@@ -185,7 +185,7 @@ class Bench(pt.Play):
         )
         super().__init__(g, tool, lambda steps: None)
 
-    def secure(self, layer: int, index: int, sign: int) -> bool:
+    def secure(self, layer: int, index: int, sign: int, pushed: bool = True) -> bool:
         self.checked.append((layer, index))
         return True
 
@@ -214,10 +214,17 @@ class Bench(pt.Play):
 
 
 def test_block_that_came_out_far_enough_is_pulled_though_the_push_was_cut_short() -> None:
-    """12-23 리허설 e4: 10층이 25.9 mm 나온 채 밀기가 막히자, 맨 손가락으로 뺄 수 있는 블록(22 mm)을 버리고 판이 끝났다."""
-    play = Bench({(10, 0): [("blocked", 25.9)], (9, 0): [("out", 38.0)]})
+    play = Bench({(10, 0): [("blocked", 33.0)], (9, 0): [("out", 38.0)]})
     assert play.tool_turn(tries=5)
     assert play.log == ["받음 1", "밀기 10", "돌려줌", "빼기 10"]
+
+
+def test_block_that_was_sliding_is_pushed_on_at_once() -> None:
+    """12-23 리허설 e4: 10층이 25.9 mm 나온 채 밀기가 막히자 버리고 판이 끝났다. 그만큼으로는 맨 손가락이 못 문다 (32 mm부터): 도구를 쥔
+    채 이어서 더 민다."""
+    play = Bench({(10, 0): [("blocked", 25.9), ("out", 38.0)], (9, 0): [("out", 38.0)]})
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "밀기 10", "밀기 10", "돌려줌", "빼기 10"]
 
 
 def test_three_tight_blocks_do_not_end_the_run() -> None:
@@ -227,6 +234,18 @@ def test_three_tight_blocks_do_not_end_the_run() -> None:
     assert play.tool_turn(tries=5)
     assert play.log == ["받음 1", *(f"밀기 {k}" for k in (12, 11, 10, 9)), "돌려줌", "빼기 9"]
     assert play.result.tries == 4
+
+
+def test_untried_blocks_are_worth_a_second_hand_over() -> None:
+    """사람이 바로 눌러 셋만 확인했는데 셋 다 빡빡하면, 남은 시도로 다른 블록을 민다. 해 본 블록은 다시 고르지 않는다."""
+    blocks = {(k, 0): [("tight", 1.0)] for k in (12, 11, 10, 9)}
+    play = Bench({**blocks, (8, 0): [("out", 38.0)]})
+    play.waits = False
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "밀기 12", "밀기 11", "밀기 10", "돌려줌"]
+    play.log.clear()
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 4", "밀기 9", "밀기 8", "돌려줌", "빼기 8"]
 
 
 def test_push_cut_short_is_tried_once_more_after_the_others() -> None:
@@ -246,8 +265,8 @@ def test_tries_are_never_more_than_asked() -> None:
 
 
 def test_block_that_carries_the_tower_is_left_alone_even_when_it_sticks_out() -> None:
-    """위층을 끌고 온 블록은 22 mm 넘게 나와 있어도 뽑지 않는다: 뽑으면 위층이 같이 온다."""
-    play = Bench({(12, 0): [("dragged", 24.0)], (11, 0): [("tight", 1.0)]})
+    """위층을 끌고 온 블록은 물 만큼 나와 있어도 뽑지 않는다: 뽑으면 위층이 같이 온다."""
+    play = Bench({(12, 0): [("dragged", 34.0)], (11, 0): [("tight", 1.0)]})
     assert not play.tool_turn(tries=5)
     assert play.ready() == [] and play.candidates() == []
 
@@ -267,7 +286,7 @@ def test_person_who_is_quick_does_not_wait_for_the_other_blocks_to_be_checked() 
 def test_broken_check_while_the_person_waits_does_not_drop_the_tool() -> None:
     play = Bench({(12, 0): [("out", 38.0)], (11, 0): [("out", 38.0)]})
 
-    def secure(layer: int, index: int, sign: int) -> bool:
+    def secure(layer: int, index: int, sign: int, pushed: bool = True) -> bool:
         if layer == 11:
             raise Refused(Named(name="x"), "bad_state", BROKEN)  # type: ignore[arg-type]
         return True
