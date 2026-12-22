@@ -11,6 +11,8 @@ records/games/…_sim-<이름>이다.
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
 import time
@@ -64,21 +66,38 @@ start_timeout_s = 60.0
 """
 
 
+DOORS = (7460, 5610, 5710)
+"""라우터, 시뮬레이션 서버, 컨트롤러의 문 (판마다 번호를 더한다)"""
+
+
+def free_from(k: int) -> int:
+    """k부터 세어, 세 문이 다 비어 있는 첫 번호: 다른 묶음이 돌고 있어도 그 컨트롤러에 붙지 않는다 (12-23: 두 묶음이 서로 조종권을 빼앗았다)."""
+    while True:
+        try:
+            for door in DOORS:
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", door + k))
+            return k
+        except OSError:
+            k += 1
+
+
 def main(cases: list[str]) -> int:
     pace, speed = "fast", 100
     if cases and cases[0] == "--real-pace":
         pace, speed, cases = "real", 50, cases[1:]
-    first = 0 if pace == "fast" else 20  # 빠른 리허설과 나란히 돌릴 수 있게 문을 따로 쓴다
     OUT.mkdir(parents=True, exist_ok=True)
     running = []
-    for k, case in enumerate(cases, first):
+    k = os.getpid() % 16 * 6 - 1  # 같은 때 띄운 묶음은 다른 번호에서 시작한다
+    for case in cases:
+        k = free_from(k + 1)
         name, _, args = case.partition("=")
         cmd = ["python", "-X", "utf8", (HERE / "push_tower.py").as_posix(), *args.split()]
         text = STACK.format(
             name=name,
-            router=7460 + k,
-            sim=5610 + k,
-            api=5710 + k,
+            router=DOORS[0] + k,
+            sim=DOORS[1] + k,
+            api=DOORS[2] + k,
             pace=pace,
             speed=speed,
             cmd=json.dumps(cmd, ensure_ascii=False),

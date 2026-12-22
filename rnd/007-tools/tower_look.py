@@ -95,6 +95,10 @@ class QuickGame(ToolGame):
         """보기 자세 → 거기서 마지막으로 깊이로 푼 탑 자리"""
         self.stacked: float | None = None
         """마지막 깊이 장에서 센, 탑 위에 놓인 블록 수"""
+        self.clouds: list[tuple[F, td.Place]] = []
+        """마지막 보기의 깊이 장들: (점들, 거기서 푼 탑 자리)"""
+        self.fell: list[Pose] = []
+        """위에 놓았다고 믿었는데 마지막 보기에서 그 자리에 없던 블록 (떨어졌다)"""
         self.secured: set[tuple[str, int]] = set()
         """탑이 지금 그대로일 때 되는 것을 확인한 (자세, 블록이 나온 길이 [mm])"""
         self.secured_for: object = None
@@ -126,13 +130,14 @@ class QuickGame(ToolGame):
         for out in td.sticking_out(points, place, self.geom.layers):
             self.outs[(out.layer, out.index)] = out
         self.stacked = td.on_top(points, place, self.geom.layers)
+        self.clouds.append((points, place))
         return place
 
     def look_around(self) -> Steps[TowerState]:
         """한 곳씩 보며, 두 방법으로 푼 탑 자리가 맞으면 그만 본다 (`_Game.look_around`와 같은 일을 한다: 탑이 믿는 자리에서 벗어났으면
         탑 자리와 응용 자세를 옮긴다)."""
         margins = TOUR_MARGINS if self.tower_scene else None
-        self.outs = {}
+        self.outs, self.clouds = {}, []
         blocks: list[Block] = []
         found: Located | None = None
         depths: list[td.Place] = []
@@ -222,6 +227,26 @@ class QuickGame(ToolGame):
         yield from super().accept(state, drop, complete)
         if self.outs:
             yield from self.put_outs()
+        yield from self.drop_fallen()
+
+    def drop_fallen(self) -> Steps[None]:
+        """위에 놓았다고 믿는 블록이 그 자리에 없으면 (떨어졌다) 믿는 탑에서 뺀다. 한 장에서라도 있으면 있는 것이다."""
+        self.fell, kept = [], []
+        for block in self.state.top:
+            T = block.pose.to_matrix()
+            seen = {
+                td.is_there(points, place, T, self.geom.layers) for points, place in self.clouds
+            }
+            if False in seen and True not in seen:
+                self.fell.append(block.pose)
+                where = [round(v) for v in block.pose.xyz_mm]
+                self.say(f"위에 놓은 블록이 그 자리에 없다: 떨어졌다 ({where} mm)")
+            else:
+                kept.append(block)
+        self.clouds = []
+        if self.fell:
+            self.state = self.state.model_copy(update={"top": kept})
+            yield from ask(game_scene(self.state, self.p), Done)
 
     def put_outs(self) -> Steps[None]:
         """깊이로 찾은 나온 블록을 믿는 탑과 장면에 넣는다. 인식이 그 블록을 "떨어진 블록"으로 읽었으면 그것은 같은 블록이다."""

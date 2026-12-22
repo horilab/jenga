@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import replay_look as rl  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_look as tl  # pyright: ignore[reportMissingImports]
-from test_tower_depth import X, Y, seen  # pyright: ignore[reportMissingImports]
+from test_tower_depth import X, Y, seen, slot  # pyright: ignore[reportMissingImports]
 from test_tower_place import PLACES, RULES, P, records  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, run
@@ -214,6 +214,27 @@ def test_model_reading_the_same_block_as_fallen_is_not_an_obstacle() -> None:
     g.state = g.state.model_copy(update={"off_tower": [Block(pose=Pose.from_matrix(T))]})
     run(g.put_outs(), world.answer)
     assert g.state.off_tower == []
+
+
+# ---- 위에 놓은 블록 ----
+
+
+def test_laid_block_that_fell_is_not_counted_on_top() -> None:
+    """놓은 뒤 떨어진 블록을 위에 있는 것으로 세어, 셋째가 떨어져도 넷을 올렸다고 답했다 (12-23 실물처럼 틀리는 리허설 e0 ~ e5)."""
+    world = World(above=[(14, 1, 11.0)])
+    g = quick(world)
+    look(g, world)
+    stands, fell = (Pose.from_matrix(slot(14, i, 11.0)) for i in (1, -1))
+    g.state = g.state.model_copy(update={"top": [Block(pose=stands), Block(pose=fell)]})
+    g.hunting = False
+    look(g, world)
+    assert len(g.state.top) == 1 and g.state.top[0].pose.xyz_mm == pytest.approx(
+        stands.xyz_mm, abs=6.0
+    )
+    assert [p.xyz_mm for p in g.fell] == [fell.xyz_mm]
+    assert any("떨어졌다" in text for text in g.said)
+    look(g, world)
+    assert g.fell == [] and len(g.state.top) == 1
 
 
 # ---- 쓸 자세만 길까지 ----

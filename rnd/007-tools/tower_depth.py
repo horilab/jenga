@@ -197,6 +197,34 @@ def on_top(points: F, place: Place, layers: int = 13) -> float:
     return len(cells) * GRID_MM**2 / ((2 * HALF_MM + GRID_MM) * (WIDTH_MM + GRID_MM))
 
 
+THERE_CELLS = 0.3
+"""블록 윗면의 칸 가운데 이만큼은 읽혀야 있는지 없는지를 말한다"""
+
+
+def is_there(points: F, place: Place, T_block: F, layers: int = 13) -> bool | None:
+    """탑 위에 놓았다고 믿는 블록(자세 T_block, 셀 [m])이 정말 거기 있는가: 그 자리의 칸이 블록 윗면 높이로 읽히면 참, 거의 다 한 층쯤 아래로
+    읽히면 (떨어져 없다) 거짓이다. 덜 보이거나 섞여 있으면 None이다: 없다고 하지 않는다."""
+    d = points - T_block[:3, 3] * 1e3
+    along, aside = d @ T_block[:3, 0], d @ T_block[:3, 1]
+    inside = (np.abs(along) < HALF_MM - 6.0) & (np.abs(aside) < WIDTH_MM / 2 - 3.0)
+    layer = math.floor(float(T_block[2, 3]) * 1e3 / LAYER_MM) + 1
+    above = d[inside, 2] + float(T_block[2, 3]) * 1e3 - place.top_mm - (layer - layers) * LAYER_MM
+    at = np.stack([along[inside], aside[inside]], axis=1)
+    _, cell = np.unique(np.floor(at / GRID_MM).astype(np.int64), axis=0, return_inverse=True)
+    if not len(cell):
+        return None
+    order = np.argsort(above)
+    height = np.zeros(int(cell.max()) + 1)
+    height[cell[order]] = above[order]  # 칸마다 가장 높은 점
+    on = int((np.abs(height) < 6.0).sum())
+    under = int((height < -11.0).sum())
+    whole = (2 * HALF_MM - 12.0) * (WIDTH_MM - 6.0) / GRID_MM**2
+    if on + under < THERE_CELLS * whole:
+        return None
+    share = on / (on + under)
+    return True if share > 0.6 else False if share < 0.2 else None
+
+
 # ---- 나온 블록 ----
 GRID_MM = 3.0
 OUT_FROM_MM = 8.0

@@ -238,6 +238,8 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
+LAID_MM = 15.0
+"""없어진 블록의 믿는 자리가 놓은 자리에서 이만큼 안이면 그 블록이다 (새 층의 이웃은 31 mm 떨어져 있다)"""
 LOOKS, TAKES = 2, 2
 """첫 둘러보기와 도구 받기가 틀어지면 이만큼까지 해 본다"""
 AT_LEAST, ENOUGH = 3, 6
@@ -1262,6 +1264,8 @@ class Result:
     placed: list[str] = field(default_factory=list)
     given: list[str] = field(default_factory=list)
     """사람이 밀어 둔 블록 (로봇이 밀지 않았다)"""
+    fell: list[str] = field(default_factory=list)
+    """위에 놓았지만 다음 보기에서 그 자리에 없던 블록: placed에서 뺀다"""
     trouble: list[str] = field(default_factory=list)
     """막혀서 접은 일과 까닭"""
 
@@ -1292,6 +1296,8 @@ class Play:
         """도구를 받지 못하고 접은 횟수"""
         self.known: dict[tuple[int, int], tuple[int, int, int]] = {}
         """나와 있는 것을 본 적이 있는 블록: 다음 장에서 안 보여도 뺄 때까지 잊지 않는다"""
+        self.laid: dict[str, Pose] = {}
+        """위에 놓은 블록과 놓은 자리"""
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
@@ -1332,6 +1338,7 @@ class Play:
 
         self.run(steps())
         self.seen_drift = g.top_drift()
+        self.count_fallen(getattr(g, "fell", []))
         stacked = getattr(g, "stacked", None)
         self.tool.note(
             f"탑: 자리 {np.round(np.array(g.p.tower.center) * 1e3, 1).tolist()} mm,"
@@ -1339,6 +1346,22 @@ class Play:
             f"{'' if stacked is None else f' (깊이로 센 것 {stacked:.1f}개)'},"
             f" 떨어진 {len(g.state.off_tower)}개"
         )
+
+    def count_fallen(self, fell: list[Pose]) -> None:
+        """보기에서 제자리에 없던 블록을 놓은 수에서 뺀다."""
+
+        def apart(name: str, pose: Pose) -> float:
+            return math.dist(self.laid[name].xyz_mm, pose.xyz_mm)
+
+        for pose in fell:
+            name = min(self.laid, key=lambda n: apart(n, pose), default=None)
+            if name is None or apart(name, pose) > LAID_MM:
+                continue
+            del self.laid[name]
+            if name in self.result.placed:
+                self.result.placed.remove(name)
+            self.result.fell.append(name)
+            self.tool.note(f"{name}: 위에 놓았지만 떨어졌다")
 
     def look_after_push(self, key: tuple[int, int]) -> None:
         """도구를 돌려준 뒤: 탑이 그 사이 옮겨졌는지만 본다. 밀며 위층을 끌고 간 만큼은 이미 재어 넣었으니 그만큼 더 달라 보여도 된다.
@@ -1600,6 +1623,7 @@ class Play:
             return False
         assert g.move.placed is not None
         self.result.placed.append(name)
+        self.laid[name] = g.state.top[-1].pose
         tool.note(f"{name}: 탑 위 {g.move.placed}에 놓았다")
         return True
 

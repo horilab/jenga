@@ -89,6 +89,30 @@ def test_one_view_gives_the_tower_place(view: str, above: str) -> None:
         assert td.on_top(points, p) == pytest.approx(len(TOPS[above]), abs=0.35)
 
 
+@pytest.mark.parametrize("view", list(EYES))
+@pytest.mark.parametrize("above", ["하나", "둘, 엇갈려", "둘, 카메라 쪽", "셋"])
+def test_block_believed_on_top_is_seen_there_or_not(view: str, above: str) -> None:
+    """위에 놓았다고 믿는 블록이 그 자리에 있는지: 있는 것을 없다고 하지 않고, 떨어져 없는 것은 둘레/03에서 없다고 안다. 4 mm·3° 비껴
+    앉았거나 장이 5 mm 낮게 읽혀도 그렇다."""
+    points, eye = seen(view, {}, above=TOPS[above], low_mm=5.0)
+    p = td.fit_place(points, eye, (X + 3.0, Y - 2.0, YAW + 1.0))
+    if p is None:
+        return
+    for k, i, out in TOPS[above]:
+        T = slot(k, i, out + 4.0, yaw=YAW + 3.0)
+        T[:3, 3] += slot(k, i)[:3, 1] * 4e-3
+        assert td.is_there(points, p, T) is not False
+        if view == "03" and k == 14:
+            assert td.is_there(points, p, slot(k, i, out)) is True
+        # 하나를 빼면 (떨어졌다) 그 자리에는 아래층 윗면만 보인다
+        gone = [b for b in TOPS[above] if b[0] <= k and b != (k, i, out)]
+        empty, eye = seen(view, {}, above=gone)
+        q = td.fit_place(empty, eye, (X + 3.0, Y - 2.0, YAW + 1.0))
+        assert q is None or td.is_there(empty, q, slot(k, i, out)) is not True
+        if view == "03" and q is not None:
+            assert td.is_there(empty, q, slot(k, i, out)) is False
+
+
 def found_in(outs: dict[tuple[int, int], float], **scene) -> dict[tuple[int, int], td.Out]:
     found: dict[tuple[int, int], td.Out] = {}
     for view in ("03", "04"):

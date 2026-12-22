@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 
+from horilab_msgs import Pose
 from horilab_robot import (
     Blocked,
     Checked,
@@ -184,6 +185,36 @@ def test_known_blocks_are_not_forgotten_and_two_places_are_looked_at_only_when_n
     play.play(tries=5, blocks=2)
     assert play.pulled == [a, b, hidden]
     assert play.looks == [True, False, True, True]
+
+
+def test_block_that_fell_after_it_was_laid_is_not_counted_and_the_run_goes_on() -> None:
+    """놓은 블록이 다음 보기에서 그 자리에 없으면 놓은 수에서 뺀다: 떨어진 것까지 세어 다 했다고 끝내지 않는다."""
+    laid = {"9층 +0": (14, 1), "8층 +0": (14, -1)}
+
+    def at(name: str) -> Pose:
+        return Pose(xyz_mm=[100.0, 40.0 * laid[name][1], 245.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
+
+    said: list[str] = []
+    g: Any = Space(
+        fell=[],
+        p=Space(tower=Space(center=(0.17, 0.196), yaw=0.0)),
+        state=Space(slots=[], top=[], off_tower=[]),
+        top_drift=lambda: None,
+        look_around=lambda: iter(()),
+        accept=lambda seen: iter(()),
+    )
+    play = pt.Play(g, Space(note=said.append), lambda steps: None)  # type: ignore[arg-type]
+    for name in laid:
+        play.result.placed.append(name)
+        play.laid[name] = at(name)
+    play.look()
+    assert play.result.placed == ["9층 +0", "8층 +0"] and play.result.fell == []
+    # 다음 보기에서 둘째가 없다 (믿는 자리는 인식이 고쳐 4 mm 다르다)
+    moved = at("8층 +0")
+    g.fell = [moved.model_copy(update={"xyz_mm": [104.0, *moved.xyz_mm[1:]]})]
+    play.look()
+    assert play.result.placed == ["9층 +0"] and play.result.fell == ["8층 +0"]
+    assert any("8층 +0" in text and "떨어졌다" in text for text in said)
 
 
 class Bench(pt.Play):
