@@ -73,7 +73,7 @@ def game(params=P) -> tp.ToolGame:
 # ---- 놓을 자리 ----
 
 
-@pytest.mark.parametrize(("grip_mm", "side_mm", "middle_mm"), [(9.0, 11.0, 5.0), (14.0, 8.5, 2.5)])
+@pytest.mark.parametrize(("grip_mm", "side_mm", "middle_mm"), [(9.0, 11.0, 8.2), (14.0, 8.5, 5.7)])
 def test_block_goes_deep_enough_for_the_real_arm(
     grip_mm: float, side_mm: float, middle_mm: float
 ) -> None:
@@ -95,6 +95,18 @@ def test_block_goes_deep_enough_for_the_real_arm(
             reach = tp.FINGER_MM if outside else tp.HOUSING_MM
             assert out * 1e3 - grip_mm - reach == pytest.approx(along_mm, abs=0.2)
     assert len(seen) == 12
+
+
+@pytest.mark.parametrize("key", [(11, 0), (10, 0), (9, -1)])
+@pytest.mark.parametrize("eta", [1, -1])
+def test_hand_leans_its_back_away_from_the_tower(key: tuple[int, int], eta: int) -> None:
+    """12-23 리허설 q3: 탑이 2 mm 옆에 1° 돌아 있자 사람이 밀어 둔 11층을 못 물었다. 곧게 물면 손목 관절이 0°에 가까워 무는 직선에서 풀이가
+    끊긴다 (탑 자리 12곳 가운데 4곳). 10° 돌리면 12곳 다 되고, 나와 있어야 하는 길이도 32에서 26 mm로 준다."""
+    g = game()
+    T = g.geom.T_cell_slot(*key, 45e-3)
+    tool = grab_tool(g.p, g.geom, key[0], 1, eta, T, None)
+    out = g.geom.axis(key[0])
+    assert math.degrees(math.asin(-float(tool[:3, 2] @ out))) == pytest.approx(10.0)
 
 
 def test_first_choice_is_the_side_slot_reached_from_outside() -> None:
@@ -225,8 +237,8 @@ def test_layer_on_top_of_the_new_one_clears_the_blocks_that_stand_out(
             out = float((spot.T_block[:3, 3] - g.geom.slot_center(15, spot.index)) @ way) * 1e3
             end = out + g.p.block.length * 1e3 / 2
             housing = end - g.p.extract.grip_from_end * 1e3 - tp.HOUSING_MM
-            assert housing - below == pytest.approx(5.0, abs=0.2)
-            assert spot.margin * 1e3 == pytest.approx(5.0, abs=0.2)
+            assert housing - below == pytest.approx(8.2, abs=0.2)
+            assert spot.margin * 1e3 == pytest.approx(8.2, abs=0.2)
     # 옆 자리는 14층 블록이 치우친 쪽에서는 받치는 곳이 없다: 가운데는 네 가지가 다 있다
     assert sum(index == 0 for index, _, _ in seen) == 4
 

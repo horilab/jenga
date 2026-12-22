@@ -76,6 +76,10 @@ PULL_MM_S = 20.0
 """물러 들어가고 빼는 빠르기. 실물은 속도 비율 50 %라 10 mm/s다 (반으로 두었더니 블록마다 10초를 더 썼다)"""
 PULL_CLEAR_MM = 10.0
 """다 뺀 블록의 안쪽 끝이 탑 면에서 떨어지는 길이"""
+TURN_DEG = 10.0
+"""무는 도구를 손등이 탑에서 멀어지는 쪽으로 돌리는 각. 곧게 물면 손목 관절(J5)이 0°에 가까워, 탑이 옆으로 4 mm나 1.5°만 달라도 11·9·7층
+가운데를 무는 직선에서 풀이가 끊긴다 (탑 자리 12곳 가운데 4곳, 12-23 시뮬레이션 컨트롤러에 물음). 6 ~ 14° 돌리면 12곳 다 된다. 손등이 멀어져
+나와 있어야 하는 길이는 31.8에서 25.2 mm로 줄고, 놓을 때 그리퍼는 6.4 mm 더 떨어진다. 15°부터는 가운데 자리에 놓는 길이 막힌다"""
 REAL_THICKNESS_MM = 18.17
 """잰 블록 두께의 평균 (0006의 배경, 12-08 실물 쌓기에서 쓴 값)"""
 SUPPORT_MM = 4.0
@@ -84,8 +88,8 @@ SUPPORT_MM = 4.0
 # ---- 놓을 자리 ----
 FINGER_MM = 6.5
 """무는 가운데에서 탑 쪽으로 손가락이 나온 길이 (12-22 시뮬레이션 로봇의 부딪힘 검사로 잰 것: 틈 = 나옴 − 무는 자리 − 이 값)"""
-HOUSING_MM = 18.4
-"""그리퍼 랙 집이 나온 길이 (같은 재기): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
+HOUSING_MM = 12.0
+"""그리퍼 랙 집이 나온 길이 (같은 재기, TURN_DEG만큼 돌려 물었을 때. 곧게 물면 18.4): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
 SPREAD_MM = 3.0
 """새 층의 옆 블록을 붙는 자리보다 바깥에 놓는 길이: 둘 다 2 mm 안쪽으로 어긋나도 가운데 블록의 양옆에 1 mm가 남고, 블록의 무게 중심은 탑
 옆면에서 9.5 mm 안이다"""
@@ -127,7 +131,10 @@ def real_params(params: JengaParams) -> JengaParams:
     return replace(
         params,
         extract=replace(
-            params.extract, guard_load_change_percent=PULL_GUARD_PERCENT, speed=PULL_MM_S * MM
+            params.extract,
+            guard_load_change_percent=PULL_GUARD_PERCENT,
+            speed=PULL_MM_S * MM,
+            turn=math.radians(TURN_DEG),
         ),
         top=replace(params.top, support=SUPPORT_MM * MM),
     )

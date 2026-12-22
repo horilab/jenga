@@ -197,7 +197,7 @@ def test_block_pushed_out_by_hand_is_ready_to_pull() -> None:
 
 
 def test_block_the_robot_cannot_take_is_told_and_left() -> None:
-    world = World({(8, 0): -38.0, (11, 0): 27.0})
+    world = World({(8, 0): -38.0, (11, 0): 20.0})
     g = quick(world)
     look(g, world)
     assert g.ready_blocks() == []

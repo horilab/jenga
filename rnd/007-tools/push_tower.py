@@ -58,7 +58,7 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Sight,
     ToolWorld,
 )
-from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
+from tower_look import NEED_MM, QuickGame  # pyright: ignore[reportMissingImports]
 from tower_place import (  # pyright: ignore[reportMissingImports]
     REAL_THICKNESS_MM,
     ToolGame,
@@ -173,8 +173,8 @@ SLIDE_SPEED_MM_S = 8.0
 """걸음의 빠르기: 닿고 떨어지는 동안과, 미끄러지는 것을 본 뒤"""
 GUARD_PERCENT = 15.0
 """걸음의 지킴이 (안전 그물): 12-09·12-13 밀기와 같다. 젠가 닿음은 못 느낀다"""
-MIN_GOAL_MM = 34.0
-"""도구 몸이 탑이나 옆 블록에 닿아 다 못 밀 때, 이만큼은 나와야 물 수 있다고 본다 (무는 가운데 14 mm + 손가락과 탑 면 사이)"""
+MIN_GOAL_MM = NEED_MM + 2.0
+"""도구 몸이 탑이나 옆 블록에 닿아 다 못 밀 때, 이만큼은 나와야 물 수 있다고 본다"""
 STROKE_STEP_MM = 10.0
 STROKE_TURN_DEG = 25.0
 """서기 전에 끝까지 밀 수 있는지 본다: 이 걸음마다 풀이가 있고, 어느 관절도 이보다 많이 돌지 않아야 한다"""
