@@ -29,7 +29,7 @@ import shutil
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -138,12 +138,29 @@ GUARD_PERCENT = 15.0
 """걸음의 지킴이 (안전 그물): 12-09·12-13 밀기와 같다. 젠가 닿음은 못 느낀다"""
 MIN_GOAL_MM = 34.0
 """도구 몸이 탑이나 옆 블록에 닿아 다 못 밀 때, 이만큼은 나와야 물 수 있다고 본다 (무는 가운데 14 mm + 손가락과 탑 면 사이)"""
+STROKE_STEP_MM = 10.0
+STROKE_TURN_DEG = 25.0
+"""서기 전에 끝까지 밀 수 있는지 본다: 이 걸음마다 풀이가 있고, 어느 관절도 이보다 많이 돌지 않아야 한다"""
+SPARE_MM = 4.0
+"""도구 끝이 블록이 가야 하는 깊이보다 더 가는 양 (휨 3 mm와 끝면 자리의 틀림)"""
+GRIP_FROM_END_MM = (9.0, 14.0)
+"""나온 끝을 무는 자리 (블록 끝에서 손가락 가운데까지), 차례대로 해 본다. 설계는 14 mm이고, 그때 그리퍼는 탑 면에 5 ~ 7
+mm로 다가가 층이 3.8 mm만 끌려와도 막혔다 (12-22 리허설). 9 mm면 5 mm 더 떨어지고, 손가락 끝(반폭 4 mm)은 블록 안이다"""
 SHAPE_DEG = 30.0
 J6_OK_DEG = 12.0
 """표식 자리 셈(marks_px.json)은 J6 0, ±5, ±10, ±20°에 있다"""
 SETTLE_S = 0.3
+STILL_DEG = 0.10
+STILL_LIMIT_S = 3.0
+"""선 자리에서는 관절마다 SETTLE_S 동안 STILL_DEG 안에 머물 때까지 기다린다 (horibot 0053의 3과 같은 창). 12-13 실물 기록에서
+"도착" 때 손끝은 명령보다 0.7 ~ 2.9 mm 뒤에 있었고, 1 ~ 2초에 걸쳐 다가갔다"""
+OFF_FACE_MM = (8.0, 5.0)
+"""도구 끝(8 × 8 mm)이 끝면(25 × 18 mm) 가운데에서 벗어나도 되는 양 (옆, 위아래): 넘으면 이웃 블록을 같이 민다"""
 ZERO_FRAMES = 10
 STEP_FRAMES = 2
+STEP_FRAMES_NOISY = 6
+NOISY_MM = 0.3
+"""선 자리에서 블록 면마다의 깊이가 이보다 흔들리거나 면이 안 읽히면 걸음마다 장을 더 찍는다 (판단은 1 mm 걸음의 차로 한다)"""
 NEAR_PX = 14.0
 """탑 앞에서 표식을 다시 맞추는 넓이 (± 화소): 탑의 줄무늬(층 53, 블록 사이 74화소쯤)보다 훨씬 좁게"""
 EXPOSURES_US = (5000.0, 10000.0, 20000.0, 45848.0, 80000.0)
@@ -176,6 +193,11 @@ def tool_pose(frame: F, at_mm: float, up: int, block_len_m: float) -> F:
     return T
 
 
+def grip_at(params: JengaParams, from_end_mm: float) -> JengaParams:
+    """나온 끝을 블록 끝에서 from_end_mm 자리에서 무는 값 묶음."""
+    return replace(params, extract=replace(params.extract, grip_from_end=from_end_mm * 1e-3))
+
+
 def foot_room_mm(frame: F, others: list[F], half_m: F) -> float:
     """도구 몸의 앞이 옆 블록(others)에 닿기까지 도구 끝이 믿는 끝면에서 들어갈 수 있는 깊이 [mm]."""
     d = frame[:3, 0]
@@ -202,8 +224,10 @@ class Attempt:
     index: int
     sign: int
     verdict: str
-    """`tower_feel.Verdict`나 no_pose, no_room, blocked, guard, stopping"""
+    """`tower_feel.Verdict`나 no_pose, no_room, off_face, blocked, guard, stopping"""
     why: str = ""
+    off_mm: tuple[float, float] | None = None
+    """선 자리에서 도구 끝이 끝면 가운데에서 벗어난 양 (옆, 위): 잰 관절로 셈한 것"""
     goal_mm: float | None = None
     room_mm: float | None = None
     """도구 몸이 탑이나 옆 블록에 닿기까지 도구 끝이 들어갈 수 있는 깊이 (믿는 끝면에서): 명령이 이것을 넘지 않는다"""
@@ -334,6 +358,30 @@ class ToolArm:
         c = self.robot.state.controller
         return Pose(xyz_mm=list(c.tcp.xyz_mm), quat_xyzw=list(c.tcp.quat_xyzw)).to_matrix()
 
+    def tip_at(self, frame: F) -> tuple[float, float, float]:
+        """잰 관절로 셈한 도구 끝이 믿는 끝면 가운데에서 벗어난 양 [mm]: (민 쪽, 옆, 위). 도구가 휘지 않았을 때의 끝이다."""
+        T = self.robot_tcp()
+        tip = T[:3, 3] + T[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
+        face = frame[:3, 3] - frame[:3, 0] * self.half[0]
+        ahead, side, up = (frame[:3, :3].T @ (tip - face)) * 1e3
+        return float(ahead), float(side), float(up)
+
+    def settle(
+        self, window_s: float = SETTLE_S, limit_s: float = STILL_LIMIT_S, poll_s: float = 0.02
+    ) -> bool:
+        """팔이 정말 설 때까지 기다린다: 관절마다 window_s 동안 STILL_DEG 안. limit_s 안에 서지 않으면 거짓이다."""
+        start = time.monotonic()
+        seen: list[tuple[float, list[float]]] = []
+        while (now := time.monotonic()) - start < limit_s:
+            seen.append((now, list(self.robot.state.controller.q_deg)))
+            while len(seen) > 1 and now - seen[1][0] >= window_s:
+                seen.pop(0)
+            joints = np.array([q for _, q in seen])
+            if now - seen[0][0] >= window_s and float(np.ptp(joints, axis=0).max()) <= STILL_DEG:
+                return True
+            time.sleep(poll_s)
+        return False
+
     def give_back(self) -> None:
         self.ask(PathTo(to=Joints(q_deg=self.hand_joints())))
         self.note("도구를 돌려준다")
@@ -407,9 +455,11 @@ class ToolArm:
 
     # ---- 밀기 ----
 
-    def stands(self, frame: F, layer: int, index: int, sign: int) -> list[tuple[list[float], int]]:
+    def stands(
+        self, frame: F, layer: int, index: int, sign: int, to_mm: float
+    ) -> list[tuple[list[float], int]]:
         """믿는 끝면 STAND_FAR_MM 앞에 서는 (관절 각, 도구 x가 위인지): 표(설계 탑 자리에서 셈한 J6 0° 자세, 짐이 가벼운
-        차례)의 팔 꼴에 가장 가까운 풀이."""
+        차례)의 팔 꼴에 가장 가까운 풀이 가운데, 끝면에서 to_mm 들어갈 때까지 곧게 밀 수 있는 것."""
         name = f"{layer:02d}/{index:+d}/{'+' if sign > 0 else '-'}".replace("+0", "0")
         out: list[tuple[list[float], int]] = []
         for row in self.table.get(name, []):
@@ -420,10 +470,26 @@ class ToolArm:
             pose = Pose.from_matrix(tool_pose(frame, -STAND_FAR_MM, up, self.p.block.length))
             for q in self.robot.ik(to_bus_pose(pose), near_deg=near, every=True):
                 turned = max(abs(a - b) for a, b in zip(q, near, strict=True))
-                if turned <= SHAPE_DEG and abs(q[5]) <= J6_OK_DEG:
+                if turned > SHAPE_DEG or abs(q[5]) > J6_OK_DEG:
+                    continue
+                if self.stroke(list(q), frame, up, to_mm):
                     out.append((list(q), up))
                     break
         return out
+
+    def stroke(self, q: list[float], frame: F, up: int, to_mm: float) -> bool:
+        """선 자세에서 끝면 안 to_mm까지 곧게 밀어 가는 동안 관절 한계 안의 풀이가 끊기지 않고 이어진다."""
+        last, at = q, -STAND_FAR_MM
+        while at < to_mm:
+            at = min(at + STROKE_STEP_MM, to_mm)
+            pose = Pose.from_matrix(tool_pose(frame, at, up, self.p.block.length))
+            found = self.robot.ik(to_bus_pose(pose), near_deg=last)
+            if not found:
+                return False
+            if max(abs(a - b) for a, b in zip(found[0], last, strict=True)) > STROKE_TURN_DEG:
+                return False
+            last = list(found[0])
+        return True
 
     def reach_of(self, layer: int, index: int, sign: int) -> bool:
         name = f"{layer:02d}/{index:+d}/{'+' if sign > 0 else '-'}".replace("+0", "0")
@@ -466,7 +532,7 @@ class ToolArm:
             return a
         stood = False
         up, j6 = 1, 0.0
-        for q, up in self.stands(frame, layer, index, sign):
+        for q, up in self.stands(frame, layer, index, sign, min(goal + SPARE_MM, room)):
             try:
                 self.ask(PathTo(to=Joints(q_deg=q)))
                 self.line(frame, -STAND_MM, up)
@@ -476,7 +542,7 @@ class ToolArm:
                 a.verdict, a.why = "blocked", str(error)
                 self.note(f"{where}: 서는 길이 막힘: {error}")
         if not stood:
-            a.why = a.why or "표에 이 탑 자리에서 풀리는 자세가 없다"
+            a.why = a.why or "표에 이 탑 자리에서 끝까지 밀 수 있는 자세가 없다"
             self.note(f"{where}: 서지 못했다 ({a.why})")
             return a
         try:
@@ -512,7 +578,12 @@ class ToolArm:
         """선 자리에서 영점과 앞 장을 잡고 판단이 그칠 때까지 1 mm씩 민다. 마지막 걸음의 층마다 간 양을 낸다."""
         tag = f"{len(self.attempts):02d}-{a.layer:02d}{a.index:+d}"
         d = frame[:3, 0]
-        time.sleep(SETTLE_S if self.world is None else 0.0)
+        still = self.settle()
+        _, side, height = self.tip_at(frame)
+        a.off_mm = (round(side, 2), round(height, 2))
+        if abs(side) > OFF_FACE_MM[0] or abs(height) > OFF_FACE_MM[1]:
+            a.verdict, a.why = "off_face", f"도구 끝이 끝면에서 옆 {side:.1f}, 위 {height:.1f} mm"
+            return None
         rest, zero = self.zero(a, tag, j6, (blocks, d))
         faces = tf.face_offsets(median_depth(rest.depths), rest.K, rest.T_cam, blocks, self.half, d)
         a.faces = len(faces)
@@ -524,9 +595,12 @@ class ToolArm:
         a.face_noise_mm = round(float(np.median(both)), 3) if both else None
         self.note(
             f"{a.layer}층 {a.index:+d} 앞에 섰다: 휨 흔들림 {a.zero_std_mm}, 깊이로 읽힌 면 {a.faces}개"
-            f" (흔들림 {a.face_noise_mm} mm)"
+            f" (흔들림 {a.face_noise_mm} mm), 도구 끝 옆 {side:+.1f} 위 {height:+.1f} mm"
+            f"{'' if still else ' (팔이 다 서지 않았다)'}"
         )
         assert a.goal_mm is not None and a.room_mm is not None
+        clear = a.face_noise_mm is not None and a.face_noise_mm <= NOISY_MM
+        count = STEP_FRAMES if clear else STEP_FRAMES_NOISY
         judge = tf.Judge(tf.PushLimits(goal_mm=a.goal_mm))
         touched = False
         adv: tf.Advances | None = None
@@ -564,18 +638,19 @@ class ToolArm:
             assert isinstance(g, Guarded)
             if self.world is None:
                 time.sleep(SETTLE_S)
-            shots = self.sight.shots(STEP_FRAMES, f"tool/{tag}/{a.steps:02d}")
+            shots = self.sight.shots(count, f"tool/{tag}/{a.steps:02d}")
             flex, why = self.flex_of(shots, zero, f"{tag}-{a.steps:02d}")
             now = tf.face_offsets(
                 median_depth(shots.depths), shots.K, shots.T_cam, blocks, self.half, d
             )
             adv = tf.advances(faces, now, a.layer, a.index)
-            st = tf.step_of(at, flex, a.layer, a.index, adv)
+            # 도구가 들어간 깊이는 명령이 아니라 잰 관절에서 읽는다
+            st = tf.step_of(self.tip_at(frame)[0], flex, a.layer, a.index, adv)
             verdict = judge.add(st)
             if judge.touch_mm is not None and not touched:
                 touched = True
                 self.touch(game, a)
-            self.record(a, st, verdict, why, g, adv)
+            self.record(a, st, verdict, why, g, adv, at)
             if flex is not None:
                 a.max_flex_mm = round(max(a.max_flex_mm or 0.0, flex), 3)
             if g.tripped and verdict == "go":
@@ -636,12 +711,14 @@ class ToolArm:
         why: str,
         g: Guarded,
         adv: tf.Advances,
+        sent_mm: float,
     ) -> None:
         row = {
             "layer": a.layer,
             "index": a.index,
             "sign": a.sign,
             "k": a.steps,
+            "sent_mm": sent_mm,
             **{k: None if v is None else round(v, 3) for k, v in asdict(st).items()},
             "verdict": verdict,
             "why": why,
@@ -662,8 +739,8 @@ class ToolArm:
         a: Attempt,
         adv: tf.Advances | None,
     ) -> None:
-        """본 만큼 믿는 탑과 장면을 고친다: 민 블록은 끝면이 간 만큼, 미는 층과 위층은 깊이로 잰 만큼 (안 보인 블록은 그
-        층의 가운데 값)."""
+        """본 만큼 믿는 탑과 장면을 고친다: 민 블록은 끝면이 간 만큼, 미는 층과 위층, 바로 아래층은 깊이로 잰 만큼 (안 보인
+        블록은 그 층의 가운데 값)."""
         slots: list[Block] = []
         for b in g.state.slots:
             assert b.slot is not None
@@ -671,8 +748,8 @@ class ToolArm:
             mm = 0.0
             if k == key:
                 mm = a.block_mm
-            elif adv is not None and k[0] >= key[0]:
-                found = adv.mm.get(k, adv.layer(k[0]) if k[0] > key[0] else None)
+            elif adv is not None and k[0] >= key[0] - 1:
+                found = adv.mm.get(k, adv.layer(k[0]) if k[0] != key[0] else None)
                 mm = found if found is not None and abs(found) >= MOVED_MM else 0.0
             if mm:
                 T = b.pose.to_matrix()
@@ -726,13 +803,14 @@ class Play:
         """밀어 보았지만 다 나오지 않은 블록: 다음에는 다른 것을 먼저 민다"""
 
     def candidates(self) -> list[tuple[int, int, int]]:
-        """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 맨 위층부터 (위에 얹힌 무게가
-        가볍다)."""
+        """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
+        놓이는 것부터, 맨 위층부터 (위에 얹힌 무게가 가볍다)."""
         g = self.g
         reachable = {k for k in g.reach.removable() if g.ways(*k)}
         legal = g.engine.candidates(g.turn, g.state, reachable)
         out = []
-        for layer, index in sorted(legal, key=lambda k: (k in self.stuck, k[1] != 0, -k[0])):
+        order = sorted(legal, key=lambda k: (k in self.stuck, k[1] != 0, self.lands(*k), -k[0]))
+        for layer, index in order:
             signs = {s for s, _ in g.ways(layer, index)}
             sign = next(
                 (s for s in (1, -1) if s in signs and self.tool.reach_of(layer, index, s)), 0
@@ -740,6 +818,19 @@ class Play:
             if sign:
                 out.append((layer, index, sign))
         return out
+
+    def lands(self, layer: int, index: int) -> int:
+        """그 블록을 빼면 놓을 수 있는 가장 낮은 층 (놓을 곳이 없으면 아주 큰 수)."""
+        g = self.g
+        T = g.believed((layer, index))
+        if T is None:
+            return 99
+        found = [
+            next((spot.layer for spot, _ in g.place_options(held, eta)), 99)
+            for sign, eta in g.ways(layer, index)
+            for held in (g.expected_held(layer, index, sign, eta, T),)
+        ]
+        return min(found, default=99)
 
     def look(self) -> None:
         g = self.g
@@ -810,18 +901,25 @@ class Play:
         return None
 
     def take_out(self, name: str) -> bool:
-        """다 민 블록을 맨 손가락으로 빼서 위에 놓는다."""
+        """다 민 블록을 맨 손가락으로 빼서 위에 놓는다. 끝 가까이를 물어 보고, 안 되면 더 안쪽을 문다."""
         g, tool = self.g, self.tool
-        try:
-            self.run(g.extract())
-        except Stopped:
-            raise
-        except (Blocked, LookFailed, RuntimeError) as error:
-            tool.note(f"{name} 빼기 막힘: {error}")
-        if g.hand is None:
-            tool.note(f"{name}: 못 뺐다 ({g.report.result}, {g.report.blocked[-2:]})")
+        pending, blocked = g.pending, set(g.grab_blocked)
+        for mm in GRIP_FROM_END_MM:
+            g.p = grip_at(g.p, mm)
+            g.pending, g.grab_blocked = pending, set(blocked)
+            try:
+                self.run(g.extract())
+            except Stopped:
+                raise
+            except (Blocked, LookFailed, RuntimeError) as error:
+                tool.note(f"{name} 빼기 막힘: {error}")
+            if g.hand is not None:
+                break
+            tool.note(f"{name}: 끝에서 {mm:.0f} mm를 물어 못 뺐다 ({g.report.blocked[-2:]})")
             g.report.result = None
             g.pending = g.held = None
+        g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
+        if g.hand is None:
             self.run(go_wait())
             return False
         self.result.extracted.append(name)
@@ -880,7 +978,7 @@ def main() -> int:
         help="리허설: 손목 카메라 값 파일",
     )
     args = ap.parse_args()
-    params: JengaParams = load_params(args.params / "jenga.toml")
+    params: JengaParams = grip_at(load_params(args.params / "jenga.toml"), GRIP_FROM_END_MM[0])
     from horibot_bus.calibration import Calibration
     from horibot_bus.camera import Camera
     from horibot_bus.robot import Robot

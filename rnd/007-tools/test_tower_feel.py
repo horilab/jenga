@@ -167,10 +167,61 @@ def test_stiff_block_that_slides_alone_is_pushed_out() -> None:
     assert verdict == "out"
 
 
-def test_loose_block_that_drags_the_layers_above_is_left() -> None:
-    judge, verdict = push_through(world_of({KEY: 1.0}, {KEY}))
+@pytest.mark.parametrize(("slip", "marks"), [(1.0, True), (1.0, False), (4.0, False)])
+def test_block_that_carries_the_layers_above_is_left_early(slip: float, marks: bool) -> None:
+    """표식 없는 리허설(12-22 16:06)에서 빡빡한 12층이 위층을 10.8 mm 끌고 간 뒤에야 그쳤다."""
+    judge, verdict = push_through(world_of({KEY: slip}, {KEY}), marks)
     assert verdict == "dragged"
-    assert judge.steps[-1].at_mm < 13.0
+    above = judge.steps[-1].above_mm
+    assert above is not None and above < 4.5
+
+
+def steps_of(block: list[float], above: list[float], below: list[float] | None = None):
+    """블록과 이웃 층이 걸음마다 간 양 → 걸음들 (표식 없음, 끝은 블록보다 1 mm 앞서 간다)."""
+    under = below or [0.0] * len(block)
+    return [
+        tf.PushStep(k - 3.0, None, b, a, 0.0, 0.0, u)
+        for k, (b, a, u) in enumerate(zip(block, above, under, strict=True))
+    ]
+
+
+def judged(steps: list[tf.PushStep]) -> tuple[tf.Judge, str]:
+    judge = tf.Judge(tf.PushLimits(goal_mm=38.0))
+    for st in steps:
+        verdict = judge.add(st)
+        if verdict != "go":
+            return judge, verdict
+    return judge, "go"
+
+
+BLOCK = [0.0] * 4 + [float(k) for k in range(1, 41)]
+
+
+def test_block_that_sticks_first_and_then_slides_is_pushed_out() -> None:
+    above = [min(b, 1.5) for b in BLOCK]  # 처음 1.5 mm만 같이 가다 떨어진다
+    assert judged(steps_of(BLOCK, above))[1] == "out"
+
+
+def test_block_that_takes_the_layer_below_along_is_left() -> None:
+    judge, verdict = judged(steps_of(BLOCK, [0.0] * len(BLOCK), BLOCK))
+    assert verdict == "dragged"
+    assert judge.steps[-1].block_mm is not None and judge.steps[-1].block_mm < 4.5
+
+
+def test_one_wrong_reading_before_contact_does_not_move_the_contact() -> None:
+    block = [0.1, 0.9, 0.1, 0.0, *BLOCK]  # 닿기 한참 앞 한 장이 0.9 mm로 읽혔다
+    judge, verdict = judged(steps_of(block, [0.0] * len(block)))
+    assert verdict == "out"
+    assert judge.touch_mm == pytest.approx(4.0)  # 블록이 처음 1 mm 간 걸음: 끝 5, 블록 1
+
+
+def test_reading_noise_does_not_stop_a_sliding_block() -> None:
+    rng = np.random.default_rng(3)
+    n = len(BLOCK)
+    for _ in range(300):
+        noise = rng.normal(0.0, 0.25, (3, n))
+        steps = steps_of([b + e for b, e in zip(BLOCK, noise[0], strict=True)], *noise[1:].tolist())
+        assert judged(steps)[1] == "out"
 
 
 def test_missed_and_blind() -> None:
@@ -211,3 +262,89 @@ def test_foot_room_shrinks_only_for_blocks_in_the_way_of_the_body() -> None:
     others = [T for k, T in side.items() if k != KEY]
     assert pt.foot_room_mm(frame, others, HALF) == pytest.approx(flat, abs=0.6)
     assert math.isfinite(flat)
+
+
+class Arm:
+    """IK만 흉내 내는 로봇: 도구 끝점이 민 쪽으로 limit_mm 넘게 가면 관절 한계 밖이다."""
+
+    def __init__(self, frame: np.ndarray, limit_mm: float) -> None:
+        self.frame = frame
+        self.limit_mm = limit_mm
+
+    def ik(self, pose, *, near_deg=None, every=False):
+        d = self.frame[:3, 0]
+        face = self.frame[:3, 3] - d * HALF[0]
+        tip = np.asarray(pose.xyz_mm) * 1e-3 + d * pt.TIP_BELOW_TCP_MM * 1e-3
+        at = float((tip - face) @ d) * 1e3
+        return [[at, 0.0, 0.0, 0.0, 0.0, 0.0]] if at <= self.limit_mm else []
+
+
+def tool_arm(robot: object, tmp_path: Path) -> pt.ToolArm:
+    return pt.ToolArm(None, robot, None, P, {}, tmp_path, lambda: False)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("limit_mm", "ok"), [(60.0, True), (30.0, False)])
+def test_stand_is_used_only_when_the_whole_stroke_is_in_reach(
+    tmp_path: Path, limit_mm: float, ok: bool
+) -> None:
+    """12-22 리허설: 7층을 28 mm 밀다 J4 한계에 걸려, 반쯤 나온 블록을 남겼다."""
+    frame = push_frame(GEOM, KEY[0], 1, tower()[KEY])
+    arm = tool_arm(Arm(frame, limit_mm), tmp_path)
+    start = [-pt.STAND_FAR_MM, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert arm.stroke(start, frame, 1, 41.0) is ok
+
+
+def test_grip_nearer_to_the_end_keeps_the_gripper_farther_from_the_tower() -> None:
+    from jenga_skills.pull import grab_tool
+
+    T = tower()[KEY].copy()
+    d = push_frame(GEOM, KEY[0], 1, T)[:3, 0]
+    T[:3, 3] += d * P.push.depth
+    reach = [
+        float(grab_tool(pt.grip_at(P, mm), GEOM, KEY[0], 1, 1, T, None)[:3, 3] @ d) * 1e3
+        for mm in pt.GRIP_FROM_END_MM
+    ]
+    assert reach[0] - reach[1] == pytest.approx(5.0)
+    assert min(pt.GRIP_FROM_END_MM) - P.grip.tip_half_width * 1e3 >= 4.0  # 손가락 끝이 블록 안
+
+
+class Posed:
+    """잰 끝점을 정해 준 로봇."""
+
+    def __init__(self, T: np.ndarray, q: list[list[float]] | None = None) -> None:
+        self.T = T
+        self.q = q or [[0.0] * 6]
+        self.reads = 0
+
+    @property
+    def state(self):
+        from types import SimpleNamespace as Space
+
+        from horilab_msgs import Pose
+
+        pose = Pose.from_matrix(self.T)
+        q = self.q[min(self.reads, len(self.q) - 1)]
+        self.reads += 1
+        tcp = Space(xyz_mm=pose.xyz_mm, quat_xyzw=pose.quat_xyzw)
+        return Space(controller=Space(tcp=tcp, q_deg=q))
+
+
+def test_tip_depth_is_measured_from_the_joints_not_the_command(tmp_path: Path) -> None:
+    """12-13 실물 기록: 걸음이 끝났다고 한 때 손끝은 명령보다 0.7 ~ 2.9 mm 뒤에 있다."""
+    frame = push_frame(GEOM, KEY[0], 1, tower()[KEY])
+    behind = pt.tool_pose(frame, 5.0, 1, P.block.length)  # 명령 7.4, 팔은 5.0에 있고 0.9 mm 낮다
+    behind[:3, 3] += [0.0, 0.0, -0.9e-3]
+    ahead, side, up = tool_arm(Posed(behind), tmp_path).tip_at(frame)
+    assert ahead == pytest.approx(5.0, abs=0.01)
+    assert side == pytest.approx(0.0, abs=0.01)
+    assert up == pytest.approx(-0.9, abs=0.01)
+
+
+def test_settle_waits_until_the_joints_stop(tmp_path: Path) -> None:
+    creep = [[0.0, 1.0 - 0.05 * k, 0.0, 0.0, 0.0, 0.0] for k in range(20)]
+    robot = Posed(np.eye(4), creep)
+    arm = tool_arm(robot, tmp_path)
+    assert arm.settle(window_s=0.05, limit_s=2.0, poll_s=0.005)
+    assert robot.reads > len(creep)
+    moving = Posed(np.eye(4), [[0.0, 0.2 * k, 0.0, 0.0, 0.0, 0.0] for k in range(10_000)])
+    assert not tool_arm(moving, tmp_path).settle(window_s=0.05, limit_s=0.2, poll_s=0.005)
