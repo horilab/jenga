@@ -16,7 +16,19 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 
-from horilab_robot import Blocked, Moved, PathTo, Refused, Rest, Wake
+from horilab_robot import (
+    Blocked,
+    Checked,
+    Line,
+    Moved,
+    Named,
+    PathTo,
+    Refused,
+    Rest,
+    StepChecked,
+    Stopped,
+    Wake,
+)
 
 BROKEN = "상태를 읽지 못했다: j1: 서보 1: 응답이 깨졌다"
 """12-22 22:56:36 실물 컨트롤러의 답"""
@@ -116,3 +128,35 @@ def test_known_blocks_are_not_forgotten_and_two_places_are_looked_at_only_when_n
     play.play(tries=5, blocks=2)
     assert play.pulled == [a, b, hidden]
     assert play.looks == [True, False, True, True]
+
+
+LIMIT = "j3: 2.08 s의 2.7926 rad가 소프트 한계 밖이다 (관절 각 보정을 뺀 서보 각)"
+"""12-22 23:48 리허설 c2: 네 번째 블록을 놓은 뒤 물러나는 직선을 컨트롤러가 움직이기 전에 거절했고, 판은 멈춤으로 알고 끝났다"""
+
+
+def test_a_way_the_servo_cannot_take_is_blocked_and_not_the_end() -> None:
+    q: Any = Line.model_construct(to=None)
+
+    def refuse(cause: Any, detail: str) -> Any:
+        def answer(asked: Any) -> Any:
+            raise Stopped(cause, asked, detail)
+
+        return pt.not_the_end(answer)
+
+    with pytest.raises(Blocked, match="소프트 한계"):
+        refuse("stop", LIMIT)(q)
+    for cause, detail in (("protective", LIMIT), ("stop", "사람이 멈춤을 눌렀다")):
+        with pytest.raises(Stopped):
+            refuse(cause, detail)(q)
+
+
+def test_dry_run_leaves_out_poses_the_servo_cannot_reach() -> None:
+    """계획은 실제 관절 각으로 한계를 보고, 서보는 보정(j3은 많아야 0.7°)을 뺀 각으로 본다."""
+
+    def dry(j3: float) -> str:
+        step = StepChecked(ok=True, end_deg=[0.0, 0.0, j3, 180.0, 0.0, 0.0], duration_s=1.0)
+        fake: Any = Space(bot=Space(answer=lambda q: Checked(passed=True, steps=[step])))
+        return pt.QuickAnswers.dry(fake, Named(name="x"), 18.0, [])
+
+    assert dry(158.0) == ""
+    assert "j3" in dry(159.6)

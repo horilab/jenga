@@ -31,7 +31,7 @@ import shutil
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import count, islice
@@ -1485,7 +1485,43 @@ class QuickAnswers(RealAnswers):
         except (Blocked, Refused) as error:
             return str(error)
         assert isinstance(done, Checked)
-        return "" if done.passed else f"{len(done.steps)}번째 걸음: {done.steps[-1].why}"
+        if not done.passed:
+            return f"{len(done.steps)}번째 걸음: {done.steps[-1].why}"
+        for k, step in enumerate(done.steps, 1):
+            if step.end_deg is not None and (why := at_limit(step.end_deg)):
+                return f"{k}번째 걸음: {why}"
+        return ""
+
+
+RANGES_DEG = ((-160.0, 160.0),) * 3 + ((20.0, 340.0),) + ((-160.0, 160.0),) * 2
+"""관절마다의 소프트 한계 (horibot params/arm.toml)"""
+CORRECTION_DEG = (0.0, 4.4, 0.7, 1.0, 4.3, 0.0)
+"""관절 각 보정의 가장 큰 양 (horibot data/calibration.toml). 컨트롤러의 계획은 실제 관절 각으로 한계를 보고, 움직이기 직전에는 이만큼 뺀
+서보 각으로 본다: 그 사이에 걸리는 자세는 계획을 지나고도 거절된다"""
+
+
+def at_limit(q_deg: Sequence[float]) -> str:
+    """서보가 못 갈 수 있는 관절 (없으면 빈 글)."""
+    for k, (q, (low, high), add) in enumerate(
+        zip(q_deg, RANGES_DEG, CORRECTION_DEG, strict=True), 1
+    ):
+        if not low + add <= q <= high - add:
+            return f"j{k} {q:.1f}°는 서보 한계에 걸릴 수 있다"
+    return ""
+
+
+def not_the_end(answer: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    """컨트롤러가 움직이기 전에 거절한 길(서보의 소프트 한계)은 멈춤이 아니라 막힘이다: 판은 다른 길로 이어 간다."""
+
+    def respond(q: Any) -> Any:
+        try:
+            return answer(q)
+        except Stopped as error:
+            if error.cause == "stop" and "소프트 한계 밖" in (error.detail or ""):
+                raise Blocked(q, str(error.detail)) from error
+            raise
+
+    return respond
 
 
 class PathWhy:
@@ -1646,6 +1682,7 @@ def main() -> int:
                     return 0
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
+            bot.answer = not_the_end(bot.answer)  # type: ignore[method-assign]
             faults: Faults | None = None
             if args.rehearse is not None and args.faults:
                 faults = Faults(args.faults, lambda text: print(text, flush=True))
