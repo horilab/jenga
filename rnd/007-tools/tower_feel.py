@@ -202,10 +202,13 @@ class PushLimits:
     """휨이 여기 이르면 멈춤턱(3 mm) 앞이다: 블록이 나아가는 것이 보일 때만 이어 민다"""
     drag_mm: float = 10.0
     """위층이 모두 합쳐 이만큼 가면 그친다 (조금씩 자주 끌려오는 것)"""
-    ride_mm: float = 2.5
-    ride_share: float = 0.6
-    """블록이 ride_mm 나아가는 동안 위층이나 바로 아래층이 그 몫 넘게 같이 가면 미끄러지지 않고 업고 가는 것이다. 처음에만
-    붙어 있다 떨어지는 블록은 이보다 덜 끌고 간다"""
+    ride_mm: float = 8.0
+    """블록이 가장 가까운 이만큼을 나아가는 동안의 걸음들로, 위층이나 바로 아래층이 가만한지 같이 가는지 본다"""
+    ride_noise_mm: float = 0.9
+    """층 하나를 읽은 값이 걸음마다 흔들리는 양: 미는 쪽에서 무늬 없는 긴 옆면만 보이는 층은 이만큼 흔들린다 (12-05 실물 장)"""
+    ride_odds: float = 4.0
+    """같이 간다가 가만하다보다 이만큼(로그 가능도) 더 그럴듯하면 미끄러지지 않고 업고 가는 것이다. 처음에만 붙어 있다 떨어지는 블록은 아니다.
+    한 걸음의 차로만 보면 흔들림 0.9 mm에서 가만한 탑을 열에 하나는 그쳤다"""
     ride_steps: int = 2
     """업고 가는 것이 이만큼 잇달아 보이면 그친다 (한 장이 틀린 것으로 그치지 않게)"""
     slide_mm: float = 5.0
@@ -303,17 +306,29 @@ class Judge:
         return None
 
     def rides(self) -> bool:
-        """블록이 가까운 걸음들에서 ride_mm 나아가는 동안 위층이나 바로 아래층이 같이 갔다."""
+        """블록이 가까운 걸음들에서 나아가는 동안 위층이나 바로 아래층이 같이 갔다."""
         lim, now = self.limits, self.steps[-1]
-        for a in reversed(self.steps[:-1]):
+        above: list[tuple[float, float]] = []
+        below: list[tuple[float, float]] = []
+        """(블록이 이 걸음부터 지금까지 간 양의 음수, 층이 간 양)"""
+        for a in reversed(self.steps):
             gone = self.gone(a, now)
-            if gone is None or gone < lim.ride_mm:
+            if gone is None:
                 continue
-            pairs = ((a.above_mm, now.above_mm), (a.below_mm, now.below_mm))
-            return any(
-                x is not None and y is not None and y - x >= lim.ride_share * gone for x, y in pairs
-            )
-        return False
+            for mm, out in ((a.above_mm, above), (a.below_mm, below)):
+                if mm is not None:
+                    out.append((-gone, mm))
+            if gone > lim.ride_mm:
+                break
+        return any(self.together(rows) > lim.ride_odds for rows in (above, below))
+
+    def together(self, rows: list[tuple[float, float]]) -> float:
+        """(블록이 간 양, 층이 간 양)들이 '가만하다'보다 '블록과 같이 간다'에 얼마나 더 맞나 (로그 가능도의 차)."""
+        if len(rows) < 3:
+            return 0.0
+        block, layer = np.array(rows).T
+        still, along = float(np.var(layer)), float(np.var(layer - block))
+        return (still - along) * len(rows) / (2.0 * self.limits.ride_noise_mm**2)
 
     def next_mm(self, at_mm: float) -> float:
         """도구 끝이 at_mm에 있을 때 다음 걸음의 폭."""

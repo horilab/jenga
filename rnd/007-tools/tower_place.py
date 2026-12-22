@@ -98,6 +98,8 @@ PLACE_TRIES = 3
 PEEKS_MM = ((60.0, 45.0), (40.0, 54.0), (80.0, 28.0), (15.0, 40.0))
 """재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
 안 보인다. 든 블록이 화면 가운데 띠를 가리므로, 조금 떨어져 낮게 서야 층 넷과 층 사이 줄 셋이 보인다 (마지막 것은 위아래를 못 잰다)"""
+AIMS = 2
+"""재러 서는 곳의 수: 한 곳에서 못 재면 다른 곳에서 한 번 더 잰다"""
 CLEAR_MM = 5.0
 """재고 나서 놓을 자리 위로 가는 동안 든 블록과 탑의 틈: 비스듬히 올라가다 먼저 놓은 블록을 스쳤다 (12-23 리허설 g2·g4·g5)"""
 
@@ -558,8 +560,8 @@ class ToolGame(_Game):
                 yield spot, e
 
     def near_first(self, spot: TopSpot) -> Callable[[F, str], Steps[bool]]:
-        """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 재러 설 길이 없거나 거기서 곧게 못
-        가면 거짓이다: 그때는 길을 찾아 간다."""
+        """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 못 재면 다른 곳에서 한 번 더 잰다.
+        재러 설 길이 없거나 거기서 곧게 못 가면 거짓이다: 그때는 길을 찾아 간다."""
 
         def come(hover: F, start_name: str) -> Steps[bool]:
             d = facing(self.geom, hover[:3, 2])
@@ -572,29 +574,34 @@ class ToolGame(_Game):
             ]
             top += [block.pose.to_matrix() for block in self.state.top]
             back = float(spot.T_block[:3, 3] @ d) - half[1] - reach_back(top, half, d)
+            above: F | None = None
+            looks = 0
             for gap, down in PEEKS_MM:
-                there = Pose.from_matrix(moved(hover, -d * (back + gap * MM) - Z * down * MM))
+                there = moved(hover, -d * (back + gap * MM) - Z * down * MM)
                 try:
-                    yield from ask(PathTo(to=ToPose(pose=there, near=start_name)), Moved)
+                    to = ToPose(pose=Pose.from_matrix(there), near=start_name)
+                    yield from ask(PathTo(to=to), Moved)
                 except Blocked:
                     continue
-                self.aim(d, self.geom.layers - 1)
-                up = moved(there.to_matrix(), Z * down * MM)
-                # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
-                why = ""
-                for path, mm in (
-                    ((hover,), CLEAR_MM),
-                    ((up, hover), self.p.top.tower_margin / MM),
-                ):
-                    try:
-                        for T in path:
-                            clear = [Margin(other=TOWER, mm=mm)]
-                            yield from ask(Line(to=Pose.from_matrix(T), margins=clear), Moved)
-                        return True
-                    except Blocked as error:
-                        why = str(error)
-                self.say(f"재고 나서 놓을 자리 위로 곧게 못 간다: 길을 찾는다 ({why})")
+                above, looks = moved(there, Z * down * MM), looks + 1
+                if self.aim(d, self.geom.layers - 1) or looks == AIMS:
+                    break
+            if above is None:
                 return False
+            # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
+            why = ""
+            for path, mm in (
+                ((hover,), CLEAR_MM),
+                ((above, hover), self.p.top.tower_margin / MM),
+            ):
+                try:
+                    for T in path:
+                        clear = [Margin(other=TOWER, mm=mm)]
+                        yield from ask(Line(to=Pose.from_matrix(T), margins=clear), Moved)
+                    return True
+                except Blocked as error:
+                    why = str(error)
+            self.say(f"재고 나서 놓을 자리 위로 곧게 못 간다: 길을 찾는다 ({why})")
             return False
 
         return come

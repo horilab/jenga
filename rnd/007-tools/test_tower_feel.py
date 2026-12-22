@@ -245,12 +245,19 @@ def test_one_wrong_reading_before_contact_does_not_move_the_contact() -> None:
 
 
 def test_reading_noise_does_not_stop_a_sliding_block() -> None:
+    """미는 블록은 홈 있는 끝면이라 0.25 mm쯤, 위층과 아래층은 무늬 없는 옆면이라 1 mm쯤 흔들린다 (12-05 실물 장)."""
     rng = np.random.default_rng(3)
     n = len(BLOCK)
+    stopped, late = 0, 0
     for _ in range(300):
-        noise = rng.normal(0.0, 0.25, (3, n))
-        steps = steps_of([b + e for b, e in zip(BLOCK, noise[0], strict=True)], *noise[1:].tolist())
-        assert judged(steps)[1] == "out"
+        noise = rng.normal(0.0, 1.0, (3, n)) * np.array([[0.25], [0.9], [0.9]])
+        block = [b + e for b, e in zip(BLOCK, noise[0], strict=True)]
+        stopped += judged(steps_of(block, *noise[1:].tolist()))[1] != "out"
+        above = [b + e for b, e in zip(BLOCK, noise[1], strict=True)]  # 업고 가는 블록
+        judge, verdict = judged(steps_of(block, above, noise[2].tolist()))
+        assert verdict == "dragged"
+        late += judge.steps[-1].at_mm - 1.0 > 7.0
+    assert stopped <= 9 and late <= 15
 
 
 def test_missed_and_blind() -> None:

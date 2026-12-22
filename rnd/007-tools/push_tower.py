@@ -417,6 +417,10 @@ class ToolArm:
         """둘러보기에 쓰는 노출 (첫 보기에서 고른다)"""
         self.grabs: Counter[tuple[int, int]] = Counter()
         """블록마다 맨 손가락으로 물러 간 횟수"""
+        self.away: set[tuple[int, int]] = set()
+        """앞에 서 보니 탑이 믿는 자리에 없어 다시 둘러본 블록"""
+        self.unread = False
+        """물 블록 앞에서 탑이 안 읽혀 한 번 다시 둘러봤다: 또 안 읽히면 카메라 탓으로 보고 셈한 자리로 간다"""
         self.fixes: dict[str, F] = {}
         """보기 자세 → 인식이 책상 평면으로 바로잡은 카메라 자세가 팔 셈의 자세에서 벗어난 만큼 (4×4). 같은 자세로 다시 서면 같다"""
         self.nudge: F = np.zeros(3)
@@ -646,30 +650,53 @@ class ToolArm:
 
     # ---- 맨 손가락으로 물기 직전과 놓기 직전에 재기 ----
 
-    def before_grab(self, g: ToolGame, tcp: F) -> F | None:
-        """물기 출발 자세(끝점 tcp)에 선 채, 물 블록과 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 한 번 재고도 못
-        문 블록은 다음에는 재지 않고 셈한 자리로 간다: 잘못 쟀을 수 있다."""
+    def grab_from(self, g: ToolGame, name: str) -> Pose | None:
+        """물기 출발 자세 name으로 갈 때 탑을 재러 설 끝점. 한 번 재고도 못 문 블록은 다음에는 재지 않고 셈한 자리로 간다(None): 잘못
+        쟀을 수 있다."""
         if g.pending is None:
             return None
-        layer, index, sign = g.pending
-        T = g.believed((layer, index))
-        self.grabs[(layer, index)] += 1
-        if T is None or self.grabs[(layer, index)] % 2 == 0:
+        self.grabs[g.pending[:2]] += 1
+        if self.grabs[g.pending[:2]] % 2 == 0:
             return None
-        end = g.geom.axis(layer) * sign
-        pick = ta.Pick(T, end, g.out_mm(layer, index, sign), tcp[:3, 2])
-        return ta.measure(
-            self,
-            slots_of(g),
-            facing(g.geom, tcp[:3, 2]),
-            layer,
-            f"물기-{layer:02d}{index:+d}",
-            pick,
-        )
+        q_deg = next((p.q_deg for p in self.robot.poses() if p.name == name), None)
+        if q_deg is None:
+            return None
+        at = self.robot.fk(list(q_deg))
+        tcp = Pose(xyz_mm=list(at.xyz_mm), quat_xyzw=list(at.quat_xyzw)).to_matrix()
+        d = facing(g.geom, tcp[:3, 2])
+        return Pose.from_matrix(ta.behind(tcp, slots_of(g), self.half, d, g.pending[0]))
+
+    def before_grab(self, g: ToolGame, tcp: F) -> F | None:
+        """물 블록 앞(끝점 tcp)에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 탑이 믿는 자리에 없거나 안 읽히면
+        `Elsewhere`로 그만두어 다시 둘러보게 한다. 그래도 같으면 셈한 자리로 간다: 둘러본 것이 맞고 가까이서 잰 것이 틀린 것이다."""
+        assert g.pending is not None
+        layer, index, _ = g.pending
+        try:
+            off = ta.measure(
+                self,
+                slots_of(g),
+                facing(g.geom, tcp[:3, 2]),
+                layer,
+                f"물기-{layer:02d}{index:+d}",
+            )
+            if off is None and not self.unread:
+                self.unread = True
+                raise ta.Elsewhere("탑 면이 안 읽힌다")
+            return off
+        except ta.Elsewhere:
+            if (layer, index) in self.away:
+                self.note("다시 둘러봐도 같다: 셈한 자리로 간다")
+                return None
+            self.away.add((layer, index))
+            self.grabs[(layer, index)] -= 1
+            raise
 
     def before_place(self, g: ToolGame, d: F, layer: int) -> F | None:
-        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 [m]."""
-        return ta.measure(self, slots_of(g), d, layer, f"놓기-{len(g.state.top) + 1}")
+        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 [m]. 블록을 든 채로는 다시 둘러볼 수 없어, 터무니없으면 쓰지 않는다."""
+        try:
+            return ta.measure(self, slots_of(g), d, layer, f"놓기-{len(g.state.top) + 1}")
+        except ta.Elsewhere:
+            return None
 
     # ---- 표식 ----
 
@@ -1433,7 +1460,7 @@ class Play:
         except Exception as error:
             why = f"{name}: 접는다 ({type(error).__name__} {error})"
             self.tool.note(why)
-            if not isinstance(error, Blocked | Refused):
+            if not isinstance(error, Blocked | Refused | ta.Elsewhere):
                 traceback.print_exc()  # 코드의 실수는 어디서 났는지 남긴다
             self.result.trouble.append(why)
             self.back_off()
@@ -1540,7 +1567,11 @@ class Play:
         g.move.touched.append((layer, index))
         g.pending = block
         self.tool.note(f"{name}: 나와 있는 블록을 도구 없이 뺀다 ({'+' if sign > 0 else '-'}쪽)")
-        return self.take_out(name)
+        try:
+            return self.take_out(name)
+        except ta.Elsewhere:
+            self.fails[(layer, index)] -= 1  # 건드리지 않았다
+            raise
 
     def new_turn(self) -> None:
         g = self.g
@@ -1970,7 +2001,13 @@ def main() -> int:
                     return Pose(xyz_mm=list(c.xyz_mm), quat_xyzw=list(c.quat_xyzw)).to_matrix()
 
                 sight = FakeSight(
-                    world, args.calibration, links, j6, marks=not args.no_marks, tcp=tcp
+                    world,
+                    args.calibration,
+                    links,
+                    j6,
+                    marks=not args.no_marks,
+                    tcp=tcp,
+                    tower=args.errors or 0,
                 )
                 if faults is not None:
                     respond = faults.look(respond)
@@ -1992,9 +2029,9 @@ def main() -> int:
                 aim = ta.Aim(
                     respond,
                     lambda: game_scene(g.state, g.p),
-                    lambda tcp: None if args.far else tool.before_grab(g, tcp),
+                    lambda name: None if args.far else tool.grab_from(g, name),
+                    lambda tcp: tool.before_grab(g, tcp),
                     lambda d, layer: tool.before_place(g, d, layer),
-                    params.extract.open * 1e3,
                 )
                 g.aim = aim.look
                 executor = Executor(

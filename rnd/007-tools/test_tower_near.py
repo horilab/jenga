@@ -22,6 +22,7 @@ import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더,
 import tool_sight as ts  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
+from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
 from horilab_robot import (
@@ -52,17 +53,6 @@ HALF = np.array([P.block.length, P.block.width, P.block.thickness]) / 2
 K = np.array([[643.0, 0.0, 635.8], [0.0, 643.0, 358.8], [0.0, 0.0, 1.0]])
 
 
-def hand_eye() -> np.ndarray:
-    """도구 끝점에서 본 손목 카메라 (12-13 캘리브레이션 값): 도구 y로 67 mm 옆, 83 mm 뒤, 광축이 도구 쪽으로 19.6° 기운다."""
-    a = math.radians(19.6)
-    T = np.eye(4)
-    T[:3, 2] = (0.0, -math.sin(a), math.cos(a))
-    T[:3, 1] = (1.0, 0.0, 0.0)
-    T[:3, 0] = np.cross(T[:3, 1], T[:3, 2])
-    T[:3, 3] = np.array([1.8, 67.3, -82.9]) * 1e-3
-    return T
-
-
 def tower() -> dict[tuple[int, int], np.ndarray]:
     out = {}
     for layer in range(1, P.tower.layers + 1):
@@ -77,10 +67,9 @@ def tower() -> dict[tuple[int, int], np.ndarray]:
 
 
 @lru_cache
-def speckle(i: int) -> tuple[np.ndarray, np.ndarray]:
-    """깊이 한 장의 흔들림 [m]과 읽힌 화소. 장마다 새로 뽑으면 시험이 느려, 몇 장을 돌려 쓴다."""
-    rng = np.random.default_rng(i)
-    return rng.normal(0.0, 0.5e-3, (720, 1280)).astype(np.float32), rng.random((720, 1280)) > 0.3
+def speckle(i: int) -> np.ndarray:
+    """그림 바탕의 흔들림. 장마다 새로 뽑으면 시험이 느려 돌려 쓴다."""
+    return np.random.default_rng(i).normal(0.0, 0.5e-3, (720, 1280)).astype(np.float32)
 
 
 class Eyes:
@@ -89,22 +78,21 @@ class Eyes:
     def __init__(self, world: ts.ToolWorld, tcp: object, neck: bool = True) -> None:
         self.world, self.tcp, self.neck = world, tcp, neck
         self.taken = 0
+        self.tower = 0
 
     def shots(self, count: int, tag: str) -> ts.Shots:
         T_cam = self.tcp() @ hand_eye()  # type: ignore[operator]
         eye = T_cam.copy()
         eye[:3, 3] += self.world.arm_off_m
-        clean, shown = ts.tool_view(self.world, K, eye)
+        label = np.full((720, 1280), -1, np.int32)
+        clean, shown = ts.tool_view(self.world, K, eye, label=label)
         if not self.neck:  # 도구의 깊이가 안 읽히는 장
             clean = np.where(shown, clean, 0.0).astype(np.float32)
-        plain = (110.0 + 6e3 * speckle(0)[0]).astype(np.uint8)
+        plain = (110.0 + 6e3 * speckle(0)).astype(np.uint8)
         boxes = [(T, self.world.half) for T in self.world.blocks.values()]
         image = ts.paint_tower(np.stack([plain] * 3, axis=-1), boxes, K, eye, shown)
-        depths = []
-        for _ in range(count):
-            self.taken += 1
-            noise, keep = speckle(self.taken % 13)
-            depths.append(np.where((clean > 0) & keep, clean + noise, 0.0).astype(np.float32))
+        self.taken += 1
+        depths = ts.like_real(clean, label, np.random.default_rng(self.taken), count, self.tower)
         return ts.Shots(tuple([image] * count), tuple(depths), K, T_cam, 0)
 
     def exposure(self, us: float, gain: float = 16.0) -> None:
@@ -148,8 +136,8 @@ def test_near_look_reads_how_far_the_arm_is_off(key: tuple[int, int], up: int) -
     """12-13 실물: 선 자리에서 탑이 믿는 자리보다 옆으로 최대 9 mm, 위아래로 3 mm 어긋나 보였다."""
     for side, high in ((-9.0, 2.0), (9.0, -3.0)):
         near, _, _ = stood(key, 1, up, 0.0, (side, high, 2.0), (0.0, 0.0))
-        # 팔이 +로 벗어나 서면 탑은 팔 셈의 좌표로 -에 있다
-        assert near.side_mm == pytest.approx(-side, abs=0.8)
+        # 팔이 +로 벗어나 서면 탑은 팔 셈의 좌표로 -에 있다. 옆은 1 mm 남짓까지 틀린다 (실물만큼 못 보는 카메라. 끝면 여유는 8.5 mm)
+        assert near.side_mm == pytest.approx(-side, abs=1.2)
         assert near.up_mm == pytest.approx(-high, abs=0.7)
         assert near.tool_side_mm == pytest.approx(0.0, abs=0.8)
         assert near.tool_up_mm == pytest.approx(0.0, abs=0.6)
@@ -164,7 +152,7 @@ def test_near_look_reads_a_tool_that_sits_crooked(twist: float, seat: tuple[floa
     side = np.cross((0.0, 0.0, 1.0), d)
     assert near.tool_side_mm == pytest.approx(float(want @ side), abs=0.8)
     assert near.tool_up_mm == pytest.approx(float(want[2]), abs=0.6)
-    assert near.side_mm == pytest.approx(-3.0, abs=0.8)
+    assert near.side_mm == pytest.approx(-3.0, abs=1.2)
 
 
 def test_ragged_depth_is_not_taken_for_the_edge_of_the_tower() -> None:
@@ -176,18 +164,19 @@ def test_ragged_depth_is_not_taken_for_the_edge_of_the_tower() -> None:
     depth = ts.render_depth([(T, HALF) for T in blocks.values()], K, T_cam)
     gray = np.full(depth.shape, 110, np.uint8)
     near = tn.look(depth, gray, K, T_cam, blocks, HALF, d, 11)
-    assert near.side_mm == pytest.approx(0.0, abs=0.8) and near.layers >= 5
+    assert near.side_mm == pytest.approx(0.0, abs=0.8) and near.layers >= 3
     toward = 1.0 if float((T_cam[:3, 3] - frame[:3, 3]) @ side) > 0 else -1.0
     v, u = np.mgrid[0:720, 0:1280]
     rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(u.shape)], axis=-1)
     cell = rays * depth[..., None] @ T_cam[:3, :3].T + T_cam[:3, 3]
     layer = np.floor(cell[..., 2] / P.block.thickness).astype(int)
-    cut = np.array([0.0, 13.0, 2.0, 12.0, 7.0])[layer % 5]
+    # 재는 것은 끝면이 보이는 층(하나 걸러 하나)이므로 그 층끼리 흩어지게 한다
+    cut = np.array([0.0, 13.0, 2.0, 12.0, 7.0])[layer // 2 % 5]
     out = (cell - frame[:3, 3]) @ side * toward * 1e3 > 37.5 - cut
     ragged = np.where(out, 0.0, depth).astype(np.float32)
     assert tn.look(ragged, gray, K, T_cam, blocks, HALF, d, 11).side_mm is None
     # 앞뒤도 층마다 제각각이면 쓰지 않는다 (12-13 실물 장 하나: 1.8, 9.2, 13.3, 16.6 mm)
-    bump = np.array([0.0, 9.0, -8.0, 10.0, -6.0])[layer % 5]
+    bump = np.array([0.0, 9.0, -8.0, 10.0, -6.0])[layer // 2 % 5]
     uneven = np.where(depth > 0, depth + bump * 1e-3, 0.0).astype(np.float32)
     assert tn.look(uneven, gray, K, T_cam, blocks, HALF, d, 11).ahead_mm is None
 
@@ -336,8 +325,9 @@ def test_block_is_pushed_as_far_as_meant_and_believed_where_it_is(tmp_path: Path
     assert b.attempt.verdict == "out"
     i = list(b.blocks).index(b.key)
     out = float((b.world.blocks[i][:3, 3] - b.blocks[b.key][:3, 3]) @ b.d) * 1e3
+    # 면의 앞뒤를 0.5 mm쯤 가깝게 읽고 그만큼 덜 민다 (끝면 -2 ~ +1 mm). 그리퍼가 물려면 26 mm, 미는 과녁은 38 mm다
     assert out == pytest.approx(12.0, abs=2.5)
-    assert b.attempt.block_mm == pytest.approx(out, abs=1.5)
+    assert b.attempt.block_mm == pytest.approx(out, abs=2.0)
 
 
 def test_tool_that_stands_right_is_not_moved(tmp_path: Path) -> None:

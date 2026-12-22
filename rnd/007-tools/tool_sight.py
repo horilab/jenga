@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -89,13 +91,18 @@ Cuboid = tuple[F, F]
 
 
 def render_depth(
-    boxes: Sequence[Cuboid], K: F, T_cam: F, shape: tuple[int, int] = (720, 1280)
+    boxes: Sequence[Cuboid],
+    K: F,
+    T_cam: F,
+    shape: tuple[int, int] = (720, 1280),
+    label: NDArray[np.int32] | None = None,
 ) -> NDArray[np.float32]:
-    """상자들의 깊이 [m] (없으면 0): 카메라를 보는 면마다 화소의 평면 깊이를 셈해 가까운 것을 남긴다."""
+    """상자들의 깊이 [m] (없으면 0): 카메라를 보는 면마다 화소의 평면 깊이를 셈해 가까운 것을 남긴다. label을 주면 보이는 면을 적는다:
+    3 × 상자 번호 + 면이 보는 축 (0 길이, 1 폭, 2 두께)."""
     h, w = shape
     z = np.full(shape, np.inf)
     T_inv = np.linalg.inv(T_cam)
-    for T, half in boxes:
+    for i, (T, half) in enumerate(boxes):
         C = T_inv @ T
         for axis in range(3):
             for s in (1.0, -1.0):
@@ -128,8 +135,96 @@ def render_depth(
                 )
                 depth = float(n @ c) / (rays @ n)
                 window = z[v0:v1, u0:u1]
-                window[yy, xx] = np.minimum(window[yy, xx], depth)
+                nearer = depth < window[yy, xx]
+                yy, xx = yy[nearer], xx[nearer]
+                window[yy, xx] = depth[nearer]
+                if label is not None:
+                    label[v0:v1, u0:u1][yy, xx] = 3 * i + axis
     return np.where(np.isfinite(z), z, 0.0).astype(np.float32)
+
+
+SHORT_M = 0.092
+"""실물 카메라(D405, 1280 × 720)가 깊이로 낸 가장 가까운 값: 12-05·12-13 실물 장 376장에 이보다 작은 값이 하나도 없다"""
+
+
+@lru_cache
+def _field(size_px: float) -> NDArray[np.float32]:
+    """size_px쯤의 얼룩으로 된 표준 정규 값의 큰 판. 0이면 화소마다 따로다. 장마다 새로 만들면 느려, 아무 데나 잘라 쓴다."""
+    rng = np.random.default_rng(int(size_px))
+    h, w = 1800, 2800
+    if size_px == 0.0:
+        return rng.standard_normal((h, w)).astype(np.float32)
+    small = rng.standard_normal((h // 4, w // 4)).astype(np.float32)
+    small = cv2.GaussianBlur(small, (0, 0), size_px / 8.0)
+    return np.asarray(cv2.resize(small / float(small.std()), (w, h)), np.float32)
+
+
+def _blobs(rng: np.random.Generator, shape: tuple[int, int], size_px: float) -> NDArray[np.float32]:
+    """얼룩 판에서 아무 데나 자른 한 장."""
+    field = _field(size_px)
+    y, x = (int(rng.integers(0, n - m)) for n, m in zip(field.shape, shape, strict=True))
+    return field[y : y + shape[0], x : x + shape[1]]
+
+
+def like_real(
+    clean: NDArray[np.float32],
+    label: NDArray[np.int32],
+    rng: np.random.Generator,
+    count: int,
+    tower: int = 0,
+) -> list[NDArray[np.float32]]:
+    """그린 깊이(clean)를 실물 카메라가 낸 것처럼 망친 장 count장. label은 `render_depth`의 면 (탑이 아니면 음수).
+
+    깨끗한 깊이로만 해 본 리허설은 실물에서 안 되는 것을 된다고 했다 (2026-12-23). 실물 장(12-05의 207장, 12-13의 169장)에서 잰 대로:
+    - 92 mm보다 가까운 것은 못 읽고, 군데군데 92 ~ 95 mm라는 틀린 값을 낸다.
+    - 블록의 긴 옆면은 무늬가 없어 절반만 읽히고, 면마다 -2 ~ +4.5 mm 통째로 벗어난 데다 얼룩마다 2 mm쯤 흔들린다. 200 mm보다 멀면 나아진다.
+      통째로 벗어난 양은 카메라가 조금 옮겨 서도 거의 그대로다 (자리마다 0.5 mm쯤 흔들린다). tower가 같으면 그 양도 같다.
+    - 홈 있는 끝면은 5 ~ 25 %가 비고 1 mm 안으로 맞는다. 구멍도 가늘다 (가로 9 px, 옆면은 44 px).
+    - 앞의 물체는 가장자리가 0 ~ 1 mm 넓게 읽힌다.
+    - 구멍과 얼룩의 절반은 같은 자리에서 찍은 장마다 그대로다: 여러 장의 가운데 값으로도 안 없어진다.
+    - 아무것도 없는 곳에도 95 ~ 200 mm라는 헛점 얼룩이 드문드문 있다."""
+    shape = clean.shape
+    far = np.where(clean > 0.0, clean, np.float32(9.0))
+    seen = clean[clean > 0.0]
+    reach = 0 if len(seen) == 0 else round(rng.uniform(0.0, 0.64) / float(np.median(seen)))
+    if reach:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1))
+        low = np.asarray(cv2.erode(far, kernel), np.float32)
+        far = np.where(far - low > 0.01, low, far)
+    there = far < 9.0
+    # 면마다: 통째로 벗어난 양, 얼룩의 크기, 빈 몫의 문턱 (표준 정규 얼룩이 이보다 작으면 빈다, 로지스틱 어림). 맨 뒤는 탑이 아닌 것이다
+    n = int(label.max()) + 1
+    plain, top = np.arange(n) % 3 == 1, np.arange(n) % 3 == 2
+    own = np.random.default_rng(tower)
+    many = max(n, 900)  # 보이는 블록 수가 달라져도 같은 면은 같은 값이게
+    same = np.where(plain, own.uniform(-2.0, 4.5, many)[:n], own.normal(-0.3, 0.5, many)[:n])
+    shift = (same + rng.normal(0.0, 1.0, n) * np.where(plain, 0.5, 0.1)) * 1e-3
+    wave = np.select([plain, top], [2.0, 1.0], 0.6) * 1e-3
+    empty = np.where(plain, rng.uniform(0.35, 0.6, n), rng.uniform(0.05, 0.25, n))
+    hole = np.log(empty / (1.0 - empty)) / 1.7
+    lut = np.array([[*shift, 0.0], [*wave, 5e-4], [*hole, -1.3]], np.float32)
+    shift_px, wave_px, hole_px = (np.take(row, label, mode="wrap") for row in lut)
+    # 200 mm부터 구멍이 줄어 270 mm에서는 거의 없다
+    hole_px = hole_px - np.clip((far - 0.2) / 0.07, 0.0, 1.0) * np.float32(1.5)
+    fine = label % 3 == 0
+
+    def holes(rng: np.random.Generator) -> NDArray[np.float32]:
+        return np.where(fine, _blobs(rng, shape, 7.0), _blobs(rng, shape, 20.0))
+
+    keep, bend, odd = holes(own), _blobs(own, shape, 20.0), _blobs(own, shape, 12.0)
+    near = far < SHORT_M
+    false = near & (odd > 1.0)
+    ghost = np.where(odd > 2.0, 0.095 + 0.015 * np.abs(_blobs(own, shape, 60.0)), 0.0)
+    ghost = np.where(there, np.float32(0.0), ghost.astype(np.float32))
+    half = np.float32(math.sqrt(0.5))
+    out = []
+    for _ in range(count):
+        good = there & ~near & ((keep + holes(rng)) * half > hole_px)
+        b = (bend + _blobs(rng, shape, 20.0)) * half
+        read = far + shift_px + b * wave_px + _blobs(rng, shape, 0.0) * np.float32(3e-4)
+        read = np.where(good, read, ghost)
+        out.append(np.where(false, SHORT_M + np.abs(b) * np.float32(1.5e-3), read))
+    return [z.astype(np.float32) for z in out]
 
 
 def paint_tower(
@@ -246,8 +341,10 @@ def tool_view(
     eye: F,
     shape: tuple[int, int] = (720, 1280),
     tcp: F | None = None,
+    label: NDArray[np.int32] | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
-    """실제 카메라 자리 eye에서 본 탑과 도구(쥐지 않았으면 손가락과 든 블록)의 깊이, 그리고 탑이 보이는 화소."""
+    """실제 카메라 자리 eye에서 본 탑과 도구(쥐지 않았으면 손가락과 든 블록)의 깊이, 그리고 탑이 보이는 화소. label은 `render_depth`와 같고
+    도구에 가린 곳은 -1이다."""
     held: int | None = None
     parts: list[Cuboid] = []
     if world.tip is not None:
@@ -258,11 +355,13 @@ def tool_view(
     elif tcp is not None:
         held, parts = world.hand(tcp)
     blocks = [(T, world.half) for i, T in world.blocks.items() if i != held]
-    tower = render_depth(blocks, K, eye, shape)
+    tower = render_depth(blocks, K, eye, shape, label)
     if not parts:
         return tower, tower > 0.0
     tool = render_depth(parts, K, eye, shape)
     front = (tool > 0.0) & ((tower == 0.0) | (tool < tower))
+    if label is not None:
+        label[front] = -1
     return np.where(front, tool, tower).astype(np.float32), (tower > 0.0) & ~front
 
 
@@ -278,6 +377,7 @@ class FakeSight:
         mode: str = "1280x720@5+ir",
         marks: bool = True,
         tcp: Callable[[], F] | None = None,
+        tower: int = 0,
     ) -> None:
         from horibot_bus import bus
 
@@ -293,7 +393,9 @@ class FakeSight:
         self.j6 = j6
         self.marks = marks
         """거짓이면 표식이 칠해지지 않은 도구다 (깊이로만 보는 길을 리허설한다)"""
-        self.rng = np.random.default_rng(0)
+        self.rng = np.random.default_rng(tower)
+        self.tower = tower
+        """면마다 통째로 벗어나 읽히는 양을 정하는 수 (`like_real`)"""
         self.n = 0
 
     def shots(self, count: int, tag: str) -> Shots:
@@ -302,13 +404,14 @@ class FakeSight:
         T_cam = np.asarray(camera_from_links(self.links(), self.values), float)  # type: ignore[arg-type]
         tcp = T_cam if self.tcp is None else self.tcp()
         eye = self.world.eye(T_cam, tcp)
-        clean, tower = tool_view(self.world, self.K, eye, tcp=tcp)
+        label = np.full((720, 1280), -1, np.int32)
+        clean, tower = tool_view(self.world, self.K, eye, tcp=tcp, label=label)
         held = self.world.hand(tcp)[0]
         blocks: list[Cuboid] = [
             (T, self.world.half) for i, T in self.world.blocks.items() if i != held
         ]
         priors = fr.load_priors(self.j6())
-        images, depths = [], []
+        images = []
         for _ in range(count):
             self.n += 1
             plain = fr.synth(
@@ -319,9 +422,7 @@ class FakeSight:
                 inked=self.marks,
             )
             images.append(paint_tower(plain, blocks, self.K, eye, tower))
-            noise = self.rng.normal(0.0, 0.5e-3, clean.shape).astype(np.float32)
-            keep = self.rng.random(clean.shape) > 0.2
-            depths.append(np.where((clean > 0) & keep, clean + noise, 0.0).astype(np.float32))
+        depths = like_real(clean, label, self.rng, count, self.tower)
         return Shots(tuple(images), tuple(depths), self.K, T_cam, 0)
 
     def exposure(self, us: float, gain: float = GAIN) -> None:

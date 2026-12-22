@@ -6,8 +6,8 @@ uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower
 
 from __future__ import annotations
 
-import math
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +16,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import tool_sight as ts  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tool_sight as ts  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
 from arm_error import ArmError, Truth  # pyright: ignore[reportMissingImports]
-from test_tower_near import K, hand_eye, speckle  # pyright: ignore[reportMissingImports]
+from test_tower_near import K, speckle  # pyright: ignore[reportMissingImports]
+from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Ask, Pose, run
 from horilab_robot import (
@@ -31,7 +33,6 @@ from horilab_robot import (
     Chain,
     Checked,
     Done,
-    Grip,
     Guarded,
     GuardedLine,
     Line,
@@ -46,7 +47,6 @@ from horilab_robot import (
 from horilab_vision.depth import median_depth
 from jenga_skills.fake import FakeWorld
 from jenga_skills.names import TOWER
-from jenga_skills.pull import grab_tool
 from jenga_tower import TowerGeometry, load_params, moved
 from jenga_tower.top import Box3, overlap
 
@@ -75,6 +75,7 @@ class Tower:
             T = self.geom.T_cell_slot(layer, index, sign * out_mm * 1e-3 * ((layer, index) == key))
             self.ids[(layer, index)] = self.world.add(tp.level(T, layer))
         self.opened = 30.0
+        self.taken = 0
         self.truth = Truth(self.world, error, lambda: self.opened, lambda text: None)
         self.sight = ts.ToolWorld(
             self.world.blocks, HALF, lambda i: None, error=error, hand=self.truth.hand
@@ -83,25 +84,14 @@ class Tower:
     def shots(self, tcp: np.ndarray, count: int = 4) -> ts.Shots:
         T_cam = tcp @ hand_eye()
         eye = self.sight.eye(T_cam, tcp)
-        clean, shown = ts.tool_view(self.sight, K, eye, tcp=tcp)
+        label = np.full((720, 1280), -1, np.int32)
+        clean, shown = ts.tool_view(self.sight, K, eye, tcp=tcp, label=label)
         boxes = [(T, HALF) for i, T in self.world.blocks.items() if i != self.world.held]
-        plain = (110.0 + 6e3 * speckle(0)[0]).astype(np.uint8)
+        plain = (110.0 + 6e3 * speckle(0)).astype(np.uint8)
         image = ts.paint_tower(np.stack([plain] * 3, axis=-1), boxes, K, eye, shown)
-        depths = []
-        for n in range(count):
-            noise, keep = speckle(1 + n)
-            depths.append(np.where((clean > 0) & keep, clean + noise, 0.0).astype(np.float32))
+        self.taken += 1
+        depths = ts.like_real(clean, label, np.random.default_rng(self.taken), count)
         return ts.Shots(tuple([image] * count), tuple(depths), K, T_cam, 0)
-
-    def approach(self, eta: int) -> np.ndarray:
-        """물기 50 mm 앞에 선 끝점. 표의 자세처럼 손목 카메라(도구 +y)가 탑 쪽에 온다."""
-        T = self.world.blocks[self.ids[self.key]]
-        out = self.geom.axis(self.key[0]) * self.sign
-        for up in (UP, -UP):
-            G = grab_tool(P, self.geom, self.key[0], self.sign, eta, T, up)
-            if float(G[:3, 1] @ out) < 0.0:
-                break
-        return moved(G, -G[:3, 2] * P.extract.approach)
 
     def table_start(self, eta: int, inside_mm: float) -> np.ndarray:
         """표의 물기 출발 자세: 도구 축은 블록에 곧게 서고, 끝점은 블록 끝에서 inside_mm 안쪽, 블록 가운데 선의 46 mm 앞이다 (12-23 리허설
@@ -115,73 +105,73 @@ class Tower:
         return G
 
 
+def blocks_of(t: Tower) -> dict[tuple[int, int], np.ndarray]:
+    """믿는 탑: 팔이 벗어나 있는 것은 모른다."""
+    return {k: t.world.blocks[i].copy() for k, i in t.ids.items()}
+
+
+def standing(t: Tower, eta: int, inside_mm: float = 20.0) -> np.ndarray:
+    """물기 앞에서 재러 서는 끝점."""
+    start = t.table_start(eta, inside_mm)
+    return ta.behind(start, blocks_of(t), HALF, tp.facing(t.geom, start[:3, 2]), t.key[0])
+
+
+def see(t: Tower, tcp: np.ndarray, blocks=None) -> tn.Near:
+    s, d = t.shots(tcp), tp.facing(t.geom, tcp[:3, 2])
+    depth = median_depth(s.depths)
+    return tn.look(depth, s.images[-1], K, s.T_cam, blocks or blocks_of(t), HALF, d, t.key[0])
+
+
+OFFS = ((-7.0, 6.0, 2.0), (5.0, -8.0, -3.0), (9.0, 9.0, 0.0))
+
+
 @pytest.mark.parametrize("key, sign", [((11, 0), 1), ((10, 0), 1), ((12, 0), -1), ((9, -1), 1)])
 @pytest.mark.parametrize("eta", [1, -1])
-@pytest.mark.parametrize("out", [36.0, 45.0])
-def test_block_before_the_fingers_is_measured_directly(key, sign, eta, out) -> None:
-    """물기 50 mm 앞에서, 벌린 손가락 사이로 보이는 그 블록의 옆면으로 잰다: 길이 쪽, 위, 앞."""
-    for off in ((-7.0, 6.0, 2.0), (5.0, -8.0, -3.0)):
-        t = Tower(key, sign, out, fixed(off))
-        tcp = t.approach(eta)
-        s = t.shots(tcp)
-        T = t.world.blocks[t.ids[key]]
-        end = t.geom.axis(key[0]) * sign
-        seen = tn.block_offset(median_depth(s.depths), K, s.T_cam, T, HALF, tcp[:3, 2], end, out)
-        assert seen is not None and seen.along_mm is not None and seen.up_mm is not None
-        got = end * seen.along_mm + UP * seen.up_mm + seen.into * seen.ahead_mm
-        # 팔이 +로 벗어나 서면 블록은 팔 셈의 좌표로 -에 있다
-        assert got == pytest.approx(-np.array(off), abs=0.7)
-
-
-@pytest.mark.parametrize("opened", [0.0, 5.0, 12.0, 30.0])
-@pytest.mark.parametrize("inside", [15.5, 20.0, 25.0])
-@pytest.mark.parametrize("eta", [1, -1])
-def test_end_hidden_by_the_fingers_is_not_taken_for_the_end(opened, inside, eta) -> None:
-    """표의 물기 출발 자세에서 오므린 손가락은 블록의 끝을 가린다: 가려진 곳을 끝으로 읽어 첫 블록만 길이로 3 ~ 5 mm 틀렸다 (12-23 리허설
-    h4·h5·h9). 30 mm 벌리면 다 보인다."""
-    for off in ((-6.0, 3.0, 2.0), (0.0, 0.0, 0.0), (5.0, -5.0, -2.0)):
-        t = Tower((11, 0), 1, 45.0, fixed(off))
+@pytest.mark.parametrize("opened", [0.0, 30.0])
+def test_tower_is_measured_from_behind_the_grab_start(key, sign, eta, opened) -> None:
+    """물기 출발 자세보다 물러난 곳에서, 실물만큼 못 읽는 카메라로도 옆과 위를 1 mm, 앞뒤를 2 mm 안으로 잰다."""
+    for off in OFFS:
+        t = Tower(key, sign, 45.0, fixed(off))
         t.opened = opened
-        tcp = t.table_start(eta, inside)
-        s = t.shots(tcp)
-        T = t.world.blocks[t.ids[(11, 0)]]
-        end = t.geom.axis(11)
-        seen = tn.block_offset(median_depth(s.depths), K, s.T_cam, T, HALF, tcp[:3, 2], end, 45.0)
-        if opened == 30.0:
-            assert seen is not None and seen.along_mm is not None and seen.up_mm is not None
-        if seen is not None and seen.along_mm is not None:
-            assert seen.along_mm == pytest.approx(-off[0] * float(end[0]), abs=1.0)
-        if seen is not None and seen.up_mm is not None:
-            assert seen.up_mm == pytest.approx(-off[2], abs=1.0)
+        tcp = standing(t, eta)
+        # 물러난 만큼 다시 다가가야 하므로 멀리 가지 않는다: 가운데 블록은 25 ~ 35 mm, 먼 쪽 옆 블록은 55 mm쯤이다
+        assert np.linalg.norm(tcp[:3, 3] - t.table_start(eta, 20.0)[:3, 3]) < 60e-3
+        near, d = see(t, tcp), tp.facing(t.geom, tcp[:3, 2])
+        # 팔이 +로 벗어나 서면 탑은 팔 셈의 좌표로 -에 있다
+        want = -np.array(off)
+        assert near.side_mm == pytest.approx(float(want @ np.cross(UP, d)), abs=1.0)
+        assert near.up_mm == pytest.approx(want[2], abs=1.0)
+        assert near.ahead_mm == pytest.approx(float(want @ d), abs=2.0)
 
 
-def test_turn_of_the_block_is_told() -> None:
-    t = Tower((11, 0), 1, 40.0, fixed((3.0, 0.0, 0.0)))
-    believed = t.world.blocks[t.ids[t.key]].copy()
-    a = math.radians(2.0)
-    turn = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])
-    t.world.blocks[t.ids[t.key]][:3, :3] = turn @ believed[:3, :3]
-    s = t.shots(t.approach(1))
-    seen = tn.block_offset(
-        median_depth(s.depths),
-        K,
-        s.T_cam,
-        believed,
-        HALF,
-        UP * 0 + t.approach(1)[:3, 2],
-        t.geom.axis(11),
-        40.0,
-    )
-    assert seen is not None and seen.turn_deg == pytest.approx(2.0, abs=0.5)
+@pytest.mark.parametrize("key", [(11, 0), (10, 0)])
+@pytest.mark.parametrize("eta", [1, -1])
+@pytest.mark.parametrize("inside", [15.5, 20.0, 25.0])
+def test_tower_too_close_for_the_camera_is_not_measured(key, eta, inside) -> None:
+    """출발 자세에서는 재려는 모서리가 카메라에서 92 mm보다 가깝다: 틀린 값을 믿느니 안 읽힌 것으로 둔다."""
+    for off in OFFS:
+        t = Tower(key, 1, 45.0, fixed(off))
+        near = see(t, t.table_start(eta, inside))
+        assert near.side_mm is None and near.ahead_mm is None
 
 
-def test_block_that_is_not_there_is_not_measured() -> None:
-    t = Tower((11, 0), 1, 40.0, fixed((0.0, 0.0, 0.0)))
-    tcp, T = t.approach(1), t.world.blocks[t.ids[t.key]].copy()
-    del t.world.blocks[t.ids[t.key]]
-    s = t.shots(tcp)
-    end = t.geom.axis(11)
-    assert tn.block_offset(median_depth(s.depths), K, s.T_cam, T, HALF, tcp[:3, 2], end, 40) is None
+@pytest.mark.parametrize(
+    "away", [(27.0, 0.0), (-27.0, 0.0), (0.0, 14.0), (0.0, -14.0), (22.0, 5.0)]
+)
+@pytest.mark.parametrize("eta", [1, -1])
+def test_tower_that_is_not_where_it_is_believed_is_not_reached_for(away, eta) -> None:
+    """12-13 실물: 밀며 27 mm 끌려간 탑으로 손가락이 그대로 들어가 블록이 떨어졌다. 벗어났다고 보거나 안 읽혀야 하고, 작은 값을 내면 안
+    된다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, eta)
+    d, believed = tp.facing(t.geom, tcp[:3, 2]), blocks_of(t)
+    for T in t.world.blocks.values():
+        T[:3, 3] += (np.cross(UP, d) * away[0] + d * away[1]) * 1e-3
+    near = see(t, tcp, believed)
+    if near.side_mm is None and near.ahead_mm is None:
+        return
+    with pytest.raises(ta.Elsewhere):
+        ta.offset_of(near, d)
 
 
 # ---- 잰 만큼 옮겨 보내기 ----
@@ -219,10 +209,17 @@ class Robot:
         return Checked(passed=True, steps=[]) if isinstance(q, Chain) else Done()
 
 
-def aim(grab=lambda tcp: OFF, front=lambda d, layer: OFF) -> tuple[ta.Aim, Robot]:
+STAND = at(100.0, 50.0, 165.0)
+"""재러 설 끝점"""
+
+
+def aim(
+    grab=lambda tcp: OFF, front=lambda d, layer: OFF, start=lambda name: STAND
+) -> tuple[ta.Aim, Robot]:
     robot = Robot()
     boxes = {"jenga/탑/01/0": Box(pose=at(1.0, 2.0, 3.0), size_mm=[75.0, 25.0, 18.0])}
-    return ta.Aim(robot, lambda: SceneSet(group="jenga/탑", boxes=boxes), grab, front, 30.0), robot
+    scene = SceneSet(group="jenga/탑", boxes=boxes)
+    return ta.Aim(robot, lambda: scene, start, grab, front), robot
 
 
 def go(name: str) -> PathTo:
@@ -288,18 +285,34 @@ def test_nothing_measured_means_going_where_it_was_computed() -> None:
     assert not a.look(UP, 12) and len(robot.asked) == n
 
 
-def test_fingers_are_opened_before_measuring() -> None:
-    """오므린 손가락은 물 블록의 끝을 가린다 (12-23 리허설: 첫 블록 앞에서는 폭이 0이었다)."""
-    seen: list[Ask] = []
-
-    def grab(tcp: np.ndarray) -> np.ndarray:
-        seen.extend(robot.asked)
-        return OFF
-
-    a, robot = aim(grab=grab)
+def test_measuring_place_is_where_the_arm_goes_first() -> None:
+    """출발 자세에 들렀다 물러나지 않고, 재러 설 곳으로 바로 간다."""
+    stood: list[np.ndarray] = []
+    a, robot = aim(grab=lambda tcp: stood.append(tcp) or OFF)
     a(go(GRAB))
-    assert [type(q) for q in seen] == [PathTo, Grip]
-    assert isinstance(seen[1], Grip) and seen[1].action == "move" and seen[1].width_mm == 30.0
+    assert robot.asked[0] == PathTo(to=ToPose(pose=STAND, near=GRAB))
+    assert [type(q) for q in robot.asked[1:]] == [SceneSet]
+    assert stood[0][:3, 3] * 1e3 == pytest.approx(STAND.xyz_mm)
+
+
+def test_no_way_to_the_measuring_place_means_the_computed_pose() -> None:
+    a, robot = aim(grab=lambda tcp: pytest.fail("출발 자세에서는 너무 가까워 재지 않는다"))
+    answer = robot.__call__
+
+    def walled(q: Ask) -> object:
+        if isinstance(q, PathTo) and isinstance(q.to, ToPose):
+            raise Blocked(q, "아래팔 ↔ 벽")
+        return answer(q)
+
+    a.answer = walled
+    a(go(GRAB))
+    assert robot.asked == [go(GRAB)] and (a.off == 0.0).all()
+
+
+def test_grab_that_is_not_measured_goes_to_the_named_start() -> None:
+    a, robot = aim(start=lambda name: None, grab=lambda tcp: pytest.fail("재지 않는다"))
+    a(go(GRAB))
+    assert robot.asked == [go(GRAB)] and (a.off == 0.0).all()
 
 
 def test_measuring_before_putting_down_replaces_the_one_from_the_grab() -> None:
@@ -317,35 +330,83 @@ def near(side=None, up=None, ahead=None) -> tn.Near:
     return tn.Near(side_mm=side, up_mm=up, ahead_mm=ahead, layers=4, seams=4)
 
 
-D, END = np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0])
-"""도구가 +y를 보고, 블록은 +x로 나와 있다 (옆 = 위 × D = -x)"""
-
-
-def block(along=None, up=None, ahead=0.0) -> tn.BlockSeen:
-    return tn.BlockSeen(D, ahead, along, up, 18.0, 0.0)
+D = np.array([0.0, 1.0, 0.0])
+"""도구가 +y를 본다 (옆 = 위 × D = -x)"""
 
 
 @pytest.mark.parametrize(
-    ("seen", "own", "want"),
+    ("seen", "want"),
     [
-        (near(-5.0, 2.0, 3.0), None, (5.0, 3.0, 2.0)),
-        # 물 블록으로 잰 것이 먼저, 위는 층 사이 줄이 먼저다
-        (near(-5.0, 2.0, 3.0), block(6.5, 3.0, 1.0), (6.5, 1.0, 2.0)),
-        (near(-5.0, None, 3.0), block(None, 3.0, 1.0), (5.0, 1.0, 3.0)),
-        # 크게 다르면 다른 것을 본 것이다
-        (near(-5.0, 2.0, 3.0), block(-4.0, 2.0, -6.0), (5.0, 3.0, 2.0)),
-        # 믿을 수 없게 큰 것은 쓰지 않는다
-        (near(-14.0, 2.0, 3.0), None, (0.0, 3.0, 2.0)),
-        (near(), block(4.0, None, 2.0), (4.0, 2.0, 0.0)),
+        (near(-5.0, 2.0, 3.0), (5.0, 3.0, 2.0)),
+        (near(None, 2.0, 3.0), (0.0, 3.0, 2.0)),
+        # 위아래로 믿을 수 없게 큰 것은 쓰지 않는다
+        (near(-5.0, 7.0, 3.0), (5.0, 3.0, 0.0)),
     ],
 )
-def test_what_is_seen_is_put_together(seen, own, want) -> None:
-    got = ta.agreed(seen, own, D, END)
+def test_what_is_seen_is_put_together(seen, want) -> None:
+    got = ta.offset_of(seen, D)
     assert got is not None and got * 1e3 == pytest.approx(want)
 
 
 def test_nothing_seen_is_nothing() -> None:
-    assert ta.agreed(near(), None, D, None) is None
+    assert ta.offset_of(near(), D) is None
+
+
+@pytest.mark.parametrize("seen", [near(-14.0, 2.0, 3.0), near(1.0, 0.0, 13.0), near(20.0)])
+def test_tower_far_from_where_it_is_believed_is_told(seen) -> None:
+    with pytest.raises(ta.Elsewhere):
+        ta.offset_of(seen, D)
+
+
+# ---- 물 블록 앞에서 그만두고 다시 둘러보기 ----
+
+
+def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
+    """tcp에 선 도구와 게임: `ToolArm.before_grab`이 쓰는 만큼."""
+    from types import SimpleNamespace as Space
+
+    from jenga_msgs import Block, Slot
+
+    arm = object.__new__(pt.ToolArm)
+    eye = Eye(tower, tcp)
+    vars(arm).update(vars(eye))
+    vars(arm).update(
+        grabs=Counter({tower.key: 1}), away=set(), unread=False, half=HALF, bare_us=20000.0
+    )
+    vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
+    slots = [
+        Block(pose=Pose.from_matrix(T), slot=Slot(layer=k[0], index=k[1]))
+        for k, T in blocks_of(tower).items()
+    ]
+    pending = (*tower.key, tower.sign)
+    return arm, Space(pending=pending, geom=tower.geom, state=Space(slots=slots, top=[]))
+
+
+def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    for T in t.world.blocks.values():
+        T[:3, 3] += np.array([25.0, 0.0, 0.0]) * 1e-3
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    # 다시 둘러본 뒤에도 잴 차례다 (건드리지 않았으니 한 번으로 치지 않는다)
+    assert arm.grabs[t.key] == 0
+    assert arm.before_grab(g, tcp) is None
+
+
+def test_tower_that_cannot_be_read_is_looked_at_again_once_in_a_run() -> None:
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = t.table_start(1, 20.0)  # 카메라에 너무 가깝다
+    arm, g = before(t, tcp)
+    arm.shots = arm.sight.shots = lambda count, tag: ts.Shots(
+        (np.zeros((720, 1280), np.uint8),), (np.zeros((720, 1280), np.float32),), K, tcp, 0
+    )
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    assert arm.before_grab(g, tcp) is None
+    arm.away.clear()
+    assert arm.before_grab(g, tcp) is None, "다른 블록 앞에서도 또 둘러보지 않는다"
 
 
 # ---- 놓기 전에 탑 앞에 서서 재기 ----
@@ -419,7 +480,7 @@ def held_over(layers_laid: int, pick: int) -> tuple[Tower, tp.ToolGame, Any, np.
 @pytest.mark.parametrize("laid", [0, 1, 2, 3])
 @pytest.mark.parametrize("pick", [0, 1, 2, 3])
 def test_tower_is_measured_past_the_block_in_the_hand(laid: int, pick: int) -> None:
-    """든 블록이 화면 가운데를 가려도, 먼저 서는 곳에서 옆과 앞뒤와 위를 1 mm 안으로 잰다."""
+    """든 블록이 화면 가운데를 가리고 카메라가 실물만큼 못 읽어도, 먼저 서는 곳에서 옆과 앞뒤와 위를 2 mm 안으로 잰다."""
     for off in ((-7.0, 6.0, 2.0), (5.0, -8.0, -3.0)):
         t, g, spot, G, _ = held_over(laid, pick)
         t.truth.error = t.sight.error = fixed(off)
@@ -435,7 +496,7 @@ def test_tower_is_measured_past_the_block_in_the_hand(laid: int, pick: int) -> N
             eye = Eye(t, stand.to.pose.to_matrix())
             blocks = {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
             found.append(ta.measure(eye, blocks, d, layer, "놓기"))
-            return True
+            return found[-1] is not None
 
         def answer(q: Ask, went=went) -> object:
             went.append(q)
@@ -445,13 +506,13 @@ def test_tower_is_measured_past_the_block_in_the_hand(laid: int, pick: int) -> N
         hover = tp.hover_over(P, G).to_matrix()
         assert drive(g.near_first(spot)(hover, "jenga/놓기/14/0/+/+"), answer) is True
         assert isinstance(went[-1], Line) and went[-1].to.to_matrix() == pytest.approx(hover)
-        assert found[0] is not None
-        assert found[0] * 1e3 == pytest.approx(-np.array(off), abs=1.0)
+        assert found[-1] is not None
+        assert found[-1] * 1e3 == pytest.approx(-np.array(off), abs=2.0)
         # 재러 서는 곳에서 든 블록은 탑에도 위에 놓인 블록에도 닿지 않는다
-        stand = went[0]
-        assert isinstance(stand, PathTo) and isinstance(stand.to, ToPose)
         t.truth.error = fixed((0.0, 0.0, 0.0))
-        assert t.truth.touched(stand.to.pose.to_matrix()) == ""
+        for stand in went[: len(found)]:
+            assert isinstance(stand, PathTo) and isinstance(stand.to, ToPose)
+            assert t.truth.touched(stand.to.pose.to_matrix()) == ""
 
 
 @pytest.mark.parametrize("laid", [2, 3])
@@ -502,6 +563,26 @@ def test_way_from_the_measuring_place_does_not_scrape_the_laid_blocks(laid: int,
     assert run(g.near_first(spot)(hover, "jenga/놓기/14/0/+/+"), answer) is True
     assert tcp == pytest.approx(hover)
     assert min(nearest) >= 4.0
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_tower_that_was_not_read_is_looked_at_from_another_place(blocked: bool) -> None:
+    """한 곳에서 못 재면 다른 곳에서 한 번 더 잰다. 거기 설 길이 없으면 선 곳에서 그대로 간다."""
+    _, g, spot, G, _ = held_over(0, 0)
+    asked: list[Ask] = []
+    aimed: list[int] = []
+
+    def answer(q: Ask) -> object:
+        asked.append(q)
+        if blocked and isinstance(q, PathTo) and aimed:
+            raise Blocked(q, "벽")
+        return Moved()
+
+    g.aim = lambda d, layer: bool(aimed.append(len(asked)))
+    hover = tp.hover_over(P, G).to_matrix()
+    assert run(g.near_first(spot)(hover, "jenga/놓기/14/0/+/+"), answer) is True
+    assert len(aimed) == (1 if blocked else tp.AIMS)
+    assert isinstance(asked[-1], Line) and asked[-1].to.to_matrix() == pytest.approx(hover)
 
 
 def test_no_way_to_stand_before_the_tower_means_going_as_before() -> None:
