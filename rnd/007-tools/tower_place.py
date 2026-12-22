@@ -64,6 +64,8 @@ MM = 1e-3
 PULL_GUARD_PERCENT = 25.0
 """빼는 동안의 지킴이: 부딪힘만 막는 그물이다. 블록 하나의 마찰은 팔 부하로 느껴지지 않는다 (12-12·13 빈 공중에서 12.4 %까지 바뀜)"""
 PULL_MM_S = 10.0
+PULL_CLEAR_MM = 10.0
+"""다 뺀 블록의 안쪽 끝이 탑 면에서 떨어지는 길이"""
 REAL_THICKNESS_MM = 18.17
 """잰 블록 두께의 평균 (0006의 배경, 12-08 실물 쌓기에서 쓴 값)"""
 SUPPORT_MM = 4.0
@@ -117,6 +119,13 @@ def real_params(params: JengaParams) -> JengaParams:
 def grip_at(params: JengaParams, from_end_mm: float) -> JengaParams:
     """나온 끝을 블록 끝에서 from_end_mm 자리에서 무는 값 묶음."""
     return replace(params, extract=replace(params.extract, grip_from_end=from_end_mm * MM))
+
+
+def pull_at(params: JengaParams, out_mm: float) -> JengaParams:
+    """out_mm 나와 있는 블록을 다 빼는 값 묶음: 탑 안에 남은 길이보다 PULL_CLEAR_MM 더 뺀다. 표의 47 mm는 도구로 38 mm 민 블록의 것이라,
+    사람이 25 mm만 밀어 둔 블록은 끝이 탑 속에 3 mm 남은 채 들어 올려져 탑을 건드린다."""
+    left = params.block.length / MM - out_mm
+    return replace(params, extract=replace(params.extract, pull=(left + PULL_CLEAR_MM) * MM))
 
 
 def layer_of(T: F) -> int:
@@ -321,6 +330,14 @@ class ToolGame(_Game):
         self.state = self.state.model_copy(update={"slots": slots})
         yield from ask(game_scene(self.state, self.p), Done)
         return T
+
+    def out_mm(self, layer: int, index: int, sign: int) -> float:
+        """믿는 블록이 제자리에서 sign 쪽으로 나온 길이."""
+        T = self.believed((layer, index))
+        if T is None:
+            return 0.0
+        d = T[:3, 3] - self.geom.slot_center(layer, index)
+        return float(d @ self.geom.axis(layer)) * sign / MM
 
     def step_back(self, mm: float) -> Steps[None]:
         """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록에 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다."""

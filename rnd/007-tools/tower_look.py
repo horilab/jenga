@@ -26,6 +26,7 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
     FINGER_MM,
     ToolGame,
     level,
+    pull_at,
 )
 
 from horilab_msgs import Pose, Steps, ask
@@ -297,16 +298,16 @@ class QuickGame(ToolGame):
         T = self.believed((layer, index))
         if T is None:
             return False
-        axis = self.geom.axis(layer) * sign
-        out = float((T[:3, 3] - self.geom.slot_center(layer, index)) @ axis) / MM
-        T = moved(T, axis * max(0.0, OUT_MM - out) * MM)
+        out = max(OUT_MM, self.out_mm(layer, index, sign))
+        T = moved(T, self.geom.axis(layer) * (sign * (out - self.out_mm(layer, index, sign)) * MM))
+        params = pull_at(self.p, out)
         for eta in (1, -1):
             while (sign, eta) in self.ways(layer, index):
                 grab = grab_start(layer, index, sign, eta)
                 tcp = self.tcps.get(grab)
                 tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
                 name = slot_name(layer, index)
-                steps = grab_steps(self.p, self.geom, layer, sign, eta, T, tool_x, name)
+                steps = grab_steps(params, self.geom, layer, sign, eta, T, tool_x, name)
                 if not self.check(grab, lambda g=grab, s=steps: self.dry_grab(g, s)):
                     break
                 held = self.expected_held(layer, index, sign, eta, T)

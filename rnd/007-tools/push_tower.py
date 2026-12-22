@@ -62,6 +62,7 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
     REAL_THICKNESS_MM,
     ToolGame,
     grip_at,
+    pull_at,
     real_params,
 )
 
@@ -1371,7 +1372,7 @@ class Play:
         assert g.pending is not None
         pending, blocked = g.pending, set(g.grab_blocked)
         for mm in GRIP_FROM_END_MM:
-            g.p = grip_at(g.p, mm)
+            g.p = pull_at(grip_at(g.p, mm), g.out_mm(*pending))
             g.pending, g.grab_blocked = pending, set(blocked)
             try:
                 self.run(g.extract())

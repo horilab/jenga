@@ -530,6 +530,28 @@ def test_block_is_put_back_when_the_way_out_is_blocked_after_the_grip() -> None:
     assert len(along) == 2 and along[0] - along[1] == pytest.approx(5.0, abs=0.01)
 
 
+@pytest.mark.parametrize("out_mm", [22.0, 38.0, 50.0])
+def test_block_is_pulled_all_the_way_out_however_far_it_was_pushed(out_mm: float) -> None:
+    """사람이 22 mm만 밀어 둔 블록도 끝이 탑을 다 벗어난 뒤에 들어 올린다."""
+    g = Down(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+    out = g.geom.T_cell_slot(11, 0, out_mm * 1e-3)
+    slots = [
+        b.model_copy(update={"pose": Pose.from_matrix(out)})
+        if b.slot is not None and b.slot.key() == (11, 0)
+        else b
+        for b in g.state.slots
+    ]
+    g.state = g.leveled(g.state.model_copy(update={"slots": slots}))
+    arm = Arm()
+    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    g.pending = (11, 0, 1)
+    assert play.take_out("11층 +0")
+    grab = next(q for q in arm.log if isinstance(q, Line) and q.speed_mm_s is not None).to
+    end = [q for q in arm.log if isinstance(q, GuardedLine)][-1].to
+    moved_mm = np.linalg.norm(np.subtract(end.xyz_mm, grab.xyz_mm))
+    assert moved_mm - (75.0 - out_mm) == pytest.approx(10.0, abs=0.1)
+
+
 def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> None:
     """다 밀어 낸 블록을 두 번 다 못 물면, 다시 둘러본 자리로 한 번 더 빼 본다. 도구를 또 끼우고 다른 블록을 미는 것보다 먼저다."""
     log: list[str] = []
