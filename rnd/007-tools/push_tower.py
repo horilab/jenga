@@ -31,6 +31,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -46,9 +47,11 @@ from numpy.typing import NDArray
 sys.path.insert(0, str(Path(__file__).parent))
 
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
+from arm_error import ArmError, Truth  # pyright: ignore[reportMissingImports]
 from faults import Faults  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
 from tool_sight import (  # pyright: ignore[reportMissingImports]
@@ -62,6 +65,7 @@ from tower_look import NEED_MM, QuickGame  # pyright: ignore[reportMissingImport
 from tower_place import (  # pyright: ignore[reportMissingImports]
     REAL_THICKNESS_MM,
     ToolGame,
+    facing,
     grip_at,
     pull_at,
     real_params,
@@ -89,8 +93,10 @@ from horilab_robot import (
     Moved,
     Named,
     PathTo,
+    ReadState,
     Refused,
     Rest,
+    RobotState,
     SceneSet,
     Stopped,
     TakeControl,
@@ -401,10 +407,14 @@ class ToolArm:
         """이번에 쥔 뒤 탑 앞에서 노출을 골랐다"""
         self.near_us = NEAR_EXPOSURE_US
         """탑 가까이에서 깊이가 가장 많이 읽힌 노출"""
+        self.bare_us = ta.EXPOSURES_US[0]
+        """맨 손가락으로 탑 앞에 섰을 때 탑이 가장 잘 읽힌 노출 (`tower_aim.measure`)"""
         self.exposed_us: float | None = None
         """지금 카메라의 노출"""
         self.look_us: float | None = None
         """둘러보기에 쓰는 노출 (첫 보기에서 고른다)"""
+        self.grabs: Counter[tuple[int, int]] = Counter()
+        """블록마다 맨 손가락으로 물러 간 횟수"""
         self.fixes: dict[str, F] = {}
         """보기 자세 → 인식이 책상 평면으로 바로잡은 카메라 자세가 팔 셈의 자세에서 벗어난 만큼 (4×4). 같은 자세로 다시 서면 같다"""
         self.nudge: F = np.zeros(3)
@@ -431,7 +441,7 @@ class ToolArm:
         if self.world is not None and self.holding and tcp is not None:
             tip = tcp.to_matrix()
             tip[:3, 3] += tip[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
-            self.world.move(tip)
+            self.world.move(tip, tcp.to_matrix())
         return r
 
     # ---- 건네받기와 돌려주기 ----
@@ -575,6 +585,8 @@ class ToolArm:
         self.ask(Detach(name=TOOL, group="flex"))
         self.ask(SceneSet(group="flex"))
         self.holding = self.gripped = False
+        if self.world is not None:
+            self.world.tip = None
         self.note("손가락을 모았다: 도구를 빼기를 기다린다")
         self.ask(Lock(reason="도구를 빼셨으면 잠금을 풀어 주세요: 탑을 다시 봅니다"))
         self.ask(WaitUnlock())
@@ -629,6 +641,33 @@ class ToolArm:
             raise failed
         self.look_us = best[1]
         return best[2]
+
+    # ---- 맨 손가락으로 물기 직전과 놓기 직전에 재기 ----
+
+    def before_grab(self, g: ToolGame, tcp: F) -> F | None:
+        """물기 출발 자세(끝점 tcp)에 선 채, 물 블록과 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 한 번 재고도 못
+        문 블록은 다음에는 재지 않고 셈한 자리로 간다: 잘못 쟀을 수 있다."""
+        if g.pending is None:
+            return None
+        layer, index, sign = g.pending
+        T = g.believed((layer, index))
+        self.grabs[(layer, index)] += 1
+        if T is None or self.grabs[(layer, index)] % 2 == 0:
+            return None
+        end = g.geom.axis(layer) * sign
+        grip = ta.Grip(T, end, g.out_mm(layer, index, sign), tcp[:3, 2])
+        return ta.measure(
+            self,
+            slots_of(g),
+            facing(g.geom, tcp[:3, 2]),
+            layer,
+            f"물기-{layer:02d}{index:+d}",
+            grip,
+        )
+
+    def before_place(self, g: ToolGame, d: F, layer: int) -> F | None:
+        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 [m]."""
+        return ta.measure(self, slots_of(g), d, layer, f"놓기-{len(g.state.top) + 1}")
 
     # ---- 표식 ----
 
@@ -902,7 +941,7 @@ class ToolArm:
                 a.verdict, a.why = "blocked", str(error)
                 self.note(f"{where}: 끝면 앞으로 가는 길이 막힘: {error}")
             finally:
-                self.line(frame, -self.far_mm(frame, others), stand)
+                self.back_out(frame, stand, self.far_mm(frame, others))
             if again is None:
                 break
             self.nudge = again
@@ -916,6 +955,19 @@ class ToolArm:
 
     def line(self, frame: F, at_mm: float, s: Stand, speed: float = 20.0) -> None:
         assert isinstance(self.ask(self.push_line(frame, at_mm, s, speed)), Moved)
+
+    def back_out(self, frame: F, s: Stand, far: float) -> None:
+        """끝면 far 앞으로 곧게 물러난다. 거기까지 못 가면 (가까이서 잰 만큼 옆으로 옮겨 선 탓에 팔이 벽에 걸린다) 덜 물러난다: STAND_MM 앞은
+        들어온 길이라 늘 된다. 물러나지 않으면 도구가 탑 속에 있어 어느 길도 시작하지 못한다 (12-23 리허설 r5)."""
+        steps = [*np.arange(far, STAND_MM, -5.0), STAND_MM]
+        for k, at in enumerate(steps, 1):
+            try:
+                self.line(frame, -float(at), s)
+                return
+            except Blocked as error:
+                if k == len(steps):
+                    raise
+                self.note(f"{at:.0f} mm 물러나는 길이 막힘: 덜 물러난다 ({error})")
 
     def advance(
         self,
@@ -1196,6 +1248,11 @@ class ToolArm:
         self.steps_file.close()
 
 
+def slots_of(g: _Game) -> dict[tuple[int, int], F]:
+    """믿는 탑의 블록들."""
+    return {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
+
+
 @dataclass
 class Result:
     tries: int = 0
@@ -1353,6 +1410,8 @@ class Play:
         except Exception as error:
             why = f"{name}: 접는다 ({type(error).__name__} {error})"
             self.tool.note(why)
+            if not isinstance(error, Blocked | Refused):
+                traceback.print_exc()  # 코드의 실수는 어디서 났는지 남긴다
             self.result.trouble.append(why)
             self.back_off()
             return None
@@ -1363,7 +1422,7 @@ class Play:
         for k, back in enumerate(BACK_MM):
             try:
                 if back:
-                    self.run(g.step_back(back))
+                    self.run(g.step_back(back, held=self.tool.holding))
                 elif g.hand is not None:
                     self.run(g.lift_off())
                 self.run(go_wait())
@@ -1771,6 +1830,18 @@ def main() -> int:
         help="리허설: 도구를 쥔 팔이 셈한 자리에서 벗어나 서는 양 [mm] (셀)",
     )
     ap.add_argument(
+        "--errors",
+        type=int,
+        default=None,
+        metavar="SEED",
+        help="리허설: 실물처럼 자세마다 다르게 벗어나는 팔과 흔들리는 인식 (arm_error.py, 씨앗)",
+    )
+    ap.add_argument(
+        "--far",
+        action="store_true",
+        help="물기 직전과 놓기 직전에 가까이서 재지 않고 셈한 자리로 간다 (견주려고)",
+    )
+    ap.add_argument(
         "--seat",
         type=float,
         nargs=2,
@@ -1869,7 +1940,13 @@ def main() -> int:
                 def j6() -> float:
                     return float(robot.state.controller.q_deg[5])  # type: ignore[union-attr,index,arg-type]
 
-                sight = FakeSight(world, args.calibration, links, j6, marks=not args.no_marks)
+                def tcp() -> F:
+                    c = robot.state.controller.tcp  # type: ignore[union-attr]
+                    return Pose(xyz_mm=list(c.xyz_mm), quat_xyzw=list(c.quat_xyzw)).to_matrix()
+
+                sight = FakeSight(
+                    world, args.calibration, links, j6, marks=not args.no_marks, tcp=tcp
+                )
                 if faults is not None:
                     respond = faults.look(respond)
                     sight.shots = faults.shots(sight.shots)  # type: ignore[method-assign]
@@ -1886,8 +1963,16 @@ def main() -> int:
 
                 g.see, g.say, g.cloud = tool.see, tool.note, tool.cloud
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
+                g.nearly = not args.far
+                aim = ta.Aim(
+                    respond,
+                    lambda: game_scene(g.state, g.p),
+                    lambda tcp: None if args.far else tool.before_grab(g, tcp),
+                    lambda d, layer: tool.before_place(g, d, layer),
+                )
+                g.aim = aim.look
                 executor = Executor(
-                    watched(respond, tool), record=record, clock=m.clock, stopping=m.stopping
+                    watched(aim, tool), record=record, clock=m.clock, stopping=m.stopping
                 )
                 play = Play(g, tool, executor.run)
                 try:
@@ -1978,6 +2063,17 @@ def rehearsal(
         arm_off_m=np.array(args.arm_off) * 1e-3,
         seat_m=np.array([*args.seat, 0.0]) * 1e-3,
     )
+    truth: Truth | None = None
+    if args.errors is not None:
+        error = ArmError.draw(args.errors, np.array([x, y, 150.0]) * 1e-3)
+        truth = Truth(
+            fakes.world,
+            error,
+            lambda: fakes.robot.width_mm,
+            lambda text: print(text, flush=True),
+            args.errors,
+        )
+        world.error, world.hand = error, truth.hand
     both = Rehearsal(real, fakes)
 
     def push_by_hand() -> None:
@@ -1996,7 +2092,20 @@ def rehearsal(
             return real.bot.answer(q)
         if isinstance(q, Lock) and q.reason == HAND_BLOCK:
             q = Lock(reason=TAKE_BLOCK)  # 가짜 사람은 게임의 말을 들어야 블록을 받는다
-        return both.answer(q)
+        reply = both.answer(q)
+        if isinstance(q, ReadState):
+            # 끝점은 시뮬레이션 로봇의 것이다: 가짜 로봇은 도구로 민 움직임과 보기 자세의 끝점을 모른다
+            assert isinstance(reply, RobotState)
+            return reply.model_copy(update={"tcp": real.bot.answer(q).tcp})
+        if truth is None:
+            return reply
+        if isinstance(q, Look):
+            assert isinstance(reply, Seen)
+            now = real.bot.answer(ReadState()).tcp
+            return truth.seen(reply, now.to_matrix())
+        tcp = reply.tcp if isinstance(reply, Moved | Guarded) else None
+        truth.went(q, None if tcp is None else tcp.to_matrix())
+        return reply
 
     return answer, world
 

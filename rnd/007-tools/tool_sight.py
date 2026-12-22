@@ -15,6 +15,7 @@ from typing import Protocol
 import cv2
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import numpy as np
+from arm_error import ArmError  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 
 F = NDArray[np.float64]
@@ -165,6 +166,11 @@ def paint_tower(
     return out
 
 
+def no_hand(tcp: F) -> tuple[int | None, list[Cuboid]]:
+    """그리지 않는 손."""
+    return None, []
+
+
 @dataclass
 class ToolWorld:
     """도구 끝과 가짜 세상의 블록: 끝이 블록 끝면을 지나가면 휨이 그 블록의 미끄러지는 휨까지 오르고, 그 뒤로는 블록이
@@ -183,14 +189,30 @@ class ToolWorld:
     """팔이 셈한 자리에서 벗어나 선 양 [m] (셀): 도구와 카메라가 같이 벗어난다"""
     seat_m: F = field(default_factory=lambda: np.zeros(3))
     """도구가 손가락에 어긋나게 물려 끝이 벗어난 양 [m] (도구 x, y, z)"""
+    error: ArmError | None = None
+    """자세마다 다르게 벗어나는 팔 (`arm_error`)"""
+    hand: Callable[[F], tuple[int | None, list[Cuboid]]] = no_hand
+    """도구를 쥐지 않은 손: 팔 셈의 끝점 → (든 블록 번호, 손가락과 든 블록의 상자)"""
     flex_mm: float = 0.0
     tip: F | None = None
     """도구 끝의 실제 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
 
-    def move(self, tip: F) -> None:
-        """팔 셈으로 도구 끝이 tip에 왔다."""
+    def off(self, tcp: F) -> F:
+        """팔 셈의 끝점 tcp에 섰을 때 실제로 벗어난 양 [m]."""
+        return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp))
+
+    def eye(self, T_cam: F, tcp: F) -> F:
+        """팔 셈의 카메라 자리 T_cam일 때 실제 카메라 자리."""
+        eye = T_cam.copy()
+        eye[:3, 3] += self.off(tcp)
+        if self.error is not None:
+            eye[:3, :3] = eye[:3, :3] @ self.error.tilt
+        return eye
+
+    def move(self, tip: F, tcp: F | None = None) -> None:
+        """팔 셈으로 도구 끝이 tip에 왔다 (끝점은 tcp)."""
         tip = tip.copy()
-        tip[:3, 3] += self.arm_off_m + tip[:3, :3] @ self.seat_m
+        tip[:3, 3] += self.off(tip if tcp is None else tcp) + tip[:3, :3] @ self.seat_m
         self.tip = tip
         self.flex_mm = 0.0
         for i, T in self.blocks.items():
@@ -219,17 +241,26 @@ class ToolWorld:
 
 
 def tool_view(
-    world: ToolWorld, K: F, eye: F, shape: tuple[int, int] = (720, 1280)
+    world: ToolWorld,
+    K: F,
+    eye: F,
+    shape: tuple[int, int] = (720, 1280),
+    tcp: F | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
-    """실제 카메라 자리 eye에서 본 탑과 도구의 깊이, 그리고 탑이 보이는 화소."""
-    tower = render_depth([(T, world.half) for T in world.blocks.values()], K, eye, shape)
-    if world.tip is None:
-        return tower, tower > 0.0
+    """실제 카메라 자리 eye에서 본 탑과 도구(쥐지 않았으면 손가락과 든 블록)의 깊이, 그리고 탑이 보이는 화소."""
+    held: int | None = None
     parts: list[Cuboid] = []
-    for size, back in (((8.0, 8.0, 45.0), 22.5), ((73.0, 8.0, 52.0), 71.0)):
-        P = world.tip.copy()
-        P[:3, 3] -= P[:3, 2] * back * 1e-3
-        parts.append((P, np.asarray(size) / 2e3))
+    if world.tip is not None:
+        for size, back in (((8.0, 8.0, 45.0), 22.5), ((73.0, 8.0, 52.0), 71.0)):
+            P = world.tip.copy()
+            P[:3, 3] -= P[:3, 2] * back * 1e-3
+            parts.append((P, np.asarray(size) / 2e3))
+    elif tcp is not None:
+        held, parts = world.hand(tcp)
+    blocks = [(T, world.half) for i, T in world.blocks.items() if i != held]
+    tower = render_depth(blocks, K, eye, shape)
+    if not parts:
+        return tower, tower > 0.0
     tool = render_depth(parts, K, eye, shape)
     front = (tool > 0.0) & ((tower == 0.0) | (tool < tower))
     return np.where(front, tool, tower).astype(np.float32), (tower > 0.0) & ~front
@@ -246,6 +277,7 @@ class FakeSight:
         j6: Callable[[], float],
         mode: str = "1280x720@5+ir",
         marks: bool = True,
+        tcp: Callable[[], F] | None = None,
     ) -> None:
         from horibot_bus import bus
 
@@ -256,6 +288,8 @@ class FakeSight:
         self.K = np.asarray(lens_matrix(self.values, mode), float)
         self.world = world
         self.links = links
+        self.tcp = tcp
+        """팔 셈의 끝점"""
         self.j6 = j6
         self.marks = marks
         """거짓이면 표식이 칠해지지 않은 도구다 (깊이로만 보는 길을 리허설한다)"""
@@ -266,10 +300,13 @@ class FakeSight:
         from horibot_bus.calibration import camera_from_links
 
         T_cam = np.asarray(camera_from_links(self.links(), self.values), float)  # type: ignore[arg-type]
-        eye = T_cam.copy()
-        eye[:3, 3] += self.world.arm_off_m
-        clean, tower = tool_view(self.world, self.K, eye)
-        blocks: list[Cuboid] = [(T, self.world.half) for T in self.world.blocks.values()]
+        tcp = T_cam if self.tcp is None else self.tcp()
+        eye = self.world.eye(T_cam, tcp)
+        clean, tower = tool_view(self.world, self.K, eye, tcp=tcp)
+        held = self.world.hand(tcp)[0]
+        blocks: list[Cuboid] = [
+            (T, self.world.half) for i, T in self.world.blocks.items() if i != held
+        ]
         priors = fr.load_priors(self.j6())
         images, depths = [], []
         for _ in range(count):

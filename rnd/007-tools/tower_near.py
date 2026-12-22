@@ -44,6 +44,14 @@ SPREAD_MM = 3.0
 """층마다 잰 옆이나 앞뒤가 가운데 값에서 이보다 벗어나면 (벗어난 양의 가운데 값) 쓰지 않는다: 깊이가 군데군데 빈 곳을 모서리로 본
 것이다 (12-13 실물 장: 옆 0.2 ~ 2.4, 앞뒤 0.3 ~ 1.3이고 잘못 읽은 한 장은 3.7 mm)"""
 
+# ---- 마주 본 블록 하나 (깊이) ----
+BLOCK_SEEN_MM = 12.0
+"""물 블록의 옆면이 길이로 이만큼은 보여야 잰다: 탑의 옆 블록이 카메라를 가려 나온 길이보다 6 ~ 10 mm 덜 보인다"""
+BLOCK_OUT_MM, BLOCK_UP_MM, BLOCK_AHEAD_MM = 15.0, 7.0, 15.0
+"""믿는 테두리에서 바깥으로 찾는 폭 (끝 쪽, 위아래)과, 옆면을 찾는 앞뒤"""
+TALL_MM = 4.0
+"""읽은 두께가 믿는 두께와 이보다 다르면 위아래 테두리를 잘못 본 것이다 (깊이는 앞의 물체를 0 ~ 3 mm 넓게 읽는다)"""
+
 # ---- 층 사이 줄 (그림) ----
 SEAM_MM = 8.0
 SEAM_STEP_MM = 0.25
@@ -172,6 +180,25 @@ def _front(blocks: Mapping[Slot, F], half_m: F, d: F, side: F) -> dict[int, list
     return {k: sorted(v, key=lambda f: float(f[0] @ side)) for k, v in out.items()}
 
 
+def _where_it_ends(s: F, share: F, core: NDArray[np.bool_]) -> float | None:
+    """안(core)에서 바깥으로 가며 (s가 커지며) 면으로 읽힌 몫이 절반 아래로 줄고 다시 오르지 않는 첫 자리. 없으면 None이다."""
+    half = float(np.median(share[core])) / 2
+    smooth = np.convolve(np.pad(share, 1, mode="edge"), np.ones(3) / 3.0, mode="valid")
+    out = np.flatnonzero(~core & (smooth < half))
+    first = next((i for i in out if (smooth[i:] < half).all()), None)
+    if first is None:
+        return None
+    a, b = smooth[first - 1], smooth[first]
+    return float(s[first - 1] + (s[first] - s[first - 1]) * (a - half) / max(a - b, 1e-9))
+
+
+def _seen_past(eye: F, out: F, into: F, at: float) -> float:
+    """모서리를 at보다 바깥으로 읽은 양 [mm]: 카메라(eye, 모서리에서 [m])가 모서리보다 바깥(out)에 있으면 옆면도 보이고, 옆면이 앞면에서
+    ON_FACE_MM 뒤로 갈 때까지는 앞면으로 읽힌다."""
+    beyond = max(float(eye @ out) * 1e3 - at, 0.0)
+    return ON_FACE_MM * beyond / max(-float(eye @ into) * 1e3, 1.0)
+
+
 def edge_offsets(
     depth_m: NDArray[np.float32],
     K: F,
@@ -207,22 +234,13 @@ def edge_offsets(
             on = got & (np.abs(r - r0) < ON_FACE_MM)
             share = on.mean(axis=1)
         else:
-            full = float(np.median(share[core]))
-            if full < FACE_SHARE:
+            if float(np.median(share[core])) < FACE_SHARE:
                 continue
-            smooth = np.convolve(np.pad(share, 1, mode="edge"), np.ones(3) / 3.0, mode="valid")
-            out = np.flatnonzero(~core & (smooth < full / 2))
-            # 모서리: 안에서 바깥으로 가며 면이 절반 아래로 줄고 다시 오르지 않는 첫 자리
-            first = next((i for i in out if (smooth[i:] < full / 2).all()), None)
             ahead[k] = r0
-            if first is None:
+            at = _where_it_ends(s, share, core)
+            if at is None:
                 continue
-            a, b = smooth[first - 1], smooth[first]
-            at = s[first - 1] + EDGE_STEP_MM * float((a - full / 2) / max(a - b, 1e-9))
-            # 카메라가 모서리보다 바깥에 있으면 옆면도 보인다: 옆면이 앞면에서 ON_FACE_MM 뒤로 갈 때까지는 앞면으로 읽힌다
-            eye = T_cam[:3, 3] - corner
-            beyond = max(float(eye @ side) * toward * 1e3 - at, 0.0)
-            at -= ON_FACE_MM * beyond / max(-float(eye @ d) * 1e3, 1.0)
+            at -= _seen_past(T_cam[:3, 3] - corner, side * toward, d, at)
             edges[k] = float(at * toward)
     return edges, ahead
 
@@ -283,6 +301,105 @@ def seam_offset(
     if abs(at - float(np.median(each))) > SEAM_AGREE_MM or i in (0, len(offs) - 1):
         return None, len(each)
     return at, len(each)
+
+
+@dataclass(frozen=True)
+class BlockSeen:
+    """마주 본 블록 하나가 믿는 자리에서 벗어난 양 [mm]. 못 읽은 것은 None이다."""
+
+    into: F
+    """옆면 안쪽을 보는 단위 벡터 (수평)"""
+    ahead_mm: float
+    """옆면이 into 쪽으로"""
+    along_mm: float | None
+    """비어 있는 끝이 바깥쪽으로"""
+    up_mm: float | None
+    tall_mm: float | None
+    """읽은 두께: 믿는 두께에서 TALL_MM 넘게 다르면 위(up_mm)를 쓰지 않는다"""
+    turn_deg: float
+    """위에서 보아 왼쪽으로 돌아 있는 각"""
+
+
+def _plane(r: F) -> float | None:
+    """믿는 면에서 BLOCK_AHEAD_MM 안에 가장 많이 모인 깊이 [mm]. 없으면 None이다."""
+    r = np.sort(r[np.abs(r) < BLOCK_AHEAD_MM])
+    if len(r) < 30:
+        return None
+    count = np.searchsorted(r, r + 2.0, side="right") - np.arange(len(r))
+    k = int(count.argmax())
+    return float(np.median(r[k : k + count[k]]))
+
+
+def _longest(good: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """참이 이어진 가장 긴 토막 (둘까지는 거짓이 끼어도 잇는다)."""
+    at = np.flatnonzero(good)
+    out = np.zeros(len(good), bool)
+    if len(at):
+        part = max(np.split(at, np.flatnonzero(np.diff(at) > 3) + 1), key=len)
+        out[part[0] : part[-1] + 1] = True
+    return out
+
+
+def block_offset(
+    depth_m: NDArray[np.float32],
+    K: F,
+    T_cam: F,
+    T_block: F,
+    half_m: F,
+    look: F,
+    end: F,
+    free_mm: float,
+) -> BlockSeen | None:
+    """옆에서 마주 본 블록의 긴 옆면과 그 테두리로 블록이 믿는 자리(T_block)에서 벗어난 양을 잰다. look: 카메라가 보는 쪽(도구 축), end: 블록의
+    비어 있는 끝 쪽 (단위, 길이 방향), free_mm: 그 끝에서 이만큼은 위아래로 다른 블록이 없다 (탑 밖으로 나온 길이). 옆면이 안 보이면 None이다.
+
+    나온 끝의 뒤와 위아래는 비어 있어, 깊이가 그 면인 곳과 먼 곳의 경계가 블록의 테두리다. 손가락은 앞에 있어 면으로 읽히지 않는다."""
+    across = np.cross(UP, end)
+    into = across * (1.0 if float(across @ look) > 0 else -1.0)
+    u = np.arange(-(free_mm - 3.0), BLOCK_OUT_MM + 0.01, EDGE_STEP_MM)
+    v = np.arange(
+        -half_m[2] * 1e3 - BLOCK_UP_MM, half_m[2] * 1e3 + BLOCK_UP_MM + 0.01, EDGE_STEP_MM
+    )
+    corner = T_block[:3, 3] + end * half_m[0] - into * half_m[1]
+    middle = np.abs(v) <= 4.0
+    r0 = 0.0
+    inner = np.zeros(len(u), bool)
+    on = np.zeros((len(u), len(v)), bool)
+    r = np.zeros((len(u), len(v)))
+    for _ in range(2):
+        pts = (
+            corner + into * r0 * 1e-3 + u[:, None, None] * 1e-3 * end + v[None, :, None] * 1e-3 * UP
+        )
+        cell, got = _seen(depth_m, pts, K, T_cam)
+        r = (cell - corner) @ into * 1e3
+        plane = _plane(r[:, middle][got[:, middle]])
+        if plane is None:
+            return None
+        r0 = plane
+        on = got & (np.abs(r - r0) < ON_FACE_MM)
+        inner = _longest(on[:, middle].mean(axis=1) > FACE_SHARE)
+        if float(inner.sum()) * EDGE_STEP_MM < BLOCK_SEEN_MM:
+            return None
+    # 테두리를 찾을 때 바깥쪽 끝은 비워 둔다: 끝이 어디인지는 아직 모른다
+    inner[np.flatnonzero(inner)[-int(4.0 / EDGE_STEP_MM) :]] = False
+    core = np.ix_(inner, middle)
+    along = _where_it_ends(u, on[:, middle].mean(axis=1), inner)
+    if along is not None:
+        along -= _seen_past(T_cam[:3, 3] - corner, end, into, along)
+    columns = on[inner]
+    share = columns.mean(axis=0)
+    top = _where_it_ends(v, share, middle)
+    bottom = _where_it_ends(-v[::-1], share[::-1], middle[::-1])
+    up = tall = None
+    if top is not None and bottom is not None:
+        tall = top + bottom
+        if abs(tall - 2e3 * half_m[2]) <= TALL_MM:
+            up = (top - bottom) / 2
+    near = on[core]
+    at = np.broadcast_to(u[inner][:, None], near.shape)[near]
+    slope = float(np.polyfit(at, r[core][near], 1)[0])
+    side = 1.0 if float(into @ across) > 0 else -1.0
+    return BlockSeen(into, r0, along, up, tall, float(np.degrees(np.arctan(slope))) * side)
 
 
 def tool_offset(depth_m: NDArray[np.float32], K: F, T_cam: F, tip: F) -> tuple[float, float] | None:

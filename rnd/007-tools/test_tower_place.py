@@ -78,7 +78,7 @@ def test_block_goes_deep_enough_for_the_real_arm(
     grip_mm: float, side_mm: float, middle_mm: float
 ) -> None:
     """지금까지는 어느 자리든 35 mm 나오게 놓아, 무게 중심이 받침 끝에서 2.5 mm 안이었다 (실물 팔은 3 ~ 8 mm 틀렸다). 옆 자리는 셋째가 들어갈
-    틈을 두느라 바깥으로 옮겨, 옆면에서는 9.5 mm 안이다."""
+    틈을 두느라 바깥으로 옮겨, 옆면에서는 6.2 mm 안이다."""
     g = game(tp.grip_at(P, grip_mm))
     seen = set()
     for eta in (1, -1):
@@ -88,7 +88,7 @@ def test_block_goes_deep_enough_for_the_real_arm(
             seen.add((spot.index, spot.sign, e))
             outside = spot.index != 0 and e * spot.sign * spot.index < 0
             along_mm = side_mm if outside else middle_mm
-            across_mm = 9.5 if spot.index else 37.5
+            across_mm = 6.25 if spot.index else 37.5
             assert spot.margin * 1e3 == pytest.approx(min(along_mm, across_mm), abs=0.2)
             # 그리퍼와 탑 옆면 사이도 길이 방향의 여유와 같은 만큼 떨어진다
             out = (spot.T_block[:3, 3] - g.geom.slot_center(14, spot.index)) @ spot.T_block[:3, 0]
@@ -109,11 +109,12 @@ def test_hand_leans_its_back_away_from_the_tower(key: tuple[int, int], eta: int)
     assert math.degrees(math.asin(-float(tool[:3, 2] @ out))) == pytest.approx(10.0)
 
 
-def test_first_choice_is_the_side_slot_reached_from_outside() -> None:
+def test_first_choice_is_the_middle_slot() -> None:
+    """옆 자리는 무게 중심이 탑 옆면에서 6.2 mm 안이고, 가운데는 길이 쪽 8.2 mm만 본다."""
     g = game()
     for eta in (1, -1):
-        spot, e = next(iter(g.place_options(None, eta)))
-        assert spot.layer == 14 and spot.index != 0 and e * spot.sign * spot.index < 0
+        spot, _ = next(iter(g.place_options(None, eta)))
+        assert (spot.layer, spot.index) == (14, 0)
 
 
 def test_spots_follow_the_grip_and_the_fallback() -> None:
@@ -140,25 +141,41 @@ def aside(g: tp.ToolGame, T: np.ndarray) -> float:
     return float((T[:3, 3] - g.geom.slot_center(14, 0)) @ g.geom.across(14)) * 1e3
 
 
-@pytest.mark.parametrize("inside_mm", [(0.0, 0.0), (2.0, 2.0), (3.0, 0.0), (0.0, 3.0)])
-def test_third_block_fits_between_two_that_were_put_down_a_little_inside(
-    inside_mm: tuple[float, float],
-) -> None:
-    """12-23 리허설 k3: 옆 블록 둘을 틈이 없는 자리(±25 mm)에 놓아, 1 mm만 안쪽으로 어긋나도 가운데 블록이 들어갈 곳이 없었다. 셋째는
-    15층으로 갔고 넷째는 놓을 곳이 없어 판이 끝났다."""
-    g = game()
-    right = lay(g, 1, inside_mm[0])
-    left = lay(g, -1, inside_mm[1])
-    middle = [
+def room_mm(g: tp.ToolGame, index: int) -> float:
+    """새 첫 층의 그 자리에 놓을 블록이 옆으로 틀려도 되는 양: 이웃에 닿기까지와 무게 중심이 탑 옆면에 오기까지 가운데 작은 것."""
+    width, half = g.p.block.width * 1e3, g.p.block.length * 1e3 / 2
+    laid = [aside(g, b.pose.to_matrix()) for b in g.state.top]
+    spots = [
         aside(g, s.T_block)
         for e in (1, -1)
         for s, _ in g.place_options(None, e)
-        if (s.layer, s.index) == (14, 0)
+        if (s.layer, s.index) == (14, index)
     ]
-    width = g.p.block.width * 1e3
-    assert middle
-    for at in middle:
-        assert min(right - at, at - left) - width >= 0.99
+    assert spots
+    return min(min([half - abs(at), *(abs(at - u) - width for u in laid)]) for at in spots)
+
+
+@pytest.mark.parametrize("order", [(0, 1, -1), (0, -1, 1), (1, -1, 0), (1, 0, -1), (-1, 0, 1)])
+@pytest.mark.parametrize("off_mm", [(0.0, 0.0), (3.0, 3.0), (-3.0, 3.0), (4.0, -2.0)])
+def test_every_block_of_the_new_layer_may_be_off_sideways(
+    order: tuple[int, int, int], off_mm: tuple[float, float]
+) -> None:
+    """실물처럼 틀리는 팔을 넣은 12-23 리허설 e2·e4·e5: 앞의 둘은 놓았지만, 셋째는 옆 블록과의 틈이 1.5 ~ 3 mm라 네 번 가운데 세 번 걸려
+    떨어졌다. 먼저 놓인 둘이 3 ~ 4 mm씩 틀려 있어도 다음 블록은 옆으로 4 mm까지 틀려도 된다."""
+    g = game()
+    for index, off in zip(order[:2], off_mm, strict=True):
+        assert room_mm(g, index) >= 4.0
+        spot = next(
+            s
+            for e in (1, -1)
+            for s, _ in g.place_options(None, e)
+            if (s.layer, s.index) == (14, index)
+        )
+        T = spot.T_block.copy()
+        T[:3, 3] += g.geom.across(14) * off * 1e-3
+        top = [*g.state.top, tp.Block(pose=Pose.from_matrix(T))]
+        g.state = g.state.model_copy(update={"top": top})
+    assert room_mm(g, order[2]) >= 3.0
 
 
 def drag(g: tp.ToolGame, lowest: int, x_mm: float, y_mm: float) -> None:
@@ -540,7 +557,8 @@ def test_real_looks_give_blocks_to_push_and_deep_spots(path: Path) -> None:
             for s, eta in g.ways(layer, index)
             if s == sign
         ]
-        assert max(o.margin for o in options) >= 8e-3
+        # 먼저 놓는 가운데 자리: 셈으로는 8.2 mm이고, 실물에서 본 탑은 맨 위층이 고르지 않아 7.1 ~ 7.5 mm다
+        assert max(o.margin for o in options) >= 7e-3
 
 
 def test_play_keeps_the_grip_that_was_used_until_the_block_is_down(tmp_path: Path) -> None:
@@ -584,6 +602,7 @@ def test_rehearsal_tower_stands_as_high_as_its_blocks(layer_mm: float) -> None:
     args = argparse.Namespace(
         misses=0,
         arm_off=(0.0, 0.0, 0.0),
+        errors=None,
         seat=(0.0, 0.0),
         rehearse=(180.5, 167.0, 1.9),
         slips="",
@@ -694,8 +713,8 @@ class Sticky(Arm):
     def answer(self, q):
         self.log.append(q)
         if isinstance(q, GuardedLine):
-            self.tcp, self.touching = q.to, True
-            return Guarded(tcp=q.to, tripped=True)
+            self.tcp, self.touching = q.to, q.speed_mm_s == tp.SLOW_MM_S
+            return Guarded(tcp=q.to, tripped=self.touching)
         if isinstance(q, PathTo | Line) and self.touching:
             held = isinstance(q, Line) and any(c.part == "held" for c in q.allowed)
             if not held:
@@ -725,7 +744,8 @@ def holding_game() -> tp.ToolGame:
     g.hand, g.held, g.eta = "블록", np.eye(4), 1
     g.tcps = {
         tp.place_start(s.layer, s.index, s.sign, e): Pose.from_matrix(s.T_block)
-        for s, e in g.place_options(None, 1)
+        for eta in (1, -1)
+        for s, e in g.place_options(None, eta)
     }
     return g
 
@@ -845,6 +865,7 @@ def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
         drags="",
         misses=0,
         arm_off=(0.0, 0.0, 0.0),
+        errors=None,
         seat=(0.0, 0.0),
     )
     silent = Space(answer=lambda q: None, bot=Space(answer=lambda q: None))

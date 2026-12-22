@@ -90,14 +90,14 @@ FINGER_MM = 6.5
 """무는 가운데에서 탑 쪽으로 손가락이 나온 길이 (12-22 시뮬레이션 로봇의 부딪힘 검사로 잰 것: 틈 = 나옴 − 무는 자리 − 이 값)"""
 HOUSING_MM = 12.0
 """그리퍼 랙 집이 나온 길이 (같은 재기, TURN_DEG만큼 돌려 물었을 때. 곧게 물면 18.4): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
-SPREAD_MM = 3.0
-"""새 층의 옆 블록을 붙는 자리보다 바깥에 놓는 길이: 둘 다 2 mm 안쪽으로 어긋나도 가운데 블록의 양옆에 1 mm가 남고, 블록의 무게 중심은 탑
-옆면에서 9.5 mm 안이다"""
-APART_MM = 1.5
-"""먼저 놓인 블록 옆에 놓을 때 남기는 틈"""
 FOLLOW_MM = 2.0
 """맨 위층이 제자리에서 이만큼 넘게 끌려가 있으면 놓을 자리도 그만큼 옮긴다 (그 안은 본 자리의 흔들림이다)"""
 PLACE_TRIES = 3
+
+# ---- 놓기 전에 가까이서 재기 ----
+PEEKS_MM = ((60.0, 45.0), (40.0, 54.0), (80.0, 28.0), (15.0, 40.0))
+"""재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
+안 보인다. 든 블록이 화면 가운데 띠를 가리므로, 조금 떨어져 낮게 서야 층 넷과 층 사이 줄 셋이 보인다 (마지막 것은 위아래를 못 잰다)"""
 
 # ---- 내려놓기 ----
 NEAR_MM, LOW_MM = 7.0, 5.0
@@ -150,6 +150,18 @@ def pull_at(params: JengaParams, out_mm: float) -> JengaParams:
     사람이 25 mm만 밀어 둔 블록은 끝이 탑 속에 3 mm 남은 채 들어 올려져 탑을 건드린다."""
     left = params.block.length / MM - out_mm
     return replace(params, extract=replace(params.extract, pull=(left + PULL_CLEAR_MM) * MM))
+
+
+def facing(geom: TowerGeometry, tool_axis: F) -> F:
+    """도구 축이 향하는 쪽에 가장 가까운 탑 면의 안쪽 방향 (단위, 수평)."""
+    ways = [axis * s for axis in (geom.axis(1), geom.axis(2)) for s in (1.0, -1.0)]
+    return max(ways, key=lambda way: float(way @ tool_axis))
+
+
+def reach_back(boxes: list[F], half_m: F, d: F) -> float:
+    """블록들의 가장 앞(d의 반대쪽) 자리 [m]."""
+    signs = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float)
+    return min(float(((T[:3, 3] + (signs * half_m) @ T[:3, :3].T) @ d).min()) for T in boxes)
 
 
 def layer_of(T: F) -> int:
@@ -211,8 +223,10 @@ def top_drift(geom: TowerGeometry, state: TowerState) -> F:
 
 
 class NewLayer(TowerGeometry):
-    """새로 짓는 층의 자리: 맨 위층이 끌려간 만큼 같이 옮기고, 옆 블록은 SPREAD_MM 바깥에, 가운데 블록은 먼저 놓인 두 블록의 한가운데에
-    둔다. 설계한 자리는 셋이 틈 없이 붙어(±25 mm), 하나만 1 mm 안쪽으로 놓여도 셋째가 들어갈 곳이 없다 (12-23 리허설)."""
+    """새로 짓는 층의 자리: 맨 위층이 끌려간 만큼 같이 옮기고, 셋을 벌려 놓는다. 옆 블록은 안쪽 이웃에 닿기까지와 무게 중심이 탑 옆면에 오기까지의
+    한가운데, 가운데 블록은 먼저 놓인 두 블록의 한가운데다: 어느 것이나 옆으로 6.2 mm까지 틀려도 된다. 설계한 자리는 셋이 틈 없이 붙어(±25 mm)
+    1 mm만 안쪽으로 놓여도 셋째가 들어갈 곳이 없고, 3 mm만 벌리면 실물처럼 틀리는 팔이 셋째를 옆 블록에 걸쳐 떨어뜨린다 (12-23 리허설 k3,
+    e2·e4·e5)."""
 
     def __init__(self, params: JengaParams, state: TowerState) -> None:
         super().__init__(params)
@@ -246,18 +260,21 @@ class NewLayer(TowerGeometry):
 
     def aside(self, layer: int, index: int) -> float:
         """그 자리의 블록 가운데가 탑 가운데에서 옆으로 간 거리 [m]."""
-        room = self.block.width + APART_MM * MM
+        wide, edge = self.block.width, self.block.length / 2
         laid = self.laid.get(layer, [])
         if index:
-            inner = [u * index for u in laid if abs(u) < self.block.width / 2]
-            return index * max([self.block.width + SPREAD_MM * MM, *(u + room for u in inner)])
+            inner = max((u * index for u in laid if abs(u) < wide / 2), default=0.0)
+            return index * (inner + wide + edge) / 2
         low = max((u for u in laid if u < 0.0), default=None)
         high = min((u for u in laid if u > 0.0), default=None)
         if low is not None and high is not None:
             return (low + high) / 2
-        if high is not None:
-            return min(0.0, high - room)
-        return 0.0 if low is None else max(0.0, low + room)
+        if low is None and high is None:
+            return 0.0
+        beside = high if high is not None else -(low or 0.0)
+        # 하나만 놓여 있으면, 그것과의 틈이 남은 옆 자리의 여유와 같아지게 비켜선다
+        away = max((wide + edge - 2 * beside) / 3, 0.0)
+        return -away if high is not None else away
 
 
 class ToolGame(_Game):
@@ -267,6 +284,11 @@ class ToolGame(_Game):
     see: Callable[[str], None] = staticmethod(lambda tag: None)
     """손목 장을 남긴다 (놓기를 보며 고칠 때 쓸 데이터)"""
     say: Callable[[str], None] = staticmethod(lambda text: None)
+    aim: Callable[[F, int], bool] = staticmethod(lambda d, layer: False)
+    """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 재어 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim`): (도구가 보는 탑 면의
+    안쪽, 볼 층). 못 쟀으면 거짓이다"""
+    nearly = True
+    """거짓이면 놓기 전에 재러 서지 않는다"""
     shallow = False
     """참이면 설계한 나옴(params [top])으로 놓는다: 깊이 놓는 길이 다 막혔을 때"""
     _deep: tuple[tuple[object, ...], dict[int, list[TopSpot]]] | None = None
@@ -426,15 +448,16 @@ class ToolGame(_Game):
         d = T[:3, 3] - self.geom.slot_center(layer, index)
         return float(d @ self.geom.axis(layer)) * sign / MM
 
-    def step_back(self, mm: float) -> Steps[None]:
-        """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록이나 쥔 블록이 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다."""
+    def step_back(self, mm: float, held: bool = False) -> Steps[None]:
+        """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록이나 쥔 것이 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다. held:
+        도구를 쥐고 있다 (컨트롤러가 못 물었다고 보아도 손가락에 걸려 있을 수 있다)."""
         state = yield from ask(ReadState(), RobotState)
         if state.tcp is None:
             return
         T = state.tcp.to_matrix()
         back = Pose.from_matrix(moved(T, -T[:3, 2] * mm * MM))
         touching = [Contact(part="fingers", other=TOWER)]
-        if state.holding:
+        if state.holding or held:
             touching.append(Contact(part="held", other=TOWER))
         yield from ask(Line(to=back, speed_mm_s=20.0, allowed=touching, exit_to=back), Moved)
 
@@ -519,6 +542,47 @@ class ToolGame(_Game):
             elif place_tool(spot.T_block, held, tcp.to_matrix()) is not None:
                 yield spot, e
 
+    def near_first(self, spot: TopSpot) -> Callable[[F, str], Steps[bool]]:
+        """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 재러 설 길이 없거나 거기서 곧게 못
+        가면 거짓이다: 그때는 길을 찾아 간다."""
+
+        def come(hover: F, start_name: str) -> Steps[bool]:
+            d = facing(self.geom, hover[:3, 2])
+            b = self.p.block
+            half = np.array([b.length, b.width, b.thickness]) / 2
+            top = [
+                T
+                for block in self.state.slots
+                if layer_of(T := block.pose.to_matrix()) >= self.geom.layers - 1
+            ]
+            top += [block.pose.to_matrix() for block in self.state.top]
+            back = float(spot.T_block[:3, 3] @ d) - half[1] - reach_back(top, half, d)
+            for gap, down in PEEKS_MM:
+                there = Pose.from_matrix(moved(hover, -d * (back + gap * MM) - Z * down * MM))
+                try:
+                    yield from ask(PathTo(to=ToPose(pose=there, near=start_name)), Moved)
+                except Blocked:
+                    continue
+                self.aim(d, self.geom.layers - 1)
+                touching = [Contact(part="held", other=TOWER)]
+                tower = [Margin(other=TOWER, mm=self.p.top.tower_margin / MM)]
+                up = moved(there.to_matrix(), Z * down * MM)
+                # 곧장 가고, 먼저 놓은 블록에 걸리면 위로 올린 다음 간다
+                why = ""
+                for path in ((hover,), (up, hover)):
+                    try:
+                        for T in path:
+                            to = Pose.from_matrix(T)
+                            yield from ask(Line(to=to, allowed=touching, margins=tower), Moved)
+                        return True
+                    except Blocked as error:
+                        why = str(error)
+                self.say(f"재고 나서 놓을 자리 위로 곧게 못 간다: 길을 찾는다 ({why})")
+                return False
+            return False
+
+        return come
+
     def place(self) -> Steps[bool]:
         """든 블록을 탑 위에 놓는다. 깊이 놓는 자리부터 PLACE_TRIES곳, 다 막히면 설계한 나옴으로 다시 해 본다."""
         assert self.hand is not None and self.held is not None
@@ -528,8 +592,9 @@ class ToolGame(_Game):
                 where = f"{spot.layer}층 {spot.index:+d} (여유 {spot.margin / MM:.1f} mm)"
                 start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
                 try:
+                    come = self.near_first(spot) if self.nearly else None
                     touch = yield from put_down(
-                        self.p, spot, eta, self.hand, self.held, start, self.see
+                        self.p, spot, eta, self.hand, self.held, start, self.see, come
                     )
                 except Blocked as error:
                     if not (yield from self.still_holding()):
@@ -632,9 +697,11 @@ def put_down(
     held: F,
     start_tcp: Pose,
     see: Callable[[str], None],
+    come: Callable[[F, str], Steps[bool]] | None = None,
 ) -> Steps[float | None]:
     """문 블록(장면에 붙인 name, 도구와의 관계 held)을 탑 위 spot에 놓고 물러난다 (`jenga_skills.place_top`과 같은 길, 내려가기만
-    다르다). 닿은 높이(셈한 높이에서 위로 [mm])를 낸다. 닿음을 못 느꼈으면 셈한 높이 가까이에서 놓고 None이다."""
+    다르다). 닿은 높이(셈한 높이에서 위로 [mm])를 낸다. 닿음을 못 느꼈으면 셈한 높이 가까이에서 놓고 None이다. come: 내려놓을 자리 위에
+    뜬 곳으로 가는 다른 길 (`ToolGame.near_first`). 거짓이면 길을 찾아 간다."""
     touching = [Contact(part="held", other=TOWER)]
     tower = [Margin(other=TOWER, mm=params.top.tower_margin / MM)]
     start_name = place_start(spot.layer, spot.index, spot.sign, eta)
@@ -643,10 +710,11 @@ def put_down(
     if T_place is None:
         raise Blocked(go, "놓기 출발 자세의 손가락 쪽이 든 블록과 반대다 (도구 축 둘레 반 바퀴)")
     hover = hover_over(params, T_place)
-    try:
-        yield from ask(PathTo(to=ToPose(pose=hover, near=start_name)), Moved)
-    except Blocked:
-        yield from ask(go, Moved)
+    if come is None or not (yield from come(hover.to_matrix(), start_name)):
+        try:
+            yield from ask(PathTo(to=ToPose(pose=hover, near=start_name)), Moved)
+        except Blocked:
+            yield from ask(go, Moved)
 
     def at(up_mm: float) -> Pose:
         return Pose.from_matrix(moved(T_place, Z * up_mm * MM))
@@ -655,10 +723,17 @@ def put_down(
     yield from ask(Line(to=above, allowed=touching, margins=tower, exit_to=above), Moved)
     yield from way_back(params, at(NO_TOUCH_MM), name)
     see("놓기-위")
-    yield from ask(
-        Line(to=at(NEAR_MM), speed_mm_s=FAST_MM_S, allowed=touching, margins=tower, exit_to=above),
-        Moved,
+    fall = GuardedLine(
+        to=at(NEAR_MM),
+        speed_mm_s=FAST_MM_S,
+        load_change_percent=PULL_GUARD_PERCENT,
+        allowed=touching,
+        margins=tower,
+        exit_to=above,
     )
+    if (yield from ask(fall, Guarded)).tripped:
+        # 옆 블록에 걸쳤다: 그대로 누르면 둘 다 밀려난다
+        raise Blocked(fall, f"셈한 높이보다 {NEAR_MM:.0f} mm 넘게 위에서 걸렸다")
     touch = yield from touch_down(T_place, above)
     let_go = at(NO_TOUCH_MM if touch is None else touch + RELIEF_MM)
     yield from ask(

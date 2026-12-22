@@ -290,8 +290,8 @@ class Bench:
         """도구 끝이 실제 끝면에 가장 다가간 자리 [mm] (앞이면 음수)"""
         move = self.world.move
 
-        def moved(tip: np.ndarray) -> None:
-            move(tip)
+        def moved(tip: np.ndarray, tcp: np.ndarray | None = None) -> None:
+            move(tip, tcp)
             self.closest = max(self.closest, self.real()[2])
 
         self.world.move = moved  # type: ignore[method-assign]
@@ -453,6 +453,26 @@ def test_tool_that_stands_too_close_backs_out_before_it_looks_for_a_way(tmp_path
     assert b.robot.touching()
     b.arm.give_back()
     assert b.robot.paths > 1 and not b.robot.touching()
+
+
+@pytest.mark.parametrize("room", [25.0, 12.0])
+def test_tool_backs_out_as_far_as_it_can_when_the_wall_is_behind(tmp_path: Path, room) -> None:
+    """12-23 리허설 r5: 다 민 뒤 30 mm 물러나는 자리에서 아래팔이 벽에 걸려 거절되자, 도구가 탑 속에 든 채 판이 끝났다."""
+    b = Bench(tmp_path, (3.0, 0.0), (0.0, 0.0))
+    answer = b.robot.answer
+
+    def walled(q):
+        if isinstance(q, Line):
+            tip = q.to.to_matrix()
+            back = float((tip[:3, 3] - b.frame[:3, 3]) @ -b.d) * 1e3
+            if back - HALF[0] * 1e3 - pt.TIP_BELOW_TCP_MM > room:
+                raise Blocked(q, "아래팔 ↔ 벽")
+        return answer(q)
+
+    b.robot.answer = walled  # type: ignore[method-assign]
+    b.arm.line(b.frame, 40.0, b.stand)
+    b.arm.back_out(b.frame, b.stand, pt.STAND_FAR_MM)
+    assert -room - 1.0 <= b.arm.tip_at(b.frame)[0] <= -pt.STAND_MM + 1.0
 
 
 def test_blocks_laid_on_top_ride_along_with_the_dragged_layers(tmp_path: Path) -> None:
