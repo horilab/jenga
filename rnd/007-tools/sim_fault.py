@@ -42,8 +42,10 @@ def pass_on(controller: socket.socket, there: socket.socket, file: Path) -> None
                 file.unlink()
         if now < until:
             told = json.loads(reply)
-            if SERVO in told.get("replies", {}):
-                told["replies"][SERVO]["fault"] = OVERLOAD
+            if servo := told.get("replies", {}).get(SERVO):
+                servo["fault"] = OVERLOAD
+                if "status" in servo["values"]:
+                    servo["values"]["status"] = OVERLOAD
                 reply = (json.dumps(told) + "\n").encode()
         controller.sendall(reply)
 

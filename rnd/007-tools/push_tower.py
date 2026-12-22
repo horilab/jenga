@@ -253,6 +253,9 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
+PULLED_MM = -3.0
+"""문 손끝이 블록의 나온 끝에서 안쪽으로 이보다 덜 들어가 있으면 빼던 것이다. 무는 자리는 9 ~ 14 mm 안쪽이고 (GRIP_FROM_END_MM), 팔은
+셈과 12 mm까지 다르게 선다"""
 LAID_MM = 15.0
 """없어진 블록의 믿는 자리가 놓은 자리에서 이만큼 안이면 그 블록이다 (새 층의 이웃은 31 mm 떨어져 있다)"""
 LOOKS, TAKES = 2, 2
@@ -1603,13 +1606,32 @@ class Play:
         held, first = tool.gripped(), not self.woke and not heard
         if tool.on or held == TOOL:
             self.take_back(held == TOOL, first)
-        elif held is not None and not self.woke:
-            # 앞 판이 문 블록이 다 빠졌는지, 아직 탑 속인지 모르고, 장면에도 없다: 움직이기 전에 사람이 받는다
+        elif held is not None and not self.woke and not self.only_gripped():
+            # 앞 판이 빼던 블록이다. 장면에 없으므로 움직이기 전에 사람이 받는다
+            if g.pending is not None:
+                self.gone(g.pending[:2])
             self.run(self.hand_block(here=True))
         elif first:
             tool.all_clear()
         self.back_off()
         self.woke = True
+
+    def only_gripped(self) -> bool:
+        """앞 판이 문 블록이 아직 제자리에 있다: 손끝이 그 블록의 나온 끝 안쪽에 있다. 그러면 사람이 받지 않고 그 자리에 풀어 놓는다."""
+        g = self.g
+        T = None if g.hand is not None or g.pending is None else g.believed(g.pending[:2])
+        if T is None or g.pending is None:
+            return False
+        layer, _, sign = g.pending
+        d = g.geom.axis(layer) * sign
+        ends = T[:3, 3] + d * g.p.block.length / 2
+        return float((ends - self.tool.robot_tcp()[:3, 3]) @ d) * 1e3 > PULLED_MM
+
+    def gone(self, key: tuple[int, int]) -> None:
+        """탑에서 빠져나간 블록을 잊는다."""
+        g = self.g
+        slots = [b for b in g.state.slots if b.slot is None or b.slot.key() != key]
+        g.state = g.state.model_copy(update={"slots": slots})
 
     def take_back(self, sure: bool, first: bool = False) -> None:
         """손가락에 남은 도구를 사람에게 돌려준다. sure: 컨트롤러도 쥐고 있다고 안다. 아니면 물려 있는지 모르므로 움직이지 않고 그 자리에서

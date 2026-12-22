@@ -27,7 +27,7 @@ from test_tower_look import NAMES, World, look, quick  # pyright: ignore[reportM
 from test_tower_place import RULES, P  # pyright: ignore[reportMissingImports]
 from test_tower_run import BLOCK, OVER, Bench  # pyright: ignore[reportMissingImports]
 
-from horilab_msgs import run
+from horilab_msgs import Pose, run
 from horilab_robot import (
     Attach,
     Chain,
@@ -323,6 +323,7 @@ class Body:
         self.alone = False
         """아무도 A를 누르지 않는다"""
         self.hand: RealHand | None = None
+        self.tcp = OVER
 
     @property
     def state(self) -> Any:
@@ -339,7 +340,7 @@ class Body:
         else:
             held = None if self.grip is None else Space(outward=False, width_mm=18.0)
         lock = None if self.locked is None else Space(reason=self.locked)
-        tcp = Space(xyz_mm=OVER.xyz_mm, quat_xyzw=OVER.quat_xyzw)
+        tcp = Space(xyz_mm=self.tcp.xyz_mm, quat_xyzw=self.tcp.quat_xyzw)
         c = Space(phase=self.phase, safety=self.safety, mode=self.mode, lock=lock, tcp=tcp)
         c.gripper, c.reason, c.q_deg = Space(held=held), None, [0.0] * 6
         c.control = Space(kind="robot_module") if self.control else None
@@ -396,7 +397,7 @@ class Body:
             return Gripped(holding=False, width_mm=q.width_mm)
         elif isinstance(q, ReadState):
             temps: Any = {"temp_c": [30.0] * 7, "temp_warn_c": 45.0, "temp_rest_c": 50.0}
-            return RobotState(tcp=OVER, holding=self.grip is not None, **temps)
+            return RobotState(tcp=self.tcp, holding=self.grip is not None, **temps)
         elif isinstance(q, PathTo | Line | GuardedLine):
             return Moved(tcp=OVER)
         return Done()
@@ -528,6 +529,25 @@ def test_block_left_in_the_fingers_goes_to_the_person_before_any_move(tmp_path: 
         lock, unlock, release, go = s.order("받쳐 쥔", WaitUnlock, Grip, PathTo)
         assert lock < unlock < release < go
         assert s.body.grip is None and s.g.hand is None
+
+
+@pytest.mark.parametrize("pulled_mm", [0.0, 5.0, 35.0, 80.0])
+def test_block_the_dead_run_gripped_is_where_the_fingers_are(
+    tmp_path: Path, pulled_mm: float
+) -> None:
+    """물기만 하고 죽었으면 그 자리에 풀어 놓고 이어서 뺀다. 빼다 죽었으면 사람이 받고, 그 블록은 탑에 없다: 없는 블록을 두 번씩 물러 가
+    1분을 썼다 (12-23 리허설 a2)."""
+    s = Stage(Body("ready", grip="블록"), tmp_path / "a")
+    s.g.pending = (11, 0, 1)
+    T = s.g.believed((11, 0))
+    T[:3, 3] += s.g.geom.axis(11) * (37.5 - 9.0 + pulled_mm) * 1e-3
+    s.body.tcp = Pose.from_matrix(T)
+    s.play.known = {(11, 0): (11, 0, 1)}
+    s.play.rise()
+    there = pulled_mm < 10.0
+    assert s.told("받쳐 쥐기") != there and s.told("풀어 놓는다") == there
+    assert (s.g.believed((11, 0)) is not None) == there
+    assert s.body.grip is None and s.g.pending is None and s.body.phase == "ready"
 
 
 def test_arm_that_stopped_waits_for_the_person_and_says_why(tmp_path: Path) -> None:
