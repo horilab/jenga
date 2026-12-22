@@ -33,6 +33,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -124,7 +125,9 @@ FOOT_MM = 45.0
 BODY_HALF_MM = (38.0, 6.0)
 """몸이 옆 블록에 닿는지 볼 때의 반 크기 (도구 x, 도구 y), 2 mm씩 넉넉히"""
 FOOT_GAP_MM = 1.0
-INSERT_MM, EXPAND_MM = 0.0, 14.0
+INSERT_MM, EXPAND_MM = 0.0, 20.0
+"""홈에 넣을 때의 폭과, 벌려 잡을 때 향하는 폭. 홈 안에서는 16 ~ 17 mm에서 막힌다 (12-07 실물 블록. 셈은 10). 14 mm를 향하면
+그 1 mm 안에 와서 문 것도 "못 잡았다"가 된다 (12-07 블록, 12-22 도구)"""
 TOOL = "flex_tool"
 
 # ---- 건네받는 곳 ----
@@ -400,7 +403,7 @@ class ToolArm:
         q = self.hand_joints()
         self.ask(Grip(action="move", width_mm=INSERT_MM))
         self.ask(PathTo(to=Joints(q_deg=q)))
-        for attempt in range(3):
+        for attempt in count():
             self.ask(Grip(action="move", width_mm=INSERT_MM))
             again = "" if attempt == 0 else " (다시)"
             self.note(f"도구를 기다린다{again}")
@@ -412,13 +415,19 @@ class ToolArm:
             self.ask(WaitUnlock())
             g = self.ask(Grip(action="expand", width_mm=EXPAND_MM))
             assert isinstance(g, Gripped)
-            # 폭은 적기만 한다: 셈한 폭(10 mm)은 재지 않은 값이라 쥔 것을 놓는 까닭으로 쓰지 않는다 (12-13)
-            self.note(f"벌려 잡기: 쥠 {g.holding}, 폭 {g.width_mm:.1f} mm (셈 10)")
+            # 폭은 적기만 한다: 셈한 폭은 재지 않은 값이라 쥔 것을 놓는 까닭으로 쓰지 않는다 (12-13)
+            self.note(f"벌려 잡기: 쥠 {g.holding}, 폭 {g.width_mm:.1f} mm (실물 블록 16.1)")
             self.gripped = g.holding
             if self.world is not None or g.holding:
                 break
-        else:
-            raise RuntimeError("도구를 세 번 다 잡지 못했다")
+            # 못 물었다고 보아도 도구가 손가락에 걸려 있을 수 있다. 사람이 잡기 전에 오므리면 떨어진다 (12-22)
+            self.note("못 물었다: 벌린 채로 사람이 도구를 잡기를 기다린다")
+            self.ask(
+                Lock(
+                    reason="도구를 못 물었습니다. 도구를 잡고 잠금을 풀어 주세요: 손가락을 오므립니다"
+                )
+            )
+            self.ask(WaitUnlock())
         self.holding = True
         T = self.robot_tcp()
         T[:3, 3] += T[:3, 2] * ((TIP_BELOW_TCP_MM - TCP_BELOW_TOP_MM) / 2) * 1e-3
