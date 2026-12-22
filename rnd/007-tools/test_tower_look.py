@@ -270,3 +270,10 @@ def test_missed_block_is_measured_again_by_depth() -> None:
     assert T is not None
     moved = (T[:3, 3] - g.geom.slot_center(11, 0)) @ g.geom.axis(11) * 1e3
     assert moved == pytest.approx(31.0, abs=1.5)
+
+
+def test_arm_goes_from_the_top_straight_to_the_next_look() -> None:
+    """놓은 뒤 대기 자세에 들렀다 가면 블록마다 10초를 더 쓴다."""
+    world = World()
+    assert run(quick(world).end_turn(), world.answer) is True
+    assert world.log == []

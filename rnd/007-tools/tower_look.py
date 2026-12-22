@@ -241,6 +241,11 @@ class QuickGame(ToolGame):
         pose = Pose.from_matrix(level(T, out.layer))
         return block.model_copy(update={"pose": pose, "protrusion_mm": out.sign * out.out_mm})
 
+    def end_turn(self) -> Steps[bool]:
+        """놓은 뒤 대기 자세에 들르지 않는다: 다음 보기로 바로 간다 (블록마다 10초)."""
+        yield from ()
+        return True
+
     # ---- 나와 있는 블록 ----
 
     def ready_blocks(self) -> list[tuple[int, int, int]]:
