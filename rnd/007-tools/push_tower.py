@@ -65,14 +65,16 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Sight,
     ToolWorld,
 )
-from tower_look import NEED_MM, QuickGame  # pyright: ignore[reportMissingImports]
+from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 from tower_place import (  # pyright: ignore[reportMissingImports]
+    NEED_MM,
     REAL_THICKNESS_MM,
     ToolGame,
     facing,
     grip_at,
     pull_at,
     real_params,
+    slots_of,
 )
 
 from horilab_msgs import Ask, Pose, StepRecord, Steps, ask, run
@@ -678,7 +680,8 @@ class ToolArm:
         layer, index, _ = g.pending
         tag = f"물기-{layer:02d}{index:+d}"
         try:
-            off = ta.measure(self, slots_of(g), facing(g.geom, tcp[:3, 2]), layer, tag)
+            found = ta.measure(self, slots_of(g), facing(g.geom, tcp[:3, 2]), layer, tag)
+            off = None if found is None else found.off
             if off is None and not self.unread:
                 self.unread = True
                 raise ta.Elsewhere("탑 면이 안 읽힌다")
@@ -693,15 +696,20 @@ class ToolArm:
         self.check_near(g, layer, off, tag)
         return off
 
-    def before_place(self, g: ToolGame, d: F, layer: int) -> F | None:
-        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 [m]. 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크면 쓰지 않는다."""
+    def before_place(
+        self, g: ToolGame, d: F, layer: int, before: ta.Found | None = None
+    ) -> ta.Found | None:
+        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 (before와 합친 것). 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크면 쓰지
+        않는다."""
         tag = f"놓기-{len(g.state.top) + 1}"
+        seen = None if before is None else before.near
         try:
-            off = ta.measure(self, slots_of(g), d, layer, tag)
+            found = ta.measure(self, slots_of(g), d, layer, tag, seen, alone=True)
         except ta.Elsewhere as error:
-            off = error.off
-        self.check_near(g, layer, off, tag)
-        return off
+            assert error.near is not None
+            found = ta.Found(error.near, error.off)
+        self.check_near(g, layer, None if found is None else found.off, tag)
+        return found
 
     def check_near(self, g: ToolGame, layer: int, off: F | None, tag: str) -> None:
         """리허설: 가까이서 잰 벗어남이 참값과 얼마나 다른지 적는다."""
@@ -1291,11 +1299,6 @@ class ToolArm:
         self.steps_file.close()
 
 
-def slots_of(g: _Game) -> dict[tuple[int, int], F]:
-    """믿는 탑의 블록들."""
-    return {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
-
-
 @dataclass
 class Result:
     tries: int = 0
@@ -1624,7 +1627,7 @@ class Play:
                 raise Interrupted("끄기 신호")
             if verdict in CARRIED:
                 self.carried.add(key)
-            elif isinstance(a, Attempt) and tried and (verdict == "out" or out >= g.need_mm()):
+            elif isinstance(a, Attempt) and tried and (verdict == "out" or out >= NEED_MM):
                 if verdict != "out":
                     self.tool.note(f"{name}: 다 밀지는 못했지만 {out:.0f} mm 나왔다: 뺀다")
                 done.append(a)
@@ -1728,12 +1731,13 @@ class QuickAnswers(RealAnswers):
             yaw=math.radians(q.yaw_deg),
             layers=self.params.tower.layers,
         )
-        return place_poses(self.params, self.table, self.place, NoPath(self.robot))
+        robot: Any = NoPath(self.robot)
+        return place_poses(self.params, self.table, self.place, robot)
 
     def dry_grab(self, name: str, steps: list[ChainStep]) -> str:
         """물기 출발 자세로 지금 자리에서 갈 수 있고 (첫 해가 막히면 다른 해로 바꿔 넣는다), 거기서 물어 빼는 걸음을 다 지나는지."""
         if self.place is not None:
-            asked = PathWhy(self.robot)
+            asked: Any = PathWhy(self.robot)
             table = self.table.model_copy(update={"poses_deg": {name: self.table.poses_deg[name]}})
             if place_poses(self.params, table, self.place, asked).dropped:
                 return " / ".join(asked.why) or "그 모양으로 설 관절 각이 없다"
@@ -1745,7 +1749,8 @@ class QuickAnswers(RealAnswers):
             return "그 자세의 손가락 쪽으로는 놓을 수 없다"
         wide = self.params.block.thickness * 1e3
         why = ""
-        near = next((p.q_deg for p in self.robot.poses() if p.name == name), None)
+        robot: Any = self.robot
+        near = next((p.q_deg for p in robot.poses() if p.name == name), None)
         if near is not None:
             above = self.robot.ik(to_bus_pose(hover), near_deg=list(near))
             for q_deg in [*above[:1], list(near)]:
@@ -2020,7 +2025,7 @@ def main() -> int:
                     return float(robot.state.controller.q_deg[5])  # type: ignore[union-attr,index,arg-type]
 
                 def tcp() -> F:
-                    c = robot.state.controller.tcp  # type: ignore[union-attr]
+                    c: Any = robot.state.controller.tcp  # type: ignore[union-attr]
                     return Pose(xyz_mm=list(c.xyz_mm), quat_xyzw=list(c.quat_xyzw)).to_matrix()
 
                 sight = FakeSight(
@@ -2054,7 +2059,7 @@ def main() -> int:
                     lambda: game_scene(g.state, g.p),
                     lambda name: None if args.far else tool.grab_from(g, name),
                     lambda tcp: tool.before_grab(g, tcp),
-                    lambda d, layer: tool.before_place(g, d, layer),
+                    lambda d, layer, before: tool.before_place(g, d, layer, before),
                 )
                 g.aim = aim.look
                 executor = Executor(

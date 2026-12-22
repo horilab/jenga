@@ -156,7 +156,8 @@ def _field(size_px: float) -> NDArray[np.float32]:
         return rng.standard_normal((h, w)).astype(np.float32)
     small = rng.standard_normal((h // 4, w // 4)).astype(np.float32)
     small = cv2.GaussianBlur(small, (0, 0), size_px / 8.0)
-    return np.asarray(cv2.resize(small / float(small.std()), (w, h)), np.float32)
+    small = np.asarray(small / float(small.std()), np.float32)
+    return np.asarray(cv2.resize(small, (w, h)), np.float32)
 
 
 def _blobs(rng: np.random.Generator, shape: tuple[int, int], size_px: float) -> NDArray[np.float32]:
@@ -302,7 +303,7 @@ class ToolWorld:
         off = [
             T[:3, 3] - believed[k][:3, 3]
             for k, T in keys
-            if k in believed and abs(k[0] - layer) < 4
+            if k is not None and k in believed and abs(k[0] - layer) < 4
         ]
         return np.median(off, axis=0) - self.off(tcp) if off else None
 

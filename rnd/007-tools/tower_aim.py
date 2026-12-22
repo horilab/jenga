@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -70,10 +71,46 @@ ENOUGH_LAYERS, ENOUGH_SEAMS = 2, 3
 class Elsewhere(Exception):
     """탑이 믿는 자리에 없다: 그대로 들어가면 손가락으로 탑을 친다. 다시 둘러본다."""
 
-    def __init__(self, why: str, off: F | None = None) -> None:
+    def __init__(self, why: str, off: F | None = None, near: tn.Near | None = None) -> None:
         super().__init__(why)
         self.off = off
         """잰 벗어남 [m, 셀]: 다시 둘러봐도 같으면 이만큼 옮긴다. 얼마나인지도 모르면 None이다"""
+        self.near = near
+
+
+@dataclass(frozen=True)
+class Found:
+    """선 자리에서 잰 것. 앞 자리에서 잰 것이 있으면 합친 것이다."""
+
+    near: tn.Near
+    off: F | None
+    """탑이 믿는 자리보다 벗어나 보이는 양 [m, 셀]. 옆도 앞뒤도 못 읽었거나, 벗어났지만 얼마나인지 모르면 None이다"""
+
+    @property
+    def whole(self) -> bool:
+        """옆과 앞뒤를 다, 끝면이 보이는 층 둘 넘게에서 읽었다: 다른 곳에서 더 볼 것이 없다."""
+        both = self.near.side_mm is not None and self.near.ahead_mm is not None
+        return self.off is not None and both and self.near.ends >= tn.MIN_LAYERS
+
+
+def joined(before: tn.Near | None, now: tn.Near) -> tn.Near:
+    """앞 자리에서 잰 것과 지금 잰 것을 합친다: 옆과 앞뒤는 끝면이 더 많은 층에서 읽힌 쪽을 쓰고, 거기서 못 읽은 것은 다른 쪽으로 채운다."""
+    if before is None:
+        return now
+    first, second = (before, now) if before.ends > now.ends else (now, before)
+
+    def pick(a: float | None, b: float | None) -> float | None:
+        return b if a is None else a
+
+    return replace(
+        now,
+        side_mm=pick(first.side_mm, second.side_mm),
+        ahead_mm=pick(first.ahead_mm, second.ahead_mm),
+        up_mm=pick(now.up_mm, before.up_mm),
+        layers=first.layers,
+        ends=first.ends,
+        seams=max(now.seams, before.seams),
+    )
 
 
 def hand_eye() -> F:
@@ -143,7 +180,7 @@ class Aim:
         scene: Callable[[], SceneSet],
         start: Callable[[str], Pose | None],
         grab: Callable[[F], F | None],
-        front: Callable[[F, int], F | None],
+        front: Callable[[F, int, Found | None], Found | None],
     ) -> None:
         self.answer = answer
         self.scene = scene
@@ -153,7 +190,7 @@ class Aim:
         self.grab = grab
         """물 블록 앞(끝점)에 섰을 때 탑이 벗어나 보이는 양 [m]. 못 재면 None이다"""
         self.front = front
-        """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 볼 층)"""
+        """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 볼 층, 앞 자리에서 잰 것)"""
         self.off: F = np.zeros(3)
         """지금 자리에서 탑이 믿는 자리보다 벗어나 보이는 양 [m] (셀, 팔 셈의 좌표)"""
 
@@ -163,13 +200,12 @@ class Aim:
         self.off = off_m
         self.answer(shifted(self.scene(), off_m))
 
-    def look(self, d: F, layer: int) -> bool:
-        """놓을 탑 앞에 섰다: 재어 그 뒤의 움직임을 그만큼 옮긴다. 못 재면 거짓이고, 앞에서 잰 것을 그대로 둔다."""
-        off = self.front(d, layer)
-        if off is None:
-            return False
-        self.set(off)
-        return True
+    def look(self, d: F, layer: int, before: Found | None = None) -> Found | None:
+        """놓을 탑 앞에 섰다: 재어 (before와 합쳐) 그 뒤의 움직임을 그만큼 옮긴다. 못 재면 앞에서 잰 것을 그대로 둔다."""
+        found = self.front(d, layer, before)
+        if found is not None and found.off is not None:
+            self.set(found.off)
+        return found
 
     def approach(self, q: PathTo, name: str) -> object:
         """물기 출발 자세로. 잴 것이면 더 물러난 곳에 서서 재고 끝낸다: 그 뒤의 곧은 길이 거기서 이어진다. 거기 설 길이 없으면 재지 않고
@@ -211,15 +247,24 @@ def offset_of(near: tn.Near, d: F) -> F | None:
     most = max(abs(side or 0.0), abs(ahead or 0.0))
     if most > LIMIT_MM:
         far = f"탑이 믿는 자리에서 옆으로 {side}, 앞뒤로 {ahead} mm 벗어나 보인다"
-        raise Elsewhere(far, off if most <= SURE_MM else None)
+        raise Elsewhere(far, off if most <= SURE_MM else None, near)
     return off
 
 
-def measure(tool: Any, blocks: Mapping[tuple[int, int], F], d: F, layer: int, tag: str) -> F | None:
-    """선 자리에서 찍어, 탑이 믿는 자리(blocks)보다 벗어나 보이는 양 [m, 셀]. tool은 `push_tower.ToolArm`(settle, expose, sight, note,
-    half, bare_us), d는 도구가 보는 탑 면의 안쪽, layer는 볼 층이다. 탑이 딴 데 있으면 `Elsewhere`이고, 어떤 까닭으로든 못 재면 None이다."""
+def measure(
+    tool: Any,
+    blocks: Mapping[tuple[int, int], F],
+    d: F,
+    layer: int,
+    tag: str,
+    before: tn.Near | None = None,
+    alone: bool = False,
+) -> Found | None:
+    """선 자리에서 찍어, 탑이 믿는 자리(blocks)보다 벗어나 보이는 양을 잰다. tool은 `push_tower.ToolArm`(settle, expose, sight, note,
+    half, bare_us), d는 도구가 보는 탑 면의 안쪽, layer는 볼 층, before는 앞 자리에서 잰 것이다. alone이면 끝면이 한 층에서만 읽혀도 쓴다.
+    탑이 딴 데 있으면 `Elsewhere`이고, 어떤 까닭으로든 못 찍으면 None이다."""
     try:
-        return _measure(tool, blocks, d, layer, tag)
+        return _measure(tool, blocks, d, layer, tag, before, alone)
     except Elsewhere:
         raise
     except Exception as error:
@@ -228,25 +273,34 @@ def measure(tool: Any, blocks: Mapping[tuple[int, int], F], d: F, layer: int, ta
 
 
 def _measure(
-    tool: Any, blocks: Mapping[tuple[int, int], F], d: F, layer: int, tag: str
-) -> F | None:
+    tool: Any,
+    blocks: Mapping[tuple[int, int], F],
+    d: F,
+    layer: int,
+    tag: str,
+    before: tn.Near | None,
+    alone: bool,
+) -> Found:
     tool.settle()
     best: tuple[int, float, tn.Near] | None = None
     for us in dict.fromkeys((tool.bare_us, *EXPOSURES_US)):
         tool.expose(us)
         shots = tool.sight.shots(SHOTS, f"tool/aim/{tag}-{us / 1e3:.0f}ms")
         depth = median_depth(shots.depths)
-        near = tn.look(depth, shots.images[-1], shots.K, shots.T_cam, blocks, tool.half, d, layer)
+        image = shots.images[-1]
+        near = tn.look(depth, image, shots.K, shots.T_cam, blocks, tool.half, d, layer, alone=alone)
         if best is None or near.layers + near.seams > best[0]:
             best = (near.layers + near.seams, us, near)
         if near.layers >= ENOUGH_LAYERS and near.seams >= ENOUGH_SEAMS:
             break
     assert best is not None
-    _, tool.bare_us, near = best
+    _, tool.bare_us, now = best
+    near = joined(before, now)
     seen = {"side": near.side_mm, "up": near.up_mm, "ahead": near.ahead_mm}
     row = {k: None if v is None else round(v, 1) for k, v in seen.items()}
-    row |= {"layers": near.layers, "seams": near.seams}
-    text = f"{json.dumps(row, ensure_ascii=False)} (노출 {tool.bare_us / 1e3:.0f} ms)"
+    row |= {"layers": near.layers, "ends": near.ends, "seams": near.seams}
+    both = "" if before is None else ", 앞 자리와 합침"
+    text = f"{json.dumps(row, ensure_ascii=False)} (노출 {tool.bare_us / 1e3:.0f} ms{both})"
     try:
         off = offset_of(near, d)
     except Elsewhere:
@@ -256,4 +310,4 @@ def _measure(
         "못 잼: 셈한 자리로 간다" if off is None else f"{np.round(off * 1e3, 1).tolist()} mm 옮긴다"
     )
     tool.note(f"{tag}: 가까이서 잰 벗어남 {text} → {move}")
-    return off
+    return Found(near, off)

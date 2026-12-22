@@ -40,6 +40,11 @@ EDGE_IN_MM, EDGE_OUT_MM = 24.0, 20.0
 """믿는 모서리에서 안쪽·바깥쪽으로 찾는 폭 (안쪽은 블록 하나의 폭 25 mm 안)"""
 EDGE_CORE_MM = 13.0
 """믿는 모서리에서 이보다 안쪽이면 늘 면 위라고 본다: 여기서 면의 앞뒤 자리와 읽히는 몫을 잰다"""
+SLIDES_MM = (4.0, 8.0, 12.0)
+"""옆자리가 빈 모서리 블록(가운데를 뺀 층)은 그 칸에서 면이 안 읽히면 칸을 바깥으로 이만큼씩 옮겨 본다: 탑이 바깥으로 벗어나 있으면 그 칸은
+구멍이다. 다른 층에서는 옮기지 않는다: 12-05 실물 장에서 그렇게 새로 읽힌 층은 다른 층과 옆으로 5 ~ 12 mm 다른 것이 많았다"""
+WIDTH_MM = 4.0
+"""칸을 옮겨 읽은 블록은 두 모서리 사이가 블록 폭과 이만큼 안에서 같아야 쓴다"""
 EDGE_STEP_MM = 0.5
 ON_FACE_MM = 3.0
 """면에서 이만큼 안이면 면 위의 점이다"""
@@ -91,6 +96,8 @@ class Near:
     """탑 면이 믿는 자리에서 미는 쪽으로 벗어난 양"""
     layers: int = 0
     """옆 모서리를 읽은 층 수"""
+    ends: int = 0
+    """그 가운데 홈 있는 끝면이 보인 (믿을 만한) 층 수"""
     seams: int = 0
     """읽은 층 사이 줄 수"""
     tool_here: bool = False
@@ -119,16 +126,18 @@ def look(
     layer: int,
     tip: F | None = None,
     seat: tuple[float, float] | None = None,
+    alone: bool = False,
 ) -> Near:
     """depth_m: 깊이 [m] (0은 없음), image: 같은 렌즈의 회색 그림, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, d: 미는 쪽
     (단위, 수평), layer: 미는 층, tip: 팔 셈의 도구 끝 자세 (z가 도구 축, x가 세로인 넓은 몸), seat: 건네받은
-    자리에서 잰 도구의 벗어남 (`tool_offset`). 여기서 목을 못 읽을 때 쓴다."""
+    자리에서 잰 도구의 벗어남 (`tool_offset`). 여기서 목을 못 읽을 때 쓴다. alone: 끝면이 한 층에서만 읽혀도 그 값을 낸다."""
     if image.ndim == 3:
         image = np.asarray(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), np.uint8)
     edges, ahead = edge_offsets(depth_m, K, T_cam, blocks, half_m, d)
     grooved = {k for (k, _), T in blocks.items() if abs(float(T[:3, 0] @ d)) > 0.7}
-    side, layers = _settle(edges, layer, grooved)
-    forward, _ = _settle(ahead, layer, grooved)
+    side, layers = _settle(edges, layer, grooved, alone)
+    forward, _ = _settle(ahead, layer, grooved, alone)
+    ends = sum(k in grooved and abs(k - layer) <= NEAR_LAYERS for k in edges)
     up, seams = seam_offset(
         depth_m, image, K, T_cam, blocks, half_m, d, layer, side or 0.0, forward or 0.0
     )
@@ -140,16 +149,20 @@ def look(
         side_axis = np.cross(UP, d)
         shift = tip[:3, 0] * tool[0] + tip[:3, 1] * tool[1]
         tool_side, tool_up = float(shift @ side_axis), float(shift @ UP)
-    return Near(side, up, tool_side, tool_up, forward, layers, seams, here is not None)
+    return Near(side, up, tool_side, tool_up, forward, layers, ends, seams, here is not None)
 
 
-def _settle(found: dict[int, float], layer: int, grooved: set[int]) -> tuple[float | None, int]:
+def _settle(
+    found: dict[int, float], layer: int, grooved: set[int], alone: bool = False
+) -> tuple[float | None, int]:
     """미는 층 가까이의 층마다 잰 값(found)에서 정한 값과, 거기에 쓴 층 수. 홈 있는 끝면이 보이는 층(grooved)의 값을 믿는다. 그런 층이 하나뿐이면
-    긴 옆면이 보이는 층들까지 고르게 읽혔을 때만 그 층의 값이다 (옆면은 앞뒤로 3 mm쯤 멀게 읽힌다)."""
+    긴 옆면이 보이는 층들까지 고르게 읽혔을 때만 그 층의 값이다 (옆면은 앞뒤로 3 mm쯤 멀게 읽힌다). alone이면 그 층만 읽혔어도 낸다."""
     close = {k: v for k, v in found.items() if abs(k - layer) <= NEAR_LAYERS}
     sure = [v for k, v in close.items() if k in grooved]
     if len(sure) >= MIN_LAYERS:
         return _middle(sure), len(sure)
+    if sure and alone:
+        return sure[0], 1
     middle = _middle(list(close.values()))
     return (sure[0] if sure and middle is not None else middle), len(close)
 
@@ -235,6 +248,15 @@ def _corner(faces: list[tuple[F, float]], T_cam: F, side: F) -> tuple[F, float]:
     return center + side * toward * wide, toward
 
 
+def _open_beside(faces: list[tuple[F, float]], half_m: F, side: F, d: F, toward: float) -> bool:
+    """끝면이 보이는 층에서 모서리 블록의 안쪽 옆자리가 비어 있다: 그 블록을 뺐거나 밀어 두었다."""
+    (corner, wide), *rest = faces[::-1] if toward > 0 else faces
+    if wide > (half_m[0] + half_m[1]) / 2:
+        return False
+    beside = [f - corner for f, _ in rest if abs(float((f - corner) @ side)) < 3 * wide]
+    return all(abs(float(gap @ d)) * 1e3 > FACE_OFF_MM for gap in beside)
+
+
 def edge_offsets(
     depth_m: NDArray[np.float32],
     K: F,
@@ -250,32 +272,42 @@ def edge_offsets(
     ahead: dict[int, float] = {}
     rows = np.arange(-5.0, 5.01, 1.0) * 1e-3
     s = np.arange(-EDGE_IN_MM, EDGE_OUT_MM + 0.01, EDGE_STEP_MM)
-    core = s <= -EDGE_CORE_MM
     for k, faces in _front(blocks, half_m, d, side).items():
         corner, toward = _corner(faces, T_cam, side)
         if float((corner - T_cam[:3, 3]) @ T_cam[:3, 2]) < CLEAR_MM * 1e-3:
             continue
-        r0 = 0.0
-        share = np.zeros(len(s))
-        for _ in range(2):
-            # 처음에는 믿는 면에서, 다음에는 깊이로 읽힌 면에서 찍는다 (비스듬히 보므로 면이 앞뒤로 다르면 옆도 다르다)
-            pts = corner + d * r0 * 1e-3 + s[:, None, None] * toward * 1e-3 * side
-            pts = pts + rows[None, :, None] * UP
-            cell, got = _seen(depth_m, pts, K, T_cam)
-            r = (cell - corner) @ d * 1e3
-            inside = got & core[:, None] & (np.abs(r - r0) < FACE_OFF_MM)
-            if int(inside.sum()) < FACE_SHARE * len(rows) * int(core.sum()):
-                break
-            r0 = float(np.median(r[inside]))
-            on = got & (np.abs(r - r0) < ON_FACE_MM)
-            share = on.mean(axis=1)
-        else:
-            if float(np.median(share[core])) < FACE_SHARE:
+
+        def read(core: NDArray[np.bool_], corner: F = corner, toward: float = toward):
+            """core에서 면을 읽어 낸 (면의 앞뒤, 자리마다 면으로 읽힌 몫). 면이 안 읽히면 None이다."""
+            r0 = 0.0
+            share = np.zeros(len(s))
+            for _ in range(2):
+                # 처음에는 믿는 면에서, 다음에는 깊이로 읽힌 면에서 찍는다 (비스듬히 보므로 면이 앞뒤로 다르면 옆도 다르다)
+                pts = corner + d * r0 * 1e-3 + s[:, None, None] * toward * 1e-3 * side
+                pts = pts + rows[None, :, None] * UP
+                cell, got = _seen(depth_m, pts, K, T_cam)
+                r = (cell - corner) @ d * 1e3
+                inside = got & core[:, None] & (np.abs(r - r0) < FACE_OFF_MM)
+                if int(inside.sum()) < FACE_SHARE * len(rows) * int(core.sum()):
+                    return None
+                r0 = float(np.median(r[inside]))
+                share = (got & (np.abs(r - r0) < ON_FACE_MM)).mean(axis=1)
+            return None if float(np.median(share[core])) < FACE_SHARE else (r0, share)
+
+        slides = SLIDES_MM if _open_beside(faces, half_m, side, d, toward) else ()
+        for slide in (0.0, *slides):
+            core = (s >= slide - EDGE_IN_MM) & (s <= slide - EDGE_CORE_MM)
+            seen = read(core)
+            if seen is None:
                 continue
-            ahead[k] = r0
-            at = _where_it_ends(s, share, core)
+            at = _where_it_ends(s, seen[1], core)
+            inner = -_where_it_ends(-s[::-1], seen[1][::-1], core[::-1])
+            if slide and abs(at - inner - half_m[1] * 2e3) > WIDTH_MM:
+                continue
+            ahead[k] = seen[0]
             at -= _seen_past(T_cam[:3, 3] - corner, side * toward, d, at)
             edges[k] = float(at * toward)
+            break
     return edges, ahead
 
 

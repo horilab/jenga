@@ -28,6 +28,10 @@ from itertools import islice
 
 import numpy as np
 from numpy.typing import NDArray
+from tower_aim import (  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+    Found,
+    behind,
+)
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
@@ -80,6 +84,9 @@ TURN_DEG = 10.0
 """무는 도구를 손등이 탑에서 멀어지는 쪽으로 돌리는 각. 곧게 물면 손목 관절(J5)이 0°에 가까워, 탑이 옆으로 4 mm나 1.5°만 달라도 11·9·7층
 가운데를 무는 직선에서 풀이가 끊긴다 (탑 자리 12곳 가운데 4곳, 12-23 시뮬레이션 컨트롤러에 물음). 6 ~ 14° 돌리면 12곳 다 된다. 손등이 멀어져
 나와 있어야 하는 길이는 31.8에서 25.2 mm로 줄고, 놓을 때 그리퍼는 6.4 mm 더 떨어진다. 15°부터는 가운데 자리에 놓는 길이 막힌다"""
+NEED_MM = 26.0
+"""맨 손가락으로 물어 빼려면 나와 있어야 하는 길이 (끝에서 9 mm를 `TURN_DEG` 돌려 물 때). 이보다 짧으면 물러 들어가는 그리퍼 몸(랙 집)이
+아래층 블록에 걸린다: 11층과 10층 가운데 둘 다 25.2 mm부터 된다 (12-23 시뮬레이션 컨트롤러에 물음, 실물 탑 자리. 곧게 물면 31.8)"""
 REAL_THICKNESS_MM = 18.17
 """잰 블록 두께의 평균 (0006의 배경, 12-08 실물 쌓기에서 쓴 값)"""
 SUPPORT_MM = 4.0
@@ -95,12 +102,19 @@ FOLLOW_MM = 2.0
 PLACE_TRIES = 3
 
 # ---- 놓기 전에 가까이서 재기 ----
-PEEKS_MM = ((60.0, 60.0), (80.0, 60.0), (60.0, 45.0), (15.0, 40.0))
+PEEKS_MM = ((45.0, 60.0), (45.0, 75.0), (45.0, 45.0))
 """재러 먼저 서는 곳, 차례대로 해 본다: (든 블록과 탑의 틈, 내려놓을 자리 위에 뜬 곳보다 낮은 양). 뜬 곳에서는 카메라가 탑 위를 스쳐 보아 탑 면이
-안 보인다. 든 블록이 화면 가운데 띠를 가리고 믿을 만한 끝면은 한 층 걸러 있어, 60 mm 낮게 서야 그런 층 둘이 띠 밑에 다 보인다: 리허설에서 선
-자리 15곳에 실물만큼 못 보는 카메라로 두 번씩 재어 30번 다 됐고, 45 mm 낮게는 21번이었다 (12-23)"""
+안 보인다. 든 블록이 화면 가운데 띠를 가리고 믿을 만한 끝면은 한 층 걸러 있어, 60 mm 낮게 서야 그런 층 둘이 띠 밑에 다 보인다.
+- 보이나: 리허설에서 놓은 16곳에, 탑이 옆으로 11, 앞뒤로 9 mm까지 벗어난 장을 실물만큼 못 보는 카메라로 그려 48번 재면 첫 자리에서 48번
+  읽혔고 (43번은 끝면 층 둘 넘게) 틀림은 1.7 mm까지였다. 15 mm 더 낮으면 47번이 둘 넘게, 더 높으면 11번이다 (12-23)
+- 설 수 있나: 시뮬레이션 로봇에 탑 자리 다섯 곳마다 물으니, 놓을 수 있는 자리는 첫 자리에 다 설 수 있었다. 틈이 60 mm면 로봇 쪽 자리는
+  벽에, 15층은 팔끼리 걸려 거의 못 섰고, 15 mm 더 낮은 곳은 로봇 쪽만 못 섰다 (12-23)
+- 카메라에서 탑까지: TURN_DEG만큼 돌려 물었으면 112 ~ 160 mm다. 곧게 물었으면 99 mm라 실물 카메라가 못 읽어, 읽힐 만큼 더 물러난다
+  (`tower_aim.behind`)"""
 AIMS = 2
-"""재러 서는 곳의 수: 한 곳에서 못 재면 다른 곳에서 한 번 더 잰다"""
+"""재러 서는 곳의 수: 한 곳에서 못 재거나 반만 재면 다른 곳에서 한 번 더 재어 합친다"""
+SURE_TRIES = 5
+"""탑을 재러 설 수 있는 자리를 찾아 보는 수"""
 CLEAR_MM = 5.0
 """재고 나서 놓을 자리 위로 가는 동안 든 블록과 탑의 틈: 비스듬히 올라가다 먼저 놓은 블록을 스쳤다 (12-23 리허설 g2·g4·g5)"""
 
@@ -187,6 +201,11 @@ def place_in(geom: TowerGeometry, T: F) -> tuple[float, float]:
         k = int(np.argmax(np.abs(way)))
         ways.append(float(from_center @ way) * math.copysign(1.0, way[k]) / MM)
     return ways[0], ways[1]
+
+
+def slots_of(g: _Game) -> dict[tuple[int, int], F]:
+    """믿는 탑의 블록들."""
+    return {b.slot.key(): b.pose.to_matrix() for b in g.state.slots if b.slot is not None}
 
 
 def layer_of(T: F) -> int:
@@ -309,9 +328,11 @@ class ToolGame(_Game):
     see: Callable[[str], None] = staticmethod(lambda tag: None)
     """손목 장을 남긴다 (놓기를 보며 고칠 때 쓸 데이터)"""
     say: Callable[[str], None] = staticmethod(lambda text: None)
-    aim: Callable[[F, int], bool] = staticmethod(lambda d, layer: False)
-    """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 재어 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim`): (도구가 보는 탑 면의
-    안쪽, 볼 층). 못 쟀으면 거짓이다"""
+    aim: Callable[[F, int, Found | None], Found | None] = staticmethod(
+        lambda d, layer, before: None
+    )
+    """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 재어 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim.Aim.look`): (도구가 보는 탑 면의
+    안쪽, 볼 층, 앞 자리에서 잰 것)"""
     nearly = True
     """거짓이면 놓기 전에 재러 서지 않는다"""
     shallow = False
@@ -603,9 +624,10 @@ class ToolGame(_Game):
             elif place_tool(spot.T_block, held, tcp.to_matrix()) is not None:
                 yield spot, e
 
-    def near_first(self, spot: TopSpot) -> Callable[[F, str], Steps[bool]]:
-        """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 못 재면 다른 곳에서 한 번 더 잰다.
-        재러 설 길이 없거나 거기서 곧게 못 가면 거짓이다: 그때는 길을 찾아 간다."""
+    def near_first(self, spot: TopSpot, sure: bool = False) -> Callable[[F, str], Steps[bool]]:
+        """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 못 재거나 반만 재면 다른 곳에서 한
+        번 더 재어 합친다. 재러 설 길이 없거나 거기서 곧게 못 가면 거짓이다: 그때는 길을 찾아 간다. sure면 재러 설 길이 없는 자리에는 놓지
+        않는다 (Blocked)."""
 
         def come(hover: F, start_name: str) -> Steps[bool]:
             d = facing(self.geom, hover[:3, 2])
@@ -619,18 +641,26 @@ class ToolGame(_Game):
             top += [block.pose.to_matrix() for block in self.state.top]
             back = float(spot.T_block[:3, 3] @ d) - half[1] - reach_back(top, half, d)
             above: F | None = None
+            found: Found | None = None
+            stuck: Blocked | None = None
             looks = 0
+            layer = self.geom.layers - 2
             for gap, down in PEEKS_MM:
                 there = moved(hover, -d * (back + gap * MM) - Z * down * MM)
+                there = behind(there, slots_of(self), half, d, layer)
                 try:
                     to = ToPose(pose=Pose.from_matrix(there), near=start_name)
                     yield from ask(PathTo(to=to), Moved)
-                except Blocked:
+                except Blocked as error:
+                    stuck = error
                     continue
                 above, looks = moved(there, Z * down * MM), looks + 1
-                if self.aim(d, self.geom.layers - 1) or looks == AIMS:
+                found = self.aim(d, layer, found) or found
+                if looks == AIMS or (found is not None and found.whole):
                     break
             if above is None:
+                if sure and stuck is not None:
+                    raise Blocked(stuck.during, f"탑을 재러 설 곳이 없다 ({stuck})")
                 return False
             # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
             why = ""
@@ -651,11 +681,13 @@ class ToolGame(_Game):
         return come
 
     def place(self) -> Steps[bool]:
-        """든 블록을 탑 위에 놓는다. 깊이 놓는 자리부터 PLACE_TRIES곳, 다 막히면 설계한 나옴으로 다시 해 본다."""
+        """든 블록을 탑 위에 놓는다. 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 깊이 놓는 자리부터 PLACE_TRIES곳, 다 막히면
+        설계한 나옴으로 다시 해 본다."""
         assert self.hand is not None and self.held is not None
-        for shallow in (False, True):
+        rounds = ((False, SURE_TRIES), (False, 0), (True, 0))
+        for shallow, sure in rounds if self.nearly else rounds[1:]:
             self.shallow = shallow
-            for spot, eta in islice(self.place_options(self.held, self.eta), PLACE_TRIES):
+            for spot, eta in islice(self.place_options(self.held, self.eta), sure or PLACE_TRIES):
                 along, aside = place_in(self.geom, spot.T_block)
                 where = (
                     f"{spot.layer}층 {spot.index:+d} (탑에서 길이로 {along:+.1f}, 옆으로"
@@ -663,7 +695,7 @@ class ToolGame(_Game):
                 )
                 start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
                 try:
-                    come = self.near_first(spot) if self.nearly else None
+                    come = self.near_first(spot, bool(sure)) if self.nearly else None
                     touch = yield from put_down(
                         self.p, spot, eta, self.hand, self.held, start, self.see, come
                     )

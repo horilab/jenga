@@ -23,6 +23,7 @@ import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더
 from dry_run import grab_steps, place_steps  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 from tower_place import (  # pyright: ignore[reportMissingImports]
+    NEED_MM,
     ToolGame,
     level,
     pull_at,
@@ -56,9 +57,6 @@ VIEWS = ("03", "04", "01", "05", "08", "06", "02", "07")
 """보는 차례: 둘레/03은 실물 판 열 개에서 블록이 늘 가장 많이 보인 곳(6 ~ 9개), 둘레/04는 03에서 안 보이는 두 쪽이 보이는 곳이다"""
 AGREE_MM, AGREE_DEG = 6.0, 4.0
 """두 방법으로 푼 탑 자리가 이 안이면 맞은 것이다 (실물 판 열 개의 둘레/03·04: 4.9 mm·3.1° 안)"""
-NEED_MM = 26.0
-"""맨 손가락으로 물어 빼려면 나와 있어야 하는 길이 (끝에서 9 mm를 `TURN_DEG` 돌려 물 때). 이보다 짧으면 물러 들어가는 그리퍼 몸(랙 집)이
-아래층 블록에 걸린다: 11층과 10층 가운데 둘 다 25.2 mm부터 된다 (12-23 시뮬레이션 컨트롤러에 물음, 실물 탑 자리. 곧게 물면 31.8)"""
 SEEN_MM = 2.0
 """깊이로 잰 나온 길이의 틀림 (12-05 실물 사진: 40 mm를 40 ~ 41로 읽음). 짧은 것은 길을 볼 때(`secure`) 걸러진다"""
 OUT_MM = 38.0
@@ -275,13 +273,9 @@ class QuickGame(ToolGame):
 
     # ---- 나와 있는 블록 ----
 
-    def need_mm(self) -> float:
-        """맨 손가락으로 물어 빼려면 나와 있어야 하는 길이 [mm]."""
-        return NEED_MM
-
     def ready_blocks(self) -> list[tuple[int, int, int]]:
         """이미 나와 있어 도구 없이 뺄 수 있는 블록 (층, 자리, 나온 쪽): 위층부터. 뺄 수 없는 것은 까닭을 말한다."""
-        need = self.need_mm()
+        need = NEED_MM
         legal = self.engine.candidates(self.turn, self.state)
         found = []
         for key, out in sorted(self.outs.items(), reverse=True):

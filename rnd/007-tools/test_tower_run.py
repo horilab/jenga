@@ -234,7 +234,6 @@ class Bench(pt.Play):
             engine=Space(attempts_left=lambda turn: 3),
             secure=self.secure,
             out_mm=lambda layer, index, sign: self.outs[(layer, index)],
-            need_mm=lambda: 32.0,
             believed=lambda key: 1,
             ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 32.0],
         )
@@ -272,6 +271,7 @@ class Bench(pt.Play):
         pass
 
     def take_out(self, name: str) -> bool:
+        assert self.g.pending is not None
         self.log.append(f"빼기 {self.g.pending[0]}")
         return True
 

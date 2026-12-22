@@ -10,6 +10,7 @@ import math
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -705,7 +706,7 @@ class Arm:
         self.holding = False
         self.log: list[object] = []
 
-    def answer(self, q):
+    def answer(self, q) -> Any:
         self.log.append(q)
         if isinstance(q, GuardedLine):
             if self.holding and self.blocked:
@@ -830,6 +831,43 @@ def test_block_that_touched_the_tower_is_lifted_before_the_next_place() -> None:
     arm = Sticky(g)
     run(g.place(), arm.answer)
     assert g.hand is None and g.move.placed is not None and not arm.holding
+
+
+class Walled(Sticky):
+    """탑을 재러 내려설 길이 walls의 놓기 출발 자세 둘레에서는 막힌 로봇 (None이면 어디서나)."""
+
+    def __init__(self, g: tp.ToolGame, walls: set[str] | None) -> None:
+        super().__init__(g)
+        self.stuck, self.walls = 0, walls
+
+    def answer(self, q):
+        if isinstance(q, PathTo) and isinstance(q.to, ToPose):
+            low = q.to.pose.xyz_mm[2] < 13.5 * tp.REAL_THICKNESS_MM
+            if low and (self.walls is None or q.to.near in self.walls):
+                self.log.append(q)
+                raise Blocked(q, "아래팔 ↔ 벽")
+        return super().answer(q)
+
+
+def test_place_where_the_tower_can_be_measured_comes_first() -> None:
+    """12-23 리허설 x4·x5: 여유가 같은 두 자리 가운데 재러 설 곳이 없는 쪽을 먼저 골라, 재지 않고 놓았다 (남은 여유 1.9 mm)."""
+    g = holding_game()
+    g.end_turn = lambda: iter(())  # type: ignore[method-assign, assignment]
+    options = [
+        (s, tp.place_start(s.layer, s.index, s.sign, e)) for s, e in g.place_options(g.held, 1)
+    ]
+    arm = Walled(g, {options[0][1]})
+    run(g.place(), arm.answer)
+    spot = next(s for s, name in options if name != options[0][1])
+    assert g.move.placed == (spot.layer, spot.index, spot.sign)
+
+
+def test_block_is_still_placed_when_the_tower_can_be_measured_from_nowhere() -> None:
+    g = holding_game()
+    g.end_turn = lambda: iter(())  # type: ignore[method-assign, assignment]
+    spot = next(iter(g.place_options(g.held, 1)))[0]
+    run(g.place(), Walled(g, None).answer)
+    assert g.move.placed == (spot.layer, spot.index, spot.sign)
 
 
 def test_block_in_hand_is_lifted_and_handed_over_when_the_work_is_given_up() -> None:
@@ -1058,5 +1096,5 @@ def test_tower_we_dragged_ourselves_is_not_toured_again(bumped_mm: float, tours:
         return (5.0 + bumped_mm, 0.1)
 
     g.recheck = recheck  # type: ignore[method-assign]
-    play.look_after_push((9, 0))
+    play.look_after_push([(9, 0)])
     assert len(toured) == tours

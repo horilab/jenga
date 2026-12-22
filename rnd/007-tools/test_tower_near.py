@@ -238,7 +238,7 @@ class Exact:
         tcp = Space(xyz_mm=pose.xyz_mm, quat_xyzw=pose.quat_xyzw)
         return Space(controller=Space(tcp=tcp, q_deg=[0.0] * 6))
 
-    def answer(self, q):
+    def answer(self, q) -> Any:
         if isinstance(q, Chain):
             ok = self.blocked <= 0
             self.blocked -= 1
@@ -366,7 +366,7 @@ class Under(Exact):
         tool = Box3(T, np.array(pt.TOOL_BOX_MM) / 2e3 + pt.SCENE_MARGIN_MM * 1e-3)
         return any(overlap(tool, box, shrink=0.0) for box in self.scene)
 
-    def answer(self, q):
+    def answer(self, q) -> Any:
         if isinstance(q, SceneSet) and q.group == TOWER:
             self.scene = [
                 Box3(b.pose.to_matrix(), np.array(b.size_mm) / 2e3) for b in q.boxes.values()
@@ -396,7 +396,9 @@ class Laid:
         g.turn, g.move = Turn("robot"), RobotMove()
         self.keys = [b.slot.key() for b in g.state.slots if b.slot is not None]
         blocks = [b.pose.to_matrix() for b in [*g.state.slots, *g.state.top]]
-        self.frame = push_frame(g.geom, 12, 1, g.believed(self.KEY))
+        block = g.believed(self.KEY)
+        assert block is not None
+        self.frame = push_frame(g.geom, 12, 1, block)
         self.robot = Under()
         self.robot.scene = [box_of(T, real) for T in blocks]
         self.world = ts.ToolWorld(

@@ -112,6 +112,7 @@ def clouds(run_dir: Path, heard: Heard) -> Any:
         if camera is None or not own:
             return None
         raw = cv2.imread(str(folder / own[len(own) // 2]["depth"]), cv2.IMREAD_UNCHANGED)
+        assert raw is not None
         T = camera.to_matrix()
         depth = raw.astype(np.float32) * float(meta["depth_scale"])
         return td.cell_points(depth, K, T), T[:3, 3] * 1e3
