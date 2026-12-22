@@ -309,6 +309,26 @@ class ToolGame(_Game):
         yield from ask(game_scene(self.state, self.p), Done)
         return T
 
+    def step_back(self, mm: float) -> Steps[None]:
+        """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록에 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다."""
+        state = yield from ask(ReadState(), RobotState)
+        if state.tcp is None:
+            return
+        T = state.tcp.to_matrix()
+        back = Pose.from_matrix(moved(T, -T[:3, 2] * mm * MM))
+        touching = [Contact(part="fingers", other=TOWER)]
+        yield from ask(Line(to=back, speed_mm_s=20.0, allowed=touching, exit_to=back), Moved)
+
+    # ---- 나와 있는 블록 (`QuickGame`이 깊이로 채운다) ----
+
+    hunting = False
+
+    def ready_blocks(self) -> list[tuple[int, int, int]]:
+        return []
+
+    def secure(self, layer: int, index: int, sign: int) -> bool:
+        return True
+
     def let_go(self, name: str) -> Steps[None]:
         """블록을 문 뒤 길이 막혔다: 그 자리에 풀어 놓고 들어온 길로 물러난다. 쥔 것이 없으면 아무것도 하지 않는다."""
         state = yield from ask(ReadState(), RobotState)

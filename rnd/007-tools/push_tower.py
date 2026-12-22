@@ -30,6 +30,7 @@ import math
 import shutil
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -44,6 +45,7 @@ from numpy.typing import NDArray
 sys.path.insert(0, str(Path(__file__).parent))
 
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
@@ -53,6 +55,7 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Sight,
     ToolWorld,
 )
+from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 from tower_place import (  # pyright: ignore[reportMissingImports]
     REAL_THICKNESS_MM,
     ToolGame,
@@ -103,11 +106,23 @@ from jenga_game.module import (
     WAIT_S,
     load_rule_sets,
 )
-from jenga_msgs import Block, GameInfo, GameStart, Look, PoseTable, StartGame
+from jenga_game.real import RealAnswers, ScreenDefaults, place_poses
+from jenga_msgs import (
+    Block,
+    GameInfo,
+    GameStart,
+    Look,
+    PlaceTower,
+    PoseTable,
+    Seen,
+    StartGame,
+    TowerPlaced,
+)
 from jenga_skills import WAIT, LookFailed, Reach, go_wait
 from jenga_skills.names import TOWER, slot_name
 from jenga_skills.scene import game_scene
 from jenga_tower import JengaParams, carried, load_params, push_frame
+from jenga_tower.params import TowerPlace
 from jenga_tower.rules import Turn
 
 F = NDArray[np.float64]
@@ -194,8 +209,11 @@ NOISY_MM = 0.3
 NEAR_PX = 14.0
 """탑 앞에서 표식을 다시 맞추는 넓이 (± 화소): 탑의 줄무늬(층 53, 블록 사이 74화소쯤)보다 훨씬 좁게"""
 EXPOSURES_US = (5000.0, 10000.0, 20000.0, 45848.0, 80000.0)
-LOOK_EXPOSURE_US = 45848.0
-"""둘러보기의 노출 (인식 모델이 본 사진과 같은 값, 게인 16): 도구 일이 끝나면 되돌린다"""
+LOOK_EXPOSURES_US = (45848.0, 20000.0)
+"""둘러보기의 노출 (게인 16). 앞엣것이 인식 모델이 배운 사진의 값인데, 실물 판 열 개의 모든 보기에서 탑의 53 ~ 99 %가 하얗게 날아갔다.
+판의 첫 보기에서 둘 다 찍어 블록이 더 잘 보이는 쪽을 쓴다"""
+SURE = 0.3
+"""이보다 믿음이 큰 블록만 센다 (`jenga_tower.locate`와 같다)"""
 NEAR_EXPOSURE_US = 10000.0
 """탑 앞에서 노출을 고르기 전에 가까운 장을 남기는 노출"""
 BUMPED_MM, BUMPED_DEG = 4.0, 1.5
@@ -206,6 +224,12 @@ MOVED_MM = 1.0
 """믿는 자리를 고칠 만큼 간 것 (깊이의 틀림보다 크게)"""
 AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
+PULLS = 2
+"""나와 있는 블록 하나를 빼 보는 횟수"""
+BACK_MM = (0.0, 40.0, 80.0)
+"""막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
+GO_FILE = "go"
+"""판 폴더에 이 파일이 생기면 팔을 움직이기 시작한다 (`--gate`): 모듈을 미리 띄워 두고, 사용자가 시작하자고 하면 만든다"""
 
 
 def down_pose(x: float, y: float, z: float, yaw_deg: float) -> F:
@@ -362,6 +386,10 @@ class ToolArm:
         """탑 가까이에서 깊이가 가장 많이 읽힌 노출"""
         self.exposed_us: float | None = None
         """지금 카메라의 노출"""
+        self.look_us: float | None = None
+        """둘러보기에 쓰는 노출 (첫 보기에서 고른다)"""
+        self.fixes: dict[str, F] = {}
+        """보기 자세 → 인식이 책상 평면으로 바로잡은 카메라 자세가 팔 셈의 자세에서 벗어난 만큼 (4×4). 같은 자세로 다시 서면 같다"""
         self.nudge: F = np.zeros(3)
         """지금 미는 면에서 도구를 믿는 자리보다 옮겨 겨누는 양 [m] (셀): 팔이 셈과 다르게 서는 만큼"""
         self.nudges: dict[tuple[int, int], F] = {}
@@ -522,6 +550,42 @@ class ToolArm:
         except Exception as error:
             self.note(f"장을 못 남겼다 ({tag}): {type(error).__name__} {error}")
 
+    def cloud(self, view: str, camera: Pose | None) -> tuple[F, F] | None:
+        """선 자리에서 깊이 장을 찍어 점들과 카메라 자리 [mm, 셀]를 낸다 (`QuickGame.cloud`)."""
+        try:
+            shots = self.sight.shots(2, f"tool/look/{view.rsplit('/', 1)[-1]}")
+        except Exception as error:
+            self.note(f"{view}: 깊이 장을 못 받았다 ({type(error).__name__} {error})")
+            return None
+        if camera is not None:
+            self.fixes[view] = camera.to_matrix() @ np.linalg.inv(shots.T_cam)
+        T = self.fixes.get(view, np.eye(4)) @ shots.T_cam
+        return td.cell_points(median_depth(shots.depths), shots.K, T), T[:3, 3] * 1e3
+
+    def best_look(self, look: Callable[[], Seen]) -> Seen:
+        """판의 첫 보기: 노출마다 한 번씩 인식해, 블록이 더 잘 보인 노출을 그 뒤로 쓴다."""
+        best: tuple[float, float, Seen] | None = None
+        failed: LookFailed | None = None
+        for us in LOOK_EXPOSURES_US:
+            self.expose(us)
+            try:
+                seen = look()
+            except LookFailed as error:
+                failed = error
+                continue
+            sure = [b.confidence for b in seen.blocks if b.confidence > SURE]
+            washed = "" if seen.quality is None else f", 하얗게 날아간 몫 {seen.quality.washed:.0%}"
+            self.note(
+                f"노출 {us / 1e3:.0f} ms: 블록 {len(sure)}개, 믿음 합 {sum(sure):.1f}{washed}"
+            )
+            if best is None or sum(sure) > best[0]:
+                best = (sum(sure), us, seen)
+        if best is None:
+            assert failed is not None
+            raise failed
+        self.look_us = best[1]
+        return best[2]
+
     # ---- 표식 ----
 
     def tune(self, j6: float, tower: tuple[dict[tuple[int, int], F], F] | None = None) -> bool:
@@ -582,7 +646,7 @@ class ToolArm:
             ):
                 best = (score, us, reader)
         self.summary.setdefault("exposures", []).append(rows)
-        us, self.reader = (best[1], best[2]) if best is not None else (LOOK_EXPOSURE_US, None)
+        us, self.reader = (best[1], best[2]) if best is not None else (LOOK_EXPOSURES_US[0], None)
         self.expose(us)
         if tower is not None:
             self.near_us = us
@@ -1052,10 +1116,17 @@ class Result:
     pushed: list[str] = field(default_factory=list)
     extracted: list[str] = field(default_factory=list)
     placed: list[str] = field(default_factory=list)
+    given: list[str] = field(default_factory=list)
+    """사람이 밀어 둔 블록 (로봇이 밀지 않았다)"""
+    trouble: list[str] = field(default_factory=list)
+    """막혀서 접은 일과 까닭"""
 
 
 class Play:
-    """판 하나: 둘러보기 → 도구로 밀기 → 다시 보기 → 맨 손가락으로 빼고 놓기."""
+    """판 하나: 둘러보기 → 나와 있는 블록을 맨 손가락으로 빼고 놓기 → 도구로 밀기 → 다시 보기 → 빼고 놓기.
+
+    차례는 가장 어려운 일부터다 (2026-12-22): 실물 판 열하나가 앞 단계에서 끝나 "탑에서 빼서 위에 놓기"는 한 번도 해 보지 못했다. 사람이
+    반쯤 밀어 둔 블록이 있으면 도구 없이 그것부터 빼서 놓는다. 한 블록에서 막힌 것은 그 블록만 접고 이어 간다 (`one`)."""
 
     def __init__(self, g: ToolGame, tool: ToolArm, run: Callable[[Steps[Any]], Any]) -> None:
         self.g = g
@@ -1067,6 +1138,8 @@ class Play:
         """밀어 보았지만 다 나오지 않은 블록: 다음에는 다른 것을 먼저 민다"""
         self.left: list[tuple[int, int, int]] = []
         """다 밀어 냈지만 못 뺀 블록: 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다"""
+        self.fails: Counter[tuple[int, int]] = Counter()
+        """블록마다 빼다 못 뺀 횟수"""
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
@@ -1106,9 +1179,11 @@ class Play:
             yield from g.accept(seen)
 
         self.run(steps())
+        stacked = getattr(g, "stacked", None)
         self.tool.note(
             f"탑: 자리 {np.round(np.array(g.p.tower.center) * 1e3, 1).tolist()} mm,"
-            f" {math.degrees(g.p.tower.yaw):.2f}°, 자리 블록 {len(g.state.slots)}개, 위 {len(g.state.top)}개,"
+            f" {math.degrees(g.p.tower.yaw):.2f}°, 자리 블록 {len(g.state.slots)}개, 위 {len(g.state.top)}개"
+            f"{'' if stacked is None else f' (깊이로 센 것 {stacked:.1f}개)'},"
             f" 떨어진 {len(g.state.off_tower)}개"
         )
 
@@ -1137,50 +1212,112 @@ class Play:
             self.tool.ask(game_scene(g.state, g.p))
 
     def play(self, tries: int, blocks: int) -> None:
-        """blocks개를 위에 놓거나 블록을 tries번 밀어 볼 때까지. 못 빼거나 못 놓으면 다음 블록으로 간다."""
-        g = self.g
+        """나와 있는 블록을 다 빼서 놓은 뒤, 도구로 민 블록을 blocks개 위에 놓거나 tries번 밀어 볼 때까지."""
 
         def start() -> Steps[None]:
             yield from ask(StartGame(rules=["normal@1"]), GameStart)
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
-        while (self.left or self.result.tries < tries) and len(self.result.placed) < blocks:
-            self.look()
+        looked = False
+        while True:
+            looked = self.one("둘러보기", self.look) is not None or looked
+            if not looked:
+                return  # 탑을 한 번도 못 봤다
             self.new_turn()
-            if self.left:
-                self.pull_left(self.left.pop(0))
+            ready = self.ready()
+            if ready:
+                name = f"{ready[0][0]}층 {ready[0][1]:+d}"
+                self.one(name, lambda block=ready[0]: self.pull_left(block))
                 continue
-            todo = self.candidates()
-            self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
-            if not todo:
+            self.g.hunting = False
+            mine = [n for n in self.result.placed if n not in self.result.given]
+            if self.result.tries >= tries or len(mine) >= blocks or not self.tool_turn(tries):
                 return
-            self.tool.take()
-            pushed = self.push_some(todo, tries)
-            self.tool.give_back()
-            if pushed is None:
-                self.tool.note("다 민 블록이 없다")
-                return
-            self.result.pushed.append(slot_name(pushed.layer, pushed.index))
-            self.look_after_push((pushed.layer, pushed.index))
-            g.pending = (pushed.layer, pushed.index, pushed.sign)
-            if not self.take_out(f"{pushed.layer}층 {pushed.index:+d}"):
-                key = (pushed.layer, pushed.index)
-                self.stuck.add(key)
-                if g.believed(key) is not None:
-                    self.left.append((*key, pushed.sign))
 
-    def pull_left(self, block: tuple[int, int, int]) -> None:
-        """앞에서 다 밀어 냈지만 못 뺀 블록을, 다시 둘러본 자리로 도구 없이 한 번 더 빼 본다."""
+    def one[T](self, name: str, do: Callable[[], T]) -> T | bool | None:
+        """일 하나. 막히거나 틀어지면 그 일만 접고 대기 자세로 물러나 이어 간다: 판을 끝내는 것은 위험(보호 정지)과 끄기뿐이다. 접었으면
+        None이고, 마쳤으면 그 답이나 참이다."""
+        try:
+            done = do()
+            return True if done is None else done
+        except (Stopped, Interrupted):
+            raise
+        except Exception as error:
+            why = f"{name}: 접는다 ({type(error).__name__} {error})"
+            self.tool.note(why)
+            self.result.trouble.append(why)
+            self.back_off()
+            return None
+
+    def back_off(self) -> None:
+        """대기 자세로 물러난다. 길이 없으면 도구 축 뒤로 조금씩 물러나 다시 찾는다. 든 블록이 있으면 사람에게 건넨다."""
         g = self.g
-        layer, index, _ = block
-        if (layer, index) not in g.engine.candidates(g.turn, g.state):
-            return
+        for k, back in enumerate(BACK_MM):
+            try:
+                if back:
+                    self.run(g.step_back(back))
+                self.run(go_wait())
+                break
+            except Blocked as error:
+                self.tool.note(f"물러나는 길이 막힘 ({back:.0f} mm): {error}")
+                if k + 1 == len(BACK_MM):
+                    raise
+        if g.hand is not None:
+            self.run(self.hand_block())
+        g.pending = g.held = None
+
+    def ready(self) -> list[tuple[int, int, int]]:
+        """나와 있어 도구 없이 뺄 블록: 깊이로 본 것과, 밀어 냈지만 못 뺀 것 (안 보였어도). PULLS번 못 뺀 것은 뺀다."""
+        seen = self.g.ready_blocks()
+        keys = {b[:2] for b in seen}
+        for layer, index, _ in seen:
+            name = f"{layer}층 {index:+d}"
+            if slot_name(layer, index) not in self.result.pushed and name not in self.result.given:
+                self.result.given.append(name)
+        more = [b for b in self.left if b[:2] not in keys and self.g.believed(b[:2]) is not None]
+        return [b for b in seen + more if self.fails[b[:2]] < PULLS]
+
+    def tool_turn(self, tries: int) -> bool:
+        """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 밀 것이 없으면 거짓이다."""
+        g = self.g
+        todo = self.candidates()
+        self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
+        if not todo or self.one("도구 받기", self.tool.take) is None:
+            return False
+        pushed = self.push_some(todo, tries)
+        self.tool.give_back()
+        if pushed is None:
+            self.tool.note("다 민 블록이 없다")
+            return False
+        self.result.pushed.append(slot_name(pushed.layer, pushed.index))
+        key, name = (pushed.layer, pushed.index), f"{pushed.layer}층 {pushed.index:+d}"
+        self.one("다시 보기", lambda: self.look_after_push(key))
+        if g.believed(key) is None:
+            return True
+        g.pending = (*key, pushed.sign)
+        if self.one(name, lambda: self.take_out(name)) is not True:
+            self.fails[key] += 1
+            self.stuck.add(key)
+            if g.believed(key) is not None:
+                self.left.append((*key, pushed.sign))
+        return True
+
+    def pull_left(self, block: tuple[int, int, int]) -> bool:
+        """나와 있는 블록을 본 자리로 도구 없이 빼서 놓는다."""
+        g = self.g
+        layer, index, sign = block
+        name = f"{layer}층 {index:+d}"
+        self.fails[(layer, index)] += 1
+        if (layer, index) not in g.engine.candidates(g.turn, g.state) or not g.secure(*block):
+            self.tool.note(f"{name}: 이 탑 자리에서는 빼서 놓을 길이 없다")
+            self.fails[(layer, index)] = PULLS
+            return False
         g.engine.touch(g.turn, (layer, index), g.state)
         g.move.touched.append((layer, index))
         g.pending = block
-        self.tool.note(f"{layer}층 {index:+d}: 다시 본 자리로 한 번 더 빼 본다")
-        self.take_out(f"{layer}층 {index:+d}")
+        self.tool.note(f"{name}: 나와 있는 블록을 도구 없이 뺀다 ({'+' if sign > 0 else '-'}쪽)")
+        return self.take_out(name)
 
     def new_turn(self) -> None:
         g = self.g
@@ -1198,9 +1335,20 @@ class Play:
                 return None
             if self.g.engine.attempts_left(self.g.turn) <= 1:
                 self.g.turn = Turn("robot")  # 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
-            a = self.tool.push(self.g, layer, index, sign)
-            if a.steps:
+            name = f"{layer}층 {index:+d}"
+            if not self.g.secure(layer, index, sign):
+                self.tool.note(f"{name}: 밀어도 빼서 놓을 길이 없다")
+                continue
+            before = len(self.tool.attempts)
+            a = self.one(
+                f"{name} 밀기",
+                lambda key=(layer, index, sign): self.tool.push(self.g, *key),
+            )
+            if any(t.steps for t in self.tool.attempts[before:]):
                 self.result.tries += 1
+            if not isinstance(a, Attempt):
+                self.stuck.add((layer, index))
+                continue
             if a.verdict == "stopping":
                 raise Interrupted("끄기 신호")
             if a.verdict == "out":
@@ -1267,7 +1415,9 @@ def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], o
 
     def respond(q: Ask) -> object:
         if isinstance(q, Look):
-            tool.expose(LOOK_EXPOSURE_US)
+            if tool.look_us is None:
+                return tool.best_look(lambda: answer(q))  # type: ignore[arg-type, return-value]
+            tool.expose(tool.look_us)
         if not isinstance(q, Grip) or q.action not in ("close", "release"):
             return answer(q)
         name = "물기" if q.action == "close" else "놓기"
@@ -1277,6 +1427,45 @@ def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], o
         return r
 
     return respond
+
+
+class QuickAnswers(RealAnswers):
+    """탑 자리를 옮길 때 자세마다 관절 각만 풀어 넣고(길은 보지 않는다), 길은 그 자세를 쓰기 직전에 본다 (`sure`). 실물 판은 자세 100여
+    개를 하나하나 길까지 보느라 팔이 선 채 46 ~ 83초를 썼다."""
+
+    place: TowerPlace | None = None
+
+    def answer(self, q: Ask) -> object:
+        if not isinstance(q, PlaceTower):
+            return super().answer(q)
+        self.place = TowerPlace(
+            center=(q.center_mm[0] * 1e-3, q.center_mm[1] * 1e-3),
+            yaw=math.radians(q.yaw_deg),
+            layers=self.params.tower.layers,
+        )
+        return place_poses(self.params, self.table, self.place, NoPath(self.robot))
+
+    def sure(self, names: list[str]) -> list[str]:
+        """이 자세들로 지금 자리에서 갈 수 있는지 길까지 본다 (첫 해가 막히면 다른 해로 바꿔 넣는다): 못 가는 이름을 낸다."""
+        if self.place is None:
+            return []
+        some = {n: self.table.poses_deg[n] for n in names}
+        table = self.table.model_copy(update={"poses_deg": some})
+        placed: TowerPlaced = place_poses(self.params, table, self.place, self.robot)
+        return placed.dropped
+
+
+class NoPath:
+    """길을 묻지 않는 로봇: 늘 갈 수 있다고 답한다 (`place_poses`에 준다)."""
+
+    def __init__(self, robot: Any) -> None:
+        self.robot = robot
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.robot, name)
+
+    def path(self, *args: Any, **kwargs: Any) -> tuple[Any, None]:
+        return argparse.Namespace(found=True), None
 
 
 def persist[T](do: Callable[[], T], say: Callable[[str], None]) -> T:
@@ -1324,8 +1513,16 @@ def main() -> int:
         help="밀어 볼 블록 수 (목표 시험 1은 다섯 번째까지로 셈하고, 그 뒤는 데이터로 남긴다)",
     )
     ap.add_argument("--blocks", type=int, default=2, help="빼서 위에 놓을 블록 수")
+    ap.add_argument(
+        "--gate",
+        action="store_true",
+        help=f"모듈을 띄워 둔 채 판 폴더에 {GO_FILE} 파일이 생길 때까지 팔을 움직이지 않는다",
+    )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument("--slips", default="", help='리허설: 자리마다 미끄러지는 휨 [mm] "12/0:4"')
+    ap.add_argument(
+        "--ready", default="", help='리허설: 사람이 미리 밀어 둔 블록 "11/0:38,9/0:-40" [mm]'
+    )
     ap.add_argument("--drags", default="", help='리허설: 밀면 위층이 다 같이 가는 자리 "11/0"')
     ap.add_argument("--no-marks", action="store_true", help="리허설: 표식이 안 보이는 도구")
     ap.add_argument("--misses", type=int, default=0, help="리허설: 처음 이만큼 물기를 놓친다")
@@ -1365,8 +1562,6 @@ def main() -> int:
     from horibot_bus.camera import Camera
     from horibot_bus.robot import Robot
 
-    from jenga_game.real import RealAnswers, ScreenDefaults
-
     with Module.from_env() as m:
         run_dir = m.run_dir
         if run_dir is None:
@@ -1397,6 +1592,13 @@ def main() -> int:
             shutil.copy2(path, out / "code" / path.name)
         m.publish(keys.run(m.app), info)
         ended = "error"
+        m.ready("탑에서 도구 시험")
+        if args.gate:
+            go = run_dir / GO_FILE
+            print(f"준비됐다: 시작 말을 기다린다 ({go})", flush=True)
+            while not go.exists():
+                if m.stopping.wait(0.2):
+                    return 0
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
             bot.answer(TakeControl())
@@ -1405,7 +1607,7 @@ def main() -> int:
             wake_up(bot, robot, lambda text: print(text, flush=True))
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
-            real = RealAnswers(m.session, m.app, bot, robot, table, params, screen)
+            real = QuickAnswers(m.session, m.app, bot, robot, table, params, screen)
             respond: Callable[[Ask], object] = real.answer
             world: ToolWorld | None = None
             calibration: Calibration | None = None
@@ -1423,7 +1625,7 @@ def main() -> int:
                     return float(robot.state.controller.q_deg[5])  # type: ignore[union-attr,index,arg-type]
 
                 sight = FakeSight(world, args.calibration, links, j6, marks=not args.no_marks)
-            g = ToolGame(params, rule_sets, reach)
+            g = QuickGame(params, rule_sets, reach)
             tool = ToolArm(
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
@@ -1434,15 +1636,13 @@ def main() -> int:
                     moves.flush()
                     m.publish(keys.steps(m.app, m.name), step)
 
-                g.see, g.say = tool.see, tool.note
+                g.see, g.say, g.cloud, g.sure = tool.see, tool.note, tool.cloud, real.sure
                 executor = Executor(
                     watched(respond, tool), record=record, clock=m.clock, stopping=m.stopping
                 )
                 play = Play(g, tool, executor.run)
-                m.ready("탑에서 도구 시험")
                 try:
                     play.play(args.tries, args.blocks)
-                    play.look()
                     ended = "played"
                     m.stop_reason = (
                         f"끝: 시도 {play.result.tries}번, 밀어 냄 {play.result.pushed},"
@@ -1531,7 +1731,17 @@ def rehearsal(
     )
     both = Rehearsal(real, fakes)
 
+    def push_by_hand() -> None:
+        for i, T in fakes.world.blocks.items():
+            out = parse_slots(getattr(args, "ready", "")).get(slot_of(i) or (0, 0))
+            if out is not None:
+                T[:3, 3] += T[:3, 0] * out * 1e-3
+
     def answer(q: Ask) -> object:
+        if isinstance(q, StartGame):
+            reply = both.answer(q)  # 가짜 사람은 여기서 탑을 반듯이 한다
+            push_by_hand()
+            return reply
         # 사슬 물음(움직이지 않는다)은 시뮬레이션 로봇 모듈만 답한다: 가짜 세상은 로봇의 길을 모른다
         if isinstance(q, Chain):
             return real.bot.answer(q)

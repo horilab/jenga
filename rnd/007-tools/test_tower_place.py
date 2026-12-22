@@ -569,7 +569,7 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
     stub.state = stub.leveled(stub.state)
     play = Play(stub, Tool(), lambda steps: run(steps, lambda q: replies.get(type(q), Moved())))  # type: ignore[arg-type]
     play.play(tries=1, blocks=1)
-    assert log == ["둘러보기", "도구", "빼기 9", "빼기 14", "둘러보기", "빼기 9"]
+    assert log == ["둘러보기", "도구", "빼기 9", "빼기 14", "둘러보기", "빼기 9", "둘러보기"]
     assert play.result.tries == 1 and play.result.placed == ["11층 +0"]
 
 
@@ -643,13 +643,20 @@ def test_photos_for_the_model_and_for_the_record_have_their_own_exposure(tmp_pat
         def shots(self, count: int, tag: str) -> None:
             log.append("장")
 
+    def model(q: object) -> object:
+        log.append(type(q).__name__)
+        dark = log[-2] == pt.LOOK_EXPOSURES_US[1]
+        block = Block(pose=Pose.from_matrix(np.eye(4)), confidence=0.9 if dark else 0.5)
+        return Seen(t_ms=1, blocks=[block] * 3)
+
     tool = pt.ToolArm(None, None, Sight(), P, {}, tmp_path, lambda: False)  # type: ignore[arg-type]
     tool.near_us = 5000.0
-    answer = pt.watched(lambda q: log.append(type(q).__name__), tool)
+    answer = pt.watched(model, tool)
     answer(Look(view=TOUR[0], what="whole"))
     answer(Look(view=TOUR[1], what="whole"))
     answer(Grip(action="close", width_mm=0.0))
     answer(Look(view=TOUR[0], what="whole"))
-    near, far = 5000.0, pt.LOOK_EXPOSURE_US
-    assert log == [far, "Look", "Look", near, "장", "Grip", "장", far, "Look"]
+    near, (first, second) = 5000.0, pt.LOOK_EXPOSURES_US
+    # 첫 보기는 두 노출로 보고, 블록이 더 잘 보인 노출(여기서는 둘째)을 그 뒤로 쓴다
+    assert log == [first, "Look", second, "Look", "Look", near, "장", "Grip", "장", second, "Look"]
     tool.close()
