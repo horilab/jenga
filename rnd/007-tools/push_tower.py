@@ -204,6 +204,8 @@ BUMPED_MM, BUMPED_DEG = 4.0, 1.5
 HAND_BLOCK = "놓을 곳이 없습니다. 로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 주세요. 풀면 손가락을 엽니다"
 MOVED_MM = 1.0
 """믿는 자리를 고칠 만큼 간 것 (깊이의 틀림보다 크게)"""
+AGAIN, AGAIN_S = 6, 1.0
+"""로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 
 
 def down_pose(x: float, y: float, z: float, yaw_deg: float) -> F:
@@ -1277,6 +1279,30 @@ def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], o
     return respond
 
 
+def persist[T](do: Callable[[], T], say: Callable[[str], None]) -> T:
+    """거절된 일을 AGAIN번까지 다시 묻는다: 서보 답 하나가 깨져도 다음 읽기는 멀쩡하다 (12-22 실물: 온도 바이트의 한 비트)."""
+    for k in count(1):
+        try:
+            return do()
+        except Refused as error:
+            if k >= AGAIN:
+                raise
+            say(f"거절됐다, 다시 묻는다 ({k}번째): {error}")
+            time.sleep(AGAIN_S)
+    raise AssertionError
+
+
+def wake_up(bot: BusRobot, robot: Any, say: Callable[[str], None]) -> None:
+    """대기 자세로 일어난다. 갈 곳을 꼭 준다: 주지 않으면 준비 자세로 가고, 거기서는 손목 카메라가 탑 자리 위에 온다 (12-17에
+    닿았다). 이미 일어나 있으면 길을 찾아 간다."""
+
+    def do() -> object:
+        up = robot.state.controller.phase == "ready"
+        return bot.answer(PathTo(to=Named(name=WAIT)) if up else Wake(to=Named(name=WAIT)))
+
+    persist(do, say)
+
+
 def parse_slots(text: str) -> dict[tuple[int, int], float]:
     """ "12/0:4,11/0:1" → 자리마다의 값."""
     out: dict[tuple[int, int], float] = {}
@@ -1376,11 +1402,7 @@ def main() -> int:
             bot.answer(TakeControl())
             for name, q_deg in table.poses_deg.items():
                 robot.pose_set(name, list(q_deg))
-            # 갈 곳을 꼭 준다: 주지 않으면 준비 자세로 가고, 거기서는 손목 카메라가 탑 자리 위에 온다 (12-17에 닿았다)
-            try:
-                bot.answer(Wake(to=Named(name=WAIT)))
-            except Refused:
-                bot.answer(PathTo(to=Named(name=WAIT)))
+            wake_up(bot, robot, lambda text: print(text, flush=True))
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
             real = RealAnswers(m.session, m.app, bot, robot, table, params, screen)
@@ -1455,8 +1477,8 @@ def put_away(tool: ToolArm, g: _Game, bot: BusRobot) -> None:
         if tool.holding:
             tool.give_back()
         if g.hand is None:
-            bot.answer(PathTo(to=Named(name=WAIT)))
-            bot.answer(Rest())
+            persist(lambda: bot.answer(PathTo(to=Named(name=WAIT))), tool.note)
+            persist(lambda: bot.answer(Rest()), tool.note)
             tool.note("쉬는 자세")
         else:
             tool.note(
