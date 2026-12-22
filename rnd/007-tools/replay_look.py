@@ -7,17 +7,22 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_depth as td  # pyright: ignore[reportMissingImports]
+import tower_look as tl  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import run
@@ -61,15 +66,19 @@ def replies(path: Path) -> Heard | None:
     return None
 
 
-def play_of(heard: Heard, params_dir: Path) -> tuple[tp.ToolGame, pt.Play]:
-    """실물 답으로 둘러본 뒤의 게임."""
+def play_of(
+    heard: Heard, params_dir: Path, kind: type[tp.ToolGame] = tp.ToolGame, **hooks: Any
+) -> tuple[Any, pt.Play]:
+    """실물 답으로 둘러본 뒤의 게임. hooks: 게임에 붙일 것 (`QuickGame.cloud`)."""
     table = PoseTable.model_validate_json((params_dir / "poses.json").read_text(encoding="utf-8"))
     params = tp.real_params(load_params(params_dir / "jenga.toml"))
-    g = tp.ToolGame(
+    g = kind(
         tp.grip_at(params, pt.GRIP_FROM_END_MM[0]),
         load_rule_sets(params_dir / "rules"),
         Reach.from_names(table.poses_deg),
     )
+    for name, hook in hooks.items():
+        setattr(g, name, hook)
 
     def answer(q: object) -> object:
         if isinstance(q, Look):
@@ -89,12 +98,34 @@ def play_of(heard: Heard, params_dir: Path) -> tuple[tp.ToolGame, pt.Play]:
     return g, play
 
 
+def clouds(run_dir: Path, heard: Heard) -> Any:
+    """그 판의 깊이 장으로 답하는 `QuickGame.cloud`."""
+    folder = run_dir / "camera" / "wrist"
+    rows = list(csv.DictReader((folder / "frames.csv").open(encoding="utf-8")))
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    k = meta["modes"]["1280x720@5+ir"]["intrinsics"]["depth"]
+    K = np.array([[k["fx"], 0.0, k["cx"]], [0.0, k["fy"], k["cy"]], [0.0, 0.0, 1.0]])
+
+    def cloud(view: str, camera: Any) -> tuple[Any, Any] | None:
+        want = set(heard.seen[view].frames)
+        own = [r for r in rows if r["depth_no"] in want or r["frame"] in want]
+        if camera is None or not own:
+            return None
+        raw = cv2.imread(str(folder / own[len(own) // 2]["depth"]), cv2.IMREAD_UNCHANGED)
+        T = camera.to_matrix()
+        depth = raw.astype(np.float32) * float(meta["depth_scale"])
+        return td.cell_points(depth, K, T), T[:3, 3] * 1e3
+
+    return cloud
+
+
 def main(folders: list[str]) -> None:
     for folder in folders:
         heard = replies(Path(folder) / "moves.jsonl")
         if heard is None:
             print(f"{Path(folder).name}: 둘러보기를 마치지 못한 판")
             continue
+        play_of(heard, Path("params"), tl.QuickGame, cloud=clouds(Path(folder), heard), say=print)
         g, play = play_of(heard, Path("params"))
         place = np.round(np.array(g.p.tower.center) * 1e3, 1).tolist()
         turn = math.degrees(g.p.tower.yaw)
