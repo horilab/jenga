@@ -1,0 +1,313 @@
+"""탑에서 도구로 밀며 보고 판단하기 (갈래 007, 2026-12-22): 손목 D405 깊이로 블록마다 앞면이 미는 쪽으로 간 양을 재고, 그
+양과 도구의 휨으로 걸음마다 이어 밀지 그칠지 고른다.
+
+도구로 밀 때 카메라는 미는 쪽을 거의 따라 보므로(도구 축과 17°쯤), 블록이 밀리거나 끌려가면 그 앞면의 깊이가 바뀐다.
+12-13에 한 것처럼 다른 때 찍은 장의 화면 자리를 견주지 않는다: 한 장 안에서 아래층에 견준 차로 읽는다 (원칙 3).
+
+- 블록마다 미는 쪽(d)을 마주 보는 면을 격자로 찍어, 그 화소의 깊이를 셀 좌표로 옮기고, 면에서 d 쪽으로 벗어난 양의 가운데
+  값을 낸다 (`face_offsets`). 면이 d와 직각이라 면의 어느 점에서 재도 같은 값이다.
+- 밀기 앞 장과 지금 장의 차가 블록이 d 쪽으로 간 양이다. 팔 셈의 틀림(카메라 자리)은 모든 블록에 같이 들어가므로 미는
+  층보다 아래층들의 가운데 값을 뺀다 (`advances`).
+- 가리거나 깊이가 없는 블록은 내지 않는다 (MIN_POINTS).
+- 12-13 실물 기록으로 본 틀림: 탑을 건드리지 않은 두 장(팔은 다시 섰다, 면까지 250 ~ 400 mm, 45° 비스듬)에서 블록마다
+  간 양이 대부분 0.5 mm 안, 가장 큼 1.6 mm. 톡 친 앞뒤 장에서는 움직인 블록이 2 ~ 4.5 mm로 나왔다. 도구로 밀 때는
+  170 ~ 220 mm에서 17° 비스듬히 본다.
+
+판단(`Judge`): 멈추는 까닭은 다 밀었음, 빡빡함(휨이 멈춤턱 앞인데 블록이 나아가지 않음), 위층이 같이 감, 탑이 통째로
+밀림, 닿지 않음, 안 보임이다. 이웃이 조금 끌려오는 것은 그치는 까닭이 아니다 (사용자: 이웃 끌림은 재미이고 지는 건 무너질
+때다). 문턱은 시작 값이고 첫 실물 판의 기록으로 고친다.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Literal
+
+import numpy as np
+from numpy.typing import NDArray
+
+F = NDArray[np.float64]
+
+GRID_MM = 1.0
+"""면을 찍는 격자"""
+EDGE_MM = 2.5
+"""면 둘레에서 이만큼 안쪽만 (모서리의 섞인 깊이를 뺀다)"""
+MIN_POINTS = 40
+"""한 블록 면에서 읽힌 점의 하한 (끝면 25 × 18 mm에서 안쪽 20 × 13 = 260점)"""
+BEFORE_MM = -12.0
+AFTER_MM = 45.0
+"""면에서 벗어난 양을 받는 폭: 앞쪽(도구 끝)은 좁게, 뒤쪽은 다 밀린 38 mm까지"""
+FAR_PERCENT = 85.0
+FACE_COS = 0.5
+"""시선과 면이 이보다 비스듬하면 읽지 않는다"""
+
+
+@dataclass(frozen=True)
+class FaceOffset:
+    """블록 하나의 앞면: 믿는 자세의 면에서 d 쪽으로 벗어난 양 [mm]과 읽힌 점 수."""
+
+    mm: float
+    """가운데 값"""
+    far_mm: float
+    """먼 쪽 FAR_PERCENT번째 값: 밀려 들어간 블록은 굴 옆벽에 가려 일부 시선만 끝면에 닿으므로 이것으로 본다"""
+    points: int
+    share: float
+    """찍은 점 가운데 읽힌 몫"""
+
+
+def face_offsets(
+    depth_m: NDArray[np.float32],
+    K: F,
+    T_cam: F,
+    blocks: Mapping[tuple[int, int], F],
+    half_m: F,
+    d: F,
+) -> dict[tuple[int, int], FaceOffset]:
+    """depth_m: 깊이 [m] (0은 없음), T_cam: 카메라 → 셀, blocks: (층, 자리) → 블록 자세, half_m: 블록 반 크기 (길이, 폭,
+    두께), d: 미는 쪽 (셀, 단위, 수평)."""
+    h, w = depth_m.shape
+    T_inv = np.linalg.inv(T_cam)
+    up = np.array([0.0, 0.0, 1.0])
+    side = np.cross(up, d)
+    out: dict[tuple[int, int], FaceOffset] = {}
+    foremost: dict[int, float] = {}
+    for (layer, _), T in blocks.items():
+        foremost[layer] = min(foremost.get(layer, np.inf), float(T[:3, 3] @ d))
+    for key, T in blocks.items():
+        # d를 마주 보는 면의 반두께(d 쪽)와 반폭 (옆 쪽): 블록 축이 d와 나란하면 끝면, 아니면 긴 옆면
+        ends = abs(float(T[:3, 0] @ d)) > 0.7
+        if not ends and float(T[:3, 3] @ d) > foremost[key[0]] + 5e-3:
+            continue  # 긴 옆면은 그 층에서 맨 앞 블록만 보인다
+        deep, wide = (half_m[0], half_m[1]) if ends else (half_m[1], half_m[0])
+        center = T[:3, 3] - d * deep
+        a = np.arange(-(wide * 1e3 - EDGE_MM), wide * 1e3 - EDGE_MM + 0.01, GRID_MM) * 1e-3
+        b = (
+            np.arange(-(half_m[2] * 1e3 - EDGE_MM), half_m[2] * 1e3 - EDGE_MM + 0.01, GRID_MM)
+            * 1e-3
+        )
+        aa, bb = np.meshgrid(a, b)
+        pts = center + aa.reshape(-1, 1) * side + bb.reshape(-1, 1) * up
+        ray = center - T_cam[:3, 3]
+        if float(ray @ d) / float(np.linalg.norm(ray)) < FACE_COS:
+            continue
+        cam = pts @ T_inv[:3, :3].T + T_inv[:3, 3]
+        front = cam[:, 2] > 0.05
+        if not front.any():
+            continue
+        uv = cam[front] @ K.T
+        u = np.rint(uv[:, 0] / uv[:, 2]).astype(int)
+        v = np.rint(uv[:, 1] / uv[:, 2]).astype(int)
+        ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        if int(ok.sum()) < MIN_POINTS:
+            continue
+        u, v = u[ok], v[ok]
+        z = depth_m[v, u].astype(np.float64)
+        got = z > 0.0
+        rays = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(len(u))], axis=1)
+        seen = rays[got] * z[got, None]
+        cell = seen @ T_cam[:3, :3].T + T_cam[:3, 3]
+        r = (cell - center) @ d * 1e3
+        near = (r > BEFORE_MM) & (r < AFTER_MM)
+        n = int(near.sum())
+        if n < MIN_POINTS:
+            continue
+        mm, far = np.percentile(r[near], [50.0, FAR_PERCENT])
+        out[key] = FaceOffset(float(mm), float(far), n, n / len(pts))
+    return out
+
+
+@dataclass(frozen=True)
+class Advances:
+    """밀기 앞 장에 견주어 블록마다 d 쪽으로 간 양 [mm]."""
+
+    base_mm: float | None
+    """아래층들의 가운데 값 (팔 셈의 틀림, 뺀 값). 아래층이 안 보이면 없다"""
+    mm: dict[tuple[int, int], float]
+    """(층, 자리) → 아래층에 견주어 간 양. 아래층이 안 보이면 비었다"""
+    pushed_mm: float | None = None
+    """미는 블록이 간 양 (먼 쪽 값으로 잰 것)"""
+
+    def layer(self, layer: int) -> float | None:
+        """층의 가운데 값."""
+        vals = [v for (k, _), v in self.mm.items() if k == layer]
+        return float(np.median(vals)) if vals else None
+
+
+def advances(
+    before: Mapping[tuple[int, int], FaceOffset],
+    now: Mapping[tuple[int, int], FaceOffset],
+    layer: int,
+    index: int,
+) -> Advances:
+    """layer층 블록을 미는 동안: 두 장에 다 보인 블록마다 간 양에서 그 아래층 블록들의 가운데 값을 뺀다."""
+    moved = {k: now[k].mm - before[k].mm for k in now if k in before}
+    below = [v for (k, _), v in moved.items() if k < layer]
+    if not below:
+        return Advances(None, {})
+    base = float(np.median(below))
+    key = (layer, index)
+    pushed = now[key].far_mm - before[key].far_mm - base if key in moved else None
+    return Advances(base, {k: v - base for k, v in moved.items()}, pushed)
+
+
+# ---- 걸음마다의 판단 ----
+
+STILL_MM = 1.0
+STILL_SHARE = 0.35
+"""탑이 가만하다고 볼 양: 끝이 간 양의 이 몫과 STILL_MM 가운데 큰 것 안"""
+
+Verdict = Literal["go", "out", "tight", "dragged", "slid", "missed", "blind"]
+"""go: 이어 민다. out: 다 밀었다. tight: 빡빡하다 (멈춤턱에 닿은 채 탑이 같이 간다). dragged: 위층이 같이 간다. slid: 탑이 통째로 밀린다. missed: 믿는
+끝면을 지나도 닿지 않는다. blind: 휨도 깊이도 잇달아 읽히지 않는다"""
+
+
+@dataclass(frozen=True)
+class PushStep:
+    """밀기 걸음 하나에서 읽은 것."""
+
+    at_mm: float
+    """도구 끝이 믿는 끝면에서 들어간 깊이 (명령: 도구가 휘지 않았을 때의 끝, 앞이면 음수)"""
+    flex_mm: float | None = None
+    """표식으로 읽은 휨"""
+    block_mm: float | None = None
+    """밀리는 블록이 아래층에 견주어 간 양 (깊이)"""
+    above_mm: float | None = None
+    """위층들이 간 양 가운데 가장 큰 것 (층의 가운데 값)"""
+    beside_mm: float | None = None
+    """같은 층 이웃이 간 양 가운데 가장 큰 것"""
+    base_mm: float | None = None
+    """아래층들이 팔 셈에 견주어 간 양"""
+
+
+@dataclass(frozen=True)
+class PushLimits:
+    goal_mm: float
+    """블록 끝면이 믿는 자리에서 가야 하는 양"""
+    touch_mm: float = 0.15
+    """휨이 이만큼 넘으면 닿았다"""
+    tight_mm: float = 2.6
+    """휨이 여기 이르면 멈춤턱(3 mm) 앞이다: 블록이 나아가는 것이 보일 때만 이어 민다"""
+    drag_mm: float = 10.0
+    """위층이 이만큼 같이 가면 그친다"""
+    slide_mm: float = 5.0
+    """아래층이 팔 셈에 견주어 이만큼 가면 탑이 통째로 밀린 것으로 본다 (팔 셈의 틀림 1 ~ 2 mm보다 크게)"""
+    miss_mm: float = 12.0
+    """믿는 끝면을 이만큼 지나도 닿지 않으면 그친다 (12-09: 9층 끝면이 셈보다 6 ~ 8 mm 멀었다)"""
+    stiff_steps: int = 2
+    """멈춤턱에 닿은 뒤 이만큼 더 밀어 보고 탑이 가만한지 본다 (한 걸음 1 mm): 빡빡한 블록이면 위층이 이만큼 끌려간다"""
+    blind_steps: int = 3
+
+
+@dataclass
+class Judge:
+    """밀기 하나의 걸음들을 받아 판단한다."""
+
+    limits: PushLimits
+    steps: list[PushStep] = field(default_factory=list)
+    touch_mm: float | None = None
+    """닿은 때 블록 끝면의 자리 (믿는 끝면에서): 믿는 자리가 얼마나 틀렸나"""
+    stiff_since: int | None = None
+    """멈춤턱에 닿은 채인 첫 걸음"""
+
+    def block_at(self, st: PushStep) -> float | None:
+        """블록 끝면이 믿는 자리에서 있는 곳 [mm]: 표식이 읽히면 끝 깊이에서 휨을 뺀 것, 아니면 닿은 자리 + 깊이로 잰
+        양. 닿기 전이면 None이다."""
+        if self.touch_mm is None:
+            return None
+        if st.flex_mm is not None:
+            return st.at_mm - max(st.flex_mm, 0.0)
+        if st.block_mm is not None:
+            return self.touch_mm + st.block_mm
+        return None
+
+    def add(self, st: PushStep) -> Verdict:
+        lim = self.limits
+        self.steps.append(st)
+        if self.touch_mm is None:
+            if st.flex_mm is not None and st.flex_mm > lim.touch_mm:
+                self.touch_mm = st.at_mm - st.flex_mm
+            elif st.flex_mm is None and st.block_mm is not None and st.block_mm > 0.8:
+                self.touch_mm = st.at_mm - st.block_mm
+        elif (
+            st.flex_mm is not None
+            and st.flex_mm < lim.touch_mm / 2
+            and (st.block_mm is None or st.block_mm < 0.8)
+        ):
+            self.touch_mm = None  # 한 걸음만 넘은 흔들림이었다
+        recent = self.steps[-lim.blind_steps :]
+        if len(recent) == lim.blind_steps and all(
+            s.flex_mm is None and s.block_mm is None for s in recent
+        ):
+            return "blind"
+        if self.touch_mm is None:
+            return "missed" if st.at_mm >= lim.miss_mm else "go"
+        where = self.block_at(st)
+        if where is not None and where >= lim.goal_mm - 1e-6:
+            return "out"
+        if st.above_mm is not None and st.above_mm >= lim.drag_mm:
+            return "dragged"
+        if st.base_mm is not None and st.base_mm >= lim.slide_mm:
+            return "slid"
+        if st.flex_mm is None or st.flex_mm < lim.tight_mm:
+            self.stiff_since = None
+            return "go"
+        # 멈춤턱에 닿았다: 여기부터는 단단한 밀대라 힘이 얼마인지 모른다. 몇 걸음 밀어 보고, 탑이 같이 가면 빡빡한 것이다
+        if self.stiff_since is None:
+            self.stiff_since = len(self.steps) - 1
+        if st.base_mm is None and st.above_mm is None:
+            return "tight"
+        if len(self.steps) - 1 - self.stiff_since >= lim.stiff_steps and not self.tower_still(
+            self.stiff_since
+        ):
+            return "tight"
+        return "go"
+
+    def sliding(self, mm: float) -> bool:
+        """블록이 믿는 자리에서 mm 넘게 나아갔고, 멈춤턱 앞이며, 위층이 가만하다: 걸음을 넓혀도 된다."""
+        st = self.steps[-1] if self.steps else None
+        where = self.block_at(st) if st is not None else None
+        return (
+            st is not None
+            and where is not None
+            and where >= mm
+            and (st.flex_mm is None or st.flex_mm < self.limits.tight_mm)
+            and st.above_mm is not None
+            and st.above_mm < STILL_MM
+        )
+
+    def tower_still(self, since: int) -> bool:
+        """since번째 걸음부터 지금까지 탑(위층, 같은 층 이웃, 아래층)이 가만히 있었다: 끝이 나아갔는데 탑이 가만하면
+        블록이 미끄러진 것이다. 깊이가 없으면 거짓이다 (멈춤턱에 닿은 채 보지 못하고 밀지 않는다)."""
+        a, b = self.steps[since], self.steps[-1]
+        allowed = max(STILL_MM, STILL_SHARE * (b.at_mm - a.at_mm))
+        seen = False
+        for x, y in (
+            (a.above_mm, b.above_mm),
+            (a.beside_mm, b.beside_mm),
+            (a.base_mm, b.base_mm),
+        ):
+            if x is None or y is None:
+                continue
+            seen = True
+            if y - x > allowed:
+                return False
+        return seen
+
+
+def step_of(
+    at_mm: float, flex_mm: float | None, layer: int, index: int, adv: Advances | None
+) -> PushStep:
+    """읽은 것을 걸음 하나로 묶는다."""
+    if adv is None or not adv.mm:
+        return PushStep(at_mm, flex_mm)
+    above = [adv.layer(k) for k in sorted({k for k, _ in adv.mm if k > layer})]
+    beside = [v for (k, i), v in adv.mm.items() if k == layer and i != index]
+    return PushStep(
+        at_mm=at_mm,
+        flex_mm=flex_mm,
+        block_mm=adv.pushed_mm,
+        above_mm=max((v for v in above if v is not None), default=None),
+        beside_mm=max(beside, default=None),
+        base_mm=adv.base_mm,
+    )

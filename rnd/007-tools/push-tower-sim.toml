@@ -1,0 +1,49 @@
+# 탑에서 도구 시험 미리 돌려 보기: horibot 시뮬레이션 로봇(길, IK, 장면, 잠금)과 가짜 세상의 탑, 렌즈·손-눈 값으로 그린 가짜
+# 장(깊이와 표식). 실물 로봇과 카메라에 붙지 않는다. 뿌리 폴더에서 띄운다. 탑은 12-13 표 자리에서 6 mm, 1.5° 벗어난 곳에 두고
+# (사람이 쌓은 탑), 12층 가운데는 빡빡하게(멈춤턱에 닿아도 위층과 같이 감), 나머지는 1 mm 휨에서 미끄러지게 둔다.
+#
+#   uv run horilab-launch build/wt/007-tools/rnd/007-tools/push-tower-sim.toml
+
+app = "jenga"
+name = "push-tower"
+kind = "sim"
+router = "tcp/127.0.0.1:7447"
+
+[[process]]
+name = "router"
+cmd = [".tools/zenohd/bin/zenohd", "--listen", "tcp/127.0.0.1:7447", "--no-multicast-scouting"]
+ready = { port = 7447 }
+env = { RUST_LOG = "warn" }
+
+[[process]]
+name = "sim"
+cmd = ["../horibot/.venv/Scripts/python.exe", "-X", "utf8", "-m", "horibot_sim", "--port", "5600"]
+cwd = "../horibot"
+ready = { port = 5600 }
+start_timeout_s = 60.0
+
+[[process]]
+name = "controller"
+cmd = ["../horibot/target/release/horibot-controller", "serve", "--sim", "127.0.0.1:5600", "--auto", "--pace", "fast"]
+cwd = "../horibot"
+ready = { port = 5700 }
+
+[[process]]
+name = "robot-module"
+cmd = ["../horibot/target/release/horibot-robot-module", "serve", "--robot", "horibot", "--router", "{router}", "--controller", "ws://127.0.0.1:5700/api"]
+cwd = "../horibot"
+ready = { key = "robot/horibot/info" }
+
+# 흉내 사람: 잠금을 시뮬레이션 컨트롤러에서 푼다 (stacks/sim.toml과 같다)
+[[process]]
+name = "sim-human"
+cmd = ["python", "-c", "import subprocess, time\nwhile True:\n    subprocess.run(['../horibot/target/release/horibot-remote.exe', 'unlock'], capture_output=True)\n    time.sleep(3)"]
+ready = "started"
+
+[[process]]
+name = "recorder"
+cmd = ["python", "-m", "horilab_record"]
+
+[[process]]
+name = "push-tower"
+cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--rehearse", "180.5", "167.0", "1.9", "--slips", "12/0:4,11/0:1", "--drags", "12/0"]

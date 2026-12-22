@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -221,14 +221,34 @@ class FrameReading:
 class Reader:
     """표식 찾기와 따라가기. 첫 장(이나 세 장 잇따라 놓친 뒤)은 맞추기로 찾고, 그 뒤로는 앞 장의 자리 둘레만 본다."""
 
-    def __init__(self, priors: list[MarkPrior]) -> None:
+    def __init__(
+        self,
+        priors: list[MarkPrior],
+        search: float = SEARCH_PX,
+        moved: dict[str, F] | None = None,
+    ) -> None:
         self.priors = priors
+        self.search = search
+        """맞추기에서 벌을 옮겨 보는 넓이 (± 화소). 탑 앞에서는 탑의 줄무늬에 맞지 않게 좁힌다 (`near`)"""
+        self.moved = moved or {}
+        """priors에 이미 더한 옮김 (벌마다, 화소)"""
         self.faces = sorted({m.face for m in priors})
         self.by = {(m.face, m.level): m for m in priors}
         self.at: dict[tuple[str, str], F] | None = None
         self.misses = 0
         self.registered: dict[str, list[float]] = {}
         """맞추기에서 찾은 옮김 (벌마다, 화소): 설계 셈이 얼마나 틀렸나"""
+
+    def near(self, search: float, j6: float) -> Reader:
+        """찾은 옮김을 J6 = j6의 셈한 자리에 더해 둔 새 읽개: 같은 도구를 쥔 채 다른 곳에서 볼 때, 그 둘레 search화소만
+        다시 맞춘다."""
+        zero = np.zeros(2)
+        total = {
+            f: self.moved.get(f, zero) + np.asarray(self.registered.get(f, zero), float)
+            for f in self.faces
+        }
+        moved = [replace(m, center=m.center + total.get(m.face, zero)) for m in load_priors(j6)]
+        return Reader(moved, search, total)
 
     def across(self, face: str) -> F:
         """벌의 직각 방향 (세 줄의 평균)."""
@@ -241,7 +261,7 @@ class Reader:
             self.at = {}
             for face in self.faces:
                 marks = [self.by[(face, lv)] for lv in LEVELS]
-                shift, _worst = register(img, marks)
+                shift, _worst = register(img, marks, self.search)
                 self.registered[face] = [float(shift[0]), float(shift[1])]
                 for m in marks:
                     self.at[(face, m.level)] = m.center + shift
