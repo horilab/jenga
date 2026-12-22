@@ -76,9 +76,9 @@ class World:
         n = view[-2:]
         return seen(n, self.outs, **self.scene) if n in ("03", "04") else None
 
-    def sure(self, names: list[str]) -> list[str]:
+    def sure(self, names: list[str]) -> dict[str, str]:
         self.checked += names
-        return [n for n in names if n in self.closed]
+        return {n: "막힘" for n in names if n in self.closed}
 
     @property
     def views(self) -> list[str]:

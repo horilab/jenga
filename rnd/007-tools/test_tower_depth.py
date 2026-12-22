@@ -23,6 +23,8 @@ K = np.array([[643.0, 0.0, 635.8], [0.0, 643.0, 358.8], [0.0, 0.0, 1.0]])
 EYES = {
     "03": ([114.1, 323.8, 416.8], [0.9385, 0.0898, 0.0672, 0.3266]),
     "04": ([182.5, 144.0, 463.7], [-0.7518, -0.6561, -0.0105, 0.0645]),
+    "01": ([166.9, 254.8, 466.1], [0.9886, -0.0157, -0.0149, 0.1493]),
+    "05": ([215.0, 55.4, 429.0], [-0.8611, -0.4133, -0.0098, 0.2958]),
 }
 X, Y, YAW = 169.4, 196.0, 0.12
 HALF = np.array([75.0, 25.0, td.LAYER_MM]) / 2e3
@@ -39,15 +41,15 @@ def slot(layer: int, index: int, out_mm: float = 0.0, yaw: float = YAW) -> np.nd
     return T
 
 
-def seen(view: str, outs: dict[tuple[int, int], float], top: int = 0, gone=(), low_mm: float = 0.0):
-    """그 보기의 (점들 [mm], 카메라 자리 [mm]). top: 14층에 놓인 블록 수, low_mm: 장이 통째로 낮게 읽힌 양."""
+def seen(view: str, outs: dict[tuple[int, int], float], above=(), gone=(), low_mm: float = 0.0):
+    """그 보기의 (점들 [mm], 카메라 자리 [mm]). above: 탑 위에 놓인 블록들 (층, 자리, 밀린 양), low_mm: 장이 통째로 낮게 읽힌 양."""
     boxes = [
         (slot(k, i, outs.get((k, i), 0.0)), HALF)
         for k in range(1, 14)
         for i in (-1, 0, 1)
         if (k, i) not in gone
     ]
-    boxes += [(slot(14, i, 26.0), HALF) for i in (1, -1)[:top]]
+    boxes += [(slot(k, i, out), HALF) for k, i, out in above]
     xyz, quat = EYES[view]
     T_cam = Pose(xyz_mm=xyz, quat_xyzw=quat).to_matrix()
     depth = render_depth(boxes, K, T_cam)
@@ -59,15 +61,32 @@ def seen(view: str, outs: dict[tuple[int, int], float], top: int = 0, gone=(), l
     return points, T_cam[:3, 3] * 1e3
 
 
-@pytest.mark.parametrize("view", ["03", "04"])
-@pytest.mark.parametrize("top", [0, 1, 2])
-def test_one_view_gives_the_tower_place(view: str, top: int) -> None:
-    """어림이 7 mm·2° 틀려도 한 장으로 자리를 잡는다. 위에 놓인 블록이 맨 위 면을 가려도 그렇다."""
-    points, eye = seen(view, {}, top=top)
+TOPS = {
+    "없음": [],
+    "하나": [(14, 1, 11.0)],
+    "둘, 엇갈려": [(14, 1, 11.0), (14, -1, -11.0)],
+    "둘, 카메라 쪽": [(14, 1, -11.0), (14, -1, -11.0)],
+    "둘, 멀리": [(14, 1, 26.0), (14, -1, 26.0)],
+    "둘, 나란히": [(14, 1, 0.0), (14, -1, 0.0)],
+    "셋": [(14, 1, 11.0), (14, -1, -11.0), (15, -1, 11.0)],
+}
+
+
+@pytest.mark.parametrize("view", list(EYES))
+@pytest.mark.parametrize("above", list(TOPS))
+def test_one_view_gives_the_tower_place(view: str, above: str) -> None:
+    """어림이 7 mm·2° 틀려도 한 장으로 자리를 잡는다. 위에 놓인 블록이 모서리를 가려도 그렇고, 한 방향이 다 가리면 못 풂으로 답한다.
+    둘레/03은 어떤 때도 푼다."""
+    points, eye = seen(view, {}, above=TOPS[above])
     p = td.fit_place(points, eye, (X + 6.0, Y - 4.0, YAW + 2.0))
-    assert p is not None
-    assert math.hypot(p.x_mm - X, p.y_mm - Y) < 1.0 and abs(p.yaw_deg - YAW) < 0.7
-    assert td.on_top(points, p) == pytest.approx(top, abs=0.35)
+    if p is None:
+        assert view != "03" and len(TOPS[above]) >= 2
+        return
+    clear = view == "03" or len(TOPS[above]) < 2
+    assert math.hypot(p.x_mm - X, p.y_mm - Y) < (1.0 if clear else 1.5)
+    assert abs(p.yaw_deg - YAW) < (0.6 if clear else 1.5)
+    if len(TOPS[above]) < 3:
+        assert td.on_top(points, p) == pytest.approx(len(TOPS[above]), abs=0.35)
 
 
 def found_in(outs: dict[tuple[int, int], float], **scene) -> dict[tuple[int, int], td.Out]:
@@ -93,7 +112,7 @@ def test_block_under_another_is_found_after_the_upper_one_is_gone() -> None:
     """위에서 내려다보므로 같은 쪽으로 나온 아래 블록은 위 블록에 가린다. 위 것을 빼고 다시 보면 보인다."""
     outs = {(11, 0): 38.0, (7, 0): 44.0}
     assert (11, 0) in found_in(outs)
-    assert set(found_in({(7, 0): 44.0}, gone={(11, 0)}, top=1)) == {(7, 0)}
+    assert set(found_in({(7, 0): 44.0}, gone={(11, 0)}, above=[(14, 1, 11.0)])) == {(7, 0)}
 
 
 def test_untouched_tower_has_nothing_sticking_out() -> None:

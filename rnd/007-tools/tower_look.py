@@ -71,8 +71,8 @@ class QuickGame(ToolGame):
     )
     """지금 선 자리에서 찍은 깊이 장의 (점들, 카메라 자리) [mm, 셀]. 찍을 수 없으면 None이다. camera는 인식이 책상으로 바로잡은 카메라
     자세다 (있으면 그것을 쓴다)"""
-    sure: Callable[[list[str]], list[str]] = staticmethod(lambda names: [])
-    """이 자세들로 지금 자리에서 갈 수 있는지 길까지 보고, 못 가는 이름을 낸다"""
+    sure: Callable[[list[str]], dict[str, str]] = staticmethod(lambda names: {})
+    """이 자세들로 지금 자리에서 갈 수 있는지 길까지 보고, 못 가는 이름과 그 까닭을 낸다"""
     hunting = True
     """참이면 두 곳에서 본다: 사람이 밀어 둔 블록이 있는지 찾는다"""
 
@@ -275,7 +275,7 @@ class QuickGame(ToolGame):
         bad = self.sure([name])
         self.lose_poses(bad)
         if bad:
-            self.say(f"{name}: 이 탑 자리에서는 못 가는 자세다")
+            self.say(f"{name}: 이 탑 자리에서는 못 가는 자세다 ({bad[name]})")
             return False
         self.secured.add(name)
         return True

@@ -117,7 +117,6 @@ from jenga_msgs import (
     PoseTable,
     Seen,
     StartGame,
-    TowerPlaced,
 )
 from jenga_skills import WAIT, LookFailed, Reach, go_wait
 from jenga_skills.names import TOWER, slot_name
@@ -1446,26 +1445,40 @@ class QuickAnswers(RealAnswers):
         )
         return place_poses(self.params, self.table, self.place, NoPath(self.robot))
 
-    def sure(self, names: list[str]) -> list[str]:
-        """이 자세들로 지금 자리에서 갈 수 있는지 길까지 본다 (첫 해가 막히면 다른 해로 바꿔 넣는다): 못 가는 이름을 낸다."""
+    def sure(self, names: list[str]) -> dict[str, str]:
+        """이 자세들로 지금 자리에서 갈 수 있는지 길까지 본다 (첫 해가 막히면 다른 해로 바꿔 넣는다): 못 가는 이름과 그 까닭을 낸다."""
         if self.place is None:
-            return []
-        some = {n: self.table.poses_deg[n] for n in names}
-        table = self.table.model_copy(update={"poses_deg": some})
-        placed: TowerPlaced = place_poses(self.params, table, self.place, self.robot)
-        return placed.dropped
+            return {}
+        bad: dict[str, str] = {}
+        for name in names:
+            asked = PathWhy(self.robot)
+            table = self.table.model_copy(update={"poses_deg": {name: self.table.poses_deg[name]}})
+            if place_poses(self.params, table, self.place, asked).dropped:
+                bad[name] = " / ".join(asked.why) or "그 모양으로 설 관절 각이 없다"
+        return bad
 
 
-class NoPath:
-    """길을 묻지 않는 로봇: 늘 갈 수 있다고 답한다 (`place_poses`에 준다)."""
+class PathWhy:
+    """길이 없으면 그 까닭을 적어 두는 로봇 (`place_poses`에 준다)."""
 
     def __init__(self, robot: Any) -> None:
         self.robot = robot
+        self.why: list[str] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.robot, name)
 
-    def path(self, *args: Any, **kwargs: Any) -> tuple[Any, None]:
+    def path(self, *args: Any, **kwargs: Any) -> tuple[Any, str | None]:
+        found, why = self.robot.path(*args, **kwargs)
+        if not found.found:
+            self.why.append(str(why))
+        return found, why
+
+
+class NoPath(PathWhy):
+    """길을 묻지 않는 로봇: 늘 갈 수 있다고 답한다 (`place_poses`에 준다)."""
+
+    def path(self, *args: Any, **kwargs: Any) -> tuple[Any, str | None]:
         return argparse.Namespace(found=True), None
 
 

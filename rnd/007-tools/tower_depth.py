@@ -3,7 +3,8 @@
 실물 판 열 개(12-12 ~ 12-22)를 다시 보니 둘러보기 아홉 곳에 125초를 쓰면서 탑 자리는 거의 둘레/03 한 곳의 블록으로 정해졌다. 인식
 모델이 받는 왼쪽 눈 장에서 탑이 53 ~ 99 % 하얗게 날아가 다른 곳에서는 블록이 0 ~ 4개만 나왔다. 같은 장의 깊이는 67 ~ 99 %가 읽힌다.
 
-- 탑 자리(`fit_place`): 보이는 옆면의 점은 그 면의 자리를, 맨 위 면은 네 모서리의 자리를 준다. 가운데와 방향을 되풀이해 푼다.
+- 탑 자리(`fit_place`): 보이는 옆면의 점은 그 면의 자리를, 맨 위 면은 네 모서리의 자리를 준다. 가운데와 방향을 되풀이해 푼다. 위에 블록을
+  놓은 뒤에는 그 블록이 덮거나 가린 모서리를 빼고 잰다 (12-22 리허설: 빼지 않으면 25 mm까지 틀린다).
 - 나온 블록(`sticking_out`): 탑의 옆면 밖으로 나온 점을 층(높이)과 자리(옆)로 묶는다. 나온 끝까지의 길이, 옆으로 벗어난 양, 도는 각을
   블록마다 낸다. 사람이 손으로 밀어 둔 블록도 이것으로 안다.
 """
@@ -27,10 +28,12 @@ AROUND_MM = 70.0
 """어림 자리에서 이만큼 바깥까지의 점을 쓴다"""
 TOP_BAND_MM = 5.0
 """맨 위 면으로 보는 높이의 폭 (±)"""
-EDGE_PERCENT = 1.0
-"""맨 위 면의 모서리: 점의 이 %와 100 − 이 % 자리"""
-COVERED_MM = 6.0
-"""맨 위 면의 폭이 이만큼 넘게 좁으면 그 위의 블록이 모서리를 가린 것이다"""
+STRIP_MM = 3.0
+"""맨 위 면의 모서리를 재는 줄의 폭"""
+MIN_STRIPS = 3
+"""한 축을 모서리로 잡으려면 있어야 하는 줄 수"""
+BLUR_MM = -0.6
+"""깊이가 모서리에서 번져 안쪽으로 읽히는 양 (실물 판 열 개, 보기 90개의 가운데 값)"""
 MIN_TOP = 800
 MIN_SIDE = 400
 
@@ -59,7 +62,7 @@ class Place:
     sides: tuple[str, ...]
     """옆면으로 잡은 쪽"""
     width_mm: tuple[float, float]
-    """맨 위 면에서 읽힌 폭 (탑 x, y): 75 mm에서 크게 벗어나면 가려졌거나 다른 것이다"""
+    """맨 위 면에서 읽힌 폭 (탑 x, y). 마주 보는 두 모서리가 다 보인 축만 있다 (아니면 nan)"""
     rms_mm: float
 
 
@@ -74,51 +77,38 @@ def fit_place(
     eye_mm: F,
     guess: tuple[float, float, float],
     layers: int = 13,
-    rounds: int = 12,
+    rounds: int = 14,
 ) -> Place | None:
-    """점들(셀, mm)에서 탑 자리를 푼다. guess: 어림 자리 (x, y [mm], 방향 [°]). 탑이 안 보이면 None이다."""
+    """점들(셀, mm)에서 탑 자리를 푼다. guess: 어림 자리 (x, y [mm], 방향 [°]). 탑이 안 보이거나, 위에 놓인 블록이 가려 한 방향이라도
+    잡을 것이 없으면 None이다 (어림을 답으로 내지 않는다)."""
     x, y, yaw = guess[0], guess[1], math.radians(guess[2])
     height = layers * LAYER_MM
     around = np.abs(points[:, :2] - (x, y)).max(axis=1) < HALF_MM * 1.5 + AROUND_MM
-    points = points[around & (points[:, 2] > 20.0) & (points[:, 2] < height + 25.0)]
+    points = points[around & (points[:, 2] > 20.0) & (points[:, 2] < height + 65.0)]
     if len(points) < MIN_TOP:
         return None
-    top = height
+    top, blur, rms = height, BLUR_MM, 0.0
     sides: tuple[str, ...] = ()
-    width = (0.0, 0.0)
-    rms = math.inf
+    edges: list[tuple[int, float, float, float]] = []
     for k in range(rounds):
         gate = max(4.0, 14.0 - 2.0 * k)
         p = _local(points, x, y, yaw)
         inside = np.abs(p[:, :2]).max(axis=1) < HALF_MM - 6.0
         near_top = inside & (np.abs(p[:, 2] - height) < 12.0)
-        if int(near_top.sum()) < MIN_TOP // 2:
+        if int(near_top.sum()) < MIN_TOP // 4:
             return None
         top = float(np.median(p[near_top, 2]))
-        on_top = p[np.abs(p[:, 2] - top) < TOP_BAND_MM]
-        rows: list[F] = []
-        rhs: list[F] = []
-        # 맨 위 면의 모서리: 마주 보는 두 모서리의 가운데가 탑의 가운데다 (깊이가 번지는 양은 양쪽이 같다)
-        found = []
-        for axis in (0, 1):
-            other = np.abs(on_top[:, 1 - axis]) < HALF_MM - 8.0
-            line = on_top[other & (np.abs(on_top[:, axis]) < HALF_MM + 12.0), axis]
-            if len(line) < MIN_TOP // 2:
-                return None
-            low, high = np.percentile(line, [EDGE_PERCENT, 100.0 - EDGE_PERCENT])
-            found.append(float(high - low))
-            middle = (low + high) / 2
-            if high - low < 2 * HALF_MM - COVERED_MM:
-                # 위에 놓인 블록이 한쪽 모서리를 가렸다: 제자리에 가까운 모서리만 쓴다
-                middle = (
-                    low + HALF_MM if abs(low + HALF_MM) < abs(high - HALF_MM) else high - HALF_MM
-                )
-            weight = 40.0
-            row = np.zeros(3)
-            row[axis] = weight
-            rows.append(row[None])
-            rhs.append(np.array([middle * weight]))
-        width = (found[0], found[1])
+        # 푸는 것: 탑 좌표에서 옮길 양 (x, y), 돌 각, 깊이가 모서리에서 번지는 양. 탑의 방향을 dψ 돌리면 탑 좌표의 x는 +y·dψ, y는
+        # −x·dψ만큼 바뀐다
+        rows: list[F] = [np.array([[0.0, 0.0, 0.0, 12.0]]), np.array([[0.0, 0.0, 60.0, 0.0]])]
+        rhs: list[F] = [np.array([12.0 * BLUR_MM]), np.zeros(1)]
+        edges = _edges(p, top, gate)
+        for axis, end, t, e in edges:
+            weight = 6.0 / max(1.0, abs(e - HALF_MM - blur))
+            row = np.array([0.0, 0.0, -end * t if axis == 0 else end * t, 1.0])
+            row[axis] = end
+            rows.append(row[None] * weight)
+            rhs.append(np.array([(e - HALF_MM) * weight]))
         eye = _local(eye_mm[None], x, y, yaw)[0]
         used = []
         left: list[F] = []
@@ -135,54 +125,66 @@ def fit_place(
                 continue
             used.append(f"{'xy'[axis]}{'+' if sign > 0 else '-'}")
             q, r = p[on], r[on]
-            w = 1.0 / np.maximum(1.0, np.abs(r - np.median(r)) / 1.0)
+            w = 1.0 / np.maximum(1.0, np.abs(r - np.median(r)))
             w *= 60.0 / math.sqrt(len(r))
-            row = np.zeros((len(r), 3))
+            row = np.zeros((len(r), 4))
             row[:, axis] = sign
-            # 탑의 방향을 dψ 돌리면 탑 좌표의 x는 +y·dψ, y는 −x·dψ만큼 바뀐다
             row[:, 2] = -sign * q[:, 1] if axis == 0 else sign * q[:, 0]
             rows.append(row * w[:, None])
             rhs.append(r * w)
             left.append(r)
-        # 옆면이 안 보이면 방향은 맨 위 면의 모서리 줄로 잡는다
-        if not used:
-            turn = _edge_turn(on_top, gate)
-            rows.append(np.array([[0.0, 0.0, 400.0]]))
-            rhs.append(np.array([turn * 400.0]))
-        a, b = np.vstack(rows), np.concatenate(rhs)
-        step, *_ = np.linalg.lstsq(a, b, rcond=None)
+        step, *_ = np.linalg.lstsq(np.vstack(rows), np.concatenate(rhs), rcond=None)
         c, s = math.cos(yaw), math.sin(yaw)
         x += c * step[0] - s * step[1]
         y += s * step[0] + c * step[1]
         yaw += float(np.clip(step[2], -0.1, 0.1))
+        blur = float(step[3])
         sides = tuple(used)
         rms = float(np.sqrt(np.mean(np.concatenate(left) ** 2))) if left else 0.0
         if np.abs(step[:2]).max() < 0.01 and abs(step[2]) < 1e-4 and k >= 5:
             break
-    return Place(x, y, math.degrees(yaw), top, sides, width, rms)
-
-
-def _edge_turn(on_top: F, gate: float) -> float:
-    """맨 위 면의 네 모서리 줄이 탑 축에서 돈 각 [rad]: 모서리마다 줄을 맞춰 가운데 값을 낸다. 제자리에서 gate [mm]보다 먼 끝은
-    위에 놓인 블록이 가린 것이라 쓰지 않는다."""
-    turns = []
     for axis in (0, 1):
-        t, r = on_top[:, 1 - axis], on_top[:, axis]
+        strips = sum(1 for e in edges if e[0] == axis)
+        if strips < MIN_STRIPS and not any(side[0] == "xy"[axis] for side in sides):
+            return None
+    width = [
+        [float(np.median(e)) if len(e) >= MIN_STRIPS else math.nan for e in ends]
+        for ends in (
+            [[e for a, s, _, e in edges if a == axis and s == end] for end in (1.0, -1.0)]
+            for axis in (0, 1)
+        )
+    ]
+    return Place(x, y, math.degrees(yaw), top, sides, (sum(width[0]), sum(width[1])), rms)
+
+
+def _edges(p: F, top: float, gate: float) -> list[tuple[int, float, float, float]]:
+    """맨 위 면의 네 모서리를 STRIP_MM 폭의 줄마다 잰다: (축, 쪽, 모서리를 따라간 자리, 모서리 자리)들. 위에 놓인 블록이 그 줄의 모서리를
+    덮거나 가리면 (모서리보다 바깥에 높은 점이 있으면) 쓰지 않는다. 제자리에서 gate [mm]보다 먼 것도 쓰지 않는다."""
+    near = np.abs(p[:, :2]).max(axis=1) < HALF_MM + 30.0
+    face = p[near & (np.abs(p[:, 2] - top) < TOP_BAND_MM)]
+    above = p[near & (p[:, 2] > top + 8.0) & (p[:, 2] < top + 60.0)]
+    n = int((2 * HALF_MM - 9.0) / STRIP_MM)
+    low = -n * STRIP_MM / 2
+    found = []
+    for axis in (0, 1):
+        k = np.floor((face[:, 1 - axis] - low) / STRIP_MM).astype(int)
+        over = (above[:, 1 - axis] - low) / STRIP_MM
         for end in (1.0, -1.0):
-            ts, es = [], []
-            for low in np.arange(-HALF_MM + 6.0, HALF_MM - 6.0, 3.0):
-                strip = r[(t >= low) & (t < low + 3.0)] * end
-                strip = strip[strip < HALF_MM + 12.0]
-                if len(strip) <= 30:
+            r = face[:, axis] * end
+            good = (r > 0.0) & (r < HALF_MM + 12.0) & (k >= 0) & (k < n)
+            rs, ks = r[good], k[good]
+            high = above[:, axis] * end
+            for b in range(n):
+                strip = rs[ks == b]
+                if len(strip) < 25:
                     continue
                 edge = float(np.percentile(strip, 98.0))
-                if abs(edge - HALF_MM) < gate:
-                    ts.append(low + 1.5)
-                    es.append(edge * end)
-            if len(ts) > 8:
-                slope = float(np.polyfit(ts, es, 1)[0])
-                turns.append(-slope if axis == 0 else slope)
-    return float(np.median(turns)) if turns else 0.0
+                if abs(edge - HALF_MM) > gate:
+                    continue
+                if int(((over > b - 0.5) & (over < b + 1.5) & (high > edge - 1.5)).sum()) > 2:
+                    continue
+                found.append((axis, end, low + (b + 0.5) * STRIP_MM, edge))
+    return found
 
 
 def on_top(points: F, place: Place, layers: int = 13) -> float:
