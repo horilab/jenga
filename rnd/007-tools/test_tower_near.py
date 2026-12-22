@@ -21,10 +21,29 @@ sys.path.insert(0, str(Path(__file__).parent))
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tool_sight as ts  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
+import tower_place as tp  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
-from horilab_robot import Chain, Checked, Guarded, GuardedLine, Line, Moved, StepChecked
+from horilab_robot import (
+    Blocked,
+    Chain,
+    Checked,
+    Done,
+    Guarded,
+    GuardedLine,
+    Line,
+    Moved,
+    PathTo,
+    SceneSet,
+    StepChecked,
+)
+from jenga_game.game import RobotMove
+from jenga_game.module import load_rule_sets
+from jenga_msgs import Block
+from jenga_skills import TOWER, Reach
 from jenga_tower import TowerGeometry, load_params, push_frame
+from jenga_tower.rules import Turn
+from jenga_tower.top import Box3, box_of, overlap
 
 ROOT = Path(__file__).resolve().parents[2]
 P = load_params(ROOT / "params" / "jenga.toml")
@@ -338,3 +357,111 @@ def test_shifted_stroke_that_the_arm_cannot_make_asks_for_another_stand(tmp_path
     b = Bench(tmp_path, (-6.4, 0.0), (0.0, 0.0), blocked=1)
     with pytest.raises(pt.Restand):
         b.centre()
+
+
+# ---- 위에 놓은 블록 밑에서 밀기 ----
+
+
+class Under(Exact):
+    """장면을 보는 로봇: 쥔 도구 상자가 장면의 블록과 SCENE_MARGIN_MM 안에 있으면 거기서는 어느 길도 시작하지 못한다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scene: list[Box3] = []
+        self.paths = 0
+
+    def touching(self) -> bool:
+        T = self.T.copy()
+        T[:3, 3] += T[:3, 2] * ((pt.TIP_BELOW_TCP_MM - pt.TCP_BELOW_TOP_MM) / 2) * 1e-3
+        tool = Box3(T, np.array(pt.TOOL_BOX_MM) / 2e3 + pt.SCENE_MARGIN_MM * 1e-3)
+        return any(overlap(tool, box, shrink=0.0) for box in self.scene)
+
+    def answer(self, q):
+        if isinstance(q, SceneSet) and q.group == TOWER:
+            self.scene = [
+                Box3(b.pose.to_matrix(), np.array(b.size_mm) / 2e3) for b in q.boxes.values()
+            ]
+        if isinstance(q, PathTo):
+            self.paths += 1
+            if self.touching():
+                raise Blocked(q, "시작 자세가 막혔다: flex_tool ↔ jenga/탑/위/1 (겹쳤다)")
+            return Moved(tcp=Pose.from_matrix(self.T))
+        return super().answer(q) if isinstance(q, Chain | Line | GuardedLine) else Done()
+
+
+class Laid:
+    """14층에 옆 블록 둘을 한쪽(-y)으로 나오게 놓은 탑의 12층을, 그쪽에서 도구로 민다. 팔은 off만큼 어긋나 있다."""
+
+    KEY = (12, 0)
+
+    def __init__(self, tmp_path: Path, off, drags: bool = False) -> None:
+        rules = load_rule_sets(ROOT / "params" / "rules")
+        real = tp.real_params(tp.grip_at(P, 9.0))
+        self.g = g = tp.ToolGame(real, rules, Reach.from_names([]))
+        g.state = g.leveled(g.state)
+        out = tp.overhang_mm(real, True) * 1e-3
+        for index in (1, -1):
+            T = g.geom.T_cell_slot(14, index, -out)
+            g.state.top.append(Block(pose=Pose.from_matrix(tp.level(T, 14))))
+        g.turn, g.move = Turn("robot"), RobotMove()
+        self.keys = [b.slot.key() for b in g.state.slots if b.slot is not None]
+        blocks = [b.pose.to_matrix() for b in [*g.state.slots, *g.state.top]]
+        self.frame = push_frame(g.geom, 12, 1, g.believed(self.KEY))
+        self.robot = Under()
+        self.robot.scene = [box_of(T, real) for T in blocks]
+        self.world = ts.ToolWorld(
+            dict(enumerate(blocks)),
+            HALF,
+            lambda i: self.keys[i] if i < len(self.keys) else None,
+            drags={self.KEY} if drags else set(),
+            arm_off_m=off_of(self.frame[:3, 0], *off),
+        )
+        eyes = Eyes(self.world, lambda: self.robot.T)
+        bot: Any = self.robot
+        self.arm = arm = pt.ToolArm(
+            bot, bot, eyes, real, {}, tmp_path, lambda: False, world=self.world
+        )
+        arm.holding, arm.tuned = True, True
+
+        def stands(frame, *_: Any, far: float = pt.STAND_FAR_MM, **__: Any):
+            self.robot.T = pt.tool_pose(arm.aimed(frame), -far, 1, P.block.length)
+            yield pt.Stand([0.0] * 6, 1, 0.0, 44.0)
+
+        arm.stands = stands  # type: ignore[method-assign]
+        arm.hand_joints = lambda: [0.0] * 6  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("ahead", [6.0, 0.0, -6.0])
+def test_tool_gets_out_from_under_the_blocks_laid_on_top(tmp_path: Path, ahead: float) -> None:
+    """12-23 리허설 p2: 위에 놓은 블록이 나와 있는 쪽에서 밀고 30 mm만 물러나니, 장면의 도구 상자가 그 블록과 겹쳐 어느 길도 시작하지
+    못했다. 도구를 쥔 채 판이 끝났다. 오늘 계획의 첫 도구 밀기(12층)가 이 자리다."""
+    b = Laid(tmp_path, (0.0, 0.0, 0.0))
+
+    def advance(*_: Any) -> None:
+        b.arm.nudge = b.frame[:3, 0] * ahead * 1e-3  # 가까이서 재어 옮긴 양
+
+    b.arm.advance = advance  # type: ignore[method-assign]
+    for _ in range(2):  # 둘째는 배운 만큼 옮긴 자리에 선다
+        b.arm.push(b.g, *b.KEY, 1)
+        assert not b.robot.touching(), "선 자리와 물러난 자리에서 길을 찾을 수 있다"
+    b.arm.give_back()
+
+
+def test_tool_that_stands_too_close_backs_out_before_it_looks_for_a_way(tmp_path: Path) -> None:
+    b = Laid(tmp_path, (0.0, 0.0, 0.0))
+    b.robot.T = pt.tool_pose(b.frame, -10.0, 1, P.block.length)
+    assert b.robot.touching()
+    b.arm.give_back()
+    assert b.robot.paths > 1 and not b.robot.touching()
+
+
+def test_blocks_laid_on_top_ride_along_with_the_dragged_layers(tmp_path: Path) -> None:
+    """끌려간 맨 위층에 얹힌 블록도 같이 갔다: 그대로 믿으면 셋째 블록을 옛 틈에 내려놓는다."""
+    b = Laid(tmp_path, (0.0, 0.0, 0.0), drags=True)
+    before = [t.pose.to_matrix() for t in b.g.state.top]
+    a = b.arm.push(b.g, *b.KEY, 1)
+    assert a.verdict == "dragged"
+    for k, (T, now) in enumerate(zip(before, b.g.state.top, strict=True)):
+        real = b.world.blocks[len(b.keys) + k][:3, 3] - T[:3, 3]
+        assert np.linalg.norm(real) > 2e-3
+        assert (now.pose.to_matrix()[:3, 3] - T[:3, 3]) * 1e3 == pytest.approx(real * 1e3, abs=1.0)

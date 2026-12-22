@@ -203,6 +203,34 @@ def test_side_block_keeps_away_from_a_middle_block_that_is_off() -> None:
     assert right and all(at - 4.0 - g.p.block.width * 1e3 >= 1.0 for at in right)
 
 
+@pytest.mark.parametrize("inside_mm", [(0.0, 0.0), (2.0, 0.0), (-1.5, 2.0)])
+def test_layer_on_top_of_the_new_one_clears_the_blocks_that_stand_out(
+    inside_mm: tuple[float, float],
+) -> None:
+    """12-23 리허설 n3·n4: 14층 옆 블록을 3 mm 바깥에 놓자, 15층을 놓을 때 그리퍼 몸이 그 블록에서 2 mm 앞이라 다 막혔다. 시도를 남긴 채 판이
+    끝났다. 아래층이 나온 만큼 더 나오게 놓으면 그리퍼의 틈도 무게 중심의 여유도 첫 새 층과 같다."""
+    g = game()
+    edges = {1: lay(g, 1, inside_mm[0]), -1: lay(g, -1, inside_mm[1])}
+    lay(g, 0, 0.0)
+    half = g.p.block.width * 1e3 / 2
+    seen = set()
+    for eta in (1, -1):
+        for spot, e in g.place_options(None, eta):
+            if spot.layer != 15:
+                continue
+            seen.add((spot.index, spot.sign, e))
+            way = spot.T_block[:3, 0]
+            side = round(float(g.geom.across(14) @ way))
+            below = abs(edges[side]) + half
+            out = float((spot.T_block[:3, 3] - g.geom.slot_center(15, spot.index)) @ way) * 1e3
+            end = out + g.p.block.length * 1e3 / 2
+            housing = end - g.p.extract.grip_from_end * 1e3 - tp.HOUSING_MM
+            assert housing - below == pytest.approx(5.0, abs=0.2)
+            assert spot.margin * 1e3 == pytest.approx(5.0, abs=0.2)
+    # 옆 자리는 14층 블록이 치우친 쪽에서는 받치는 곳이 없다: 가운데는 네 가지가 다 있다
+    assert sum(index == 0 for index, _, _ in seen) == 4
+
+
 # ---- 닿을 때까지 내려가기 ----
 
 

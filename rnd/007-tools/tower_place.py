@@ -226,6 +226,17 @@ class NewLayer(TowerGeometry):
             return at
         return at + self.across(layer) * (self.aside(layer, index) - self.block.width * index)
 
+    def T_cell_slot(self, layer: int, index: int, protrusion: float = 0.0) -> F:
+        sign = int(np.sign(protrusion))
+        return super().T_cell_slot(layer, index, protrusion + sign * self.beyond(layer, sign))
+
+    def beyond(self, layer: int, sign: int) -> float:
+        """바로 아래 새 층의 옆 블록이 탑 옆면보다 sign 쪽으로 더 나와 있는 길이 [m]. 그만큼 더 나오게 놓는다: 그리퍼의 틈과 무게 중심의
+        여유가 첫 새 층과 같아진다 (그대로 두면 틈이 2 mm라 막힌다, 12-23 리허설 n3·n4)."""
+        side = float(self.across(layer - 1) @ self.axis(layer)) * sign
+        edges = [u * side + self.block.width / 2 for u in self.laid.get(layer - 1, [])]
+        return max([0.0, *(edge - self.block.length / 2 for edge in edges)])
+
     def aside(self, layer: int, index: int) -> float:
         """그 자리의 블록 가운데가 탑 가운데에서 옆으로 간 거리 [m]."""
         room = self.block.width + APART_MM * MM

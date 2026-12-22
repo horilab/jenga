@@ -162,6 +162,10 @@ HAND_NEAR_DEG = [-64.8, 38.4, 80.0, 152.3, 89.3, 0.0]
 
 # ---- 밀기 ----
 STAND_FAR_MM = 30.0
+CLEAR_MM = 4.0
+"""위에 놓여 나온 블록 밑에서는 장면의 도구 상자가 그 끝에서 이만큼 떨어지게 더 멀리 선다 (장면의 여유 3 mm보다 크게)"""
+START_STUCK = "시작 자세가 막혔다"
+"""선 자리가 이미 막혀 있다는 컨트롤러의 말: 거기서는 어느 길도 시작하지 못한다"""
 STAND_MM = 10.0
 """믿는 끝면에서 이만큼 앞에 서서 영점과 앞 장을 잡는다"""
 STEP_SPEED_MM_S = 3.0
@@ -544,8 +548,26 @@ class ToolArm:
             time.sleep(poll_s)
         return False
 
+    def path_to(self, q_deg: list[float]) -> None:
+        """길을 찾아 그 관절 각으로 간다. 선 자리가 이미 막혀 있으면 도구 축 뒤로 곧게 물러나 다시 찾는다."""
+        for k, back in enumerate(BACK_MM):
+            try:
+                if back:
+                    T = self.robot_tcp()
+                    T[:3, 3] -= T[:3, 2] * back * 1e-3
+                    touching = [Contact(part="held", other=TOWER)]
+                    margins = [Margin(other=TOWER, mm=self.p.push.tower_margin * 1e3)]
+                    to = Pose.from_matrix(T)
+                    self.ask(Line(to=to, allowed=touching, margins=margins, exit_to=to))
+                self.ask(PathTo(to=Joints(q_deg=q_deg)))
+                return
+            except Blocked as error:
+                if START_STUCK not in str(error) or k + 1 == len(BACK_MM):
+                    raise
+                self.note(f"선 자리가 막혔다: 곧게 물러난다 ({error})")
+
     def give_back(self) -> None:
-        self.ask(PathTo(to=Joints(q_deg=self.hand_joints())))
+        self.path_to(self.hand_joints())
         self.note("도구를 돌려준다")
         self.ask(Lock(reason="도구를 잡고 잠금을 풀어 주세요: 손가락을 모아 놓습니다"))
         self.ask(WaitUnlock())
@@ -696,8 +718,9 @@ class ToolArm:
         goal_mm: float,
         room_of: Callable[[float], float],
         why: list[str] | None = None,
+        far: float = STAND_FAR_MM,
     ) -> Iterator[Stand]:
-        """믿는 끝면 STAND_FAR_MM 앞에 서는 자세를 하나씩 낸다: 표(설계 탑 자리에서 셈한 J6 0° 자세, 짐이 가벼운 차례)의 팔 꼴에
+        """믿는 끝면 far(STAND_FAR_MM이나 `far_mm`) 앞에 서는 자세를 하나씩 낸다: 표(설계 탑 자리에서 셈한 J6 0° 자세, 짐이 가벼운 차례)의 팔 꼴에
         가장 가까운 풀이 가운데, goal_mm 나오게 끝까지 곧게 밀 수 있는 것. 도구를 블록 방향으로 곧게 둔 것이 먼저이고, 팔이 벽이나
         제 몸에 걸리면 조금씩 비튼다 (TWIST_DEG). room_of(비튼 각)는 도구 몸이 닿기까지의 깊이다. 막힌 까닭은 why에 적는다."""
         name = f"{layer:02d}/{index:+d}/{'+' if sign > 0 else '-'}".replace("+0", "0")
@@ -711,14 +734,14 @@ class ToolArm:
             room = room_of(twist)
             to_mm = min(goal_mm + SPARE_MM, room)
             for near, up in shapes:
-                far = tool_pose(self.aimed(frame), -STAND_FAR_MM, up, self.p.block.length, twist)
+                at = tool_pose(self.aimed(frame), -far, up, self.p.block.length, twist)
                 for q in self.robot.ik(
-                    to_bus_pose(Pose.from_matrix(far)), near_deg=near, every=True
+                    to_bus_pose(Pose.from_matrix(at)), near_deg=near, every=True
                 ):
                     turned = max(abs(a - b) for a, b in zip(q, near, strict=True))
                     if turned > SHAPE_DEG or abs(q[5]) > J6_OK_DEG:
                         continue
-                    if not self.stroke(list(q), frame, up, to_mm, twist):
+                    if not self.stroke(list(q), frame, up, to_mm, twist, far):
                         continue
                     stand = Stand(list(q), up, twist, room)
                     stuck = self.stuck(stand, frame, to_mm)
@@ -750,9 +773,17 @@ class ToolArm:
         assert isinstance(checked, Checked)
         return None if checked.passed else (checked.steps[-1].why or "까닭 없음")
 
-    def stroke(self, q: list[float], frame: F, up: int, to_mm: float, twist: float = 0.0) -> bool:
+    def stroke(
+        self,
+        q: list[float],
+        frame: F,
+        up: int,
+        to_mm: float,
+        twist: float = 0.0,
+        far: float = STAND_FAR_MM,
+    ) -> bool:
         """선 자세에서 끝면 안 to_mm까지 곧게 밀어 가는 동안 관절 한계 안의 풀이가 끊기지 않고 이어진다."""
-        last, at = q, -STAND_FAR_MM
+        last, at = q, -far
         while at < to_mm:
             at = min(at + STROKE_STEP_MM, to_mm)
             to = tool_pose(self.aimed(frame), at, up, self.p.block.length, twist)
@@ -764,6 +795,28 @@ class ToolArm:
                 return False
             last = list(found[0])
         return True
+
+    def far_mm(self, frame: F, others: list[F]) -> float:
+        """끝면에서 이만큼 앞에 서고, 민 뒤 이만큼 물러난다: 장면의 도구 상자(높이 73 mm)가 위에 놓여 탑 밖으로 나온 블록(others)에서
+        CLEAR_MM 떨어지게. 진짜 도구는 앞쪽이 가늘어 닿지 않지만, 로봇은 상자로 길을 찾는다 (12-23 리허설 p2: 30 mm만 물러나 상자가 겹친
+        채 서자, 도구를 쥔 채 판이 끝났다)."""
+        d = frame[:3, 0]
+        side = np.cross((0.0, 0.0, 1.0), d)
+        face = self.aimed(frame)[:3, 3] - d * self.half[0]
+        signs = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)], float)
+        high = TOOL_BOX_MM[0] / 2 + CLEAR_MM
+        # 비튼 도구는 뒤로 갈수록 옆으로 나간다
+        wide = TOOL_BOX_MM[1] / 2 + CLEAR_MM + TOOL_LEN_MM * math.sin(math.radians(max(TWIST_DEG)))
+        far = STAND_FAR_MM
+        for T in others:
+            p = (T[:3, 3] + (signs * self.half) @ T[:3, :3].T - face) * 1e3
+            up, across = p[:, 2], p @ side
+            if up.min() > high or up.max() < -high:
+                continue
+            if across.min() > wide or across.max() < -wide:
+                continue
+            far = max(far, CLEAR_MM - float((p @ d).min()))
+        return far
 
     def reach_of(self, layer: int, index: int, sign: int) -> bool:
         name = f"{layer:02d}/{index:+d}/{'+' if sign > 0 else '-'}".replace("+0", "0")
@@ -782,7 +835,7 @@ class ToolArm:
         return (float(np.median(means)) if means else None), why
 
     def push(self, g: _Game, layer: int, index: int, sign: int) -> Attempt:
-        """블록 하나를 민다. 끝나면 끝면에서 STAND_FAR_MM 앞으로 물러나 있고, 본 만큼 믿는 탑과 장면을 고쳤다."""
+        """블록 하나를 민다. 끝나면 끝면에서 `far_mm` 앞으로 물러나 있고, 본 만큼 믿는 탑과 장면을 고쳤다."""
         t0 = time.monotonic()
         a = Attempt(layer, index, sign, "no_pose")
         self.attempts.append(a)
@@ -816,11 +869,12 @@ class ToolArm:
         for _ in range(NEAR_TRIES + 1):
             stand: Stand | None = None
             stuck: list[str] = []
-            for s in self.stands(frame, layer, index, sign, goal, room_of, stuck):
+            far = self.far_mm(frame, others)
+            for s in self.stands(frame, layer, index, sign, goal, room_of, stuck, far=far):
                 if min(goal, s.room_mm) < MIN_GOAL_MM - ahead:
                     continue
                 try:
-                    self.ask(PathTo(to=Joints(q_deg=s.q_deg)))
+                    self.path_to(s.q_deg)
                     stand = s
                     break
                 except Blocked as error:
@@ -848,7 +902,7 @@ class ToolArm:
                 a.verdict, a.why = "blocked", str(error)
                 self.note(f"{where}: 끝면 앞으로 가는 길이 막힘: {error}")
             finally:
-                self.line(frame, -STAND_FAR_MM, stand)
+                self.line(frame, -self.far_mm(frame, others), stand)
             if again is None:
                 break
             self.nudge = again
@@ -1120,7 +1174,16 @@ class ToolArm:
                     update={"pose": Pose.from_matrix(T), "protrusion_mm": out + along * mm}
                 )
             slots.append(b)
-        g.state = g.state.model_copy(update={"slots": slots})
+        # 위에 놓은 블록은 맨 위층에 얹혀 같이 간다
+        seen = (None if adv is None else adv.layer(k) for k in range(g.geom.layers, key[0], -1))
+        ride = next((mm for mm in seen if mm is not None), 0.0)
+        top = list(g.state.top)
+        if abs(ride) >= MOVED_MM:
+            for i, b in enumerate(top):
+                T = b.pose.to_matrix()
+                T[:3, 3] += d * ride * 1e-3
+                top[i] = b.model_copy(update={"pose": Pose.from_matrix(T)})
+        g.state = g.state.model_copy(update={"slots": slots, "top": top})
         self.ask(game_scene(g.state, g.p))
 
     def close(self) -> None:
@@ -1358,7 +1421,7 @@ class Play:
             self.dropped += 1
             return self.dropped < TAKES
         pushed = self.push_some(todo, tries)
-        self.tool.give_back()
+        self.return_tool()
         if pushed is None:
             self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
             return self.result.tries < tries
@@ -1374,6 +1437,11 @@ class Play:
             if g.believed(key) is not None:
                 self.left.append((*key, pushed.sign))
         return True
+
+    def return_tool(self) -> None:
+        """도구를 돌려준다. 길이 막히면 대기 자세로 물러난 뒤 한 번 더 한다: 쥔 채로는 아무것도 이어 갈 수 없다."""
+        if self.one("도구 돌려주기", self.tool.give_back) is None and self.tool.holding:
+            self.tool.give_back()
 
     def pull_left(self, block: tuple[int, int, int]) -> bool:
         """나와 있는 블록을 본 자리로 도구 없이 빼서 놓는다."""
@@ -1856,7 +1924,7 @@ def put_away(tool: ToolArm, g: ToolGame, bot: BusRobot, play: Play) -> None:
     버렸으면(보호 정지, 조종권을 잃음) 움직이지 않는다."""
     try:
         if tool.holding:
-            tool.give_back()
+            play.return_tool()
         if g.hand is not None:
             try:
                 play.back_off()
