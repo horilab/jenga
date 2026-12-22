@@ -12,13 +12,14 @@ from numpy.typing import NDArray
 from tower_place import (  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
     NO_TOUCH_MM,
     REAL_THICKNESS_MM,
+    hover_over,
 )
 
 from horilab_msgs import Pose
 from horilab_robot import ChainStep, Contact, Grip, Line, Margin
 from jenga_skills import TOWER, place_tool
 from jenga_skills.pull import grab_tool
-from jenga_skills.top import HOVER, RETREAT_CLEAR
+from jenga_skills.top import RETREAT_CLEAR
 from jenga_tower import JengaParams, TopSpot, TowerGeometry, Z, moved, push_frame
 
 F = NDArray[np.float64]
@@ -63,4 +64,4 @@ def place_steps(
         Grip(action="release", width_mm=params.extract.open / MM),
         Line(to=Pose.from_matrix(moved(down, -down[:3, 2] * RETREAT_CLEAR)), margins=tower),
     ]
-    return Pose.from_matrix(moved(start_tcp.to_matrix(), Z * HOVER)), steps
+    return hover_over(params, T), steps

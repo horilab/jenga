@@ -509,6 +509,12 @@ def way_back(params: JengaParams, down: Pose, name: str) -> Steps[Pose]:
     raise Blocked(q, f"놓은 뒤 물러날 길이 없다 ({why})")
 
 
+def hover_over(params: JengaParams, T_place: F) -> Pose:
+    """내려놓을 자리(T_place)의 바로 위에 먼저 서는 곳. 표의 출발 자세 위에 서면 그리퍼가 설계한 나옴(35 mm, 14 mm를 묾)만큼 탑에
+    다가가, 실제로 놓을 때보다 2.5 mm 가깝다: 위에 둘을 놓으면 셋째부터 그 차이로 막혔다 (12-23 리허설)."""
+    return Pose.from_matrix(moved(T_place, Z * (params.top.lift + HOVER)))
+
+
 def put_down(
     params: JengaParams,
     spot: TopSpot,
@@ -527,7 +533,7 @@ def put_down(
     T_place = place_tool(spot.T_block, held, start_tcp.to_matrix())
     if T_place is None:
         raise Blocked(go, "놓기 출발 자세의 손가락 쪽이 든 블록과 반대다 (도구 축 둘레 반 바퀴)")
-    hover = Pose.from_matrix(moved(start_tcp.to_matrix(), Z * HOVER))
+    hover = hover_over(params, T_place)
     try:
         yield from ask(PathTo(to=ToPose(pose=hover, near=start_name)), Moved)
     except Blocked:

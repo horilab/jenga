@@ -39,6 +39,7 @@ from horilab_robot import (
     RobotState,
     SceneSet,
     StepChecked,
+    ToPose,
     Unlocked,
     WaitUnlock,
 )
@@ -177,14 +178,27 @@ def test_false_trip_in_the_air_is_not_a_touch() -> None:
     assert drive(tp.touch_down(np.eye(4), None), air.answer) == pytest.approx(-1.0)
 
 
-def place_with(air: Air) -> float | None:
+def place_with(air: Air, start_off_mm: float = 0.0) -> float | None:
     g = game()
+    start = np.eye(4)
+    start[0, 3] = start_off_mm * 1e-3
     spot, eta = next(iter(g.place_options(None, 1)))
     spot = replace(spot, T_block=np.eye(4))
     return drive(
-        tp.put_down(g.p, spot, eta, "블록", np.eye(4), Pose.from_matrix(np.eye(4)), lambda _: None),
+        tp.put_down(g.p, spot, eta, "블록", np.eye(4), Pose.from_matrix(start), lambda _: None),
         air.answer,
     )
+
+
+def test_hand_stands_right_above_the_place_first() -> None:
+    """표의 출발 자세 위에 서면 그리퍼가 실제로 놓을 때보다 탑에 2.5 mm 가까워, 셋째 블록부터 그 차이로 막혔다."""
+    air = Air(1.0)
+    place_with(air, start_off_mm=-2.5)
+    stand = next(q for q in air.log if isinstance(q, PathTo)).to
+    assert isinstance(stand, ToPose)
+    lines = [q.to.xyz_mm for q in air.log if isinstance(q, Line | GuardedLine)]
+    assert stand.pose.xyz_mm[:2] == pytest.approx(lines[1][:2], abs=1e-6)
+    assert stand.pose.xyz_mm[2] > lines[0][2]
 
 
 def test_block_is_let_go_without_pressing_on_it() -> None:
