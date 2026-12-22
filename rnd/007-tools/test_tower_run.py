@@ -43,6 +43,7 @@ from horilab_robot import (
     SceneSet,
     StepChecked,
     Stopped,
+    TakeControl,
     Unlocked,
     WaitUnlock,
     Wake,
@@ -137,7 +138,8 @@ class Palm:
 
     @property
     def state(self):
-        return Space(controller=Space(phase=self.phase))
+        c = Space(phase=self.phase, safety="normal", mode="auto", lock=None)
+        return Space(connected=True, controller=c)
 
     def answer(self, q):
         self.asked.append(q)
@@ -166,7 +168,7 @@ class Palm:
             return Unlocked(t_ms=0)
         if isinstance(q, Lock):
             return Locked(t_ms=0)
-        return Done() if isinstance(q, SceneSet) else Moved(tcp=OVER)
+        return Done() if isinstance(q, SceneSet | TakeControl) else Moved(tcp=OVER)
 
 
 OVER = Pose(xyz_mm=[170.0, 100.0, 260.0], quat_xyzw=[0.5, 0.5, 0.5, 0.5])
@@ -179,7 +181,10 @@ def switched_off(bot: Any, hand: str | None = None, pending: Any = None) -> list
     g.hand, g.pending = hand, pending
     said: list[str] = []
     tool: Any = Space(on=False, holding=False, note=said.append, bot=bot, robot=bot)
+    tool.waiting, tool.stopping = lambda: False, lambda: True
+    tool.gripped = lambda: "블록" if bot.holding else None
     play = pt.Play(g, tool, lambda steps: run(steps, bot.answer))
+    play.woke = True
     pt.put_away(tool, bot, play)
     bot.said = said
     return [q.action if isinstance(q, Grip) else type(q).__name__ for q in bot.asked]

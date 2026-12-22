@@ -47,6 +47,7 @@ from numpy.typing import NDArray
 sys.path.insert(0, str(Path(__file__).parent))
 
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import resume  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
@@ -264,9 +265,20 @@ CUT_SHORT = ("blocked", "guard", "blind")
 BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
-"""판 폴더에 이 파일이 생기면 팔을 움직이기 시작한다 (`--gate`): 모듈을 미리 띄워 두고, 사용자가 시작하자고 하면 만든다"""
+"""판 폴더에 이 파일이 생기면 팔을 움직이기 시작한다 (`--gate`): 모듈을 미리 띄워 두고, 사용자가 시작하자고 하면 만든다. 앞 판이 남긴 것이
+있으면 (`resume`) 탑을 둘러보지 않고 거기서 이어 간다"""
+FRESH_FILE = "fresh"
+"""GO_FILE과 같지만 처음부터 본다: 탑을 새로 쌓았거나 옮겼을 때 만든다"""
 STOP_FILE = "stop"
 """판 폴더에 이 파일이 생기면 하던 것을 접고 (쥔 도구나 블록은 사람에게 돌려주고) 쉬는 자세로 가 토크를 끄고 끝난다"""
+
+
+POLL_S = 0.2
+"""사람이 풀거나 말하기를 기다리며 로봇 상태와 파일을 보는 사이 [s]"""
+STOP_S = 0.5
+"""팔이 선 뒤 그 상태가 올 때까지 [s]"""
+RISES = 2
+"""판 도중에 팔이 서면(보호 정지, 사람이 멈춤을 누름) 사람이 푼 뒤 이만큼까지 이어 간다"""
 
 
 def down_pose(x: float, y: float, z: float, yaw_deg: float) -> F:
@@ -446,8 +458,6 @@ class ToolArm:
         """미는 쪽(축) → 앞에서 배운 옮길 양. 같은 면에서는 비슷하게 틀리므로 다음 블록은 여기서 시작한다"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
-        self.changed: Callable[[], None] = lambda: None
-        """도구를 물거나 놓았을 때 부른다: 이어받을 것을 적는다 (`resume`)"""
         self.saved = 0
         self.notes: list[str] = []
         self.attempts: list[Attempt] = []
@@ -489,6 +499,24 @@ class ToolArm:
         """사람 확인 잠금이 걸려 있다: 사람이 아직 누르지 않았다."""
         return self.robot.state.controller.lock is not None
 
+    def unlock(self) -> None:
+        """남은 잠금을 사람이 풀기를 기다린다: 사람을 기다리다 죽은 판이 남겼거나, 사람이 멈춤을 눌러 걸렸다. 잠긴 채로는 로봇이 아무 움직임도
+        받지 않는다."""
+        reason = self.robot.state.controller.lock.reason
+        self.note(
+            f"남은 잠금을 풀기를 기다린다 ({reason}): 물리지 않은 도구가 손가락에 걸려 있으면 먼저 뺀다"
+        )
+        self.ask(Lock(reason=TAKE_OFF))
+        self.ask(WaitUnlock())
+
+    def gripped(self) -> str | None:
+        """컨트롤러가 쥐고 있다고 아는 것: 벌려 문 것은 도구(TOOL), 오므려 문 것은 블록(TOWER)이다."""
+        gripper = self.robot.state.controller.gripper
+        held = None if gripper is None else gripper.held
+        if held is None:
+            return None
+        return TOOL if held.outward else TOWER
+
     def careful(self, answer: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """마지막 울타리: 어느 길로 왔든, 도구가 손가락에 있으면 사람에게 돌려준 뒤에만 손가락을 모으거나 쉬러 간다. 12-22 실물 판은 못
         물었다고 보고 손가락부터 모아 도구를 떨어뜨렸다."""
@@ -529,7 +557,6 @@ class ToolArm:
             self.ask(WaitUnlock())
             self.may_quit()
             self.on = True
-            self.changed()
             g = self.ask(Grip(action="expand", width_mm=EXPAND_MM))
             assert isinstance(g, Gripped)
             # 폭은 적기만 한다: 셈한 폭은 재지 않은 값이라 쥔 것을 놓는 까닭으로 쓰지 않는다 (12-13)
@@ -644,6 +671,11 @@ class ToolArm:
         if self.on:
             self.loosen("도구를 돌려준다")
         self.slip_off()
+        self.forget()
+
+    def forget(self) -> None:
+        """도구가 손을 떠났다: 장면에서도 뺀다."""
+        self.on = False
         if self.holding:
             self.ask(Detach(name=TOOL, group="flex"))
             self.ask(SceneSet(group="flex"))
@@ -660,7 +692,6 @@ class ToolArm:
         finally:
             self.caught = False
         self.on = False
-        self.changed()
         if self.world is not None:
             self.world.tip = None
 
@@ -1388,11 +1419,19 @@ class Play:
     차례는 가장 어려운 일부터다 (2026-12-22): 실물 판 열하나가 앞 단계에서 끝나 "탑에서 빼서 위에 놓기"는 한 번도 해 보지 못했다. 사람이
     반쯤 밀어 둔 블록이 있으면 도구 없이 그것부터 빼서 놓는다. 한 블록에서 막힌 것은 그 블록만 접고 이어 간다 (`one`)."""
 
-    def __init__(self, g: ToolGame, tool: ToolArm, run: Callable[[Steps[Any]], Any]) -> None:
+    def __init__(
+        self,
+        g: ToolGame,
+        tool: ToolArm,
+        run: Callable[[Steps[Any]], Any],
+        poses: Mapping[str, Sequence[float]] | None = None,
+    ) -> None:
         self.g = g
         self.tool = tool
         self.run = run
         """게임의 단계 생성기를 끝까지 돌린다 (물음마다 moves.jsonl에 남는다)"""
+        self.poses = poses or {}
+        """로봇 모듈에 넣을 응용 자세 (자세 표)"""
         self.result = Result()
         self.stuck: set[tuple[int, int]] = set()
         """밀어 보았지만 다 나오지 않았거나, 밀어 냈지만 못 뺀 블록: 도구로 다시 밀지 않는다"""
@@ -1410,6 +1449,31 @@ class Play:
         """나와 있는 것을 본 적이 있는 블록: 다음 장에서 안 보여도 뺄 때까지 잊지 않는다"""
         self.laid: dict[str, Pose] = {}
         """위에 놓은 블록과 놓은 자리"""
+        self.mine: set[tuple[int, int]] = set()
+        """도구를 대 본 블록: 나와 있으면 로봇이 민 것이다"""
+        self.pushing: tuple[int, int] | None = None
+        """도구가 지금 미는 블록"""
+        self.looked = False
+        """탑을 한 번은 봤다 (앞 판이 본 것을 이어받았어도)"""
+        self.clean = False
+        """마지막으로 본 뒤 탑을 건드리지 않았다: 다시 둘러보지 않는다"""
+        self.woke = False
+        """이 프로그램이 팔을 일으켰다: 손에 든 것을 안다"""
+        self.leaving = False
+        """판을 마치고 치우는 중이다: 끄기 신호가 와 있어도 마저 한다"""
+
+    def cut_off(self) -> None:
+        """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
+        if self.pushing is not None:
+            self.mine.add(self.pushing)
+            self.result.tries += 1
+            self.pushing, self.clean, self.g.hunting = None, False, True
+
+    def again(self) -> None:
+        """다 둔 판에 이어 새 판을 둔다: 탑은 그대로 알고, 세는 것만 새로 한다."""
+        self.result = Result()
+        self.fails.clear()
+        self.stuck.clear()
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
@@ -1449,6 +1513,7 @@ class Play:
             yield from g.accept(seen)
 
         self.run(steps())
+        self.clean = True
         self.seen_drift = g.top_drift()
         self.count_fallen(getattr(g, "fell", []))
         stacked = getattr(g, "stacked", None)
@@ -1483,7 +1548,7 @@ class Play:
         shift = self.run(g.recheck())
         ours = float(np.linalg.norm(g.top_drift() - self.seen_drift)) * 1e3
         if shift is not None and shift[0] <= BUMPED_MM + ours and shift[1] <= BUMPED_DEG:
-            self.seen_drift = g.top_drift()
+            self.clean, self.seen_drift = True, g.top_drift()
             dragged = f", 밀며 위층이 {ours:.1f} mm 끌려감" if ours > MOVED_MM else ""
             self.tool.note(
                 f"탑은 그대로다 (다시 본 차 {shift[0]:.1f} mm, {shift[1]:.1f}°{dragged}): 밀며 잰 자리로 뺀다"
@@ -1503,8 +1568,71 @@ class Play:
             g.state = g.state.model_copy(update={"slots": slots})
             self.tool.ask(game_scene(g.state, g.p))
 
+    def rise(self) -> None:
+        """팔이 어떤 채로 남아 있든 대기 자세까지 간다: 처음 일어날 때, 끊긴 판을 이을 때, 판 도중에 팔이 선 뒤가 다 여기다. 사람이 풀 것(보호
+        정지, 잠금)을 기다리고, 탑을 알면 장면에 먼저 넣고, 손에 남은 것은 사람에게 건넨다."""
+        g, tool = self.g, self.tool
+        bot, robot = tool.bot, tool.robot
+        settled(robot, tool.note, lambda: tool.stopping() and not self.leaving)
+        bot.answer(TakeControl())
+        if not self.woke:
+            for name, q_deg in self.poses.items():
+                robot.pose_set(name, list(q_deg))
+        if self.looked and not g.tower_scene:
+            self.run(g.take_up())
+        if tool.waiting():
+            tool.unlock()
+        if robot.state.controller.phase == "off":  # 토크가 꺼진 손에는 아무것도 없다
+            tool.forget()
+            self.sort_hand()
+            g.pending = None
+            wake_up(bot, robot, tool.note)
+            self.woke = True
+            return
+        held = tool.gripped()
+        if tool.on or held == TOOL:
+            self.take_back(held == TOOL)
+        elif held is not None and not self.woke:
+            # 앞 판이 문 블록이 다 빠졌는지, 아직 탑 속인지 모르고, 장면에도 없다: 움직이기 전에 사람이 받는다
+            self.run(self.hand_block(here=True))
+        self.back_off()
+        self.woke = True
+
+    def take_back(self, sure: bool) -> None:
+        """손가락에 남은 도구를 사람에게 돌려준다. sure: 컨트롤러도 쥐고 있다고 안다. 아니면 물려 있는지 모르므로 움직이지 않고 그 자리에서
+        건넨다 (손가락을 모으다 선 때도 그렇다). 탑을 몰라 장면에 없을 때도 같다."""
+        tool = self.tool
+        tool.on = True
+        if sure and self.looked and not tool.holding:
+            try:
+                tool.attach()
+            except (Blocked, Refused) as error:
+                tool.note(f"도구를 장면에 못 붙였다: 여기서 돌려준다 ({error})")
+        if sure and tool.holding:
+            self.return_tool()
+        else:
+            tool.hand_over()
+
+    def go_on(self, tries: int, blocks: int) -> None:
+        """일어나 판을 끝까지 둔다. 도중에 팔이 서면 (보호 정지, 사람이 멈춤을 누름) 끝내지 않고, 사람이 푼 뒤 그 자리에서 이어 간다. 전에는
+        프로그램이 끝나 팔이 토크를 켠 채 섰고, 다시 띄우면 탑부터 다시 봤다."""
+        for k in count(1):
+            try:
+                self.rise()
+                self.play(tries, blocks)
+                return
+            except Stopped as error:
+                why = f"팔이 섰다: {error}"
+                self.tool.note(why)
+                self.result.trouble.append(why)
+                if k > RISES or error.cause == "takeover":
+                    raise
+                self.cut_off()
+                self.clean = False  # 탑이 밀렸을 수 있다
+                time.sleep(STOP_S)
+
     def play(self, tries: int, blocks: int) -> None:
-        """나와 있는 블록을 다 빼서 놓은 뒤, 도구로 민 블록을 blocks개 위에 놓거나 tries번 밀어 볼 때까지."""
+        """나와 있는 블록을 다 빼서 놓은 뒤, 도구로 민 블록을 blocks개 위에 놓거나 tries번 밀어 볼 때까지. 탑은 처음과, 건드린 뒤에만 본다."""
         g = self.g
 
         def start() -> Steps[None]:
@@ -1513,25 +1641,26 @@ class Play:
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
-        looked, blind = False, 0
+        blind = 0
         while True:
-            if self.one("둘러보기", self.look) is None and not looked:
+            known = self.looked and self.clean
+            if not known and self.one("둘러보기", self.look) is None and not self.looked:
                 blind += 1
                 if blind == LOOKS:
                     return  # 탑을 한 번도 못 봤다
                 continue
-            looked = True
+            self.looked = True
             self.new_turn()
             ready = self.ready()
             if ready:
                 name = f"{ready[0][0]}층 {ready[0][1]:+d}"
-                self.one(name, lambda block=ready[0]: self.pull_left(block))
                 # 두 곳에서 찾는 것은 처음과, 알던 것을 다 뺀 뒤(가려 있던 것이 드러난다)뿐이다
                 self.g.hunting = len(ready) == 1
+                self.one(name, lambda block=ready[0]: self.pull_left(block))
                 continue
             self.g.hunting = False
-            mine = [n for n in self.result.placed if n not in self.result.given]
-            need = blocks - len(mine)
+            own = [n for n in self.result.placed if n not in self.result.given]
+            need = blocks - len(own)
             if self.result.tries >= tries or need <= 0 or not self.tool_turn(tries, need):
                 return
 
@@ -1603,7 +1732,7 @@ class Play:
         self.known.update({b[:2]: b for b in seen})
         for layer, index, _ in seen:
             name = f"{layer}층 {index:+d}"
-            if slot_name(layer, index) not in self.result.pushed and name not in self.result.given:
+            if (layer, index) not in self.mine and name not in self.result.given:
                 self.result.given.append(name)
         before = {b[:2]: b for b in [*self.known.values(), *self.left]}
         more = [b for k, b in before.items() if k not in keys and self.g.believed(k) is not None]
@@ -1717,7 +1846,10 @@ class Play:
             if g.engine.attempts_left(g.turn) <= 1:
                 g.turn = Turn("robot")  # 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
             before = len(self.tool.attempts)
+            self.clean, self.pushing = False, key
+            self.mine.add(key)
             a = self.one(f"{name} 밀기", lambda b=block: self.tool.push(g, *b))
+            self.pushing = None
             tried = any(t.steps for t in self.tool.attempts[before:])
             self.result.tries += tried
             verdict = a.verdict if isinstance(a, Attempt) else "blocked"
@@ -1749,6 +1881,7 @@ class Play:
         제자리에 풀어 놓고 물러난 뒤에 다음을 해 본다. 놓을 자리는 실제로 문 자리로 셈하므로, 놓기를 마칠 때까지 그 값을 둔다."""
         g, tool = self.g, self.tool
         assert g.pending is not None
+        self.clean = False
         pending, blocked = g.pending, set(g.grab_blocked)
         for mm in GRIP_FROM_END_MM:
             g.p = pull_at(grip_at(g.p, mm), g.out_mm(*pending))
@@ -1790,16 +1923,17 @@ class Play:
             return False
         return True
 
-    def hand_block(self) -> Steps[None]:
-        """든 블록을 대기 자세에서 사람에게 건넨다."""
+    def hand_block(self, here: bool = False) -> Steps[None]:
+        """든 블록을 대기 자세에서 사람에게 건넨다. here면 선 자리에서 건넨다: 장면에 없는 블록을 든 채로는 움직이지 않는다."""
         g = self.g
-        assert g.hand is not None
-        yield from go_wait()
+        if not here:
+            yield from go_wait()
         self.tool.note("든 블록을 건넨다: 손으로 받쳐 쥐기를 기다린다")
         yield from g.lock(HAND_BLOCK)
         yield from ask(WaitUnlock(), Unlocked)
         yield from ask(Grip(action="release", width_mm=g.p.extract.open * 1e3), Gripped)
-        yield from ask(Detach(name=g.hand, group=TOWER), Done)
+        if (name := self.tool.bot.held) is not None:
+            yield from ask(Detach(name=name, group=TOWER), Done)
         g.hand = g.held = None
         # 뗀 블록은 장면에서 손가락 둘레에 남는다: 그대로 두면 거기서는 어느 길도 시작하지 못한다
         yield from ask(game_scene(g.state, g.p), Done)
@@ -1966,6 +2100,44 @@ def stop_when(file: Path, stopping: threading.Event, every_s: float = 0.2) -> No
             stopping.set()
 
 
+def unready(state: Any) -> str:
+    """팔을 움직일 수 없는 까닭 (없으면 빈 글)."""
+    if state is None or state.controller is None or not state.connected:
+        return "로봇 상태가 오지 않는다"
+    c = state.controller
+    if c.safety != "normal":
+        why = "" if c.reason is None else f" ({c.reason.detail})"
+        return f"보호 정지다{why}. 게임패드 A를 1초 눌러 푼다"
+    if c.mode != "auto":
+        return "수동 모드다. 자동으로 되돌리기를 기다린다"
+    if c.phase not in ("off", "ready"):
+        return f"일어나거나 쉬러 가는 중이다 ({c.phase})"
+    return ""
+
+
+def settled(robot: Any, say: Callable[[str], None], quit: Callable[[], bool]) -> None:
+    """팔이 움직일 수 있을 때까지 기다리며 까닭을 말한다. 보호 정지는 사람이 풀고, 그때 수동이 된 모드도 되돌려야 한다 (horibot arm.rs의
+    trip): 그 전에 움직이라고 하면 거절된다."""
+    told = ""
+    while why := unready(robot.state):
+        if why != told:
+            say(f"팔을 움직일 수 없다: {why}")
+            told = why
+        if quit():
+            raise Interrupted("끄기 신호")
+        time.sleep(POLL_S)
+
+
+def wait_word(run_dir: Path, stopping: threading.Event, every_s: float = POLL_S) -> str:
+    """판 폴더에 생기는 말(파일)을 기다린다: 시작(GO_FILE), 처음부터 시작(FRESH_FILE), 그만두기(STOP_FILE나 끄기 신호)."""
+    while True:
+        for word in (STOP_FILE, FRESH_FILE, GO_FILE):
+            if (run_dir / word).exists():
+                return word
+        if stopping.wait(every_s):
+            return STOP_FILE
+
+
 def wake_up(bot: BusRobot, robot: Any, say: Callable[[str], None]) -> None:
     """대기 자세로 일어난다. 갈 곳을 꼭 준다: 주지 않으면 준비 자세로 가고, 거기서는 손목 카메라가 탑 자리 위에 온다 (12-17에
     닿았다). 이미 일어나 있으면 길을 찾아 간다."""
@@ -2001,7 +2173,12 @@ def main() -> int:
     ap.add_argument(
         "--gate",
         action="store_true",
-        help=f"모듈을 띄워 둔 채 판 폴더에 {GO_FILE} 파일이 생길 때까지 팔을 움직이지 않는다",
+        help=f"모듈을 띄워 둔 채 판 폴더에 {GO_FILE}나 {FRESH_FILE} 파일이 생길 때까지 팔을 움직이지 않는다",
+    )
+    ap.add_argument(
+        "--resume",
+        action="store_true",
+        help="앞 판이 남긴 것이 있으면 이어서 한다 (--gate면 늘 그렇다)",
     )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument("--slips", default="", help='리허설: 자리마다 미끄러지는 휨 [mm] "12/0:4"')
@@ -2097,12 +2274,20 @@ def main() -> int:
         threading.Thread(
             target=stop_when, args=(run_dir / STOP_FILE, m.stopping), daemon=True
         ).start()
+        found = resume.latest(run_dir, time.time()) if args.gate or args.resume else None
+        saved = None if found is None else found[1]
+        fresh = False
         if args.gate:
-            go = run_dir / GO_FILE
-            print(f"준비됐다: 시작 말을 기다린다 ({go}, 그만두기는 {STOP_FILE})", flush=True)
-            while not go.exists():
-                if m.stopping.wait(0.2):
-                    return 0
+            print(f"{GO_FILE}: {'처음부터 한다' if saved is None else saved.told()}", flush=True)
+            print(
+                f"준비됐다: 시작 말을 기다린다 ({run_dir / GO_FILE}, 탑을 새로 쌓았으면 {FRESH_FILE},"
+                f" 그만두기는 {STOP_FILE})",
+                flush=True,
+            )
+            word = wait_word(run_dir, m.stopping)
+            if word == STOP_FILE:
+                return 0
+            fresh = word == FRESH_FILE
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
             faults = Faults(args.faults, say)
@@ -2116,10 +2301,6 @@ def main() -> int:
             if args.rehearse is not None:
                 bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
             bot.answer = asked_again(bot.answer, say)  # type: ignore[method-assign]
-            bot.answer(TakeControl())
-            for name, q_deg in table.poses_deg.items():
-                robot.pose_set(name, list(q_deg))
-            wake_up(bot, robot, say)
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
             real = QuickAnswers(m.session, m.app, bot, robot, table, params, screen)
@@ -2182,10 +2363,23 @@ def main() -> int:
                 executor = Executor(
                     watched(aim, tool), record=record, clock=m.clock, stopping=m.stopping
                 )
-                play = Play(g, tool, executor.run)
+                play = Play(g, tool, executor.run, table.poses_deg)
+                keeper = resume.Keeper(run_dir, g, play, tool)
+                bot.answer = keeper.before(bot.answer)  # type: ignore[method-assign]
                 try:
-                    play.play(args.tries, args.blocks)
-                    ended = "played"
+                    now = robot.wait_state(lambda s: s.controller is not None, WAIT_S).controller
+                    up = now is not None and now.phase != "off"
+                    if saved is not None and (up or not fresh):
+                        resume.carry_on(saved, g, play, tool)
+                        say(f"이어서 한다: {saved.told()}")
+                    keeper.save()
+                    if fresh and up:
+                        # 새로 쌓은 탑이지만 팔이 서 있다: 앞 판이 본 탑을 피해 치우기만 한다
+                        say("팔이 서 있어 먼저 치운다: 다시 띄우면 처음부터 한다")
+                        ended = resume.CLEARED
+                    else:
+                        play.go_on(args.tries, args.blocks)
+                        ended = "played"
                     m.stop_reason = (
                         f"끝: 시도 {play.result.tries}번, 밀어 냄 {play.result.pushed},"
                         f" 뺌 {play.result.extracted}, 위에 놓음 {play.result.placed}"
@@ -2202,6 +2396,7 @@ def main() -> int:
                     try:
                         put_away(tool, bot, play)
                     finally:
+                        keeper.save(ended)
                         if hand is not None:
                             tool.note(f"[참] 도구를 떨어뜨린 것 {len(hand.drops)}번 {hand.drops}")
                         tool.note(f"결과: {asdict(play.result)}, 탑 위 {len(g.state.top)}개")
@@ -2217,22 +2412,30 @@ def main() -> int:
 
 def put_away(tool: ToolArm, bot: BusRobot, play: Play) -> None:
     """판을 마치거나 막혀 멈춘 뒤: 도구를 쥐었으면 돌려주고, 든 블록은 사람에게 건넨 뒤 쉬는 자세로 가 토크를 끈다. 실물 컨트롤러는 무엇을 쥔
-    채로는 쉬러 가지 않는다. 하나가 틀어져도 나머지는 한다. 팔이 서 버렸으면(보호 정지, 조종권을 잃음) 움직이지 않는다."""
-    if tool.robot.state.controller.phase == "off":
+    채로는 쉬러 가지 않는다. 하나가 틀어져도 나머지는 한다. 팔이 섰으면(보호 정지) 사람이 풀기를 기다려 다시 한다: 여기서 끝나면 팔이 토크를
+    켠 채 서 있다."""
+    state = tool.robot.state
+    if state is None or state.controller is None or state.controller.phase == "off":
         return  # 일어난 적이 없다
+    play.leaving = True
 
     def rest() -> None:
         persist(lambda: bot.answer(Rest()), tool.note)
 
-    rested = False
-    for do in (play.return_tool, play.back_off, rest):
-        try:
-            do()
-            rested = do is rest
-        except Exception as error:
-            tool.note(f"치우기 막힘: {type(error).__name__} {error}")
-            if isinstance(error, Stopped):
-                break
+    rested, stopped = False, True
+    for _ in range(1 + RISES):
+        if not stopped:
+            break
+        stopped = False
+        for do in (play.rise, rest):
+            try:
+                do()
+                rested = do is rest
+            except Exception as error:
+                tool.note(f"치우기 막힘: {type(error).__name__} {error}")
+                if stopped := isinstance(error, Stopped):
+                    time.sleep(STOP_S)
+                    break
     tool.note("쉬는 자세" if rested else "치우기 막힘: 팔이 선 채다 (토크가 켜져 있다)")
 
 

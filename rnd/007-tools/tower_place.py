@@ -423,13 +423,16 @@ class ToolGame(_Game):
         complete: bool | None = None,
     ) -> Steps[None]:
         yield from super().accept(self.steady(state), drop, complete)
-        # 미는 것은 손가락이 아니라 도구다: 손가락으로 미는 자세가 이 탑 자리에 없어도, 물어 빼는 자세가 있으면 밀 수 있는 쪽으로
-        # 둔다 (도구로 설 수 있는지는 `ToolArm.stands`가 그 자리에서 로봇에 묻는다)
+        self.push_by_tool()
+        self.state = self.without_ghosts(self.leveled(self.state))
+        yield from ask(game_scene(self.state, self.p), Done)
+
+    def push_by_tool(self) -> None:
+        """미는 것은 손가락이 아니라 도구다: 손가락으로 미는 자세가 이 탑 자리에 없어도, 물어 빼는 자세가 있으면 밀 수 있는 쪽으로 둔다
+        (도구로 설 수 있는지는 `ToolArm.stands`가 그 자리에서 로봇에 묻는다)."""
         ways = frozenset((layer, index, sign) for layer, index, sign, _ in self.reach.grab)
         if not ways <= self.reach.push:
             self.reach = replace(self.reach, push=self.reach.push | ways)
-        self.state = self.without_ghosts(self.leveled(self.state))
-        yield from ask(game_scene(self.state, self.p), Done)
 
     def without_ghosts(self, state: TowerState) -> TowerState:
         """다른 블록 속에 든 "떨어진 블록"과 "위에 놓인 블록"을 뺀다: 그대로 두면 장면에서 빼는 길과 미는 길을 막고, 위에 놓은 수를 더
@@ -576,6 +579,11 @@ class ToolGame(_Game):
                 return
             except Blocked as error:
                 self.say(f"드는 길이 막힘 ({up / MM:.0f} mm): {error}")
+
+    def take_up(self) -> Steps[None]:
+        """앞 판이 본 탑으로 이어 간다 (`resume`): 둘러보지 않고 장면에 넣는다."""
+        yield from ask(game_scene(self.state, self.p), Done)
+        self.tower_scene = True
 
     # ---- 나와 있는 블록 (`QuickGame`이 깊이로 채운다) ----
 

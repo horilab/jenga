@@ -210,16 +210,26 @@ class QuickGame(ToolGame):
         seen = observe(self.state, tower_state(self.geom, self.p, blocks, self.t_ms))
         yield from ask(game_scene(believe(self.state, seen), self.p), Done)
         self.tower_scene = True
-        x, y = found.place.center
+        yield from self.fit_poses(found.place)
+
+    def fit_poses(self, place: TowerPlace) -> Steps[None]:
+        """응용 자세를 그 탑 자리로 옮긴다."""
+        x, y = place.center
         placed = yield from ask(
-            PlaceTower(center_mm=[x / MM, y / MM], yaw_deg=math.degrees(found.place.yaw)),
-            TowerPlaced,
+            PlaceTower(center_mm=[x / MM, y / MM], yaw_deg=math.degrees(place.yaw)), TowerPlaced
         )
         # 탑에 맞춰 옮기지 못한 보기 자세는 표의 자세 그대로 쓴다: 탑이 25 mm 옆에 있어도 거기서 다 보인다 (12-22 실물 판 1의 둘레/03)
         views = [n for n in placed.dropped if n in self.reach.tour]
         self.reach = Reach.from_names([*placed.kept, *views])
         self.tcps = {}
         self._spots = None
+
+    def take_up(self) -> Steps[None]:
+        """앞 판이 본 탑을 장면에 넣고, 응용 자세를 그 자리로 옮긴다."""
+        yield from super().take_up()
+        yield from self.fit_poses(self.p.tower)
+        yield from self.tool_poses()
+        self.push_by_tool()
 
     def accept(self, state: TowerState, drop=frozenset(), complete=None) -> Steps[None]:
         yield from super().accept(state, drop, complete)
