@@ -341,14 +341,35 @@ class ToolGame(_Game):
         return float(d @ self.geom.axis(layer)) * sign / MM
 
     def step_back(self, mm: float) -> Steps[None]:
-        """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록에 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다."""
+        """선 자리에서 도구 축 뒤로 곧게 물러난다. 손가락 둘레의 블록이나 쥔 블록이 닿아 있어도 나올 수 있게 탑에 닿는 것을 허락한다."""
         state = yield from ask(ReadState(), RobotState)
         if state.tcp is None:
             return
         T = state.tcp.to_matrix()
         back = Pose.from_matrix(moved(T, -T[:3, 2] * mm * MM))
         touching = [Contact(part="fingers", other=TOWER)]
+        if state.holding:
+            touching.append(Contact(part="held", other=TOWER))
         yield from ask(Line(to=back, speed_mm_s=20.0, allowed=touching, exit_to=back), Moved)
+
+    def lift_off(self) -> Steps[None]:
+        """쥔 블록을 선 자리에서 곧게 위로 든다: 블록이 탑에 닿아 있으면 거기서는 어떤 길도 시작하지 못한다 (12-22 리허설: 닿은 뒤 한
+        번 막히자 블록을 쥔 채 섰다). 막히면 덜 들어 본다. 쥔 것이 없으면 아무것도 하지 않는다."""
+        for up in (self.p.top.lift, self.p.top.lift / 2):
+            state = yield from ask(ReadState(), RobotState)
+            if not state.holding or state.tcp is None:
+                return
+            to = Pose.from_matrix(moved(state.tcp.to_matrix(), Z * up))
+            touching = [Contact(part="held", other=TOWER)]
+            margins = [Margin(other=TOWER, mm=0.5)]
+            try:
+                yield from ask(
+                    Line(to=to, speed_mm_s=20.0, allowed=touching, margins=margins, exit_to=to),
+                    Moved,
+                )
+                return
+            except Blocked as error:
+                self.say(f"드는 길이 막힘 ({up / MM:.0f} mm): {error}")
 
     # ---- 나와 있는 블록 (`QuickGame`이 깊이로 채운다) ----
 
@@ -430,6 +451,8 @@ class ToolGame(_Game):
                         raise  # 놓은 뒤 물러나다 막혔다: 손가락이 블록에 걸린 채라 사람이 본다
                     self.report.blocked.append(f"놓기 {where}: {error}")
                     self.say(self.report.blocked[-1])
+                    if isinstance(error.during, Line | GuardedLine):
+                        yield from self.lift_off()
                     continue
                 felt = "못 느낌" if touch is None else f"셈한 높이에서 {touch:+.1f} mm"
                 self.say(f"놓기 {where}: 닿음 {felt}")

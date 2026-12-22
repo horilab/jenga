@@ -29,6 +29,7 @@ from horilab_robot import (
     Stopped,
     Wake,
 )
+from horilab_runtime import Interrupted
 
 BROKEN = "상태를 읽지 못했다: j1: 서보 1: 응답이 깨졌다"
 """12-22 22:56:36 실물 컨트롤러의 답"""
@@ -90,6 +91,31 @@ def test_rest_is_asked_again_too(monkeypatch: pytest.MonkeyPatch) -> None:
     bot: Any = Sleepy(broken=1, phase="ready")
     pt.persist(lambda: bot.answer(Rest()), lambda _: None)
     assert [type(q) for q in bot.asked] == [Rest] * 2
+
+
+def test_one_broken_reply_in_the_middle_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """일어나기만이 아니라 어느 움직임이든 서보 답 하나로 접지 않는다: 받지 않은 것은 움직이지 않은 것이다."""
+    monkeypatch.setattr(pt, "AGAIN_S", 0.0)
+    bot: Any = Sleepy(broken=1, phase="ready")
+    said: list[str] = []
+    q: Any = Line.model_construct(to=None)
+    assert isinstance(pt.asked_again(bot.answer, said.append)(q), Moved)
+    assert bot.asked == [q, q] and len(said) == 1
+
+
+def test_run_switched_off_with_a_block_in_hand_goes_to_rest() -> None:
+    """끄는 중에는 사람을 기다리지 않는다: 블록을 쥔 채라도 탑에서 들어 올리고 쉬는 자세로 간다. 전에는 쥔 채 서서 토크가 켜져 있었다."""
+    bot: Any = Sleepy(broken=0, phase="ready")
+
+    def lift() -> Any:
+        yield Line.model_construct(to=None)
+
+    def back_off() -> None:
+        raise Interrupted("끄기 신호")
+
+    tool: Any = Space(holding=False, note=lambda _: None)
+    pt.put_away(tool, Space(hand="블록", lift_off=lift), bot, Space(back_off=back_off))  # type: ignore[arg-type]
+    assert [type(q) for q in bot.asked] == [Line, PathTo, Rest]
 
 
 class Hunt(pt.Play):

@@ -33,6 +33,8 @@ from horilab_robot import (
     Guarded,
     GuardedLine,
     Line,
+    Lock,
+    Locked,
     Moved,
     PathTo,
     ReadState,
@@ -542,6 +544,73 @@ def test_block_is_put_back_when_the_way_out_is_blocked_after_the_grip() -> None:
     T = g.geom.axis(11)
     along = [float(np.asarray(q.to.xyz_mm) @ T) for q in grabs if isinstance(q, Line)]
     assert len(along) == 2 and along[0] - along[1] == pytest.approx(5.0, abs=0.01)
+
+
+class Sticky(Arm):
+    """내려가다 touch_mm 높이에서 닿는 로봇. 쥔 블록이 탑에 닿아 있으면 컨트롤러처럼 탑에 닿는 것을 허락한 직선만 지난다. 닿은 뒤 첫
+    움직임은 한 번 막힌다 (12-22 리허설 d3)."""
+
+    def __init__(self, g: tp.ToolGame) -> None:
+        super().__init__()
+        self.holding = True
+        self.stuck = 1
+        self.touching = False
+
+    def answer(self, q):
+        self.log.append(q)
+        if isinstance(q, GuardedLine):
+            self.tcp, self.touching = q.to, True
+            return Guarded(tcp=q.to, tripped=True)
+        if isinstance(q, PathTo | Line) and self.touching:
+            held = isinstance(q, Line) and any(c.part == "held" for c in q.allowed)
+            if not held:
+                raise Blocked(q, "시작 자세가 막혔다: 쥔 블록 ↔ 탑 (겹쳤다)")
+            if self.stuck:
+                self.stuck -= 1
+                raise Blocked(q, "일부러 막음")
+        if isinstance(q, Line):
+            self.touching = self.holding and q.to.xyz_mm[2] <= self.tcp.xyz_mm[2]
+            self.tcp = q.to
+            return Moved(tcp=q.to)
+        if isinstance(q, Chain):
+            return Checked(passed=True, steps=[StepChecked(ok=True)] * len(q.steps))
+        if isinstance(q, Lock):
+            return Locked(t_ms=0)
+        if isinstance(q, WaitUnlock):
+            return Unlocked(t_ms=0)
+        if isinstance(q, Grip) and q.action == "release":
+            self.touching = False
+        self.log.pop()
+        return super().answer(q)
+
+
+def holding_game() -> tp.ToolGame:
+    """블록을 쥐었고, 어느 놓기 출발 자세로도 놓을 수 있는 게임."""
+    g = game()
+    g.hand, g.held, g.eta = "블록", np.eye(4), 1
+    g.tcps = {
+        tp.place_start(s.layer, s.index, s.sign, e): Pose.from_matrix(s.T_block)
+        for s, e in g.place_options(None, 1)
+    }
+    return g
+
+
+def test_block_that_touched_the_tower_is_lifted_before_the_next_place() -> None:
+    """닿은 채로는 어떤 길도 시작하지 못한다: 들지 않고 다음 자리를 찾으면 다 막히고, 판이 블록을 쥔 채 섰다."""
+    g = holding_game()
+    g.end_turn = lambda: iter(())  # type: ignore[method-assign, assignment]
+    arm = Sticky(g)
+    run(g.place(), arm.answer)
+    assert g.hand is None and g.move.placed is not None and not arm.holding
+
+
+def test_block_in_hand_is_lifted_and_handed_over_when_the_work_is_given_up() -> None:
+    g = holding_game()
+    arm = Sticky(g)
+    arm.touching, arm.stuck = True, 0
+    play = pt.Play(g, Notes(), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play.back_off()
+    assert g.hand is None and not arm.holding
 
 
 @pytest.mark.parametrize("out_mm", [22.0, 38.0, 50.0])

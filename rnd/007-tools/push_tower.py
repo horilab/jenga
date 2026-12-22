@@ -66,7 +66,7 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
     real_params,
 )
 
-from horilab_msgs import Ask, Pose, StepRecord, Steps, ask
+from horilab_msgs import Ask, Pose, StepRecord, Steps, ask, run
 from horilab_robot import (
     Attach,
     Blocked,
@@ -1266,6 +1266,8 @@ class Play:
             try:
                 if back:
                     self.run(g.step_back(back))
+                elif g.hand is not None:
+                    self.run(g.lift_off())
                 self.run(go_wait())
                 break
             except Blocked as error:
@@ -1378,7 +1380,7 @@ class Play:
                 self.run(g.extract())
             except Stopped:
                 raise
-            except (Blocked, LookFailed, RuntimeError) as error:
+            except (Blocked, Refused, LookFailed, RuntimeError) as error:
                 tool.note(f"{name} 빼기 막힘: {error}")
                 try:
                     self.run(g.let_go(slot_name(*pending[:2])))
@@ -1561,6 +1563,15 @@ def persist[T](do: Callable[[], T], say: Callable[[str], None]) -> T:
     raise AssertionError
 
 
+def asked_again(answer: Callable[[Any], Any], say: Callable[[str], None]) -> Callable[[Any], Any]:
+    """어느 물음이든 받지 않으면 다시 묻는 로봇: 받지 않은 것은 움직이지 않은 것이라 다시 물어도 된다. 일어나기와 쉬기는 부르는 쪽이 센다."""
+
+    def respond(q: Any) -> Any:
+        return answer(q) if isinstance(q, Wake | Rest) else persist(lambda: answer(q), say)
+
+    return respond
+
+
 def wake_up(bot: BusRobot, robot: Any, say: Callable[[str], None]) -> None:
     """대기 자세로 일어난다. 갈 곳을 꼭 준다: 주지 않으면 준비 자세로 가고, 거기서는 손목 카메라가 탑 자리 위에 온다 (12-17에
     닿았다). 이미 일어나 있으면 길을 찾아 간다."""
@@ -1687,6 +1698,7 @@ def main() -> int:
             if args.rehearse is not None and args.faults:
                 faults = Faults(args.faults, lambda text: print(text, flush=True))
                 bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
+            bot.answer = asked_again(bot.answer, lambda text: print(text, flush=True))  # type: ignore[method-assign]
             bot.answer(TakeControl())
             for name, q_deg in table.poses_deg.items():
                 robot.pose_set(name, list(q_deg))
@@ -1747,7 +1759,7 @@ def main() -> int:
                     tool.summary["result"] = asdict(play.result)
                     tool.summary["top"] = len(g.state.top)
                     try:
-                        put_away(tool, g, bot)
+                        put_away(tool, g, bot, play)
                     finally:
                         tool.note(f"결과: {asdict(play.result)}, 탑 위 {len(g.state.top)}개")
                         tool.close()
@@ -1760,20 +1772,20 @@ def main() -> int:
     return 0
 
 
-def put_away(tool: ToolArm, g: _Game, bot: BusRobot) -> None:
-    """판을 마치거나 막혀 멈춘 뒤: 도구를 쥐었으면 돌려주고, 쥔 블록이 없으면 쉬는 자세로 가 토크를 끈다. 팔이 서 버렸으면
-    (보호 정지, 조종권을 잃음) 움직이지 않는다."""
+def put_away(tool: ToolArm, g: ToolGame, bot: BusRobot, play: Play) -> None:
+    """판을 마치거나 막혀 멈춘 뒤: 도구를 쥐었으면 돌려주고, 블록을 쥐었으면 들고 물러나 건넨 뒤 쉬는 자세로 가 토크를 끈다. 팔이 서
+    버렸으면(보호 정지, 조종권을 잃음) 움직이지 않는다."""
     try:
         if tool.holding:
             tool.give_back()
-        if g.hand is None:
-            persist(lambda: bot.answer(PathTo(to=Named(name=WAIT))), tool.note)
-            persist(lambda: bot.answer(Rest()), tool.note)
-            tool.note("쉬는 자세")
-        else:
-            tool.note(
-                f"블록({slot_name(*g.move.extracted) if g.move.extracted else g.hand})을 쥔 채 섰다"
-            )
+        if g.hand is not None:
+            try:
+                play.back_off()
+            except Interrupted:  # 끄는 중이면 사람을 기다리지 않는다: 들고 물러나 쥔 채 쉰다
+                run(g.lift_off(), bot.answer)
+        persist(lambda: bot.answer(PathTo(to=Named(name=WAIT))), tool.note)
+        persist(lambda: bot.answer(Rest()), tool.note)
+        tool.note("쉬는 자세")
     except (Stopped, Refused, Blocked) as error:
         tool.note(f"치우기 막힘: {type(error).__name__} {error}")
 
