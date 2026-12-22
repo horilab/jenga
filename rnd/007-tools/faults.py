@@ -14,10 +14,17 @@
 | `drop:N` | N번째로 문 도구를 못 물었다고 나온다 (손가락에는 걸려 있다) | 12-22 판이 여기서 도구를 떨어뜨렸다 |
 | `miss:N` | N번째 건네받기에서 사람이 도구를 끼우지 않고 누른다 | |
 | `slow` | 고장이 아니라, 사진마다 실물만큼 걸리게 한다 (LOOK_S, SHOT_S) | 한 판의 시간을 잴 때 |
+| `stop:N` | N번째 움직임 앞에서 끄기 신호를 받는다 | 늦어서 그만하는 판 |
+| `die:N`, `dying:N` | N번째 움직임 앞에서, 또는 도는 동안 프로그램이 죽는다 | 코드의 실수 |
+| `press:N`, `pressing:N` | N번째 움직임 앞에서, 또는 도는 동안 사람이 멈춤(게임패드 B)을 누른다 | |
+| `trip:N`, `tripping:N` | N번째 움직임 앞에서, 또는 도는 동안 서보 하나가 과부하가 되어 보호 정지가 난다 | |
+
+뒤의 넷은 번호 대신 `이름@글:번호`로도 쓴다: 판이 그 글이 든 말을 그 번호째 할 때다 (번호가 없으면 첫 번째, 빈칸은 _로 쓴다).
 """
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -33,16 +40,39 @@ LOOK_S = 3.3
 """보기 한 번 (장과 인식): 12-13·12-22 실물 판의 가운데 값"""
 SHOT_S = 1.0
 """깊이·표식 장 한 번. 어림이다: 실물에서 잰 적이 없다 (장은 1초에 5장이고 한 번에 2장 남짓 받는다)"""
+ENDS = ("stop", "die", "press", "trip")
+"""움직임 앞에서 나는 것"""
+MIDST = {"dying": "die", "pressing": "press", "tripping": "trip"}
+"""움직임이 도는 동안 나는 것 → 하는 일"""
+MIDST_S = 0.05
+"""움직임을 보내고 이만큼 뒤 [s] (리허설은 빨리 돌아 움직임 하나가 몇 백 ms다)"""
 
 
 class Faults:
     def __init__(self, text: str, say: Callable[[str], None]) -> None:
         self.at: dict[str, set[int]] = {}
+        self.when: dict[tuple[str, str], int] = {}
+        """(고장, 글) → 그 글이 든 말의 몇 번째에"""
         for part in filter(None, text.split(",")):
             name, _, n = part.partition(":")
-            self.at.setdefault(name, set()).add(int(n or 0))
+            name, _, words = name.partition("@")
+            if words:
+                self.when[(name, words.replace("_", " "))] = int(n or 1)
+            else:
+                self.at.setdefault(name, set()).add(int(n or 0))
         self.n: Counter[str] = Counter()
         self.say = say
+        self.do: dict[str, Callable[[], None]] = {}
+        """ENDS의 일을 하는 것 (프로그램과 그 바깥을 아는 쪽이 넣는다)"""
+
+    def said(self, text: str) -> None:
+        """판이 말했다."""
+        for (name, words), k in self.when.items():
+            if words in text:
+                self.n[f"{name}@{words}"] += 1
+                if self.n[f"{name}@{words}"] == k:
+                    self.say(f"[고장 넣음] {name}: {text!r}")
+                    self.do[name]()
 
     def due(self, name: str) -> bool:
         """그 고장이 날 차례인지."""
@@ -59,6 +89,12 @@ class Faults:
                 self.say("[고장 넣음] wake")
                 raise Refused(q, "bad_state", BROKEN)
             if isinstance(q, PathTo | Line | GuardedLine):
+                for name in ENDS:
+                    if self.due(name):
+                        self.do[name]()
+                for name, act in MIDST.items():
+                    if self.due(name):
+                        threading.Timer(MIDST_S, self.do[act]).start()
                 blocked, refused = self.due("move"), self.due("refuse")
                 if blocked:
                     raise Blocked(q, "일부러 막음")

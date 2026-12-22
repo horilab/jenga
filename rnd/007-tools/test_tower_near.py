@@ -424,6 +424,46 @@ class Under(Exact):
         return super().answer(q) if isinstance(q, Chain | Line | GuardedLine) else Done()
 
 
+class Walled:
+    """도구 끝이 탑에 들어가 있어 free_mm 물러나야 길을 찾고, wall_mm 넘게 물러나면 팔뚝이 벽에 걸리는 로봇."""
+
+    def __init__(self, free_mm: float, wall_mm: float) -> None:
+        self.free, self.wall = free_mm, wall_mm
+        self.start = self.T = pt.tool_pose(np.eye(4), 5.0, 1, 0.075)
+
+    @property
+    def back(self) -> float:
+        return float((self.start[:3, 3] - self.T[:3, 3]) @ self.start[:3, 2]) * 1e3
+
+    @property
+    def state(self) -> Any:
+        at = Pose.from_matrix(self.T)
+        tcp = Space(xyz_mm=at.xyz_mm, quat_xyzw=at.quat_xyzw)
+        return Space(controller=Space(tcp=tcp, q_deg=[0.0] * 6))
+
+    def answer(self, q: Any) -> Any:
+        if isinstance(q, PathTo) and self.back < self.free:
+            raise Blocked(q, "시작 자세가 막혔다: flex_tool ↔ jenga/탑/07/0 (겹쳤다)")
+        if isinstance(q, Line):
+            before, self.T = self.T, q.to.to_matrix()
+            if self.back > self.wall:
+                self.T = before
+                raise Blocked(q, "길의 88% 자리에서 아래팔/뒷덮개 ↔ 안전 평면 벽 (3.0 mm)")
+        return Moved(tcp=Pose.from_matrix(self.T))
+
+
+@pytest.mark.parametrize("free_mm", [3.0, 13.0, 33.0])
+def test_tool_stopped_in_the_middle_of_a_push_comes_out_bit_by_bit(
+    tmp_path: Path, free_mm: float
+) -> None:
+    """미는 도중에 팔이 서면 도구 끝이 탑 속에 있다. 한 번에 40 mm를 물러나면 벽에 걸려, 도구를 탑 앞에서 건넸다 (12-23 리허설)."""
+    robot: Any = Walled(free_mm, free_mm + 11.0)
+    nothing: Any = None
+    tool = pt.ToolArm(robot, robot, nothing, P, {}, tmp_path, lambda: False)
+    tool.path_to([0.0] * 6)
+    assert free_mm <= robot.back <= free_mm + 10.0
+
+
 class Laid:
     """14층에 옆 블록 둘을 한쪽(-y)으로 나오게 놓은 탑의 12층을, 그쪽에서 도구로 민다. 팔은 off만큼 어긋나 있다."""
 

@@ -1044,7 +1044,8 @@ def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
         )
     )
     g.hand = "블록"
-    play = pt.Play(g, Notes(), lambda steps: run(steps, answer))  # type: ignore[arg-type]
+    arm: Any = Notes(Space(held="블록"))
+    play = pt.Play(g, arm, lambda steps: run(steps, answer))
     play.run(play.hand_block())
     assert len(world.blocks) == 38
     second = grip(9)

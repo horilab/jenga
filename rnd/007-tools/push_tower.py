@@ -59,6 +59,7 @@ from arm_error import (  # pyright: ignore[reportMissingImports]
 )
 from faults import Faults  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
+from outside import Outside  # pyright: ignore[reportMissingImports]
 from real_hand import RealHand  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
@@ -244,6 +245,7 @@ HAND_BLOCK = "로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 
 PUT_ON = "도구 머리 홈을 손가락 끝에 끝까지 끼우고, 잡은 채로 잠금을 풀어 주세요"
 CATCH = "도구를 잡고 잠금을 풀어 주세요: 손가락을 모아 놓습니다"
 TAKE_OFF = "도구를 손가락에서 빼고 잠금을 풀어 주세요: 그다음에 팔이 움직입니다"
+HANDS_OFF = "이어서 움직입니다: 로봇과 탑에서 손을 치우고 잠금을 풀어 주세요"
 """사람에게 하는 말. 도구가 떨어지지 않으려면 이 차례여야 한다: 잡기 → 손가락 모으기 → 빼기 → 팔 움직이기"""
 MOVED_MM = 1.0
 """믿는 자리를 고칠 만큼 간 것 (깊이의 틀림보다 크게)"""
@@ -262,8 +264,9 @@ CARRIED = ("tight", "dragged", "slid")
 """위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다"""
 CUT_SHORT = ("blocked", "guard", "blind")
 """블록이 아니라 로봇이나 사진 탓에 도중에 그친 판정: 한 번 더 민다"""
-BACK_MM = (0.0, 40.0, 80.0)
-"""막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
+BACK_MM, BACKS = 10.0, 8
+"""막힌 뒤 갈 길이 없으면 도구 축 뒤로 BACK_MM씩 BACKS번까지 물러나며 다시 찾는다. 한 번에 40 mm를 물러나면 벽의 안전 거리에 걸렸다
+(12-23 리허설, 미는 도중에 멈춤)"""
 GO_FILE = "go"
 """판 폴더에 이 파일이 생기면 팔을 움직이기 시작한다 (`--gate`): 모듈을 미리 띄워 두고, 사용자가 시작하자고 하면 만든다. 앞 판이 남긴 것이
 있으면 (`resume`) 탑을 둘러보지 않고 거기서 이어 간다"""
@@ -509,6 +512,12 @@ class ToolArm:
         self.ask(Lock(reason=TAKE_OFF))
         self.ask(WaitUnlock())
 
+    def all_clear(self) -> None:
+        """다시 띄운 프로그램이 처음 움직이기 전: 그 사이 사람이 탑이나 손가락에 손을 대고 있을 수 있어, 비켰다고 알린 뒤에 움직인다."""
+        self.note("이어서 움직이기 전에 손을 치우기를 기다린다")
+        self.ask(Lock(reason=HANDS_OFF))
+        self.ask(WaitUnlock())
+
     def gripped(self) -> str | None:
         """컨트롤러가 쥐고 있다고 아는 것: 벌려 문 것은 도구(TOOL), 오므려 문 것은 블록(TOWER)이다."""
         gripper = self.robot.state.controller.gripper
@@ -645,11 +654,11 @@ class ToolArm:
 
     def path_to(self, q_deg: list[float]) -> None:
         """길을 찾아 그 관절 각으로 간다. 선 자리가 이미 막혀 있으면 도구 축 뒤로 곧게 물러나 다시 찾는다."""
-        for k, back in enumerate(BACK_MM):
+        for k in range(BACKS + 1):
             try:
-                if back:
+                if k:
                     T = self.robot_tcp()
-                    T[:3, 3] -= T[:3, 2] * back * 1e-3
+                    T[:3, 3] -= T[:3, 2] * BACK_MM * 1e-3
                     touching = [Contact(part="held", other=TOWER)]
                     margins = [Margin(other=TOWER, mm=self.p.push.tower_margin * 1e3)]
                     to = Pose.from_matrix(T)
@@ -657,9 +666,10 @@ class ToolArm:
                 self.ask(PathTo(to=Joints(q_deg=q_deg)))
                 return
             except Blocked as error:
-                if START_STUCK not in str(error) or k + 1 == len(BACK_MM):
+                if START_STUCK not in str(error) or k == BACKS:
                     raise
-                self.note(f"선 자리가 막혔다: 곧게 물러난다 ({error})")
+                if k == 0:
+                    self.note(f"선 자리가 막혔다: 곧게 물러난다 ({error})")
 
     def give_back(self) -> None:
         """건네받는 자리로 가서 도구를 돌려준다."""
@@ -1580,7 +1590,8 @@ class Play:
                 robot.pose_set(name, list(q_deg))
         if self.looked and not g.tower_scene:
             self.run(g.take_up())
-        if tool.waiting():
+        heard = tool.waiting()
+        if heard:
             tool.unlock()
         if robot.state.controller.phase == "off":  # 토크가 꺼진 손에는 아무것도 없다
             tool.forget()
@@ -1589,18 +1600,20 @@ class Play:
             wake_up(bot, robot, tool.note)
             self.woke = True
             return
-        held = tool.gripped()
+        held, first = tool.gripped(), not self.woke and not heard
         if tool.on or held == TOOL:
-            self.take_back(held == TOOL)
+            self.take_back(held == TOOL, first)
         elif held is not None and not self.woke:
             # 앞 판이 문 블록이 다 빠졌는지, 아직 탑 속인지 모르고, 장면에도 없다: 움직이기 전에 사람이 받는다
             self.run(self.hand_block(here=True))
+        elif first:
+            tool.all_clear()
         self.back_off()
         self.woke = True
 
-    def take_back(self, sure: bool) -> None:
+    def take_back(self, sure: bool, first: bool = False) -> None:
         """손가락에 남은 도구를 사람에게 돌려준다. sure: 컨트롤러도 쥐고 있다고 안다. 아니면 물려 있는지 모르므로 움직이지 않고 그 자리에서
-        건넨다 (손가락을 모으다 선 때도 그렇다). 탑을 몰라 장면에 없을 때도 같다."""
+        건넨다 (손가락을 모으다 선 때도 그렇다). 탑을 몰라 장면에 없을 때도 같다. first: 이 프로그램의 첫 움직임이다."""
         tool = self.tool
         tool.on = True
         if sure and self.looked and not tool.holding:
@@ -1609,6 +1622,8 @@ class Play:
             except (Blocked, Refused) as error:
                 tool.note(f"도구를 장면에 못 붙였다: 여기서 돌려준다 ({error})")
         if sure and tool.holding:
+            if first:
+                tool.all_clear()
             self.return_tool()
         else:
             tool.hand_over()
@@ -1708,17 +1723,17 @@ class Play:
         """대기 자세로 물러난다. 길이 없으면 도구 축 뒤로 조금씩 물러나 다시 찾는다. 든 블록이 있으면 사람에게 건넨다."""
         g = self.g
         self.sort_hand()
-        for k, back in enumerate(BACK_MM):
+        for k in range(BACKS + 1):
             try:
-                if back:
-                    self.run(g.step_back(back, held=self.tool.bot.held is not None))
+                if k:
+                    self.run(g.step_back(BACK_MM, held=self.tool.bot.held is not None))
                 elif g.hand is not None:
                     self.run(g.lift_off())
                 self.run(go_wait())
                 break
             except Blocked as error:
-                self.tool.note(f"물러나는 길이 막힘 ({back:.0f} mm): {error}")
-                if k + 1 == len(BACK_MM):
+                self.tool.note(f"물러나는 길이 막힘 ({k}번째): {error}")
+                if k == BACKS:
                     raise
         if g.hand is not None:
             self.run(self.hand_block())
@@ -2092,6 +2107,37 @@ def asked_again(answer: Callable[[Any], Any], say: Callable[[str], None]) -> Cal
     return respond
 
 
+def halted(answer: Callable[[Any], Any], robot: Any) -> Callable[[Any], Any]:
+    """팔이 서 있어서 거절된 움직임은 멈춤이다. 움직임과 움직임 사이에 사람이 멈춤을 누르거나 보호 정지가 나면 다음 물음이 거절로 돌아오는데,
+    그것을 여섯 번 다시 묻고 판이 틀어지지 않고, 사람이 풀기를 기다려 이어 간다 (`Play.go_on`)."""
+
+    def respond(q: Any) -> Any:
+        try:
+            return answer(q)
+        except Refused as error:
+            if isinstance(q, TakeControl | Chain) or not (why := held_back(robot.state)):
+                raise
+            other = control_of_another(robot.state)
+            raise Stopped("takeover" if other else "stop", q, why) from error
+
+    return respond
+
+
+def held_back(state: Any) -> str:
+    """응용의 움직임이 거절되는 까닭 가운데 사람이 풀거나 조종권을 다시 받으면 되는 것 (없으면 빈 글)."""
+    if why := unready(state):
+        return why
+    if state.controller.lock is not None:
+        return f"잠겼다: {state.controller.lock.reason}"
+    return "조종권을 잃었다" if state.lease is None else ""
+
+
+def control_of_another(state: Any) -> bool:
+    """사람이나 다른 프로그램이 조종한다."""
+    control = None if state is None or state.controller is None else state.controller.control
+    return control is not None and control.kind != bus.ClientKind.robot_module
+
+
 def stop_when(file: Path, stopping: threading.Event, every_s: float = 0.2) -> None:
     """file이 생기면 끄기 신호를 준다 (따로 도는 가닥)."""
     while not stopping.wait(every_s):
@@ -2186,6 +2232,12 @@ def main() -> int:
         "--ready", default="", help='리허설: 사람이 미리 밀어 둔 블록 "11/0:38,9/0:-40" [mm]'
     )
     ap.add_argument("--faults", default="", help="리허설: 일부러 넣는 고장 (faults.py)")
+    ap.add_argument(
+        "--outside",
+        type=Path,
+        default=None,
+        help="리허설: 프로그램이 죽어도 남는 탑과, 단추를 누르는 사람의 자리를 적은 파일 (outside.py)",
+    )
     ap.add_argument("--drags", default="", help='리허설: 밀면 위층이 다 같이 가는 자리 "11/0"')
     ap.add_argument("--no-marks", action="store_true", help="리허설: 표식이 안 보이는 도구")
     ap.add_argument("--misses", type=int, default=0, help="리허설: 처음 이만큼 물기를 놓친다")
@@ -2288,6 +2340,7 @@ def main() -> int:
             if word == STOP_FILE:
                 return 0
             fresh = word == FRESH_FILE
+        over = threading.Event()
         with Robot(m.session, sender=m.name, robot="horibot") as robot:
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
             faults = Faults(args.faults, say)
@@ -2300,7 +2353,7 @@ def main() -> int:
             bot.answer = not_the_end(bot.answer)  # type: ignore[method-assign]
             if args.rehearse is not None:
                 bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
-            bot.answer = asked_again(bot.answer, say)  # type: ignore[method-assign]
+            bot.answer = asked_again(halted(bot.answer, robot), say)  # type: ignore[method-assign]
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
             real = QuickAnswers(m.session, m.app, bot, robot, table, params, screen)
@@ -2308,12 +2361,15 @@ def main() -> int:
             world: ToolWorld | None = None
             calibration: Calibration | None = None
             sight: Sight
+            fakes: Any = None
+            outside = None if args.outside is None else Outside(args.outside)
             if args.rehearse is None:
                 calibration = Calibration(m.session, sender=m.name, cameras=("wrist",))
                 sight = RealSight(Camera(m.session, "wrist", sender=m.name), calibration)
             else:
-                respond, world, fakes = rehearsal(args, params, rule_sets, real)
                 assert hand is not None
+                before = (lambda f: outside.back(f, hand)) if outside and args.resume else None
+                respond, world, fakes = rehearsal(args, params, rule_sets, real, before)
                 hand.block = lambda: fakes.world.held is not None
 
                 def links() -> object:
@@ -2342,6 +2398,10 @@ def main() -> int:
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
             bot.answer = tool.careful(bot.answer)  # type: ignore[method-assign]
+            if hand is not None:
+                pretend(tool, faults, hand, fakes, outside, run_dir)
+            if outside is not None:
+                threading.Thread(target=outside.person, args=(robot, over), daemon=True).start()
             with (run_dir / MOVES_FILE).open("a", encoding="utf-8") as moves:
 
                 def record(step: StepRecord) -> None:
@@ -2397,8 +2457,11 @@ def main() -> int:
                         put_away(tool, bot, play)
                     finally:
                         keeper.save(ended)
+                        over.set()
                         if hand is not None:
                             tool.note(f"[참] 도구를 떨어뜨린 것 {len(hand.drops)}번 {hand.drops}")
+                        if outside is not None:
+                            outside.keep(fakes, hand)
                         tool.note(f"결과: {asdict(play.result)}, 탑 위 {len(g.state.top)}개")
                         tool.close()
                         info = info.model_copy(update={"ended": ended})
@@ -2439,14 +2502,45 @@ def put_away(tool: ToolArm, bot: BusRobot, play: Play) -> None:
     tool.note("쉬는 자세" if rested else "치우기 막힘: 팔이 선 채다 (토크가 켜져 있다)")
 
 
+def pretend(
+    tool: ToolArm,
+    faults: Faults,
+    hand: RealHand,
+    fakes: Any,
+    outside: Outside | None,
+    run_dir: Path,
+) -> None:
+    """리허설의 도구 손: 시뮬레이션 그리퍼는 무엇도 물지 못해, 컨트롤러가 쥐고 있다고 아는 것을 가짜 세상에서 읽는다. 판이 하는 말과 움직임
+    앞에서 일부러 넣는 고장이 난다."""
+
+    def gripped() -> str | None:
+        return TOOL if hand.sure else TOWER if fakes.world.held is not None else None
+
+    note = tool.note
+
+    def heard(text: str) -> None:
+        note(text)
+        faults.said(text)
+
+    tool.gripped, tool.note = gripped, heard  # type: ignore[method-assign]
+    faults.do["stop"] = (run_dir / STOP_FILE).touch
+    if outside is not None:
+        faults.do |= {
+            "die": lambda: outside.die(fakes, hand),
+            "press": lambda: outside.press("stop"),
+            "trip": outside.trip,
+        }
+
+
 def rehearsal(
     args: argparse.Namespace,
     params: JengaParams,
     rule_sets: dict[str, Any],
     real: Any,
+    before: Callable[[Any], bool] | None = None,
 ) -> tuple[Callable[[Ask], object], ToolWorld, Any]:
-    """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다. 답하는 함수와 가짜 탑, 가짜 세상을
-    낸다."""
+    """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다. before는 앞 판이 남긴 탑으로
+    되돌린다 (남긴 것이 없으면 거짓). 답하는 함수와 가짜 탑, 가짜 세상을 낸다."""
     from jenga_game import TAKE_BLOCK
     from jenga_game.fake import GameFakes
     from jenga_game.rehearse import Rehearsal, move_tower
@@ -2465,6 +2559,9 @@ def rehearsal(
     )
 
     fakes.world.slips = args.misses
+    begun = before is not None and before(fakes)
+    if begun:
+        fakes.robot.locked = None  # 갓 만든 가짜 로봇은 판을 시작하는 잠금이 걸려 있다
 
     def slot_of(i: int) -> tuple[int, int] | None:
         T = fakes.world.blocks[i]
@@ -2503,9 +2600,14 @@ def rehearsal(
                 T[:3, 3] += T[:3, 0] * out * 1e-3
 
     def answer(q: Ask) -> object:
+        nonlocal begun
         if isinstance(q, StartGame):
+            if begun:  # 끊긴 판을 잇는다: 사람은 탑을 건드리지 않는다
+                fakes.human.rules, fakes.robot.locked = rules, None
+                return GameStart(rules=rules.label, first="robot", t_ms=fakes.robot.now_ms())
             reply = both.answer(q)  # 가짜 사람은 여기서 탑을 반듯이 한다
             push_by_hand()
+            begun = True
             return reply
         # 사슬 물음(움직이지 않는다)은 시뮬레이션 로봇 모듈만 답한다: 가짜 세상은 로봇의 길을 모른다
         if isinstance(q, Chain):

@@ -30,6 +30,7 @@ from test_tower_run import BLOCK, OVER, Bench  # pyright: ignore[reportMissingIm
 from horilab_msgs import run
 from horilab_robot import (
     Attach,
+    Chain,
     Detach,
     Done,
     Grip,
@@ -43,6 +44,7 @@ from horilab_robot import (
     Named,
     PathTo,
     ReadState,
+    Refused,
     Rest,
     RobotState,
     SceneSet,
@@ -314,6 +316,8 @@ class Body:
         self.presses: set[int] = set()
         """이 번호째 움직임에서 사람이 멈춤을 누른다 (잠금이 걸린다)"""
         self.moves = 0
+        self.between = False
+        """움직임 사이에 섰다: 그 뒤의 움직임은 거절된다"""
         self.asked: list[Any] = []
         self.patience = 3
         self.alone = False
@@ -338,7 +342,16 @@ class Body:
         tcp = Space(xyz_mm=OVER.xyz_mm, quat_xyzw=OVER.quat_xyzw)
         c = Space(phase=self.phase, safety=self.safety, mode=self.mode, lock=lock, tcp=tcp)
         c.gripper, c.reason, c.q_deg = Space(held=held), None, [0.0] * 6
-        return Space(connected=True, controller=c)
+        c.control = Space(kind="robot_module") if self.control else None
+        return Space(connected=True, controller=c, lease=Space() if self.control else None)
+
+    def halt(self, how: str) -> None:
+        """움직이지 않을 때 섰다."""
+        self.between, self.control = True, False
+        if how == "trips":
+            self.safety, self.mode = "stopped", "manual"
+        if how == "presses":
+            self.locked = "사람 쪽이 응용을 세웠다"
 
     def fall(self, q: Any) -> None:
         self.moves += 1
@@ -353,6 +366,9 @@ class Body:
         self.asked.append(q)
         if isinstance(q, MOVES) or isinstance(q, Grip):
             good = self.safety == "normal" and self.mode == "auto" and self.control
+            if self.between and not (good and self.locked is None):
+                self.between = False
+                raise Refused(q, "bad_state", "섰다")
             assert good and self.locked is None, f"움직일 수 없는 팔에 {type(q).__name__}"
             assert isinstance(q, Wake) or self.phase == "ready"
             self.fall(q)
@@ -400,7 +416,8 @@ class Stage:
         self.quit = False
         nothing: Any = None
         self.tool = pt.ToolArm(self.bot, self.bot, nothing, P, {}, tmp_path, lambda: self.quit)
-        self.bot.answer = self.tool.careful(self.bot.answer)
+        whole = pt.asked_again(pt.halted(self.hand, self.bot), self.tool.note)
+        self.bot.answer = self.tool.careful(whole)
         self.tool.hand_joints = lambda: [1.0] * 6  # type: ignore[method-assign]
         self.g: Any = tl.QuickGame(P, RULES, Reach.from_names(NAMES))
         self.g.take_up = self.take_up
@@ -434,8 +451,26 @@ class Stage:
 
 @pytest.fixture(autouse=True)
 def quick_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pt, "AGAIN_S", 0.0)
     monkeypatch.setattr(pt, "POLL_S", 0.0)
     monkeypatch.setattr(pt, "STOP_S", 0.0)
+
+
+def test_arm_that_stands_moves_only_after_the_person_says_so(tmp_path: Path) -> None:
+    """다시 띄운 프로그램은 팔이 선 채로 시작한다. 그 사이 사람이 탑이나 손가락에 손을 대고 있을 수 있어, 비킨 것을 듣고 움직인다."""
+    s = Stage(Body("ready"), tmp_path / "a")
+    s.play.rise()
+    lock, unlock, go = s.order("손을 치우", WaitUnlock, PathTo)
+    assert lock < unlock < go
+    s.body.asked.clear()
+    s.play.rise()
+    assert not any(isinstance(q, Lock) for q in s.body.asked), "같은 프로그램이면 다시 묻지 않는다"
+
+
+def test_lock_left_behind_is_one_press_and_not_two(tmp_path: Path) -> None:
+    s = Stage(Body("ready", lock=pt.PUT_ON), tmp_path / "a")
+    s.play.rise()
+    assert sum(isinstance(q, WaitUnlock) for q in s.body.asked) == 1
 
 
 def test_tower_is_in_the_scene_before_the_arm_wakes(tmp_path: Path) -> None:
@@ -468,7 +503,7 @@ def test_tool_left_in_the_fingers_goes_back_to_the_person(tmp_path: Path) -> Non
     s = Stage(Body("ready"), tmp_path / "a", tool=GRIPPED)
     s.play.rise()
     assert not s.hand.drops and s.hand.tool == PERSON and not s.tool.on
-    attach, go, catch, off = s.order(Attach, PathTo, "도구를 잡고", "빼고")
+    attach, go, catch, off = s.order(Attach, PathTo, "도구를 잡고", "도구를 손가락에서 빼고")
     assert attach < go < catch < off, "길 찾기가 도구를 안 뒤에 움직인다"
     assert s.body.held is None
 
@@ -480,7 +515,7 @@ def test_tool_that_may_be_in_the_fingers_is_handed_over_where_it_is(tmp_path: Pa
     s.tool.on = True
     s.play.rise()
     assert not s.hand.drops and s.hand.tool == PERSON
-    catch, off, go = s.order("도구를 잡고", "빼고", PathTo)
+    catch, off, go = s.order("도구를 잡고", "도구를 손가락에서 빼고", PathTo)
     assert catch < off < go
 
 
@@ -545,6 +580,50 @@ def test_run_goes_on_after_the_arm_stopped(tmp_path: Path, how: str) -> None:
     assert seen == [True, False], "선 뒤에는 탑이 밀렸을 수 있다: 한 번 본다"
     assert s.body.phase == "ready" and any("팔이 섰다" in t for t in s.play.result.trouble)
     assert s.told("보호 정지") == (how == "trips") and s.told("남은 잠금") == (how == "presses")
+
+
+@pytest.mark.parametrize("how", ["trips", "presses", "lost"])
+def test_stop_between_two_moves_is_a_stop_too(tmp_path: Path, how: str) -> None:
+    """움직임 사이에 서면 다음 움직임이 거절로 돌아온다. 전에는 여섯 번 다시 묻고 판이 틀어졌다. lost: 조종권만 잃었다."""
+    s = Stage(Body(), tmp_path / "a")
+
+    def do(k: int) -> None:
+        if k == 1:
+            s.body.halt(how)
+            s.bot.answer(PathTo(to=Named(name="x")))
+
+    plays(s, do)
+    assert s.body.phase == "ready" and any("팔이 섰다" in t for t in s.play.result.trouble)
+    assert not s.told("다시 묻는다")
+    assert s.told("보호 정지") == (how == "trips") and s.told("남은 잠금") == (how == "presses")
+
+
+def test_move_refused_by_an_arm_that_can_move_is_asked_again(tmp_path: Path) -> None:
+    """서보 답 하나가 깨져 거절된 것은 선 것이 아니다."""
+    s = Stage(Body("ready"), tmp_path / "a")
+    s.bot.answer(TakeControl())
+    garbled = iter([True, False])
+
+    def answer(q: Any) -> Any:
+        if isinstance(q, PathTo) and next(garbled):
+            raise Refused(q, "bad_state", "서보 1: 응답이 깨졌다")
+        return s.body.answer(q)
+
+    respond = pt.asked_again(pt.halted(answer, s.bot), s.tool.note)
+    assert respond(PathTo(to=Named(name="x"))) == Moved(tcp=OVER) and s.told("다시 묻는다")
+
+
+def test_path_looked_for_while_the_person_attaches_the_tool_is_no_stop(tmp_path: Path) -> None:
+    """사람을 기다리는 잠금은 우리가 건 것이다: 그동안의 길 찾기가 거절돼도 선 것이 아니다."""
+    s = Stage(Body("ready"), tmp_path / "a")
+    s.bot.answer(TakeControl())
+    s.bot.answer(Lock(reason=pt.PUT_ON))
+
+    def answer(q: Any) -> Any:
+        raise Refused(q, "failed", "셈하지 못했다")
+
+    with pytest.raises(Refused):
+        pt.halted(answer, s.bot)(Chain(steps=[]))
 
 
 def test_tool_in_the_fingers_when_the_arm_stopped_is_given_back(tmp_path: Path) -> None:
