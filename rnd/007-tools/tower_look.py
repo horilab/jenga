@@ -8,7 +8,7 @@
 1. 한 곳에서 볼 때마다 탑 자리를 두 방법으로 푼다: 인식 모델의 블록(`locate_tower`)과 깊이 장(`tower_depth`). 둘이 맞으면 거기서 그만
    본다. 안 맞거나 못 보면 다음 자리로 간다. 끝내 인식이 못 찾으면 깊이로 푼 자리로 간다 (층의 방향은 믿던 것).
 2. 나온 블록은 깊이로 안다 (`Out`). 판 처음(`hunting`)에는 두 곳에서 본다: 어느 쪽으로 나온 블록이든 둘 가운데 하나에는 보인다.
-3. 자세는 쓰기 직전에 그것만 길까지 본다 (`secure`). 못 가는 자세는 빼고 다음 것을 본다.
+3. 자세는 쓰기 직전에 그것만 본다 (`secure`): 물어 빼서 위에 놓기까지를 움직이지 않고 해 보고, 안 되는 자세는 빼고 다음 것을 본다.
 4. 도구를 돌려준 뒤에는 한 곳의 깊이 장만 본다: 같은 자리에서 앞에 푼 탑 자리와 견주므로, 자리마다 다르게 틀리는 것(2 ~ 5 mm)이 빠진다.
 """
 
@@ -20,6 +20,7 @@ from dataclasses import replace
 
 import numpy as np
 import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+from dry_run import grab_steps, place_steps  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 from tower_place import (  # pyright: ignore[reportMissingImports]
     FINGER_MM,
@@ -28,11 +29,11 @@ from tower_place import (  # pyright: ignore[reportMissingImports]
 )
 
 from horilab_msgs import Pose, Steps, ask
-from horilab_robot import Blocked, Done, Moved, Named, PathTo
+from horilab_robot import Blocked, ChainStep, Done, Moved, Named, PathTo
 from jenga_game.game import PLACE_DEG, PLACE_MM
 from jenga_msgs import Block, PlaceTower, TowerPlaced, TowerState
 from jenga_skills import TOUR_MARGINS, LookFailed, Reach, look
-from jenga_skills.names import grab_start, place_start
+from jenga_skills.names import grab_start, place_start, slot_name
 from jenga_skills.scene import game_scene
 from jenga_tower import (
     TowerGeometry,
@@ -40,6 +41,7 @@ from jenga_tower import (
     carried,
     carry_state,
     locate_tower,
+    moved,
     moved_by,
     observe,
     tower_state,
@@ -56,6 +58,8 @@ AGREE_MM, AGREE_DEG = 6.0, 4.0
 """두 방법으로 푼 탑 자리가 이 안이면 맞은 것이다 (실물 판 열 개의 둘레/03·04: 4.9 mm·3.1° 안)"""
 ROOM_MM = 6.0
 """나온 끝을 물 때 손가락과 탑 옆면 사이에 남길 틈"""
+OUT_MM = 38.0
+"""아직 안 민 블록은 이만큼 밀려 나온 것으로 두고 무는 길을 본다"""
 
 
 def off_by(a: td.Place, b: td.Place) -> tuple[float, float]:
@@ -71,8 +75,12 @@ class QuickGame(ToolGame):
     )
     """지금 선 자리에서 찍은 깊이 장의 (점들, 카메라 자리) [mm, 셀]. 찍을 수 없으면 None이다. camera는 인식이 책상으로 바로잡은 카메라
     자세다 (있으면 그것을 쓴다)"""
-    sure: Callable[[list[str]], dict[str, str]] = staticmethod(lambda names: {})
-    """이 자세들로 지금 자리에서 갈 수 있는지 길까지 보고, 못 가는 이름과 그 까닭을 낸다"""
+    dry_grab: Callable[[str, list[ChainStep]], str] = staticmethod(lambda name, steps: "")
+    """그 이름의 물기 출발 자세까지 길이 있고 거기서 걸음들을 다 지나는지 움직이지 않고 본다: 되면 빈 글, 안 되면 까닭"""
+    dry_place: Callable[[str, Pose | None, list[ChainStep]], str] = staticmethod(
+        lambda name, hover, steps: ""
+    )
+    """든 채로 그 이름의 놓기 출발 자세 위(hover)까지 가서 걸음들을 다 지나는지 (같다)"""
     hunting = True
     """참이면 두 곳에서 본다: 사람이 밀어 둔 블록이 있는지 찾는다"""
 
@@ -85,7 +93,8 @@ class QuickGame(ToolGame):
         self.stacked: float | None = None
         """마지막 깊이 장에서 센, 탑 위에 놓인 블록 수"""
         self.secured: set[str] = set()
-        """이 탑 자리에서 길까지 본 자세"""
+        """탑이 지금 그대로일 때 되는 것을 확인한 자세"""
+        self.secured_for: object = None
 
     # ---- 보기 ----
 
@@ -205,7 +214,6 @@ class QuickGame(ToolGame):
         self.reach = Reach.from_names([*placed.kept, *views])
         self.tcps = {}
         self._spots = None
-        self.secured = set()
 
     def accept(self, state: TowerState, drop=frozenset(), complete=None) -> Steps[None]:
         yield from super().accept(state, drop, complete)
@@ -269,28 +277,45 @@ class QuickGame(ToolGame):
         self.tcps = {k: v for k, v in self.tcps.items() if k not in gone}
         self._spots = None
 
-    def check(self, name: str) -> bool:
+    def check(self, name: str, dry: Callable[[], str]) -> bool:
         if name in self.secured:
             return True
-        bad = self.sure([name])
-        self.lose_poses(bad)
-        if bad:
-            self.say(f"{name}: 이 탑 자리에서는 못 가는 자세다 ({bad[name]})")
+        why = dry()
+        if why:
+            self.say(f"{name.removeprefix('jenga/')}: 지금 탑에서는 안 된다 ({why})")
+            self.lose_poses([name])
             return False
         self.secured.add(name)
         return True
 
     def secure(self, layer: int, index: int, sign: int) -> bool:
-        """이 블록을 sign 쪽에서 물 자세와 놓을 자세를 하나씩은 길까지 확인한다. 하나도 없으면 거짓이다."""
+        """이 블록을 sign 쪽에서 물어 빼 위에 놓기까지를 움직이지 않고 해 본다 (`dry_run`): 되는 길이 하나는 있어야 참이다. 안 되는
+        자세는 이 탑 자리에서 뺀다."""
+        now = (self.p.tower, tuple(tuple(b.pose.xyz_mm) for b in self.state.top))
+        if now != self.secured_for:
+            self.secured, self.secured_for = set(), now
+        T = self.believed((layer, index))
+        if T is None:
+            return False
+        axis = self.geom.axis(layer) * sign
+        out = float((T[:3, 3] - self.geom.slot_center(layer, index)) @ axis) / MM
+        T = moved(T, axis * max(0.0, OUT_MM - out) * MM)
         for eta in (1, -1):
             while (sign, eta) in self.ways(layer, index):
-                if not self.check(grab_start(layer, index, sign, eta)):
+                grab = grab_start(layer, index, sign, eta)
+                tcp = self.tcps.get(grab)
+                tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
+                name = slot_name(layer, index)
+                steps = grab_steps(self.p, self.geom, layer, sign, eta, T, tool_x, name)
+                if not self.check(grab, lambda g=grab, s=steps: self.dry_grab(g, s)):
                     break
-                T = self.believed((layer, index))
-                assert T is not None
                 held = self.expected_held(layer, index, sign, eta, T)
                 spot, e = next(iter(self.place_options(held, eta)))
-                if self.check(place_start(spot.layer, spot.index, spot.sign, e)):
+                start = place_start(spot.layer, spot.index, spot.sign, e)
+                tcp = self.tcps.get(start)
+                known = None if tcp is None else place_steps(self.p, spot, held, tcp)
+                hover, steps = (None, []) if known is None else known
+                if self.check(start, lambda n=start, h=hover, s=steps: self.dry_place(n, h, s)):
                     return True
         return False
 

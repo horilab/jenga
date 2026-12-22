@@ -68,9 +68,10 @@ def main(cases: list[str]) -> int:
     pace, speed = "fast", 100
     if cases and cases[0] == "--real-pace":
         pace, speed, cases = "real", 50, cases[1:]
+    first = 0 if pace == "fast" else 20  # 빠른 리허설과 나란히 돌릴 수 있게 문을 따로 쓴다
     OUT.mkdir(parents=True, exist_ok=True)
     running = []
-    for k, case in enumerate(cases):
+    for k, case in enumerate(cases, first):
         name, _, args = case.partition("=")
         cmd = ["python", "-X", "utf8", (HERE / "push_tower.py").as_posix(), *args.split()]
         text = STACK.format(

@@ -76,9 +76,9 @@ class World:
         n = view[-2:]
         return seen(n, self.outs, **self.scene) if n in ("03", "04") else None
 
-    def sure(self, names: list[str]) -> dict[str, str]:
-        self.checked += names
-        return {n: "막힘" for n in names if n in self.closed}
+    def dry(self, name: str, *_: Any) -> str:
+        self.checked.append(name)
+        return "막힘" if name in self.closed else ""
 
     @property
     def views(self) -> list[str]:
@@ -88,7 +88,7 @@ class World:
 def quick(world: World) -> Any:
     g: Any = tl.QuickGame(P, RULES, Reach.from_names(NAMES))
     g.state = g.leveled(g.state)
-    g.cloud, g.sure = world.cloud, world.sure
+    g.cloud, g.dry_grab, g.dry_place = world.cloud, world.dry, world.dry
     g.said = []
     g.say = g.said.append
     return g

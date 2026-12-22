@@ -34,7 +34,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from itertools import count
+from itertools import count, islice
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,7 @@ import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 from faults import Faults  # pyright: ignore[reportMissingImports]
+from horibot_bus import bus
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
     RealSight,
@@ -70,6 +71,7 @@ from horilab_robot import (
     Blocked,
     Box,
     Chain,
+    ChainStep,
     Checked,
     Contact,
     Detach,
@@ -226,8 +228,8 @@ AGAIN, AGAIN_S = 6, 1.0
 """로봇이 받지 않은 일을 다시 묻는 횟수와 사이 [s]"""
 PULLS = 2
 """나와 있는 블록 하나를 빼 보는 횟수"""
-ENOUGH = 6
-"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수"""
+ENOUGH = 3
+"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하는 동안 팔이 서 있다"""
 BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
@@ -1290,7 +1292,7 @@ class Play:
         """도구를 건네받아 한 블록을 밀어 내고, 돌려준 뒤 빼서 놓는다. 더 밀 것이 없으면 거짓이다."""
         g = self.g
         # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
-        todo = [b for b in self.candidates()[:ENOUGH] if g.secure(*b)]
+        todo = list(islice((b for b in self.candidates() if g.secure(*b)), ENOUGH))
         self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
         if not todo or self.one("도구 받기", self.tool.take) is None:
             return False
@@ -1436,8 +1438,8 @@ def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], o
 
 
 class QuickAnswers(RealAnswers):
-    """탑 자리를 옮길 때 자세마다 관절 각만 풀어 넣고(길은 보지 않는다), 길은 그 자세를 쓰기 직전에 본다 (`sure`). 실물 판은 자세 100여
-    개를 하나하나 길까지 보느라 팔이 선 채 46 ~ 83초를 썼다."""
+    """탑 자리를 옮길 때 자세마다 관절 각만 풀어 넣고(길은 보지 않는다), 길은 그 자세를 쓰기 직전에 본다 (`dry_grab`, `dry_place`). 실물
+    판은 자세 100여 개를 하나하나 길까지 보느라 팔이 선 채 46 ~ 83초를 썼다."""
 
     place: TowerPlace | None = None
 
@@ -1451,17 +1453,38 @@ class QuickAnswers(RealAnswers):
         )
         return place_poses(self.params, self.table, self.place, NoPath(self.robot))
 
-    def sure(self, names: list[str]) -> dict[str, str]:
-        """이 자세들로 지금 자리에서 갈 수 있는지 길까지 본다 (첫 해가 막히면 다른 해로 바꿔 넣는다): 못 가는 이름과 그 까닭을 낸다."""
-        if self.place is None:
-            return {}
-        bad: dict[str, str] = {}
-        for name in names:
+    def dry_grab(self, name: str, steps: list[ChainStep]) -> str:
+        """물기 출발 자세로 지금 자리에서 갈 수 있고 (첫 해가 막히면 다른 해로 바꿔 넣는다), 거기서 물어 빼는 걸음을 다 지나는지."""
+        if self.place is not None:
             asked = PathWhy(self.robot)
             table = self.table.model_copy(update={"poses_deg": {name: self.table.poses_deg[name]}})
             if place_poses(self.params, table, self.place, asked).dropped:
-                bad[name] = " / ".join(asked.why) or "그 모양으로 설 관절 각이 없다"
-        return bad
+                return " / ".join(asked.why) or "그 모양으로 설 관절 각이 없다"
+        return self.dry(Named(name=name), self.params.extract.open * 1e3, steps)
+
+    def dry_place(self, name: str, hover: Pose | None, steps: list[ChainStep]) -> str:
+        """든 채로 놓기 출발 자세 위(안 되면 그 자세)로 갈 수 있고, 거기서 내려놓고 물러나는 걸음을 다 지나는지 (`put_down`의 차례)."""
+        if hover is None:
+            return "그 자세의 손가락 쪽으로는 놓을 수 없다"
+        wide = self.params.block.thickness * 1e3
+        why = ""
+        near = next((p.q_deg for p in self.robot.poses() if p.name == name), None)
+        if near is not None:
+            above = self.robot.ik(to_bus_pose(hover), near_deg=list(near))
+            for q_deg in [*above[:1], list(near)]:
+                found, why = self.robot.path(bus.JointsGoal(q_deg=list(q_deg)), fingers_mm=wide)
+                if found.found:
+                    return self.dry(Joints(q_deg=list(q_deg)), wide, steps)
+        return f"서는 길이 없다: {why}"
+
+    def dry(self, start: Joints | Named, fingers_mm: float, steps: list[ChainStep]) -> str:
+        """start에서 걸음들을 움직이지 않고 해 본다: 다 지나면 빈 글, 아니면 막힌 걸음과 까닭."""
+        try:
+            done = self.bot.answer(Chain(start=start, fingers_mm=fingers_mm, steps=steps))
+        except (Blocked, Refused) as error:
+            return str(error)
+        assert isinstance(done, Checked)
+        return "" if done.passed else f"{len(done.steps)}번째 걸음: {done.steps[-1].why}"
 
 
 class PathWhy:
@@ -1664,7 +1687,8 @@ def main() -> int:
                     moves.flush()
                     m.publish(keys.steps(m.app, m.name), step)
 
-                g.see, g.say, g.cloud, g.sure = tool.see, tool.note, tool.cloud, real.sure
+                g.see, g.say, g.cloud = tool.see, tool.note, tool.cloud
+                g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 executor = Executor(
                     watched(respond, tool), record=record, clock=m.clock, stopping=m.stopping
                 )
