@@ -29,6 +29,7 @@ import json
 import math
 import shutil
 import sys
+import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator, Sequence
@@ -238,6 +239,8 @@ BACK_MM = (0.0, 40.0, 80.0)
 """막힌 뒤 대기 자세로 가는 길이 없으면 도구 축 뒤로 이만큼 물러난 다음 다시 찾는다"""
 GO_FILE = "go"
 """판 폴더에 이 파일이 생기면 팔을 움직이기 시작한다 (`--gate`): 모듈을 미리 띄워 두고, 사용자가 시작하자고 하면 만든다"""
+STOP_FILE = "stop"
+"""판 폴더에 이 파일이 생기면 하던 것을 접고 (쥔 도구나 블록은 사람에게 돌려주고) 쉬는 자세로 가 토크를 끄고 끝난다"""
 
 
 def down_pose(x: float, y: float, z: float, yaw_deg: float) -> F:
@@ -462,6 +465,8 @@ class ToolArm:
             if attempt == 0:
                 meanwhile()
             self.ask(WaitUnlock())
+            if self.stopping():
+                raise Interrupted("끄기 신호")
             g = self.ask(Grip(action="expand", width_mm=EXPAND_MM))
             assert isinstance(g, Gripped)
             # 폭은 적기만 한다: 셈한 폭은 재지 않은 값이라 쥔 것을 놓는 까닭으로 쓰지 않는다 (12-13)
@@ -1618,6 +1623,14 @@ def asked_again(answer: Callable[[Any], Any], say: Callable[[str], None]) -> Cal
     return respond
 
 
+def stop_when(file: Path, stopping: threading.Event, every_s: float = 0.2) -> None:
+    """file이 생기면 끄기 신호를 준다 (따로 도는 가닥)."""
+    while not stopping.wait(every_s):
+        if file.exists():
+            print(f"[멈춤] {file.name} 파일을 봤다: 하던 것을 접고 쉬는 자세로 간다", flush=True)
+            stopping.set()
+
+
 def wake_up(bot: BusRobot, robot: Any, say: Callable[[str], None]) -> None:
     """대기 자세로 일어난다. 갈 곳을 꼭 준다: 주지 않으면 준비 자세로 가고, 거기서는 손목 카메라가 탑 자리 위에 온다 (12-17에
     닿았다). 이미 일어나 있으면 길을 찾아 간다."""
@@ -1731,9 +1744,12 @@ def main() -> int:
         m.publish(keys.run(m.app), info)
         ended = "error"
         m.ready("탑에서 도구 시험")
+        threading.Thread(
+            target=stop_when, args=(run_dir / STOP_FILE, m.stopping), daemon=True
+        ).start()
         if args.gate:
             go = run_dir / GO_FILE
-            print(f"준비됐다: 시작 말을 기다린다 ({go})", flush=True)
+            print(f"준비됐다: 시작 말을 기다린다 ({go}, 그만두기는 {STOP_FILE})", flush=True)
             while not go.exists():
                 if m.stopping.wait(0.2):
                     return 0

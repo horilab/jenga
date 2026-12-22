@@ -6,6 +6,8 @@ uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace as Space
 from typing import Any
@@ -19,6 +21,7 @@ import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더,
 from horilab_robot import (
     Blocked,
     Checked,
+    Grip,
     Line,
     Moved,
     Named,
@@ -116,6 +119,33 @@ def test_run_switched_off_with_a_block_in_hand_goes_to_rest() -> None:
     tool: Any = Space(holding=False, note=lambda _: None)
     pt.put_away(tool, Space(hand="블록", lift_off=lift), bot, Space(back_off=back_off))  # type: ignore[arg-type]
     assert [type(q) for q in bot.asked] == [Line, PathTo, Rest]
+
+
+def test_run_ends_when_the_stop_file_appears(tmp_path: Path) -> None:
+    """판이 막히면 사용자를 세워 두지 않고 바로 쉬는 자세로 보내 끈다: 프로세스를 죽이면 팔이 선 채 토크가 켜져 있다."""
+    stopping, file = threading.Event(), tmp_path / pt.STOP_FILE
+    thread = threading.Thread(target=pt.stop_when, args=(file, stopping, 0.01), daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    assert not stopping.is_set()
+    file.touch()
+    assert stopping.wait(2.0)
+    thread.join(2.0)
+    assert not thread.is_alive()
+
+
+def test_tool_is_not_gripped_when_the_run_is_being_stopped() -> None:
+    """도구를 기다리는 동안 그만두기로 했으면, 사람이 눌러도 물지 않는다."""
+    asked: list[Any] = []
+    arm: Any = Space(
+        hand_joints=lambda: [0.0] * 6,
+        ask=asked.append,
+        note=lambda _: None,
+        stopping=lambda: True,
+    )
+    with pytest.raises(Interrupted):
+        pt.ToolArm.take(arm)
+    assert [q.action for q in asked if isinstance(q, Grip)] == ["move", "move"]
 
 
 class Hunt(pt.Play):
