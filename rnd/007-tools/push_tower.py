@@ -523,6 +523,8 @@ class ToolArm:
         """미는 쪽(축) → 앞에서 배운 옮길 양. 같은 면에서는 비슷하게 틀리므로 다음 블록은 여기서 시작한다"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
+        self.tool_off: F = np.zeros(3)
+        """잰 도구 끝이 팔 셈의 자리에서 벗어난 양 [m] (셀)"""
         self.desk = Desk(out / "ask", lambda text: self.note(text), quit=stopping)
         """막힌 자리에서 곁에 묻는 곳"""
         self.desk.draw, self.desk.through = self.picture, (Stopped, Interrupted)
@@ -822,16 +824,48 @@ class ToolArm:
     # ---- 곁에 보일 그림 ----
 
     def sketch(self, shots: Shots, text: str = "") -> NDArray[np.uint8]:
-        """찍은 장에 믿는 블록, 잰 만큼 옮긴 블록, 셈한 도구 끝(맨 손가락이면 무는 점)을 겹친다."""
+        """찍은 장에 믿는 블록, 잰 만큼 옮긴 블록, 잰 도구 끝(맨 손가락이면 셈한 무는 점), 밀면 닿을 자리를 겹친다."""
         blocks, key = self.target or ({}, None)
-        image, off = shots.images[-1], self.tower_off
+        image, off, tip = shots.images[-1], self.tower_off, self.fingertip()
+        if self.on:
+            tip[:3, 3] += self.tool_off
+        if (d := self.push_way()) is not None:
+            beside = TWIST_MID_MM * float(tip[:3, 2] @ np.cross((0.0, 0.0, 1.0), d))
+            if abs(beside) > 0.5:  # 비튼 도구는 일부러 가운데에서 비켜 댄다 (`tool_pose`)
+                text = f"{text}  twisted tool aims {beside:+.1f} mm side"
         return overlay.draw(
-            image, shots.K, shots.T_cam, blocks, self.half, key, off, self.fingertip(), text
+            image,
+            shots.K,
+            shots.T_cam,
+            blocks,
+            self.half,
+            key,
+            off,
+            tip,
+            text,
+            self.will_touch(),
         )
 
     def fingertip(self) -> F:
         """팔 셈의 도구 끝, 맨 손가락이면 무는 점."""
         return self.robot_tip() if self.on else self.robot_tcp()
+
+    def push_way(self) -> F | None:
+        """도구가 나아가는 쪽: 비틀어 섰어도 도구 축이 아니라 미는 블록의 길이 방향이다. 맨 손가락이면 없다."""
+        blocks, key = self.target or ({}, None)
+        if not self.on or key is None or key not in blocks:
+            return None
+        d = blocks[key][:3, 0]
+        return d * math.copysign(1.0, float(d @ self.robot_tip()[:3, 2]))
+
+    def will_touch(self) -> F | None:
+        """도구가 지금 겨눈 대로 나아가면 닿을 자리 [m, 셀]: 도구 끝도 끝면도 잰 만큼 벗어나 있다고 본다. 맨 손가락이면 없다."""
+        d, (blocks, key) = self.push_way(), self.target or ({}, None)
+        if d is None or key is None:
+            return None
+        at = self.robot_tip()[:3, 3] + self.tool_off
+        face = blocks[key][:3, 3] - d * self.half[0] + self.tower_off
+        return at + d * float((face - at) @ d)
 
     def looked_at(self, shots: Shots) -> NDArray[np.uint8]:
         """찍은 장에서 건드리는 블록 둘레 (없으면 장 전체)."""
@@ -1538,6 +1572,9 @@ class ToolArm:
             now = axes @ self.nudge * 1e3
             want = near.nudge(now)
             self.tower_off = axes.T @ near.tower(now) * 1e-3
+            self.tool_off = (
+                axes.T @ three((near.tool_side_mm or 0.0, near.tool_up_mm or 0.0)) * 1e-3
+            )
             a.nudge_mm = tuple(round(float(v), 2) for v in now)
             row = {i: round(v, 2) if isinstance(v, float) else v for i, v in asdict(near).items()}
             a.near.append({"at": a.nudge_mm, **row})
@@ -1546,15 +1583,15 @@ class ToolArm:
             fine, last = bool((left <= NEAR_OK_MM).all()), k == NEAR_TRIES
             if (np.abs(want) > NEAR_LIMIT_MM).any():
                 why = f"어긋남이 너무 크다 (옆, 위, 앞): {np.round(want, 1).tolist()} mm"
-                return self.where_to(a, frame, s, blocks, tag, near, want, why)
+                return self.where_to(a, frame, s, blocks, tag, want, why)
             if k and (fine or (last and (left <= NEAR_LEFT_MM).all())):
                 seen = {"옆": near.side_mm, "위아래": near.up_mm, "앞뒤": near.ahead_mm}
                 missing = [name for name, v in seen.items() if v is None]
                 if {"옆", "위아래"} & set(missing):
                     why = f"탑 면이 안 읽힌다 ({', '.join(missing)})"
-                    return self.where_to(a, frame, s, blocks, tag, near, want, why, "go")
+                    return self.where_to(a, frame, s, blocks, tag, want, why, "go")
                 if why := self.unproven("밀기"):
-                    stood = self.where_to(a, frame, s, blocks, tag, near, want, why, "go")
+                    stood = self.where_to(a, frame, s, blocks, tag, want, why, "go")
                     if self.decided is None:
                         self.proven.add("밀기")
                     return stood
@@ -1565,7 +1602,7 @@ class ToolArm:
             self.settle()
             if last:
                 why = f"옮겨도 남았다 (옆, 위, 앞): {np.round(left, 1).tolist()} mm"
-                return self.where_to(a, frame, s, blocks, tag, near, want, why)
+                return self.where_to(a, frame, s, blocks, tag, want, why)
 
     def move_over(self, a: Attempt, frame: F, s: Stand, to_mm: F) -> None:
         """도구를 믿는 자리에서 to_mm(옆, 위, 앞) 옮겨 겨눈다 (아직 움직이지 않는다). 거기서 끝까지 밀 수 없으면 Restand다."""
@@ -1592,17 +1629,14 @@ class ToolArm:
         s: Stand,
         blocks: dict[tuple[int, int], F],
         tag: str,
-        near: tn.Near,
         want: F,
         why: str,
         default: str = "skip",
     ) -> tuple[Shots, fr.Zero | None] | None:
-        """잰 어긋남(near, 옮길 양 want)을 믿지 못하거나 못 읽었다: 어디로 밀지 곁에 묻는다. 옮기면 거기서 새 그림으로 다시 묻는다. 접으면
+        """잰 어긋남(옮길 양 want)을 믿지 못하거나 못 읽었다: 어디로 밀지 곁에 묻는다. 옮기면 거기서 새 그림으로 다시 묻는다. 접으면
         None이다 (verdict off_face)."""
-        axes, tool = (
-            axes_of(frame[:3, 0]),
-            three((near.tool_side_mm or 0.0, near.tool_up_mm or 0.0)),
-        )
+        axes = axes_of(frame[:3, 0])
+        tool = axes @ self.tool_off * 1e3
         words = {
             "go": "지금 겨눈 자리로 민다",
             "take": f"잰 만큼 옮긴다 (옆, 위, 앞 {np.round(want, 1).tolist()} mm)",

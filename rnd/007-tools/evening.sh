@@ -1,0 +1,53 @@
+#!/bin/bash
+# 실물 판을 도는 저녁에 Claude가 쓰는 명령. 뿌리 폴더의 가상환경과 판 폴더를 쓴다.
+#   launch <이름>                      실물 묶음을 띄운다 (로그 build/evening/<이름>.log). "준비됐다" 뒤에도 go가 생기기 전에는 움직이지 않는다
+#   watch <이름> [로그]                답하거나 사람을 부르거나 알릴 줄만 낸다 (Monitor로 연다)
+#   state                              컨트롤러 상태와 게임패드를 본다 (움직이지 않는다)
+#   mark <go|fresh|pause|last|stop>    가장 새 실물 판 폴더에 표시 파일을 만든다
+#   say <NN> <답> [값 …]               그 판의 물음 NN에 답한다
+# 리허설에 답할 때는 RUN=sim-<이름>을 앞에 붙인다.
+set -u
+ROOT="$(cd "$(dirname "$0")/../../../../.." && pwd)"
+cd "$ROOT" || exit 1
+
+newest() {
+    local run
+    run="$(ls -d records/games/*_"${RUN:-real-push-tower}" 2>/dev/null | sort | tail -n 1)"
+    [ -n "$run" ] || { echo "판 폴더가 없다: *_${RUN:-real-push-tower}" >&2; exit 1; }
+    echo "$run"
+}
+
+case "${1:-}" in
+launch)
+    mkdir -p build/evening
+    export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONUNBUFFERED=1
+    uv run --no-sync horilab-launch build/wt/007-tools/rnd/007-tools/push-tower.toml > "build/evening/$2.log" 2>&1
+    echo "launcher exit $?" >> "build/evening/$2.log"
+    ;;
+watch)
+    # 끝에 cut이나 head를 붙이지 않는다: 줄을 쥐고 있어 물음이 제때 오지 않는다 (12-23 총연습 D1은 물음 넷을 다 놓쳤다)
+    tail -n +1 -F "${3:-build/evening/$2.log}" 2>/dev/null | grep -E --line-buffered 'push-tower\].*(정해 주세요|앞에 섰다|모르는 답|준비됐다|도구를 기다린다|못 물었다|다시 문다|도구를 돌려준다|손가락을 모았다|건넨다|잠금을 풀기|손을 치우기|팔을 움직일 수 없다|팔이 선|뺐다|못 뺐다|놓았다|떨어졌|접는다|다 둘러본다|더 밀 수 있는|나온 블록이 없다|결과|Traceback|Error)|보호 정지|과열|수동 모드|launcher exit|\[띄우개\].*끝났다'
+    ;;
+state)
+    timeout 20 ../horibot/target/release/horibot-remote.exe --url ws://hori1.local:5700/api state
+    ssh -o ConnectTimeout=8 hori1 'ls /dev/input/js* 2>/dev/null || echo "게임패드 꺼짐"'
+    ;;
+mark)
+    case "${2:-}" in go | fresh | pause | last | stop) ;; *) echo "go, fresh, pause, last, stop 가운데 하나" >&2; exit 1 ;; esac
+    run="$(newest)" || exit 1
+    : > "$run/$2" && echo "$run/$2"
+    ;;
+say)
+    n="${2:?물음 번호}" && shift 2
+    [ $# -gt 0 ] || { echo "답이 없다" >&2; exit 1; }
+    run="$(newest)" || exit 1
+    [ -f "$run/tool/ask/$n.json" ] || { echo "물음 $n이 없다: $run/tool/ask" >&2; exit 1; }
+    # 다 쓴 뒤에 이름을 바꾼다: 로봇이 쓰다 만 글을 읽지 않는다
+    printf '%s\n' "$*" > "$run/tool/ask/$n.tmp" && mv "$run/tool/ask/$n.tmp" "$run/tool/ask/$n.txt"
+    echo "$run/tool/ask/$n.txt: $*"
+    ;;
+*)
+    sed -n '2,8p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
+    exit 1
+    ;;
+esac

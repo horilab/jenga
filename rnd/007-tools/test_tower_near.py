@@ -575,6 +575,70 @@ def test_picture_for_the_side_is_not_white_or_black(tmp_path: Path, us: float, r
     assert float(np.percentile(near, 90)) > pt.DARK_LEVEL
 
 
+@pytest.mark.parametrize("off", [(0.0, 0.0), (4.0, 2.0), (-3.0, -2.0)])
+@pytest.mark.parametrize(
+    ("seat", "twist"), [((0.0, 0.0), 0.0), ((2.5, -2.0), 0.0), ((0.0, 0.0), 8.0)]
+)
+def test_picture_marks_where_the_tool_will_touch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    off: tuple[float, float],
+    seat: tuple[float, float],
+    twist: float,
+) -> None:
+    """물을 때 도구 끝은 끝면 앞 10 mm에 떠 있고 카메라는 비스듬히 본다: 끝의 십자는 닿을 자리와 4 mm쯤 어긋나 보인다 (12-23 총연습 D1의 첫
+    그림). 곧게 나아가 닿을 자리를 따로 찍어야 곁이 바로 답한다. 도구를 비틀어 서도 나아가는 쪽은 블록의 길이 방향이고, 일부러 옆으로
+    비켜 대는 양은 글로 적는다 (12-23 총연습 D2: 8° 비튼 도구의 동그라미가 가운데에서 벗어나 보였다)."""
+    b = Bench(tmp_path, off, seat)
+    b.stand = replace(b.stand, twist=twist)
+    b.arm.line(b.frame, -pt.STAND_FAR_MM, b.stand)
+    b.arm.proven.clear()
+    b.arm.target = (b.blocks, b.key)
+    ask, seen = b.arm.desk.ask, []
+    draw, texts, tips = overlay.draw, [], []
+
+    def drew(*args: Any) -> np.ndarray:
+        texts.append(args[8])
+        tips.append(args[7][:3, 3])
+        return draw(*args)
+
+    monkeypatch.setattr(overlay, "draw", drew)
+
+    def asked(what: str, words, default: str):
+        hit, K = b.arm.will_touch(), np.array([[700.0, 0, 640], [0, 700.0, 360], [0, 0, 1]])
+        assert hit is not None
+        green = b.blocks[b.key][:3, 3] - b.d * HALF[0] + b.arm.tower_off
+        left = np.cross((0.0, 0.0, 1.0), b.d)
+        seen.append(((hit - green) @ left * 1e3, (hit - green)[2] * 1e3))
+        assert (hit - green) @ b.d == pytest.approx(0.0, abs=1e-6)
+        gone = hit - b.arm.robot_tip()[:3, 3] - b.arm.tool_off
+        assert np.cross(gone, b.d) == pytest.approx(np.zeros(3), abs=1e-9)
+        T_cam = b.arm.robot_tcp() @ hand_eye()
+        at = overlay.pixels(hit[None], K, T_cam)
+        plain = np.full((720, 1280, 3), 100, np.uint8)
+        drawn = overlay.paint(
+            plain, K, T_cam, b.blocks, HALF, b.key, b.arm.tower_off, b.arm.robot_tip(), hit=hit
+        )
+        assert at is not None
+        u, v = np.rint(at[0]).astype(int)
+        ring = drawn[v, u + overlay.HIT_PX - 2 : u + overlay.HIT_PX + 3].reshape(-1, 3)
+        assert (ring == overlay.RED).all(axis=1).any()
+        return ask(what, words, default)
+
+    b.arm.desk.ask = asked  # type: ignore[method-assign]
+    assert b.centre() is not None
+    [(side, up)] = seen
+    assert (side, up) == pytest.approx(b.real()[:2], abs=1.0)
+    said = f"aims {pt.TWIST_MID_MM * math.sin(math.radians(twist)):+.1f} mm side"
+    assert texts and all((said in text) == (twist != 0.0) for text in texts)
+    # 십자는 잰 도구 끝이다: 진짜 도구 끝에 얹혀 있으면 도구를 맞게 잰 것이다 (실물에서는 그림에 도구가 보인다)
+    tool = b.arm.robot_tip()
+    real = tool[:3, 3] + tool[:3, :3] @ np.array([*seat, 0.0]) * 1e-3
+    assert max(float(np.linalg.norm(at - real)) for at in tips) < 1.2e-3
+    b.arm.on = False
+    assert b.arm.will_touch() is None, "맨 손가락은 밀지 않는다"
+
+
 def test_pictures_of_the_push_are_kept_for_the_side(tmp_path: Path) -> None:
     """묻지 않는 때에도 선 자리와 끝난 자리를 그려 둔다: 곁이 보고 이상하면 끼어든다."""
     b = Laid(tmp_path, (3.0, 0.0, 0.0))

@@ -2,7 +2,8 @@
 
 - 노랑: 믿는 자리의 블록이 카메라를 보는 면. 지금 건드리는 블록은 굵고, 앞 블록에 가렸으면 모서리를 다 그린다 (옆에서 물 때).
 - 초록: 가까이서 잰 만큼 옮긴 자리. 사진 속 블록에 겹치면 바로 잰 것이다. 노랑과 겹치면 (벗어남 0) 초록만 보인다.
-- 빨강: 팔 셈의 도구 끝(십자)과 도구 축의 앞뒤 20 mm.
+- 빨강: 가까이서 잰 도구 끝(십자. 못 읽었으면 팔 셈의 끝)과 도구 축의 앞뒤 20 mm. 동그라미는 도구가 지금 겨눈 대로 곧게 나아가 닿을 자리다: 밀 때는 이것이 진짜 끝면
+  가운데에 있나를 본다. 십자는 끝면 앞에 떠 있어, 비스듬히 보는 장에서는 닿을 자리와 어긋나 보인다.
 - 가위표: 가린 블록을 옆에서 물 때 손가락이 오므려질 데. 초록은 초록 자리를 물 때, 노랑은 셈한 자리를 물 때다.
 - 하늘색 자: 건드리는 블록의 면 가운데(가렸으면 초록 가위표)에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가
   뒤집혀 있으면 자도 뒤집혀 있다: 값은 자를 보고 적는다.
@@ -27,6 +28,8 @@ NEAR_LAYERS = 3
 RULER_MM = (10.0, 20.0)
 UP = np.array([0.0, 0.0, 1.0])
 FAR_PX = 2e4
+HIT_PX = 7
+"""닿을 자리에 그리는 동그라미의 반지름"""
 SPAN_MM, PANEL_W, ZOOM = 60.0, 540, (1.0, 4.0)
 """가까이 볼 넓이 [mm], 그것을 키운 그림의 폭 [px] (높이는 장과 같다), 배수의 한계"""
 
@@ -158,14 +161,15 @@ def draw(
     off_m: F,
     tip: F | None,
     text: str = "",
+    hit: F | None = None,
 ) -> NDArray[np.uint8]:
     """장 전체와, 건드리는 블록이 있으면 그 둘레를 키운 것을 나란히 (`paint`)."""
-    out = paint(image, K, T_cam, blocks, half_m, key, off_m, tip, text)
+    out = paint(image, K, T_cam, blocks, half_m, key, off_m, tip, text, hit)
     near = spot(K, T_cam, blocks, half_m, key, off_m, tip)
     if near is None:
         return out
     big, K_near = closer(image, K, *near)
-    return np.hstack([out, paint(big, K_near, T_cam, blocks, half_m, key, off_m, tip)])
+    return np.hstack([out, paint(big, K_near, T_cam, blocks, half_m, key, off_m, tip, hit=hit)])
 
 
 def paint(
@@ -178,9 +182,10 @@ def paint(
     off_m: F,
     tip: F | None,
     text: str = "",
+    hit: F | None = None,
 ) -> NDArray[np.uint8]:
-    """image: 찍은 장, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, key: 건드리는 블록, off_m: 탑이 벗어나 보이는 양, tip: 팔 셈의
-    도구 끝 (z가 도구 축)."""
+    """image: 찍은 장, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, key: 건드리는 블록, off_m: 탑이 벗어나 보이는 양, tip:
+    도구 끝 (z가 도구 축), hit: 도구가 곧게 나아가 닿을 자리."""
     flat = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     low, high = (float(v) for v in np.percentile(flat, (1.0, 99.0)))
     gain = 255.0 / (high - low) if 5.0 < high - low < 120.0 else 1.0  # 어두운 장은 밝혀 그린다
@@ -229,6 +234,10 @@ def paint(
             a, at, b = (tuple(int(v) for v in np.rint(p)) for p in line)
             cv2.line(out, a, b, RED, 1, cv2.LINE_AA)
             cv2.drawMarker(out, at, RED, cv2.MARKER_CROSS, 18, 2)
+    touch = None if hit is None else pixels(hit[None], K, T_cam)
+    if touch is not None:
+        u, v = (int(x) for x in np.rint(touch[0]))
+        cv2.circle(out, (u, v), HIT_PX, RED, 2, cv2.LINE_AA)
     if text:
         cv2.putText(out, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
         cv2.putText(out, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
