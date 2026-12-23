@@ -243,15 +243,21 @@ def test_whole_face_is_in_the_closer_picture_from_any_distance(gap_mm: float) ->
     assert face[:, 0].max() < overlay.PANEL_W - 20.0 and np.ptp(face[:, 0]) > overlay.PANEL_W / 4
 
 
-def green_at(drawn: Any, at: Any) -> bool:
-    """그 화소 둘레에 초록 선이 있다."""
+def color_at(drawn: Any, at: Any, color: tuple[int, int, int], near_px: int = 3) -> bool:
+    """그 화소 둘레에 그 색의 선이 있다."""
     u, v = np.rint(at).astype(int)
-    around = drawn[v - 3 : v + 4, u - 3 : u + 4].reshape(-1, 3)
-    return bool((around == overlay.GREEN).all(axis=1).any())
+    around = drawn[v - near_px : v + near_px + 1, u - near_px : u + near_px + 1].reshape(-1, 3)
+    return bool((around == color).all(axis=1).any())
 
 
-def test_block_to_grip_is_drawn_even_behind_another() -> None:
-    """나온 블록은 옆에서 문다: 같은 층의 앞 블록에 가린 것도 다 그려야 나온 끝이 어디라고 믿는지 보인다 (12-23 리허설의 그림에 없었다)."""
+def green_at(drawn: Any, at: Any) -> bool:
+    return color_at(drawn, at, overlay.GREEN)
+
+
+@pytest.mark.parametrize("off_mm", [(0.0, 0.0, 0.0), (5.0, -3.0, 2.0)])
+def test_block_to_grip_is_drawn_even_behind_another(off_mm: tuple[float, float, float]) -> None:
+    """나온 블록은 옆에서 문다: 같은 층의 앞 블록에 가린 것도 다 그려야 나온 끝이 어디라고 믿는지 보인다 (12-23 리허설의 그림에 없었다). 묻는
+    때는 손가락이 아직 84 mm 앞이라, 그 둘레를 키우면 빈 데만 보인다 (리허설 L1): 그대로 나아가 오므릴 데에 표시를 하고 거기를 키운다."""
     blocks = tower()
     key = (12, 0)
     along = blocks[key][:3, 0]
@@ -262,20 +268,23 @@ def test_block_to_grip_is_drawn_even_behind_another() -> None:
     T_cam[:3, 3] = blocks[key][:3, 3] + along * 0.03 - z * 0.09
     assert key not in overlay.shown(blocks, HALF, T_cam, key)
     plain = np.full((720, 1280, 3), 100, np.uint8)
-    tip = blocks[key].copy()
-    tip[:3, 3] += along * 0.03
-    drawn = overlay.draw(plain, K, T_cam, blocks, HALF, key, np.zeros(3), tip)
-    corner = blocks[key][:3, 3] + blocks[key][:3, :3] @ (HALF * (1.0, 1.0, -1.0))
+    off, grip = np.array(off_mm) * 1e-3, blocks[key][:3, 3] + along * 0.03
+    tip = np.eye(4)
+    tip[:3, :3] = np.stack([overlay.UP, np.cross(z, overlay.UP), z], axis=1)
+    tip[:3, 3] = grip - z * 0.084
+    drawn = overlay.draw(plain, K, T_cam, blocks, HALF, key, off, tip)
+    corner = off + blocks[key][:3, 3] + blocks[key][:3, :3] @ (HALF * (1.0, 1.0, -1.0))
     at = overlay.pixels(corner[None], K, T_cam)
     assert at is not None and green_at(drawn, at[0])
-    # 키운 그림은 가린 블록의 가운데가 아니라 무는 데다
-    spot = overlay.spot(K, T_cam, blocks, HALF, key, np.zeros(3), tip)
+    # 키운 그림의 한가운데가 초록 자리를 물 때 손가락이 오므려질 데이고, 셈한 자리(노랑)를 물 때의 표시도 보인다
+    spot = overlay.spot(K, T_cam, blocks, HALF, key, off, tip)
     assert spot is not None
-    close, near = overlay.closer(plain, K, *spot)
-    big = overlay.pixels(tip[None, :3, 3], near, T_cam)
-    assert big is not None and big[0][0] == pytest.approx(close.shape[1] / 2, abs=2.0)
-    u, v = np.rint(big[0]).astype(int)
-    assert (drawn[v, 1280 + u] == overlay.RED).all()
+    _, near = overlay.closer(plain, K, *spot)
+    big = overlay.pixels(np.array([grip + off, grip]), near, T_cam)
+    assert big is not None and big[0] == pytest.approx((overlay.PANEL_W / 2, 360.0), abs=2.0)
+    assert color_at(drawn[:, 1280:], big[0], overlay.GREEN, 1)
+    if off.any():
+        assert color_at(drawn[:, 1280:], big[1], overlay.YELLOW, 1)
 
 
 def test_picture_of_a_dark_or_empty_scene_is_drawn_too() -> None:

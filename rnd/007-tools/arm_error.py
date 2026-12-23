@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -80,6 +80,8 @@ class ArmError:
     center: F
     tilt: F
     """손목 카메라가 제 자리에서 돌아간 3 × 3"""
+    always: F = field(default_factory=lambda: np.zeros(3))
+    """어디서나 더 벗어나는 양 [m] (`--arm-off`). 둘러본 인식(`Truth.seen`)에는 들어가지 않는다: 둘러본 뒤에 탑이 옮겨진 것과 같다"""
 
     @classmethod
     def draw(cls, seed: int, center: F) -> ArmError:
@@ -91,7 +93,7 @@ class ArmError:
 
     def at(self, T: F) -> F:
         """팔 셈의 도구 끝점 자세 T에서 벗어난 양."""
-        return self.by_place @ (T[:3, 3] - self.center) + self.by_axis @ T[:3, 2]
+        return self.by_place @ (T[:3, 3] - self.center) + self.by_axis @ T[:3, 2] + self.always
 
     def true(self, T: F) -> F:
         """팔 셈의 자세 T로 섰을 때 실제로 선 자세."""
@@ -140,7 +142,7 @@ class Truth:
 
     def seen(self, seen: Seen, tcp: F) -> Seen:
         """도구 끝점 tcp에서 본 장으로 읽은 블록: 카메라가 벗어난 만큼 반대로 벗어나고, 블록마다 흔들린다."""
-        off = -self.error.at(tcp)
+        off = self.error.always - self.error.at(tcp)
         blocks = []
         for b in seen.blocks:
             T = b.pose.to_matrix()

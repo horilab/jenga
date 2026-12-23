@@ -948,7 +948,7 @@ class ToolArm:
         self, key: tuple[int, int], tag: str, lost: ta.Elsewhere, first: bool
     ) -> F | None:
         """물 블록 앞에서 탑을 못 믿겠다 (lost): 어디를 물지 곁에 묻는다. 답이 없으면 처음은(first) `Elsewhere`로 그만두어 다시 둘러보고,
-        그래도 같으면 팔이 그 자세에서 그만큼 벗어나 서는 것이니 잰 만큼 옮긴다 (얼마나인지 모르면 셈한 자리로 간다)."""
+        그래도 같으면 팔이 그 자세에서 그만큼 벗어나 서는 것이니 잰 만큼 옮긴다 (얼마나인지 못 믿을 만큼 크면 셈한 자리로 간다)."""
         words = {
             "go": "셈한 자리(노랑)로 문다",
             "nudge": "초록에서 더 옮긴 데를 문다: 옆(왼쪽이 +) 위 앞 [mm]",
@@ -956,7 +956,7 @@ class ToolArm:
         }
         if lost.off is not None:
             words = {"take": "잰 만큼 옮긴 데(초록)를 문다", **words}
-        default = "look" if first else "go" if lost.off is None else "take"
+        default = "look" if first else "take" if lost.sure else "go"
         self.tower_off = np.zeros(3) if lost.off is None else lost.off
         answer = self.desk.ask(f"{tag}: {lost}", words, default)
         if answer.word == "look":
@@ -974,32 +974,45 @@ class ToolArm:
         않는다. 못 쟀으면 곁에 묻는다 (`where_to_place`)."""
         tag = f"놓기-{len(g.state.top) + 1}"
         seen, layer = None if before is None else before.near, middle_seen(g.geom)
+        lost = ta.Elsewhere("놓을 탑이 안 읽힌다")
         try:
             found = ta.measure(self, slots_of(g), d, layer, tag, seen, under)
         except ta.Elsewhere as error:
             assert error.near is not None
-            found = ta.Found(error.near, error.off)
-        self.target = ({**slots_of(g), **under.blocks}, None)
+            found, lost = ta.Found(error.near, error.off if error.sure else None), error
+        at = self.robot_tcp()[:3, 3]
+        far = {k: float(np.linalg.norm(T[:3, 3] - at)) for k, T in under.blocks.items()}
+        nearest = min(far, key=far.__getitem__, default=None)
+        self.target = ({**slots_of(g), **under.blocks}, nearest)
         if (found is None or found.off is None) and tag not in self.unseen:
             self.unseen.add(tag)
-            found = self.where_to_place(tag, d) or found
+            found = self.where_to_place(tag, d, lost) or found
         off = None if found is None else found.off
         self.check_near(under.blocks, off, tag)
         if off is not None:
             self.tower_off = off
         return found
 
-    def where_to_place(self, tag: str, d: F) -> ta.Found | None:
-        """놓을 탑이 안 읽힌다: 물 때 잰 만큼 벗어나 있다고 보고 놓을지 곁에 묻는다. 옮길 양을 주면 거기서 그만큼 더 벗어난 것으로 본다."""
+    def where_to_place(self, tag: str, d: F, lost: ta.Elsewhere) -> ta.Found | None:
+        """놓을 탑이 안 읽히거나 못 믿을 만큼 벗어나 보인다 (lost): 탑이 어디 있다고 보고 놓을지 곁에 묻는다. 답이 없으면 물 때 잰 만큼 벗어나
+        있다고 본다."""
+        axes, gripped = axes_of(d), self.tower_off
+        told = ", ".join(f"{v:+.1f}" for v in axes @ gripped * 1e3)
         words = {
-            "go": "초록 자리로 보고 놓는다",
+            "go": f"물 때 잰 만큼 벗어나 있다고 보고 놓는다 (옆, 위, 앞 {told} mm)",
             "nudge": "탑이 초록에서 더 벗어나 있다: 옆(왼쪽이 +) 위 앞 [mm]",
         }
-        answer = self.desk.ask(f"{tag}: 놓을 탑이 안 읽힌다", words, "go")
+        if lost.off is not None:
+            words = {"take": "지금 잰 자리(초록)로 보고 놓는다", **words}
+            self.tower_off = lost.off  # 그림의 초록
+        try:
+            answer = self.desk.ask(f"{tag}: {lost}", words, "go")
+        finally:
+            green, self.tower_off = self.tower_off, gripped
         if answer.word == "go":
             return None
-        axes = axes_of(d)
-        off = self.tower_off + axes.T @ three(answer.values) * 1e-3
+        more = three(answer.values) if answer.word == "nudge" else np.zeros(3)
+        off = green + axes.T @ more * 1e-3
         side, up, ahead = (float(v) for v in axes @ off * 1e3)
         return ta.Found(tn.Near(side_mm=side, up_mm=up, ahead_mm=ahead, grade=3), off)
 
@@ -2990,6 +3003,8 @@ def rehearsal(
     truth: Truth | None = None
     if args.errors is not None:
         error = ArmError.draw(args.errors, np.array([x, y, 150.0]) * 1e-3)
+        # 어긋난 팔은 카메라와 도구만이 아니라 무는 손가락도 어긋난다
+        error, world.arm_off_m = replace(error, always=world.arm_off_m), np.zeros(3)
         truth = Truth(
             fakes.world,
             error,

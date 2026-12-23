@@ -71,11 +71,19 @@ ENOUGH_LAYERS, ENOUGH_SEAMS = 2, 3
 class Elsewhere(Exception):
     """탑이 믿는 자리에 없다: 그대로 들어가면 손가락으로 탑을 친다. 다시 둘러본다."""
 
-    def __init__(self, why: str, off: F | None = None, near: tn.Near | None = None) -> None:
+    def __init__(
+        self,
+        why: str,
+        off: F | None = None,
+        near: tn.Near | None = None,
+        sure: bool = False,
+    ) -> None:
         super().__init__(why)
         self.off = off
-        """잰 벗어남 [m, 셀]: 다시 둘러봐도 같으면 이만큼 옮긴다. 얼마나인지도 모르면 None이다"""
+        """잰 벗어남 [m, 셀]. 안 읽혔으면 None이다"""
         self.near = near
+        self.sure = sure
+        """다시 둘러봐도 같으면 로봇이 이만큼 옮긴다. 거짓이면 얼마나인지 못 믿을 만큼 큰 것이라 곁이 사진을 보고 골라야 쓴다"""
 
 
 @dataclass(frozen=True)
@@ -248,8 +256,9 @@ def offset_of(near: tn.Near, d: F) -> F | None:
     off = (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
     most = max(abs(side or 0.0), abs(ahead or 0.0))
     if most > LIMIT_MM:
-        far = f"탑이 믿는 자리에서 옆으로 {side}, 앞뒤로 {ahead} mm 벗어나 보인다"
-        raise Elsewhere(far, off if most <= SURE_MM else None, near)
+        s, a = ("모름" if v is None else f"{v:+.1f} mm" for v in (side, ahead))
+        far = f"탑이 믿는 자리에서 옆으로 {s}, 앞뒤로 {a} 벗어나 보인다"
+        raise Elsewhere(far, off, near, sure=most <= SURE_MM)
     return off
 
 

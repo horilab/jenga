@@ -47,6 +47,7 @@ from horilab_robot import (
     ToPose,
 )
 from horilab_vision.depth import median_depth
+from jenga_msgs import Block, Seen
 from jenga_skills.fake import FakeWorld
 from jenga_skills.names import TOWER
 from jenga_tower import TowerGeometry, load_params, moved
@@ -471,6 +472,7 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
         unseen=set(),
     )
     vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
+    vars(arm).update(robot_tcp=lambda: tcp)
     slots = [
         Block(pose=Pose.from_matrix(T), slot=Slot(layer=k[0], index=k[1]))  # type: ignore[arg-type]
         for k, T in blocks_of(tower).items()
@@ -559,6 +561,31 @@ def test_side_may_choose_where_to_grip_instead_of_a_tour(
     assert len(arm.desk.asked) == 1 and not arm.away
 
 
+@pytest.mark.parametrize("away", [(0.0, 0.0, -14.8), (16.0, 0.0, 0.0)])
+def test_side_is_shown_where_the_tower_seems_to_be_however_far_it_is(
+    away: tuple[float, float, float],
+) -> None:
+    """14 mm 넘게 벗어나 재지면 로봇은 그 값을 믿지 않는다. 곁에는 그래도 잰 자리를 보이고, 거기를 물지 고르게 한다 (12-23 리허설 L1: 14.8 mm
+    앞이라고 재고도 그림에는 셈한 자리만 그렸고, 고를 말에 잰 자리가 없었다). 답이 없으면 전처럼 한 번 둘러보고, 그다음은 셈한 자리다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    axes = axes_seen(t, tcp)
+    for T in t.world.blocks.values():
+        T[:3, 3] += axes.T @ away * 1e-3
+    drawn = []
+    ask = arm.desk.ask
+    arm.desk.ask = lambda *a: (drawn.append(axes @ arm.tower_off * 1e3), ask(*a))[1]
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    assert arm.before_grab(g, tcp) is None
+    arm.desk.script.append("take")
+    off = arm.before_grab(g, tcp)
+    assert [row["default"] for row in arm.desk.asked] == ["look", "go", "go"]
+    for seen in (*drawn, axes @ off * 1e3):
+        assert seen == pytest.approx(away, abs=1.8)
+
+
 def test_side_is_asked_at_every_block_when_the_tower_cannot_be_read() -> None:
     """안 읽히는 면 앞에서는 블록마다 묻는다. 답이 없으면 처음 한 번만 다시 둘러보고, 그 뒤로는 셈한 자리로 간다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
@@ -593,6 +620,59 @@ def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
     found = arm.before_place(g, axes[2], UNDER)
     assert found is not None and found.whole
     assert axes @ found.off * 1e3 == pytest.approx((5.0, 0.0, 2.0))
+
+
+def test_side_may_trust_a_far_reading_before_the_block_is_put_down(monkeypatch) -> None:
+    """놓기 앞에서 14 mm 넘게 벗어나 재지면 물 때 잰 만큼을 믿고 놓는다. 곁이 사진을 보고 지금 잰 것을 고를 수 있고, 그러면 다른 곳에서 더 보지
+    않는다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    axes = axes_seen(t, tcp)
+    at_grab = arm.tower_off = axes[2] * -5e-3
+    far = ta.Elsewhere("벗어나 보인다", axes[2] * -15e-3, looked(1.0, None, -15.0, 1, 2))
+
+    def measure(*_: object) -> None:
+        raise far
+
+    monkeypatch.setattr(ta, "measure", measure)
+    drawn = []
+    ask = arm.desk.ask
+    arm.desk.ask = lambda *a: (drawn.append(axes @ arm.tower_off * 1e3), ask(*a))[1]
+    found = arm.before_place(g, axes[2], UNDER)
+    assert found is not None and found.off is None and (arm.tower_off == at_grab).all()
+    assert arm.desk.asked[0]["default"] == "go"
+    arm.unseen.clear()
+    arm.desk.script.append("take")
+    found = arm.before_place(g, axes[2], UNDER)
+    assert found is not None and found.whole
+    for off in (*drawn, axes @ found.off * 1e3, axes @ arm.tower_off * 1e3):
+        assert off == pytest.approx((0.0, 0.0, -15.0))
+
+
+def test_rehearsed_arm_that_is_off_grips_as_far_off_as_it_looks() -> None:
+    """리허설의 `--arm-off`: 카메라만 벗어나고 손가락은 벗어나지 않으면, 사진대로 옮겨 무는 것이 틀린 답이 된다 (12-23 리허설 L1: 14.8 mm를
+    옮겨 물고 12.6 mm 틀렸다)."""
+    away = np.array([0.0, 0.0, 0.0])
+    error = ArmError(
+        np.zeros((3, 3)), np.zeros((3, 3)), np.zeros(3), np.eye(3), np.array([9e-3, 0, 0])
+    )
+    t = Tower((11, 0), 1, 45.0, error)
+    start = t.table_start(1, 20.0)
+    start[:3, 3] += start[:3, 2] * 38e-3  # 손가락이 블록에 들어선 자리
+    straight = Tower((11, 0), 1, 45.0, fixed(away))
+    gripped = []
+    for world, tcp in (
+        (straight, start),
+        (t, start - np.pad([[9e-3], [0], [0]], ((0, 1), (3, 0)))),
+    ):
+        assert world.truth.grasp(tcp, "close", 10.0) is not None
+        gripped.append(world.world._tool_block[:3, 3])
+    assert gripped[0] == pytest.approx(gripped[1])
+    # 멀리서 둘러본 인식에는 들어가지 않는다: 둘러본 뒤에 탑이 옮겨진 것과 같다
+    seen = Seen(t_ms=0, blocks=[Block(pose=Pose.from_matrix(np.eye(4)))])
+    read = np.array([t.truth.seen(seen, start).blocks[0].pose.xyz_mm for _ in range(200)])
+    assert np.median(read, axis=0) == pytest.approx((0.0, 0.0, 0.0), abs=1.0)
 
 
 # ---- 놓기 전에 탑 앞에 서서 재기 ----

@@ -3,9 +3,10 @@
 - 노랑: 믿는 자리의 블록이 카메라를 보는 면. 지금 건드리는 블록은 굵고, 앞 블록에 가렸으면 모서리를 다 그린다 (옆에서 물 때).
 - 초록: 가까이서 잰 만큼 옮긴 자리. 사진 속 블록에 겹치면 바로 잰 것이다. 노랑과 겹치면 (벗어남 0) 초록만 보인다.
 - 빨강: 팔 셈의 도구 끝(십자)과 도구 축의 앞뒤 20 mm.
-- 하늘색 자: 건드리는 블록의 면 가운데에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가 뒤집혀 있으면 자도 뒤집혀
-  있다: 값은 자를 보고 적는다.
-- 오른쪽은 건드리는 블록 둘레 (앞 블록에 가렸으면 무는 데 둘레) SPAN_MM 넓이를 키운 것이다.
+- 가위표: 가린 블록을 옆에서 물 때 손가락이 오므려질 데. 초록은 초록 자리를 물 때, 노랑은 셈한 자리를 물 때다.
+- 하늘색 자: 건드리는 블록의 면 가운데(가렸으면 초록 가위표)에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가
+  뒤집혀 있으면 자도 뒤집혀 있다: 값은 자를 보고 적는다.
+- 오른쪽은 그 자의 둘레 SPAN_MM 넓이를 키운 것이다.
 """
 
 from __future__ import annotations
@@ -95,6 +96,15 @@ def shown(blocks: Mapping[Slot, F], half_m: F, T_cam: F, key: Slot | None) -> li
     return out
 
 
+def touched(T: F, half_m: F, T_cam: F, tip: F | None, hidden: bool) -> F:
+    """건드릴 데 [m]: 블록의 면 가운데. 앞 블록에 가렸으면 (hidden) 도구가 제 축을 따라 블록 가운데 깊이까지 나아간 데이고, 거기서 손가락을
+    오므린다."""
+    if tip is None or not hidden:
+        return face_of(T, half_m, T_cam[:3, 3])[0]
+    z = tip[:3, 2]
+    return tip[:3, 3] + z * float((T[:3, 3] - tip[:3, 3]) @ z)
+
+
 def spot(
     K: F,
     T_cam: F,
@@ -104,12 +114,11 @@ def spot(
     off_m: F,
     tip: F | None,
 ) -> tuple[F, float] | None:
-    """가까이 볼 화소와 키울 배수: 건드리는 블록의 면 가운데, 앞 블록에 가렸으면 무는 데 (tip). 그 거리에서 SPAN_MM 넓이가 들게 키운다."""
+    """가까이 볼 화소(`touched`)와 키울 배수: 그 거리에서 SPAN_MM 넓이가 들게 키운다."""
     if key is None or key not in blocks:
         return None
-    c = face_of(blocks[key], half_m, T_cam[:3, 3])[0] + off_m
-    if tip is not None and key not in shown(blocks, half_m, T_cam, key):
-        c = tip[:3, 3]
+    hidden = key not in shown(blocks, half_m, T_cam, key)
+    c = touched(blocks[key], half_m, T_cam, tip, hidden) + off_m
     at = pixels(c[None], K, T_cam)
     if at is None:
         return None
@@ -194,7 +203,12 @@ def paint(
                 for s in (1.0, -1.0):
                     polygon(pixels(side(T, half_m, axis, s)[1], K, T_cam), color, 1)
     if key is not None and key in blocks:
-        c, _, _ = face_of(blocks[key], half_m, T_cam[:3, 3])
+        c = touched(blocks[key], half_m, T_cam, tip, key not in seen)
+        marks = None if tip is None else pixels(np.array([c, c + off_m]), K, T_cam)
+        if marks is not None and key not in seen:
+            for at, color in zip(marks, (YELLOW, GREEN), strict=True):
+                where = tuple(int(v) for v in np.rint(at))
+                cv2.drawMarker(out, where, color, cv2.MARKER_TILTED_CROSS, 14, 2)
         look = T_cam[:3, 2] * (1.0, 1.0, 0.0)
         axis = max((blocks[key][:3, a] * s for a in (0, 1) for s in (1.0, -1.0)), key=look.dot)
         for way, name in ((np.cross(UP, axis), "side+"), (UP, "up+")):
