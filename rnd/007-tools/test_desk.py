@@ -1,0 +1,232 @@
+"""막힌 자리에서 곁에 묻기의 시험 (갈래 007): 답이 오면 그대로, 안 오면 로봇이 정한 대로 가고, 무엇이 틀어져도 판은 서지 않는다.
+
+uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_desk.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import desk  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import overlay  # pyright: ignore[reportMissingImports]
+from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
+from test_tower_near import GEOM, HALF, K, tower  # pyright: ignore[reportMissingImports]
+from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
+
+from horilab_robot import Grip, Line, Named, PathTo, ReadState
+
+WORDS = {"go": "이어 간다", "nudge": "옮긴다", "skip": "접는다"}
+MOVE = PathTo(to=Named(name="x"))
+
+
+@pytest.fixture(autouse=True)
+def quick_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(desk, "POLL_S", 0.01)
+
+
+class Side:
+    """곁: 물음마다 정해 둔 글을 답 파일에 쓴다 (물음 번호 → 차례대로 쓸 글들)."""
+
+    def __init__(self, tmp_path: Path, says: dict[int, list[str]], wait_s: float = 5.0) -> None:
+        self.folder = tmp_path / "ask"
+        self.said: list[str] = []
+        self.drawn: list[tuple[str, float | None]] = []
+        self.says = says
+        self.desk = Desk(self.folder, self.hear, wait_s)
+        self.desk.draw = self.draw
+
+    def draw(self, file: Path, us: float | None) -> None:
+        self.drawn.append((file.name, us))
+        file.write_bytes(b"jpg")
+
+    def hear(self, text: str) -> None:
+        self.said.append(text)
+        if not text.startswith("정해 주세요") and "모르는 답" not in text:
+            return
+        n = len(self.desk.asked)
+        if self.says.get(n):
+            word = self.says[n].pop(0)
+            threading.Timer(0.03, self.write, args=(n, word)).start()
+
+    def write(self, n: int, word: str) -> None:
+        file = self.folder / f"{n:02d}.txt"
+        file.touch()  # 빈 파일이 먼저 보인다
+        time.sleep(0.02)
+        file.write_text(word + "\n", encoding="utf-8-sig")  # 윈도 셸은 BOM을 붙인다
+
+
+def test_answer_from_the_side_is_taken(tmp_path: Path) -> None:
+    side = Side(tmp_path, {1: ["nudge 3 -1.5 0"], 2: ["go"]})
+    first = side.desk.ask("어긋남이 크다", WORDS, "skip")
+    assert (first.word, first.values, first.given) == ("nudge", (3.0, -1.5, 0.0), True)
+    assert side.desk.ask("또 묻는다", WORDS, "skip").word == "go"
+    assert side.said[0].startswith("정해 주세요 01: 어긋남이 크다")
+    assert "skip" in side.said[0] and "01.jpg" in side.said[0]
+    row = json.loads((side.folder / "01.json").read_text("utf-8"))
+    assert row["words"] == WORDS and row["answer"] == "nudge 3 -1.5 0"
+
+
+def test_without_an_answer_the_robot_decides(tmp_path: Path) -> None:
+    """곁이 답하지 못해도 (압축 중이거나 못 봤다) 판은 서지 않는다."""
+    side = Side(tmp_path, {}, wait_s=0.05)
+    t0 = time.monotonic()
+    answer = side.desk.ask("막혔다", WORDS, "skip")
+    assert answer.word == "skip" and not answer.given
+    assert 0.05 <= time.monotonic() - t0 < 1.0
+    assert "로봇이 정한" in side.said[-1]
+
+
+def test_word_that_is_not_known_is_told_and_waited_for_again(tmp_path: Path) -> None:
+    side = Side(tmp_path, {1: ["gogo", "nudge 셋", "go"]})
+    assert side.desk.ask("막혔다", WORDS, "skip").word == "go"
+    assert sum("모르는 답" in text for text in side.said) == 2
+
+
+def test_side_may_wait_look_again_and_run_a_file(tmp_path: Path) -> None:
+    side = Side(tmp_path, {1: ["wait 5", "look 5000", "do fix.py", "go"]}, wait_s=0.5)
+    side.folder.mkdir()
+    (side.folder / "fix.py").write_text("seen.append(level)\n", encoding="utf-8")
+    seen: list[int] = []
+    side.desk.names = lambda: {"seen": seen, "level": 7}
+    # "wait"는 다시 말하지 않으므로 곁이 이어서 쓴다
+    threading.Timer(0.3, side.write, args=(1, side.says[1].pop(1))).start()
+    assert side.desk.ask("막혔다", WORDS, "skip").word == "go"
+    assert seen == [7]
+    assert side.drawn == [("01.jpg", None), ("01-2.jpg", 5000.0), ("01-3.jpg", None)]
+
+
+def test_file_that_breaks_does_not_end_the_run(tmp_path: Path) -> None:
+    class Danger(Exception):
+        pass
+
+    side = Side(tmp_path, {1: ["do none.py", "do bad.py", "go"], 2: ["do stop.py"]})
+    side.folder.mkdir()
+    (side.folder / "bad.py").write_text("1 / 0\n", encoding="utf-8")
+    assert side.desk.ask("막혔다", WORDS, "skip").word == "go"
+    assert sum("틀어졌다" in text for text in side.said) == 2
+    # 팔이 섰다는 것은 삼키지 않는다
+    (side.folder / "stop.py").write_text("raise Danger\n", encoding="utf-8")
+    side.desk.names, side.desk.through = lambda: {"Danger": Danger}, (Danger,)
+    with pytest.raises(Danger):
+        side.desk.ask("막혔다", WORDS, "skip")
+
+
+def test_switching_off_does_not_wait_for_an_answer(tmp_path: Path) -> None:
+    side = Side(tmp_path, {}, wait_s=60.0)
+    side.desk.quit = lambda: True
+    assert side.desk.ask("막혔다", WORDS, "skip").word == "skip"
+
+
+def test_camera_that_fails_does_not_stop_the_question(tmp_path: Path) -> None:
+    side = Side(tmp_path, {1: ["go"]})
+
+    def broken(file: Path, us: float | None) -> None:
+        raise RuntimeError("장이 오지 않았다")
+
+    side.desk.draw = broken
+    assert side.desk.ask("막혔다", WORDS, "skip").word == "go"
+    assert any("그림을 못 남겼다" in text for text in side.said)
+
+
+def test_rehearsal_answers_come_in_order() -> None:
+    d = Desk(script=["go", "-", "nudge 1 2 3"])
+    got = [d.ask("막혔다", WORDS, "skip") for _ in range(4)]
+    assert [(a.word, a.values) for a in got] == [
+        ("go", ()),
+        ("skip", ()),
+        ("nudge", (1.0, 2.0, 3.0)),
+        ("skip", ()),
+    ]
+
+
+# ---- 끼어들기 ----
+
+
+class Paused:
+    def __init__(self, tmp_path: Path, *script: str) -> None:
+        self.desk = Desk(script=script)
+        self.desk.pause = tmp_path / "pause"
+        self.sent: list[Any] = []
+        self.respond = self.desk.before(self.sent.append)
+
+
+@pytest.mark.parametrize("q", [MOVE, Grip(action="close", width_mm=0.0)])
+def test_run_stands_before_the_next_move_when_the_side_steps_in(tmp_path: Path, q: Any) -> None:
+    p = Paused(tmp_path, "go")
+    p.respond(q)
+    assert not p.desk.asked
+    p.desk.pause.touch()
+    p.respond(ReadState())  # 읽기는 움직임이 아니다
+    assert not p.desk.asked
+    p.respond(q)
+    assert len(p.desk.asked) == 1 and p.sent[-1] is q and not p.desk.pause.exists()
+
+
+def test_job_is_folded_when_the_side_says_so(tmp_path: Path) -> None:
+    p = Paused(tmp_path, "skip")
+    p.desk.pause.touch()
+    p.desk.jobs = 1
+    with pytest.raises(Skip):
+        p.respond(MOVE)
+    assert not p.sent
+
+
+def test_there_is_nothing_to_fold_outside_a_job(tmp_path: Path) -> None:
+    """물러나는 중이나 일어나는 중에 접으면 팔이 탑 앞에 남는다: 그때는 이어 가는 것밖에 없다."""
+    p = Paused(tmp_path, "skip", "go")
+    p.desk.pause.touch()
+    p.respond(Line.model_construct(to=None))
+    assert len(p.sent) == 1 and "skip" not in p.desk.asked[0]["words"]
+
+
+# ---- 그림 ----
+
+
+def test_outline_lies_on_the_real_block_when_the_offset_is_right() -> None:
+    """팔이 off만큼 벗어나 서면 사진 속 블록은 믿는 자리의 테두리에서 비껴 있고, 잰 만큼 옮긴 테두리에는 겹친다."""
+    import push_tower as pt  # pyright: ignore[reportMissingImports]
+
+    from jenga_tower import push_frame
+
+    blocks = tower()
+    key, off = (11, 0), np.array([0.004, -0.007, 0.002])
+    frame = push_frame(GEOM, key[0], 1, blocks[key])
+    T_cam = pt.tool_pose(frame, -30.0, 1, 0.075) @ hand_eye()
+    eye = T_cam.copy()
+    eye[:3, 3] += off
+    real = overlay.front(blocks[key], HALF, K, eye)
+    believed = overlay.front(blocks[key], HALF, K, T_cam)
+    moved = blocks[key].copy()
+    moved[:3, 3] -= off
+    assert real is not None and believed is not None
+    assert np.abs(believed - real).max() > 10.0
+    assert overlay.front(moved, HALF, K, T_cam) == pytest.approx(real, abs=0.1)
+
+    plain = np.full((720, 1280, 3), 100, np.uint8)
+    drawn = overlay.draw(plain, K, T_cam, blocks, HALF, key, -off, None, "11/0")
+    assert drawn.shape == plain.shape and (plain == 100).all()
+    # 잰 자리의 테두리(초록)가 진짜 블록의 모서리에 있다
+    u, v = np.rint(real.mean(axis=0) + (real[0] - real.mean(axis=0))).astype(int)
+    around = drawn[v - 3 : v + 4, u - 3 : u + 4].reshape(-1, 3)
+    assert (around == overlay.GREEN).all(axis=1).any()
+
+
+def test_picture_of_a_dark_or_empty_scene_is_drawn_too() -> None:
+    T_cam = np.eye(4)
+    for level in (0, 255):
+        plain = np.full((720, 1280), level, np.uint8)
+        assert overlay.draw(plain, K, T_cam, {}, HALF, None, np.zeros(3), None).shape == (
+            720,
+            1280,
+            3,
+        )
