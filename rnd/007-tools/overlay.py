@@ -8,11 +8,14 @@
 - 하늘색 자: 건드리는 블록의 면 가운데(가렸으면 초록 가위표)에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가
   뒤집혀 있으면 자도 뒤집혀 있다: 값은 자를 보고 적는다.
 - 오른쪽은 그 자의 둘레 SPAN_MM 넓이를 키운 것이다.
+
+사람이 둔 수를 읽은 것은 따로 그린다 (`turned`): 본 장마다 탑 둘레를 잘라 나란히 놓고, 끝면마다 층과 자리("8+1")를 적는다. 뺐다고 읽은 자리는 빨강,
+위의 새 블록은 초록이다.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
 import cv2
@@ -22,6 +25,7 @@ from numpy.typing import NDArray
 F = NDArray[np.float64]
 Slot = tuple[int, int]
 
+Color = tuple[int, int, int]
 YELLOW, GREEN, RED, BLUE = (0, 220, 255), (0, 230, 0), (0, 0, 255), (255, 190, 0)
 NEAR_LAYERS = 3
 """건드리는 층에서 이만큼 안의 블록만 그린다"""
@@ -32,6 +36,12 @@ HIT_PX = 7
 """닿을 자리에 그리는 동그라미의 반지름"""
 SPAN_MM, PANEL_W, ZOOM = 60.0, 540, (1.0, 4.0)
 """가까이 볼 넓이 [mm], 그것을 키운 그림의 폭 [px] (높이는 장과 같다), 배수의 한계"""
+FACING = 0.2
+"""끝면을 이보다 비스듬히 보면 (보는 쪽과 면이 보는 쪽의 cos) 자리를 적지 않는다"""
+TURN_H, AROUND_PX = 900, 40
+"""사람이 둔 수를 그린 그림의 높이 [px]와, 그린 것 둘레에 남기는 폭 [px]"""
+Box = tuple[int, int, int, int]
+"""장에서 볼 네모: 왼쪽, 위, 오른쪽, 아래 [px]"""
 
 
 def pixels(points: F, K: F, T_cam: F) -> F | None:
@@ -186,16 +196,10 @@ def paint(
 ) -> NDArray[np.uint8]:
     """image: 찍은 장, T_cam: 카메라 → 셀 (팔 셈), blocks: 믿는 블록 자세, key: 건드리는 블록, off_m: 탑이 벗어나 보이는 양, tip:
     도구 끝 (z가 도구 축), hit: 도구가 곧게 나아가 닿을 자리."""
-    flat = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-    low, high = (float(v) for v in np.percentile(flat, (1.0, 99.0)))
-    gain = 255.0 / (high - low) if 5.0 < high - low < 120.0 else 1.0  # 어두운 장은 밝혀 그린다
-    shift = -low * gain if gain != 1.0 else 0.0
-    out = np.clip(flat.astype(np.float32) * gain + shift, 0, 255).astype(np.uint8)
+    out = lit(image)
 
-    def polygon(points: F | None, color: tuple[int, int, int], thick: int) -> None:
-        if points is not None:
-            at = np.rint(points).astype(np.int32).reshape(-1, 1, 2)
-            cv2.polylines(out, [at], True, color, thick, cv2.LINE_AA)
+    def polygon(points: F | None, color: Color, thick: int) -> None:
+        outline(out, points, color, thick)
 
     seen = shown(blocks, half_m, T_cam, key)
     for k in seen:
@@ -239,9 +243,107 @@ def paint(
         u, v = (int(x) for x in np.rint(touch[0]))
         cv2.circle(out, (u, v), HIT_PX, RED, 2, cv2.LINE_AA)
     if text:
-        cv2.putText(out, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
-        cv2.putText(out, text, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        write(out, text, (8, 24))
     return out
+
+
+def lit(image: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """그림을 그릴 장: 어두운 장은 밝힌다."""
+    flat = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    low, high = (float(v) for v in np.percentile(flat, (1.0, 99.0)))
+    gain = 255.0 / (high - low) if 5.0 < high - low < 120.0 else 1.0
+    shift = -low * gain if gain != 1.0 else 0.0
+    return np.clip(flat.astype(np.float32) * gain + shift, 0, 255).astype(np.uint8)
+
+
+def outline(out: NDArray[np.uint8], points: F | None, color: Color, thick: int) -> None:
+    if points is not None:
+        at = np.rint(points).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(out, [at], True, color, thick, cv2.LINE_AA)
+
+
+def write(
+    out: NDArray[np.uint8],
+    text: str,
+    at: tuple[int, int],
+    size: float = 0.6,
+    color: Color = (255, 255, 255),
+) -> None:
+    """검은 테두리를 두른 글 (at: 왼쪽 아래)."""
+    cv2.putText(out, text, at, cv2.FONT_HERSHEY_SIMPLEX, size, (0, 0, 0), 4)
+    cv2.putText(out, text, at, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1)
+
+
+# ---- 사람이 둔 수 ----
+
+
+def turned(
+    image: NDArray[np.uint8],
+    K: F,
+    T_cam: F,
+    blocks: Mapping[Slot, F],
+    half_m: F,
+    gone: Collection[Slot],
+    tops: Iterable[F],
+    new: Iterable[F],
+) -> tuple[NDArray[np.uint8], Box]:
+    """사람이 둔 수를 읽은 것을 겹친 장과, 그 장에서 볼 네모. blocks: 사람이 두기 전에 믿던 블록, gone: 뺐다고 읽은 자리, tops: 위에 있다고 믿는
+    블록, new: 그 가운데 새로 읽은 것."""
+    out, eye, drawn = lit(image), T_cam[:3, 3], []
+
+    def toward(T: F, axis: int, s: float) -> float:
+        c = side(T, half_m, axis, s)[0]
+        return float((eye - c) @ T[:3, axis]) * s / float(np.linalg.norm(eye - c))
+
+    def face(T: F, axis: int, s: float, color: Color, thick: int) -> F | None:
+        at = pixels(side(T, half_m, axis, s)[1], K, T_cam)
+        outline(out, at, color, thick)
+        if at is not None:
+            drawn.append(at)
+        return at
+
+    def body(T: F, color: Color, thick: int) -> None:
+        for axis in range(3):
+            for s in (1.0, -1.0):
+                if toward(T, axis, s) > 0.0:
+                    face(T, axis, s, color, thick)
+
+    ends = {k: max((1.0, -1.0), key=lambda s, T=T: toward(T, 0, s)) for k, T in blocks.items()}
+    ends = {k: s for k, s in ends.items() if toward(blocks[k], 0, s) > FACING}
+    for k, s in sorted(ends.items(), key=lambda e: e[0] in gone):  # 뺀 자리를 맨 위에 그린다
+        color, thick = (RED, 2) if k in gone else (YELLOW, 1)
+        at = face(blocks[k], 0, s, color, thick)
+        if at is not None:
+            (left, upper), (right, lower) = at.min(axis=0), at.max(axis=0)
+            size = float(np.clip((right - left) / 80.0, 0.3, 0.6))
+            where = (int((left + right) / 2 - 26 * size), int((upper + lower) / 2 + 9 * size))
+            write(out, f"{k[0]}{k[1]:+d}", where, size, color)
+    for T in tops:
+        body(T, YELLOW, 1)
+    for T in new:
+        body(T, GREEN, 2)
+    h, w = out.shape[:2]
+    if not drawn:
+        return out, (0, 0, w, h)
+    every = np.vstack(drawn)
+    left, upper = np.clip(every.min(axis=0) - AROUND_PX, 0.0, (w - 2, h - 2)).astype(int)
+    right, lower = np.clip(every.max(axis=0) + AROUND_PX, (left + 2, upper + 2), (w, h)).astype(int)
+    return out, (int(left), int(upper), int(right), int(lower))
+
+
+def beside(
+    pictures: Sequence[tuple[NDArray[np.uint8], Box]], names: Sequence[str] = ()
+) -> NDArray[np.uint8]:
+    """장마다 볼 네모만 잘라 높이를 맞춰 나란히 놓은 그림."""
+    parts = []
+    for i, (image, (left, upper, right, lower)) in enumerate(pictures):
+        part = image[upper:lower, left:right]
+        wide = max(1, round((right - left) * TURN_H / (lower - upper)))
+        part = cv2.resize(part, (wide, TURN_H), interpolation=cv2.INTER_AREA).astype(np.uint8)
+        if i < len(names):
+            write(part, names[i], (8, 24))
+        parts.append(part)
+    return np.hstack(parts)
 
 
 def save(file: Path, image: NDArray[np.uint8]) -> None:

@@ -48,6 +48,7 @@ def rehearse(before: Any = None) -> tuple[Any, Any, Any]:
         errors=None,
         seat=(0.0, 0.0),
         ready="11/0:45",
+        person="",
     )
     silent: Any = Space(answer=lambda q: None, bot=Space(answer=lambda q: None))
     return pt.rehearsal(args, P, RULES, silent, before)

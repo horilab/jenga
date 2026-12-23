@@ -96,6 +96,7 @@ def played(tmp_path: Path) -> tuple[Any, pt.Play, pt.ToolArm]:
     tool.away = {(9, 1)}
     tool.fixes = {"jenga/보기/둘레/03": np.eye(4) + 0.001}
     tool.nudges = {(1, 0): np.array([0.003, 0.0, -0.001])}
+    play.person.facing, play.person.step = True, "look"
     return g, play, tool
 
 
@@ -114,7 +115,7 @@ def test_what_the_run_knew_comes_back_the_same(tmp_path: Path) -> None:
     again = pt.Play(new, arm, nothing_run)
     resume.carry_on(saved, new, again, arm)
     assert resume.know(new, again, arm) == before
-    assert again.looked and not again.woke
+    assert again.looked and not again.woke and new.facing
 
 
 @pytest.fixture(autouse=True)
@@ -138,6 +139,7 @@ def test_run_that_was_over_goes_on_with_new_counts_and_the_same_tower(tmp_path: 
     resume.carry_on(saved, g, play, tool)
     assert play.result == pt.Result() and not play.fails and not play.stuck
     assert play.carried == {(8, 0)} and play.left == [(9, 1, -1)] and "11층 +0" in play.laid
+    assert not play.person.facing and play.person.step == ""
 
 
 def leave(folder: Path, name: str, *, known: bool = True, at: float = 1000.0) -> Path:

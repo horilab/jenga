@@ -184,6 +184,38 @@ def test_every_block_of_the_new_layer_may_be_off_sideways(
     assert room_mm(g, order[2]) >= 3.0
 
 
+def test_block_is_not_laid_where_it_would_fall() -> None:
+    """12-23 리허설 u2: 사람이 15층 옆 자리에 얹은 블록 하나에 걸쳐 16층 가운데에 놓았다. 셈한 여유가 2.0 mm였고, 두 번 놓아 두 번 다 떨어졌다."""
+    names = [*PLACES, *(name.replace("/14/", "/16/") for name in PLACES if "/14/" in name)]
+    g = tp.ToolGame(P, RULES, Reach.from_names(names))
+    g.state = g.leveled(g.state)
+    for index in (0, 1, -1):
+        lay(g, index, 0.0)
+    T = g.geom.T_cell_slot(15, 1)
+    T[:3, 3] -= g.geom.across(15) * 6e-3
+    g.state = g.state.model_copy(update={"top": [*g.state.top, tp.Block(pose=Pose.from_matrix(T))]})
+    rooms = {
+        (s.layer, s.index, s.sign, e): s.margin * 1e3
+        for eta in (1, -1)
+        for s, e in g.place_options(None, eta)
+    }
+    assert {layer for layer, *_ in rooms} == {15}
+    assert min(rooms.values()) >= tp.LEAST_MM
+
+
+def test_place_with_room_comes_before_a_lower_one_without() -> None:
+    g = game()
+    spot = next(iter(g.place_options(None, 1)))[0]
+    low, high, bad = (
+        replace(spot, layer=layer, index=index, margin=mm * 1e-3)
+        for layer, index, mm in ((14, 1, 4.0), (15, 0, 8.0), (14, -1, 3.4))
+    )
+    g.spots_for = lambda eta: [low, high, bad]  # type: ignore[method-assign]
+    assert [s for s, _ in g.place_options(None, 1)] == [high, low]
+    g.shallow = True  # 다른 데가 다 막혔다: 그래도 손에 든 것은 놓아 본다
+    assert [s for s, _ in g.place_options(None, 1)] == [high, low, bad]
+
+
 def drag(g: tp.ToolGame, lowest: int, x_mm: float, y_mm: float) -> None:
     """lowest층부터 위가 다 같이 끌려갔다."""
     slots = []
@@ -620,11 +652,12 @@ def records() -> list[Path]:
 @pytest.mark.parametrize("path", records(), ids=lambda p: p.parent.name)
 def test_real_looks_give_blocks_to_push_and_deep_spots(path: Path) -> None:
     import replay_look as rl  # pyright: ignore[reportMissingImports]
+    from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 
     heard = rl.replies(path)
     if heard is None:
         pytest.skip("둘러보기를 마치지 못한 판")
-    g, play = rl.play_of(heard, ROOT / "params")
+    g, play = rl.play_of(heard, ROOT / "params", QuickGame, cloud=rl.clouds(path.parent, heard))
     assert all(tp.buried(g.p, g.state.slots, b) < 0.1 for b in g.state.off_tower)
     todo = play.candidates()
     assert len(todo) >= 3
@@ -686,6 +719,7 @@ def test_rehearsal_tower_stands_as_high_as_its_blocks(layer_mm: float) -> None:
         rehearse=(180.5, 167.0, 1.9),
         slips="",
         drags="",
+        person="",
         layer_mm=layer_mm,
     )
     answer, world, _ = pt.rehearsal(args, P, RULES, real=None)
@@ -883,6 +917,17 @@ def test_place_where_the_tower_can_be_measured_comes_first() -> None:
     run(g.place(), arm.answer)
     spot = next(s for s, name in options if name != options[0][1])
     assert g.move.placed == (spot.layer, spot.index, spot.sign)
+
+
+def test_place_with_room_is_used_unmeasured_before_a_tight_one_that_can_be_measured() -> None:
+    """12-23 리허설 u2: 여유 8.3 mm인 15층은 재러 설 곳이 없다고 넘기고, 잴 수 있다는 까닭으로 여유 2.0 mm인 자리에 놓아 떨어뜨렸다."""
+    g = holding_game()
+    g.end_turn = lambda: iter(())  # type: ignore[method-assign, assignment]
+    wide, other = [s for s, _ in g.place_options(g.held, 1)][:2]
+    tight = replace(other, margin=4e-3)
+    g.spots_for = lambda eta: [tight, wide] if eta == 1 else []  # type: ignore[method-assign]
+    run(g.place(), Walled(g, {tp.place_start(wide.layer, wide.index, wide.sign, 1)}).answer)
+    assert g.move.placed == (wide.layer, wide.index, wide.sign)
 
 
 def test_block_is_still_placed_when_the_tower_can_be_measured_from_nowhere() -> None:
@@ -1165,6 +1210,7 @@ def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
         layer_mm=18.17,
         slips="",
         drags="",
+        person="",
         misses=0,
         arm_off=(0.0, 0.0, 0.0),
         errors=None,

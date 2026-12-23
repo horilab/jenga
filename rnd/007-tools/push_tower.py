@@ -61,15 +61,18 @@ import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
+import tower_turn as tt  # pyright: ignore[reportMissingImports]
 from arm_error import (  # pyright: ignore[reportMissingImports]
     ArmError,
     Truth,
+    laid_by_hand,
     stacked_by_hand,
 )
 from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
 from faults import Faults  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
 from outside import Outside  # pyright: ignore[reportMissingImports]
+from person import Person, higher  # pyright: ignore[reportMissingImports]
 from real_hand import RealHand  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
@@ -81,7 +84,12 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
 from tower_look import (  # pyright: ignore[reportMissingImports]
     BUMPED_DEG,
     BUMPED_MM,
+    SHAKY,
+    SIDE_ROOM_MM,
+    STANDS_MM,
+    STEADY,
     QuickGame,
+    stands_without,
 )
 from tower_place import (  # pyright: ignore[reportMissingImports]
     NEED_MM,
@@ -246,6 +254,8 @@ NEAR_PX = 14.0
 """탑 앞에서 표식을 다시 맞추는 넓이 (± 화소): 탑의 줄무늬(층 53, 블록 사이 74화소쯤)보다 훨씬 좁게"""
 EXPOSURES_US = (5000.0, 10000.0, 20000.0, 45848.0, 80000.0)
 LOOK_EXPOSURES_US = (45848.0, 20000.0)
+VIEWS_KEPT = 4
+"""사람이 둔 수를 읽은 것을 그릴 장의 수: 위에서 본 한 곳과 옆에서 본 세 곳"""
 """둘러보기의 노출 (게인 16). 앞엣것이 인식 모델이 배운 사진의 값인데, 실물 판 열 개의 모든 보기에서 탑의 53 ~ 99 %가 하얗게 날아갔다.
 판의 첫 보기에서 둘 다 찍어 블록이 더 잘 보이는 쪽을 쓴다"""
 SURE = 0.3
@@ -306,6 +316,10 @@ LAST_FILE = "last"
 """이 파일이 있으면 하던 블록까지만 하고 끝낸다"""
 PAUSE_FILE = "pause"
 """이 파일이 생기면 다음 움직임 앞에서 서서 곁에 묻는다 (`Desk.before`)"""
+SOLO_FILE = "solo"
+"""이 파일이 있으면 사람과 번갈아 두지 않고 로봇 혼자 이어 둔다 (`person`)"""
+PERSON_STANDS_MM = 8.0
+"""리허설의 가짜 사람은 빼고 나서 이만큼 넉넉히 설 블록만 뺀다 (`stands_without`)"""
 
 
 POLL_S = 0.2
@@ -534,6 +548,11 @@ class ToolArm:
         """곁이 정한, 도구를 옮겨 겨눌 양 (옆, 위, 앞) [mm]: 다시 서도 재거나 묻지 않고 그대로 민다"""
         self.shift: F = np.zeros(3)
         """곁이 정한, 잰 자리에서 더 옮겨 물 양 (옆, 위, 앞) [mm]"""
+        self.views: deque[tuple[str, NDArray[np.uint8], F, F]] = deque(maxlen=VIEWS_KEPT)
+        """요즘 탑을 본 장 (보기, 장, K, 카메라 자리): 사람이 둔 수를 읽은 것을 여기에 그린다"""
+        self.moved: NDArray[np.uint8] | None = None
+        """사람이 둔 수를 묻는 중이다: 지금 장 대신 이 그림(`show_move`)을 보인다"""
+        self.moves_shown = 0
         self.saved = 0
         self.notes: list[str] = []
         self.attempts: list[Attempt] = []
@@ -884,6 +903,9 @@ class ToolArm:
     def picture(self, file: Path, us: float | None = None) -> None:
         """물을 때의 그림. us [µs]를 주지 않으면 지금 노출로 찍고, 건드리는 블록 둘레가 하얗거나 어두우면 RELIGHTS번까지 바꿔 찍는다. 그 뒤의
         읽기가 쓰는 노출은 되돌린다."""
+        if self.moved is not None and us is None:
+            overlay.save(file, self.moved)
+            return
         before = LOOK_EXPOSURES_US[0] if self.exposed_us is None else self.exposed_us
         tag = f"tool/ask/{file.stem}"
         try:
@@ -912,7 +934,27 @@ class ToolArm:
         if camera is not None:
             self.fixes[view] = camera.to_matrix() @ np.linalg.inv(shots.T_cam)
         T = self.fixes.get(view, np.eye(4)) @ shots.T_cam
+        self.views.append((view.rsplit("/", 1)[-1], shots.images[-1], shots.K, T))
         return td.cell_points(median_depth(shots.depths), shots.K, T), T[:3, 3] * 1e3
+
+    def show_move(self, g: QuickGame, now: tt.Turned) -> NDArray[np.uint8] | None:
+        """사람이 둔 수를 읽은 것(now)을 본 장마다 그려 남긴다 (`tool/turn/`)."""
+        self.moves_shown += 1
+        try:
+            new = [g.top_block(top).pose.to_matrix() for top in now.laid]
+            tops = [b.pose.to_matrix() for b in g.state.top]
+            seen = [
+                overlay.turned(image, K, T, slots_of(g), self.half, now.gone, tops, new)
+                for _, image, K, T in self.views
+            ]
+            if not seen:
+                return None
+            picture = overlay.beside(seen, [name for name, *_ in self.views])
+            overlay.save(self.out / "turn" / f"{self.moves_shown:02d}.jpg", picture)
+            return picture
+        except Exception as error:  # 그림이 없어도 판은 이어 간다
+            self.note(f"사람이 둔 수를 못 그렸다: {type(error).__name__} {error}")
+            return None
 
     def best_look(self, look: Callable[[], Seen]) -> Seen:
         """판의 첫 보기: 노출마다 한 번씩 인식해, 블록이 더 잘 보인 노출을 그 뒤로 쓴다."""
@@ -1786,6 +1828,8 @@ class Result:
     """위에 놓았지만 다음 보기에서 그 자리에 없던 블록: placed에서 뺀다"""
     trouble: list[str] = field(default_factory=list)
     """막혀서 접은 일과 까닭"""
+    theirs: list[str] = field(default_factory=list)
+    """사람이 제 차례에 뺀 블록"""
 
 
 class Play:
@@ -1838,6 +1882,10 @@ class Play:
         """판을 마치고 치우는 중이다: 끄기 신호가 와 있어도 마저 한다"""
         self.last: Callable[[], bool] = lambda: False
         """하던 블록까지만 하고 끝낸다"""
+        self.person = Person(self)
+        """사람과 번갈아 두기"""
+        self.unsafe: list[tuple[int, int]] = []
+        """빼면 탑이 넘어갈 수 있어 건드리지 않는 블록"""
 
     def cut_off(self) -> None:
         """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
@@ -1851,15 +1899,17 @@ class Play:
         self.result = Result()
         self.fails.clear()
         self.stuck.clear()
+        self.person.facing, self.person.step = False, ""
 
     def candidates(self) -> list[tuple[int, int, int]]:
-        """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 빼면 낮은 층(짓고 있는 층)에
-        놓이는 것부터, 맨 위층부터 (위에 얹힌 무게가 가볍다)."""
+        """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 밀 때 탑이 넘어갈 걱정이 없는 것부터, 빼면 낮은
+        층(짓고 있는 층)에 놓이는 것부터, 맨 위층부터 (위에 얹힌 무게가 가볍다)."""
         g = self.g
         reachable = {k for k in g.reach.removable() if g.ways(*k)} - self.carried
-        legal = g.engine.candidates(g.turn, g.state, reachable)
+        legal = self.safe(g.engine.candidates(g.turn, g.state, reachable))
         out = []
-        order = sorted(legal, key=lambda k: (k[1] != 0, self.lands(*k), -k[0]))
+        worry = {k: max(0.0, STEADY - g.steadiness(k)) for k in legal}
+        order = sorted(legal, key=lambda k: (k[1] != 0, worry[k], self.lands(*k), -k[0]))
         for layer, index in order:
             signs = {s for s, _ in g.ways(layer, index)}
             sign = next(
@@ -1868,6 +1918,15 @@ class Play:
             if sign:
                 out.append((layer, index, sign))
         return out
+
+    def safe(self, keys: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """빼도 탑이 서 있고, 밀 때 넘어가지 않을 블록만. 한 층에 옆 블록 하나만 남으면 위층이 넘어간다."""
+        g = self.g
+        unsafe = [k for k in keys if g.stands_without(k) < STANDS_MM or g.steadiness(k) < SHAKY]
+        if unsafe != self.unsafe:
+            self.unsafe = unsafe
+            self.tool.note(f"빼면 탑이 넘어갈 수 있어 건드리지 않는 블록 {unsafe}")
+        return [k for k in keys if k not in unsafe]
 
     def lands(self, layer: int, index: int) -> int:
         """그 블록을 빼면 놓을 수 있는 가장 낮은 층 (놓을 곳이 없으면 아주 큰 수)."""
@@ -2039,6 +2098,11 @@ class Play:
                 self.clean = False  # 탑이 밀렸을 수 있다
                 time.sleep(STOP_S)
 
+    def nothing_left(self) -> str:
+        """더 둘 것이 없는 까닭."""
+        room = any(next(iter(self.g.place_options(None, eta)), None) for eta in (1, -1))
+        return "더 밀 수 있는 블록이 없다" if room else "탑 위에 놓을 자리가 없다"
+
     def goes_on(self, why: str) -> bool:
         """판이 여기서 끝난다: 그래도 이어 갈지 곁에 묻는다."""
         words = {"again": "이어 간다 (고칠 것은 먼저 고친다)", "end": "마치고 쉬러 간다"}
@@ -2076,6 +2140,10 @@ class Play:
             if self.last():
                 self.tool.note("하던 블록까지만 하고 끝낸다")
                 return
+            if self.person.due():
+                if not self.person.turn():
+                    return
+                continue
             known = self.looked and self.clean
             if not known and self.one("둘러보기", self.look) is None and not self.looked:
                 blind += 1
@@ -2093,12 +2161,12 @@ class Play:
                 continue
             self.g.hunting = False
             own = [n for n in self.result.placed if n not in self.result.given]
-            need = min(PER_TOOL, blocks - len(own))
+            need = min(1 if self.person.alternating() else PER_TOOL, blocks - len(own))
             if self.result.tries >= tries or need <= 0:
                 return
             if self.tool_turn(tries, need) or self.result.tries >= tries:
                 continue
-            if not self.goes_on("더 밀 수 있는 블록이 없다"):
+            if not self.goes_on(self.nothing_left()):
                 return
             self.start_over()
 
@@ -2210,7 +2278,7 @@ class Play:
             self.tool.note(f"밀 수 있는 블록 {[(k, i) for k, i, _ in todo]}")
 
         if not todo:
-            self.tool.note("더 밀 수 있는 블록이 없다")
+            self.tool.note(self.nothing_left())
             return False
         if self.one("도구 받기", lambda: self.tool.take(more)) is None:
             self.return_tool()
@@ -2350,6 +2418,7 @@ class Play:
             g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
             if g.move.placed is not None:
                 self.result.placed.append(name)
+                self.person.robot_laid()
                 if g.state.top:
                     self.laid[name] = g.state.top[-1].pose
                 tool.note(f"{name}: 탑 위 {g.move.placed}에 놓았다")
@@ -2504,6 +2573,42 @@ class QuickAnswers(RealAnswers):
                 if found.found:
                     return self.dry(Joints(q_deg=list(q_deg)), wide, steps)
         return f"서는 길이 없다: {why}"
+
+    def side_views(
+        self, place: TowerPlace, hurry: Callable[[], bool]
+    ) -> list[tuple[str, list[float]]]:
+        """탑을 옆에서 낮게 보는 자리 (쪽마다 하나: 이름과 관절 각). 움직이지 않고 길까지 본다. 사람이 두는 동안 찾고, 벌써 두었으면(hurry) 하나만
+        찾고 그친다."""
+        x, y = (v * 1e3 for v in place.center)
+        yaw = math.degrees(place.yaw)
+        margins = [bus.MarginOverride(object=TOWER, margin_mm=SIDE_ROOM_MM)]
+        wide = self.params.extract.open * 1e3
+        robot: Any = self.robot
+
+        def ik(tcp: F, near: list[float] | None) -> list[list[float]]:
+            return robot.ik(to_bus_pose(Pose.from_matrix(tcp)), near_deg=near, every=near is None)
+
+        def clear(q_deg: list[float]) -> bool:
+            goal = bus.JointsGoal(q_deg=q_deg)
+            return robot.path(goal, margins=margins, fingers_mm=wide)[0].found
+
+        found: list[tuple[str, list[float]]] = []
+        for side in tt.SIDES_DEG:
+            if found and hurry():
+                break
+            ways = (
+                [*q_deg[:5], j6]
+                for spot in tt.SIDE_SPOTS
+                for q_deg in tt.stands(
+                    ik,
+                    lambda roll, side=side, spot=spot: tt.side_camera(x, y, yaw, side, spot, roll),
+                    np.linalg.inv(ta.hand_eye()),
+                )
+                for j6 in tt.SIDE_J6_DEG
+            )
+            if (q_deg := next(filter(clear, ways), None)) is not None:
+                found.append((f"옆/{side:.0f}", q_deg))
+        return found
 
     def dry(self, start: Joints | Named, fingers_mm: float, steps: list[ChainStep]) -> str:
         """start에서 걸음들을 움직이지 않고 해 본다: 다 지나면 빈 글, 아니면 막힌 걸음과 까닭."""
@@ -2723,6 +2828,16 @@ def main() -> int:
         help="막힌 자리에서 곁의 답을 기다리는 시간 [s] (desk.py). 0이면 물은 것만 남기고 로봇이 정한 대로 간다",
     )
     ap.add_argument(
+        "--with-person",
+        action="store_true",
+        help="도구로 민 블록 둘을 놓은 뒤부터 사람과 번갈아 둔다 (person.py)",
+    )
+    ap.add_argument(
+        "--person",
+        default="",
+        help="리허설: 가짜 사람이 차례마다 할 일 'move,mistake,shift,topple' (비면 move)",
+    )
+    ap.add_argument(
         "--answers",
         default="",
         help='리허설: 물음마다의 답을 차례로 "held,-,nudge_3_0_0" (빈칸은 _, 답하지 않는 것은 -)',
@@ -2807,6 +2922,7 @@ def main() -> int:
                 return 2
         rule_sets = load_rule_sets(args.params / "rules")
         table = PoseTable.model_validate_json(args.poses.read_text(encoding="utf-8"))
+        table = higher(table) if args.with_person else table
         tool_table = json.loads((HERE / "tool_poses.json").read_text(encoding="utf-8"))["poses"]
         info = GameInfo(
             app=m.app,
@@ -2930,6 +3046,9 @@ def main() -> int:
                 )
                 play = Play(g, tool, executor.run, table.poses_deg)
                 play.last = (run_dir / LAST_FILE).exists
+                play.person.on = args.with_person
+                play.person.solo = (run_dir / SOLO_FILE).exists
+                play.person.side_views = real.side_views
                 keeper = resume.Keeper(run_dir, g, play, tool)
                 bot.answer = desk.before(keeper.before(bot.answer))  # type: ignore[method-assign]
                 here = {"play": play, "tool": tool, "g": g, "bot": bot, "robot": robot, "np": np}
@@ -3051,6 +3170,7 @@ def rehearsal(
     되돌린다 (남긴 것이 없으면 거짓). 답하는 함수와 가짜 탑, 가짜 세상을 낸다."""
     from jenga_game import TAKE_BLOCK
     from jenga_game.fake import GameFakes
+    from jenga_game.game import HUMAN_TURN
     from jenga_game.rehearse import Rehearsal, move_tower
     from jenga_tower import slot_fit
     from jenga_tower.params import TowerPlace
@@ -3100,6 +3220,17 @@ def rehearsal(
         )
         world.error, world.hand = error, truth.hand
     both = Rehearsal(real, fakes)
+    rng = np.random.default_rng(args.errors or 0)
+    if args.person:
+        fakes.human.plan = args.person.split(",")
+    choose = fakes.human.choose
+
+    def steady(keys: list[tuple[int, int]]) -> tuple[int, int]:
+        """가짜 사람도 빼면 넘어갈 블록은 빼지 않는다."""
+        state = fakes.human.truth()
+        return choose([k for k in keys if stands_without(state, thick, k) > PERSON_STANDS_MM])
+
+    fakes.human.choose = steady  # type: ignore[method-assign]
 
     def push_by_hand() -> None:
         if args.errors is not None:
@@ -3122,6 +3253,12 @@ def rehearsal(
         # 사슬 물음(움직이지 않는다)은 시뮬레이션 로봇 모듈만 답한다: 가짜 세상은 로봇의 길을 모른다
         if isinstance(q, Chain):
             return real.bot.answer(q)
+        if isinstance(q, WaitUnlock) and fakes.robot.locked == HUMAN_TURN:
+            was = {i: (slot_of(i), T.copy()) for i, T in fakes.world.blocks.items()}
+            reply = both.answer(q)  # 가짜 사람은 잠금이 풀리기 앞에서 둔다
+            told = laid_by_hand(fakes.world, was, rng)
+            print(f"[참] 사람이 둔 수: {told}", flush=True)
+            return reply
         if isinstance(q, Lock) and q.reason == HAND_BLOCK:
             q = Lock(reason=TAKE_BLOCK)  # 가짜 사람은 게임의 말을 들어야 블록을 받는다
         reply = both.answer(q)

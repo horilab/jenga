@@ -262,6 +262,7 @@ class Hunt(pt.Play):
         g: Any = Space(
             hunting=True,
             ready_blocks=lambda: sights[len(self.looks) - 1],
+            place_options=lambda held, eta: iter([("자리", eta)]),
             believed=lambda k: None if k in self.taken else 1,
         )
         tool: Any = Space(note=lambda _: None, desk=Desk())
@@ -343,6 +344,7 @@ class Bench(pt.Play):
             believed=lambda key: None if key in self.taken else 1,
             still_holding=lambda: None,
             ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 32.0],
+            place_options=lambda held, eta: iter([("자리", eta)]),
         )
         self.off = False
         """끄기 신호가 왔다"""

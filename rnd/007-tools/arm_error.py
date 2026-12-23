@@ -37,6 +37,8 @@ SEEN_MM, SEEN_DEG = 2.0, 0.7
 """사진 한 장으로 읽은 블록 하나의 흔들림 (실물 판 열 개에서 213번 읽어, 손으로 쌓은 탑의 어긋남까지 넣어 σ 2.1 ~ 2.4 mm)"""
 STACK_LAYER_MM, STACK_BLOCK_MM = 1.0, 0.5
 """손으로 쌓은 탑에서 층마다, 블록마다 제자리에서 어긋난 양 (표준편차)"""
+HAND_MM, HAND_DEG = 3.0, 3.0
+"""사람이 탑 위에 놓은 블록이 반듯한 자리에서 벗어나는 양 (표준편차, 가정)"""
 
 FINGER_HALF_MM = 4.0
 FINGER_BACK_MM, FINGER_TIP_MM, FINGER_THICK_MM = 40.0, 5.0, 8.0
@@ -67,6 +69,35 @@ def stacked_by_hand(
         slot = slot_of(i)
         if slot is not None:
             blocks[i][:2, 3] += layers[slot[0]] + rng.normal(0.0, STACK_BLOCK_MM * MM, 2)
+
+
+def laid_by_hand(
+    world: Any, was: dict[int, tuple[tuple[int, int] | None, F]], rng: np.random.Generator
+) -> str:
+    """가짜 사람이 방금 탑 위에 놓은 블록을 손으로 놓은 만큼 비뚤게 한다 (이웃과 겹치지 않는 데까지). 무엇을 했는지 한 줄로 낸다. was: 옮기기 전
+    블록마다의 자리와 자세."""
+    told = []
+    for i, (slot, before) in was.items():
+        T = world.blocks[i]
+        if np.abs(T - before).max() < 1e-6:
+            continue
+        name = "?" if slot is None else f"{slot[0]}층 {slot[1]:+d}"
+        if T[2, 3] < world.geom.layers * world.params.block.thickness:
+            told.append(f"{name}을 {np.linalg.norm(T[:3, 3] - before[:3, 3]) / MM:.0f} mm 밀었다")
+            continue
+        others = [box_of(B, world.params) for k, B in world.blocks.items() if k != i]
+        for small in np.linspace(1.0, 0.0, 21):
+            crooked = T.copy()
+            turn = math.radians(float(rng.normal(0.0, HAND_DEG))) * small
+            crooked[:3, :3] = rotation(np.array([0.0, 0.0, 1.0]), turn) @ T[:3, :3]
+            crooked[:2, 3] += rng.normal(0.0, HAND_MM * MM, 2) * small
+            box = box_of(crooked, world.params)
+            if small == 0.0 or not any(overlap(box, other) for other in others):
+                world.blocks[i] = crooked
+                break
+        x, y, z = world.blocks[i][:3, 3] / MM
+        told.append(f"{name}을 빼서 위 ({x:.0f}, {y:.0f}, {z:.0f}) mm에 놓았다")
+    return ", ".join(told) or "아무것도 안 했다"
 
 
 @dataclass(frozen=True)

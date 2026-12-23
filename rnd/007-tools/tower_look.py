@@ -15,27 +15,30 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_turn as tt  # pyright: ignore[reportMissingImports]
 from dry_run import grab_steps, place_steps  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 from tower_place import (  # pyright: ignore[reportMissingImports]
     NEED_MM,
+    REAL_THICKNESS_MM,
     ToolGame,
+    layer_of,
     level,
     pull_at,
 )
 
 from horilab_msgs import Pose, Steps, ask
-from horilab_robot import Blocked, ChainStep, Done, Moved, Named, PathTo
+from horilab_robot import Blocked, ChainStep, Done, Joints, Margin, Moved, Named, PathTo
 from jenga_game.game import PLACE_DEG, PLACE_MM
-from jenga_msgs import Block, PlaceTower, TowerPlaced, TowerState
-from jenga_skills import TOUR_MARGINS, LookFailed, Reach, look
+from jenga_msgs import Block, Look, PlaceTower, Seen, TowerPlaced, TowerState
+from jenga_skills import TOUR_MARGINS, TOWER, LookFailed, Reach, look
 from jenga_skills.names import grab_start, place_start, slot_name
-from jenga_skills.scene import game_scene
+from jenga_skills.scene import game_scene, stale_tower
 from jenga_tower import (
     TowerGeometry,
     believe,
@@ -48,13 +51,17 @@ from jenga_tower import (
     tower_state,
 )
 from jenga_tower.locate import Located
-from jenga_tower.params import TowerPlace
+from jenga_tower.params import JengaParams, TowerPlace
 from jenga_tower.state import height_layers
+from jenga_tower.top import TopSpot, box_of, depth_inside, footprint, hull
 
 F = NDArray[np.float64]
 MM = 1e-3
 VIEWS = ("03", "04", "01", "05", "08", "06", "02", "07")
 """보는 차례: 둘레/03은 실물 판 열 개에서 블록이 늘 가장 많이 보인 곳(6 ~ 9개), 둘레/04는 03에서 안 보이는 두 쪽이 보이는 곳이다"""
+FACING_VIEWS = ("03", "06", "02", "08", "04", "05", "01", "07")
+"""사람과 번갈아 둘 때 보는 차례: 새 층이 두 층 넘게 쌓이면 13층의 가장자리가 가려, 바로 위에서 보는 곳(04, 05)에서는 탑 자리가 안 풀린다 (가짜 깊이
+216장: 두 층이 차면 열둘 가운데 06·02는 열둘, 03은 아홉, 08은 셋이 풀리고 01·04·05·07은 하나도 안 풀림)"""
 AGREE_MM, AGREE_DEG = 6.0, 4.0
 """두 방법으로 푼 탑 자리가 이 안이면 맞은 것이다 (실물 판 열 개의 둘레/03·04: 4.9 mm·3.1° 안)"""
 BUMPED_MM, BUMPED_DEG = 4.0, 1.5
@@ -64,11 +71,120 @@ SEEN_MM = 2.0
 """깊이로 잰 나온 길이의 틀림 (12-05 실물 사진: 40 mm를 40 ~ 41로 읽음). 짧은 것은 길을 볼 때(`secure`) 걸러진다"""
 OUT_MM = 38.0
 """아직 안 민 블록은 이만큼 밀려 나온 것으로 두고 무는 길을 본다"""
+SAME_MM = 15.0
+"""탑 위의 두 자리가 이 안이면 같은 블록이다"""
+STANDS_MM = 3.0
+"""블록을 뺀 뒤 위층들의 무게 중심이 받치는 곳의 가장자리에서 이만큼은 안에 있어야 뺀다: 블록의 자리를 1 ~ 5 mm 틀리게 안다"""
+STEADY = 1.0
+"""`steadiness`가 이보다 크면 걱정하지 않는다: 갓 쌓은 탑의 가운데 블록들은 1.9 ~ 5.9다"""
+SHAKY = 0.2
+"""`steadiness`가 이보다 작은 블록은 밀지 않는다: 위 무게를 셋이 나눠 진 블록이면 밀려 나오기 전에 탑이 넘어간다"""
+LOST_LOOKS = 3
+"""사람 차례 뒤 이만큼 보고도 탑을 못 찾으면 무너진 것으로 보고 그만 둘러본다"""
+LUMP_MM = 6.0
+"""사람이 두고 난 뒤 탑을 덮는 덩어리는 눕혀 얹은 블록 하나보다 이만큼 더 높다"""
+SIDE_ROOM_MM = 20.0
+"""옆에서 보러 가는 길은 탑에서 이만큼 떨어져 간다: 팔은 9 mm까지 틀리게 섰고, 사람이 놓은 블록은 몇 mm 틀리게 안다"""
 
 
 def off_by(a: td.Place, b: td.Place) -> tuple[float, float]:
     """두 자리의 차 (거리 [mm], 각 [°])."""
     return math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm), abs(a.yaw_deg - b.yaw_deg)
+
+
+@dataclass(frozen=True)
+class Bearing:
+    """한 층이 위를 받치는 것."""
+
+    layer: int
+    base: F
+    """받치는 곳의 둘레 [m]"""
+    over: F
+    """그 위 모든 블록의 무게 중심 [m]"""
+    count: int
+    """그 위 블록 수"""
+
+    @property
+    def inside_mm(self) -> float:
+        """무게 중심이 받치는 곳의 가장자리에서 안으로 들어온 깊이. 0보다 작으면 넘어간다."""
+        return depth_inside(self.base, self.over) / MM
+
+    def inside_along_mm(self, along: F) -> float:
+        """along(길이 1) 앞뒤로 가장자리까지의 거리 가운데 짧은 것. 밖이면 음수다."""
+        short = math.inf
+        for a, b in zip(self.base, np.roll(self.base, -1, axis=0), strict=True):
+            edge = b - a
+            if (length := float(np.linalg.norm(edge))) < 1e-9:
+                continue
+            inward = np.array([-edge[1], edge[0]]) / length
+            depth, lean = float(inward @ (self.over - a)), abs(float(inward @ along))
+            if depth < 0.0:
+                return depth / MM
+            if lean > 1e-6:
+                short = min(short, depth / lean)
+        return short / MM
+
+
+def bearings(
+    state: TowerState,
+    params: JengaParams,
+    without: tuple[int, int] | None = None,
+    added: Sequence[F] = (),
+) -> list[Bearing]:
+    """탑의 층들이 위를 받치는 것, 아래층부터 맨 위층까지. without: 빼 볼 자리, added: 위에 더 놓아 볼 블록의 가운데 [m]."""
+    layers: dict[int, list[F]] = {}
+    weights: list[tuple[int, F]] = []
+    for block in state.slots:
+        if block.slot is None or block.slot.key() == without:
+            continue
+        T = block.pose.to_matrix()
+        layers.setdefault(block.slot.layer, []).append(footprint(box_of(T, params)))
+        weights.append((block.slot.layer, T[:2, 3]))
+    top = max(layers, default=0)
+    weights += [(top + 1, b.pose.to_matrix()[:2, 3]) for b in state.top]
+    weights += [(top + 1, np.asarray(xy, dtype=np.float64)) for xy in added]
+    found = []
+    for layer in range(1, top + 1):
+        over = [xy for k, xy in weights if k > layer]
+        if over:
+            feet = layers.get(layer)
+            base = hull(np.vstack(feet)) if feet else np.empty((0, 2))
+            found.append(Bearing(layer, base, np.mean(over, axis=0), len(over)))
+    return found
+
+
+def stands_without(state: TowerState, params: JengaParams, key: tuple[int, int]) -> float:
+    """탑에서 그 자리의 블록을 빼면 얼마나 넉넉히 서 있는가 [mm]: 그 층과 아래층 가운데 가장 아슬아슬한 층의 `inside_mm`. 위층은 그것을 빼도
+    그대로라 세지 않는다."""
+    found = (b.inside_mm for b in bearings(state, params, key) if b.layer <= key[0])
+    return min(found, default=math.inf)
+
+
+def stands_with(state: TowerState, params: JengaParams, at: F) -> float:
+    """at [m]에 블록 하나를 더 얹으면 탑이 얼마나 넉넉히 서 있는가 [mm]."""
+    return min((b.inside_mm for b in bearings(state, params, added=[at])), default=math.inf)
+
+
+def steadiness(state: TowerState, params: JengaParams, key: tuple[int, int]) -> float:
+    """그 블록을 밀 때 탑이 넘어가지 않는 넉넉함: 위 무게의 이만큼을 그 블록이 지고 있어도 밀려 나오고 탑은 서 있다 (1이면 다 지고 있어도 된다).
+    미는 힘은 진 무게 × 마찰 × 두 면이고, 아래의 층마다 그 힘이 그 층 위로 떨어진 높이만큼 위를 넘어뜨리려 한다."""
+    T = next((b.pose.to_matrix() for b in state.slots if b.slot and b.slot.key() == key), None)
+    if T is None:
+        return 0.0
+    along = T[:2, 0] / np.linalg.norm(T[:2, 0])
+    piles = bearings(state, params)
+    carried_most = next((b.count for b in piles if b.layer == key[0]), 0)
+    if carried_most == 0:
+        return math.inf
+    push = 2.0 * params.sim.friction * carried_most
+    return min(
+        (
+            b.count * b.inside_along_mm(along) / (push * (key[0] - b.layer - 0.5) * td.LAYER_MM)
+            for b in piles
+            if b.layer < key[0]
+        ),
+        default=math.inf,
+    )
 
 
 class QuickGame(ToolGame):
@@ -87,6 +203,10 @@ class QuickGame(ToolGame):
     """든 채로 그 이름의 놓기 출발 자세 위(hover)까지 가서 걸음들을 다 지나는지 (같다)"""
     hunting = True
     """참이면 두 곳에서 본다: 사람이 밀어 둔 블록이 있는지 찾는다"""
+    facing = False
+    """사람과 번갈아 두는 중이다: 위에 쌓인 블록의 윗면으로도 탑 높이를 안다"""
+    lost = False
+    """마지막으로 둘러보며 탑을 못 찾았다"""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -96,8 +216,11 @@ class QuickGame(ToolGame):
         """보기 자세 → 거기서 마지막으로 깊이로 푼 탑 자리"""
         self.stacked: float | None = None
         """마지막 깊이 장에서 센, 탑 위에 놓인 블록 수"""
-        self.clouds: list[tuple[F, td.Place]] = []
-        """마지막 보기의 깊이 장들: (점들, 거기서 푼 탑 자리)"""
+        self.clouds: list[tuple[F, F, td.Place]] = []
+        """마지막 보기의 깊이 장들: (점들, 카메라 자리, 거기서 푼 탑 자리)"""
+        self.theirs = tt.Turned()
+        """이번 사람 차례에 바뀐 것 (`their_move`가 볼 때마다 더한다)"""
+        self.their_ends: list[tt.End] = []
         self.fell: list[Pose] = []
         """위에 놓았다고 믿었는데 마지막 보기에서 그 자리에 없던 블록 (떨어졌다)"""
         self.secured: set[tuple[str, int]] = set()
@@ -107,11 +230,12 @@ class QuickGame(ToolGame):
     # ---- 보기 ----
 
     def views(self) -> list[str]:
-        """볼 차례의 보기 자세: 둘레(VIEWS 차례), 마지막에 맨 위."""
+        """볼 차례의 보기 자세: 둘레(VIEWS나 FACING_VIEWS 차례), 마지막에 맨 위."""
+        first = FACING_VIEWS if self.facing else VIEWS
 
         def order(view: str) -> int:
             n = view.rsplit("/", 1)[-1]
-            return VIEWS.index(n) if n in VIEWS else len(VIEWS)
+            return first.index(n) if n in first else len(first)
 
         top = self.reach.top_view_for(height_layers(self.geom, self.p, self.state))
         return sorted(self.reach.tour, key=order) + ([] if top is None else [top])
@@ -122,8 +246,7 @@ class QuickGame(ToolGame):
         if cloud is None:
             return None
         points, eye = cloud
-        near = (guess.center[0] / MM, guess.center[1] / MM, math.degrees(guess.yaw))
-        place = td.fit_place(points, eye, near, self.geom.layers)
+        place = self.fit(points, eye, guess)
         if place is None:
             self.say(f"{view}: 깊이 장에서 탑을 못 찾았다")
             return None
@@ -131,8 +254,18 @@ class QuickGame(ToolGame):
         for out in td.sticking_out(points, place, self.geom.layers):
             self.outs[(out.layer, out.index)] = out
         self.stacked = td.on_top(points, place, self.geom.layers)
-        self.clouds.append((points, place))
+        self.clouds.append((points, eye, place))
         return place
+
+    def fit(self, points: F, eye: F, guess: TowerPlace) -> td.Place | None:
+        near = (guess.center[0] / MM, guess.center[1] / MM, math.degrees(guess.yaw))
+        above = self.levels() + 1 if self.facing else 0
+        return td.fit_place(points, eye, near, self.geom.layers, above=above)
+
+    def levels(self) -> int:
+        """처음 탑 위에 쌓인 층 수."""
+        tops = [layer_of(b.pose.to_matrix()) for b in self.state.top]
+        return max([self.geom.layers, *tops]) - self.geom.layers
 
     def look_around(self) -> Steps[TowerState]:
         """한 곳씩 보며, 두 방법으로 푼 탑 자리가 맞거나 앞에 본 그대로면(`still`) 그만 본다 (`_Game.look_around`와 같은 일을 한다: 탑이
@@ -169,10 +302,13 @@ class QuickGame(ToolGame):
             )
             if (fits or still) and looked >= (2 if self.hunting else 1):
                 break
+            if self.facing and looked >= LOST_LOOKS and not depths:
+                break  # 사람이 둔 수는 깊이로 읽는다: 더 돌아도 여기보다 못 읽는다
         if not looked and last is not None:
             raise last
         if found is None and depths:
             found = self.from_depth(depths)
+        self.lost = found is None
         # 다 보지 않았다: 못 본 자리와 못 본 탑 위 블록은 믿던 그대로 둔다
         self.look_complete, self.last_seen = False, None
         if found is not None and not still:
@@ -263,7 +399,7 @@ class QuickGame(ToolGame):
         for block in self.state.top:
             T = block.pose.to_matrix()
             seen = {
-                td.is_there(points, place, T, self.geom.layers) for points, place in self.clouds
+                td.is_there(points, place, T, self.geom.layers) for points, _, place in self.clouds
             }
             if False in seen and True not in seen:
                 self.fell.append(block.pose)
@@ -300,6 +436,158 @@ class QuickGame(ToolGame):
         """놓은 뒤 대기 자세에 들르지 않는다: 다음 보기로 바로 간다 (블록마다 10초)."""
         yield from ()
         return True
+
+    # ---- 사람이 둔 수 ----
+
+    def human_turn(self) -> Steps[None]:
+        """탑을 덮는 덩어리를 사람이 블록 하나를 눕혀 얹은 높이까지만 높인다: 그 위로 남는 만큼 늘 보던 자리(둘레/03)가 막혀 빙 둘러보게
+        된다."""
+        yield from super().human_turn()
+        layers = self.geom.layers + self.levels()
+        high = (layers + 1) * REAL_THICKNESS_MM + LUMP_MM - layers * self.p.block.thickness / MM
+        scene = replace(self.p.scene, stale_above=high * MM)
+        yield from ask(stale_tower(self.geom, replace(self.p, scene=scene), layers), Done)
+
+    def give_turn(self) -> None:
+        """사람에게 차례를 넘긴다: 앞 차례에 본 것을 잊는다."""
+        self.facing, self.theirs, self.their_ends = True, tt.Turned(), []
+
+    def their_move(self, sides: Iterable[tuple[str, Sequence[float]]]) -> Steps[tt.Turned]:
+        """사람이 두고 난 탑을 본다. 위에서 보는 한 곳에서 탑 자리와 나온 블록과 위의 새 블록을, 옆에서 낮게 보는 자리(sides: 이름과 관절
+        각)에서 빈자리를 읽는다. 하나를 빼서 위에 놓은 것이 또렷하면 거기서 그친다. 위의 새 블록은 바로 믿는 탑과 장면에 넣고, 뺀 자리는
+        `take_in`이 뺀다. 거듭 부르면 앞에 본 것에 더한다."""
+        there = self.state.slot_keys()
+        self.hunting = False  # 나온 블록은 옆에서 볼 때도 보인다
+        seen = yield from self.look_around()
+        clouds = list(self.clouds)
+        if self.lost:
+            self.theirs.lost = True
+            return self.theirs
+        self.theirs.lost = False
+        new = self.new_tops(clouds, seen.top)
+        # 빈 줄 아는 자리에 인식이 블록을 보았다고 해도 다시 넣지 않는다: 사람은 빈자리에 도로 끼우지 않는다
+        slots = [b for b in seen.slots if b.slot is not None and b.slot.key() in there]
+        yield from self.accept(seen.model_copy(update={"top": [], "slots": slots}))
+        tops = [*self.state.top, *map(self.top_block, new)]
+        self.state = self.state.model_copy(update={"top": tops})
+        yield from ask(game_scene(self.state, self.p), Done)
+        laid = [*self.theirs.laid, *new]
+        for cloud in clouds:
+            self.their_ends += self.ends_in(*cloud)
+        self.theirs = tt.turned(there, self.their_ends, set(self.outs), laid)
+        for name, q_deg in sides:
+            if self.theirs.clear:
+                break
+            shot = yield from self.side_look(name, q_deg)
+            if shot is None:
+                continue
+            for out in td.sticking_out(shot[0], shot[2], self.geom.layers):
+                self.outs[(out.layer, out.index)] = out
+            self.their_ends += self.ends_in(*shot)
+            self.theirs = tt.turned(there, self.their_ends, set(self.outs), laid)
+            self.say(f"{name}: {self.theirs.told()}")
+        if self.outs:
+            yield from self.put_outs()
+        # 인식은 위가 무너져도 남은 아래층으로 탑 자리를 낸다: 깊이로 탑이 어디서도 안 풀렸으면 탑이 그대로 선 것이 아니다
+        self.theirs.lost = not self.their_ends
+        return self.theirs
+
+    def take_in(self, gone: Iterable[tuple[int, int]]) -> Steps[None]:
+        """사람이 뺀 자리를 믿는 탑과 장면에서 뺀다."""
+        out = set(gone)
+        slots = [b for b in self.state.slots if b.slot is None or b.slot.key() not in out]
+        self.state = self.state.model_copy(update={"slots": slots})
+        for key in out:
+            self.outs.pop(key, None)
+        yield from ask(game_scene(self.state, self.p), Done)
+
+    def ends_in(self, points: F, eye: F, place: td.Place) -> list[tt.End]:
+        """그 장에 보인 끝면마다 블록이 있는지."""
+        every = set(self.geom.slots())
+        gone = (every - self.state.slot_keys()) | set(self.outs)
+        return tt.ends(points, eye, place, self.geom.layers, gone)
+
+    def side_look(self, name: str, q_deg: Sequence[float]) -> Steps[tuple[F, F, td.Place] | None]:
+        """옆에서 낮게 보는 자리에 서서 깊이 장을 찍고 탑 자리를 푼다. 못 가거나 못 풀면 None이다."""
+        camera: Pose | None = None
+        try:
+            to = Joints(q_deg=[float(q) for q in q_deg])
+            room = [Margin(other=TOWER, mm=SIDE_ROOM_MM)]
+            yield from ask(PathTo(to=to, precise=True, margins=room), Moved)
+            seen = yield from ask(Look(view=name, what="whole"), Seen)
+            camera = seen.camera
+        except Blocked as error:
+            self.report.look_errors.append(f"{name}: {error}")
+            self.say(f"{name}: 못 간다 ({error})")
+            return None
+        except LookFailed as error:  # 책상으로 바로잡지 못한 카메라 자세로 본다
+            self.report.look_errors.append(f"{name}: {error}")
+        cloud = self.cloud(name, camera)
+        if cloud is None:
+            return None
+        place = self.fit(*cloud, self.p.tower)
+        if place is None:
+            self.say(f"{name}: 깊이 장에서 탑을 못 찾았다")
+            return None
+        return *cloud, place
+
+    def tower_frame(self) -> F:
+        """탑 좌표에서 셀로 [m]."""
+        T = np.eye(4)
+        T[:3, 0], T[:3, 1], T[:3, 3] = self.geom.axis(1), self.geom.across(1), self.geom.center
+        return T
+
+    def at_tower(self, pose: Pose) -> tt.Top:
+        """탑 위 블록의 자리를 탑에 견준 것으로."""
+        T = np.linalg.inv(self.tower_frame()) @ pose.to_matrix()
+        thick = self.p.block.thickness
+        level = round(float(T[2, 3] + self.geom.center[2]) / thick + 0.5) - self.geom.layers
+        yaw = math.degrees(math.atan2(T[1, 0], T[0, 0]))
+        return tt.Top(level, float(T[0, 3]) / MM, float(T[1, 3]) / MM, yaw)
+
+    def top_block(self, top: tt.Top) -> Block:
+        """그 자리에 누운 블록."""
+        T = self.tower_frame()
+        a = math.radians(top.yaw_deg)
+        turn = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        T[:3, 3] += T[:3, :2] @ np.array([top.x_mm, top.y_mm]) * MM
+        T[:3, :2] = T[:3, :2] @ turn
+        flat = level(T, self.geom.layers + top.level)
+        return Block(pose=Pose.from_matrix(flat), confidence=1.0)
+
+    def new_tops(self, clouds: Iterable[tuple[F, F, td.Place]], read: list[Block]) -> list[tt.Top]:
+        """위에 새로 놓인 블록: 깊이로 찾고, 깊이가 못 봤으면 인식이 본 것(read)으로 안다."""
+        known = [self.at_tower(b.pose) for b in self.state.top]
+        found: list[tt.Top] = []
+
+        def fresh(top: tt.Top, near: Iterable[tt.Top]) -> bool:
+            return not any(
+                t.level == top.level and math.hypot(t.x_mm - top.x_mm, t.y_mm - top.y_mm) < SAME_MM
+                for t in near
+            )
+
+        for points, eye, place in clouds:
+            for top in tt.laid(points, eye, place, known):
+                if fresh(top, found):
+                    found.append(top)
+        if not found:
+            for block in read:
+                top = self.at_tower(block.pose)
+                if top.level >= 1 and fresh(top, [*known, *found]):
+                    found.append(top)
+        return found
+
+    def stands_without(self, key: tuple[int, int]) -> float:
+        """그 블록을 빼면 탑이 얼마나 넉넉히 서 있는가 [mm] (`stands_without`)."""
+        return stands_without(self.state, self.p, key)
+
+    def steadiness(self, key: tuple[int, int]) -> float:
+        """그 블록을 밀 때 탑이 넘어가지 않는 넉넉함 (`steadiness`)."""
+        return steadiness(self.state, self.p, key)
+
+    def room(self, spot: TopSpot) -> float:
+        """그 자리에 놓았을 때 놓은 블록과 그 아래 탑 가운데 더 아슬아슬한 쪽의 여유 [m]."""
+        return min(spot.margin, stands_with(self.state, self.p, spot.T_block[:2, 3]) * MM)
 
     # ---- 나와 있는 블록 ----
 

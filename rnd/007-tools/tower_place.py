@@ -101,6 +101,10 @@ HOUSING_MM = 12.0
 FOLLOW_MM = 2.0
 """맨 위층이 제자리에서 이만큼 넘게 끌려가 있으면 놓을 자리도 그만큼 옮긴다 (그 안은 본 자리의 흔들림이다)"""
 PLACE_TRIES = 3
+LEAST_MM, SAFE_MM = 3.5, 5.0
+"""놓을 자리의 여유 (무게 중심이 받침 끝에서 든 깊이). LEAST_MM가 안 되는 자리는 다른 데가 다 막혔을 때만 쓴다. SAFE_MM가 안 되는 자리는 위층의
+넉넉한 자리 다음이고, 넉넉한 자리를 재지 않고 놓아 보는 것보다도 뒤다. 실물에서 잰 틀림을 넣은 12-23 리허설 스무 판에서 78번 놓으니 여유는
+놓으면서 가운데 1.5, 크게는 5.7 mm 줄었다. 셈한 여유가 3.4 mm까지인 넷은 다 떨어졌고, 3.5 mm부터인 74번은 하나도 떨어지지 않았다"""
 
 # ---- 놓기 전에 가까이서 재기 ----
 PEEKS_MM = ((45.0, 15.0), (45.0, 75.0), (45.0, 60.0))
@@ -637,19 +641,25 @@ class ToolGame(_Game):
         return known[eta]
 
     def place_options(self, held: F | None, eta: int) -> Iterator[tuple[TopSpot, int]]:
-        """든 블록을 놓을 (자리, 놓기 도구 축): 낮은 층부터, 같은 층은 여유가 큰 것부터. 문 관계(held)를 알면 출발 자세에서 그
-        관계로 놓을 수 있는 것만이다 (`_Game.place_options`와 같다)."""
+        """든 블록을 놓을 (자리, 놓기 도구 축): 여유가 넉넉한 자리에서 낮은 층부터, 같은 층은 여유가 큰 것부터. 여유가 적은 자리는 그
+        다음이고, 떨어질 자리는 내지 않는다 (SAFE_MM, LEAST_MM). 문 관계(held)를 알면 출발 자세에서 그 관계로 놓을 수 있는 것만이다
+        (`_Game.place_options`와 같다)."""
         found = [
-            (spot, e)
+            (spot, e, room)
             for e in ((eta,) if held is None else (eta, -eta))
             for spot in self.spots_for(e)
+            if (room := round(self.room(spot) / MM, 1)) >= LEAST_MM or self.shallow
         ]
-        for spot, e in sorted(found, key=lambda f: (f[0].layer, -round(f[0].margin / MM, 1))):
+        for spot, e, _ in sorted(found, key=lambda f: (f[2] < SAFE_MM, f[0].layer, -f[2])):
             tcp = self.tcps.get(place_start(spot.layer, spot.index, spot.sign, e))
             if held is None or tcp is None:
                 yield spot, e
             elif place_tool(spot.T_block, held, tcp.to_matrix()) is not None:
                 yield spot, e
+
+    def room(self, spot: TopSpot) -> float:
+        """그 자리에 놓았을 때의 여유 [m]."""
+        return spot.margin
 
     def near_first(self, spot: TopSpot, sure: bool = False) -> Callable[[F, str], Steps[bool]]:
         """내려놓을 자리 위에 뜬 곳(hover)으로 가되, 탑 면이 보이는 곳에 먼저 서서 벗어난 양을 재고 간다. 못 재거나 반만 재면 다른 곳에서 한
@@ -713,13 +723,15 @@ class ToolGame(_Game):
         return come
 
     def place(self) -> Steps[bool]:
-        """든 블록을 탑 위에 놓는다. 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 깊이 놓는 자리부터 PLACE_TRIES곳, 다 막히면
-        설계한 나옴으로 다시 해 본다."""
+        """든 블록을 탑 위에 놓는다. 여유가 넉넉하고 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 깊이 놓는 자리부터 PLACE_TRIES곳,
+        다 막히면 설계한 나옴으로 다시 해 본다."""
         assert self.hand is not None and self.held is not None
         rounds = ((False, SURE_TRIES), (False, 0), (True, 0))
         for shallow, sure in rounds if self.nearly else rounds[1:]:
             self.shallow = shallow
             for spot, eta in islice(self.place_options(self.held, self.eta), sure or PLACE_TRIES):
+                if sure and self.room(spot) < SAFE_MM * MM:
+                    break  # 넉넉한 자리를 재지 않고라도 먼저 해 본다
                 along, aside = place_in(self.geom, spot.T_block)
                 where = (
                     f"{spot.layer}층 {spot.index:+d} (탑에서 길이로 {along:+.1f}, 옆으로"

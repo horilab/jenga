@@ -36,6 +36,8 @@ BLUR_MM = -0.6
 """깊이가 모서리에서 번져 안쪽으로 읽히는 양 (실물 판 열 개, 보기 90개의 가운데 값)"""
 MIN_TOP = 800
 MIN_SIDE = 400
+LEVEL_BINS = 3
+"""윗면의 높이를 찾을 때 한 칸(0.5 mm) 둘레로 묶는 칸 수"""
 
 
 def cell_points(depth_m: NDArray[np.float32], K: F, T_cam: F, stride: int = 2) -> F:
@@ -72,15 +74,22 @@ def _local(points: F, x: float, y: float, yaw: float) -> F:
     return np.stack([p[:, 0] * c + p[:, 1] * s, -p[:, 0] * s + p[:, 1] * c, points[:, 2]], axis=1)
 
 
+def in_tower(points: F, place: Place) -> F:
+    """점들을 탑 좌표로: 가운데가 원점, x가 홀수 층의 길이 방향, 높이는 셀 그대로 [mm]."""
+    return _local(points, place.x_mm, place.y_mm, math.radians(place.yaw_deg))
+
+
 def fit_place(
     points: F,
     eye_mm: F,
     guess: tuple[float, float, float],
     layers: int = 13,
     rounds: int = 14,
+    above: int = 0,
 ) -> Place | None:
     """점들(셀, mm)에서 탑 자리를 푼다. guess: 어림 자리 (x, y [mm], 방향 [°]). 탑이 안 보이거나, 위에 놓인 블록이 가려 한 방향이라도
-    잡을 것이 없으면 None이다 (어림을 답으로 내지 않는다)."""
+    잡을 것이 없으면 None이다 (어림을 답으로 내지 않는다). above: 탑 위에 블록이 놓인 층 수. 0보다 크면 맨 위 면이 다 가렸어도 그 위 블록의
+    윗면으로 높이를 안다 (`_level`)."""
     x, y, yaw = guess[0], guess[1], math.radians(guess[2])
     height = layers * LAYER_MM
     around = np.abs(points[:, :2] - (x, y)).max(axis=1) < HALF_MM * 1.5 + AROUND_MM
@@ -94,10 +103,16 @@ def fit_place(
         gate = max(4.0, 14.0 - 2.0 * k)
         p = _local(points, x, y, yaw)
         inside = np.abs(p[:, :2]).max(axis=1) < HALF_MM - 6.0
-        near_top = inside & (np.abs(p[:, 2] - height) < 12.0)
-        if int(near_top.sum()) < MIN_TOP // 4:
-            return None
-        top = float(np.median(p[near_top, 2]))
+        if above:
+            level = _level(p[inside, 2] - height, above)
+            if level is None:
+                return None
+            top = height + level
+        else:
+            near_top = inside & (np.abs(p[:, 2] - height) < 12.0)
+            if int(near_top.sum()) < MIN_TOP // 4:
+                return None
+            top = float(np.median(p[near_top, 2]))
         # 푸는 것: 탑 좌표에서 옮길 양 (x, y), 돌 각, 깊이가 모서리에서 번지는 양. 탑의 방향을 dψ 돌리면 탑 좌표의 x는 +y·dψ, y는
         # −x·dψ만큼 바뀐다
         rows: list[F] = [np.array([[0.0, 0.0, 0.0, 12.0]]), np.array([[0.0, 0.0, 60.0, 0.0]])]
@@ -155,6 +170,24 @@ def fit_place(
         )
     ]
     return Place(x, y, math.degrees(yaw), top, sides, (sum(width[0]), sum(width[1])), rms)
+
+
+def _level(z: F, above: int) -> float | None:
+    """탑의 윗면들이 믿는 높이에서 벗어난 양 [mm]: 맨 위 면과 그 위 above층까지의 블록 윗면은 층 두께만큼씩 떨어져 있으므로 한꺼번에 맞춘다. 블록의
+    옆면은 모든 높이에 고르게 읽혀 어느 쪽으로도 치우치게 하지 않는다. 윗면이 안 보이면 None이다."""
+    half = LAYER_MM / 2
+    z = z[(z > -half) & (z < above * LAYER_MM + half)]
+    off = (z + half) % LAYER_MM - half
+    bins = 36
+    count, _ = np.histogram(off, bins, (-half, half))
+    wide = np.sum([np.roll(count, k) for k in range(-LEVEL_BINS, LEVEL_BINS + 1)], axis=0)
+    k = int(np.argmax(wide))
+    flat = (2 * LEVEL_BINS + 1) / bins * len(z)
+    if wide[k] < MIN_TOP // 4 or wide[k] < 1.5 * flat:
+        return None
+    peak = (k + 0.5) * LAYER_MM / bins - half
+    near = (off - peak + half) % LAYER_MM - half
+    return peak + float(np.median(near[np.abs(near) < 2.5]))
 
 
 def _edges(p: F, top: float, gate: float) -> list[tuple[int, float, float, float]]:

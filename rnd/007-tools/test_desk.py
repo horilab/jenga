@@ -6,6 +6,7 @@ uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_desk.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -285,6 +286,41 @@ def test_block_to_grip_is_drawn_even_behind_another(off_mm: tuple[float, float, 
     assert color_at(drawn[:, 1280:], big[0], overlay.GREEN, 1)
     if off.any():
         assert color_at(drawn[:, 1280:], big[1], overlay.YELLOW, 1)
+
+
+def test_move_of_the_person_is_marked_on_the_views() -> None:
+    """사람이 둔 수를 읽은 것을 본 장에 그린다: 뺐다고 읽은 자리는 빨강, 위의 새 블록은 초록, 나머지 끝면에는 층과 자리를 적는다."""
+    blocks = tower()
+    top = max(k for k, _ in blocks)
+    at = GEOM.center + np.array([0.0, 0.0, (top - 0.5) * 2 * HALF[2]])
+    new = blocks[(top, 0)].copy()
+    new[:3, 3] += (0.0, 0.0, 2 * HALF[2])
+    eye = at + 0.30 * np.array([-math.sqrt(0.5), -math.sqrt(0.5), 0.35])
+    z = (at - eye) / np.linalg.norm(at - eye)
+    x = np.cross(z, overlay.UP) / np.linalg.norm(np.cross(z, overlay.UP))
+    T_cam = np.eye(4)
+    T_cam[:3, :3], T_cam[:3, 3] = np.stack([x, np.cross(z, x), z], axis=1), eye
+    plain = np.full((720, 1280, 3), 100, np.uint8)
+    gone = (top - 1, 0)
+    drawn, box = overlay.turned(plain, K, T_cam, blocks, HALF, [gone], [new], [new])
+    assert (plain == 100).all() and drawn.shape == plain.shape
+
+    def end(T: Any) -> Any:
+        s = 1.0 if (eye - T[:3, 3]) @ T[:3, 0] > 0 else -1.0
+        found = overlay.pixels(overlay.side(T, HALF, 0, s)[1], K, T_cam)
+        assert found is not None
+        return found
+
+    assert all(color_at(drawn, p, overlay.RED) for p in end(blocks[gone]))
+    assert all(color_at(drawn, p, overlay.GREEN) for p in end(new))
+    for u, v in np.rint(end(blocks[(top - 1, 1)])).astype(int):  # 가는 선이라 색이 조금 섞인다
+        near = drawn[v - 3 : v + 4, u - 3 : u + 4].reshape(-1, 3).astype(int)
+        assert np.abs(near - overlay.YELLOW).max(axis=1).min() < 30
+    left, upper, right, lower = box
+    for p in (*end(blocks[gone]), *end(new)):
+        assert left <= p[0] <= right and upper <= p[1] <= lower
+    both = overlay.beside([(drawn, box), (drawn, box)])
+    assert both.shape[0] == overlay.TURN_H and both.shape[1] > overlay.TURN_H / 2
 
 
 def test_picture_of_a_dark_or_empty_scene_is_drawn_too() -> None:

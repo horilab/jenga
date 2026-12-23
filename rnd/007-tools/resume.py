@@ -80,6 +80,9 @@ class Known(BaseModel):
     unread: bool
     fixes: dict[str, list[list[float]]]
     nudges: list[tuple[Key, list[float]]]
+    # 사람과 번갈아 두기 (`Person`)
+    facing: bool = False
+    turn_of_person: str = ""
 
 
 class Saved(BaseModel):
@@ -133,6 +136,8 @@ def know(g: Any, play: Any, tool: Any) -> Known:
         unread=tool.unread,
         fixes={view: T.tolist() for view, T in tool.fixes.items()},
         nudges=[(face, v.tolist()) for face, v in tool.nudges.items()],
+        facing=play.person.facing,
+        turn_of_person=play.person.step,
     )
 
 
@@ -163,6 +168,8 @@ def carry_on(saved: Saved, g: Any, play: Any, tool: Any) -> None:
     tool.away, tool.unread = set(known.away), known.unread
     tool.fixes = {view: np.array(T) for view, T in known.fixes.items()}
     tool.nudges = {face: np.array(v) for face, v in known.nudges}
+    play.person.facing, play.person.step = known.facing, known.turn_of_person
+    g.facing = known.facing
     if saved.ended == "played":
         play.again()
 

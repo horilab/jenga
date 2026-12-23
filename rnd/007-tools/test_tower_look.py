@@ -21,9 +21,22 @@ import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_look as tl  # pyright: ignore[reportMissingImports]
 from test_tower_depth import X, Y, seen, slot  # pyright: ignore[reportMissingImports]
 from test_tower_place import PLACES, RULES, P, records  # pyright: ignore[reportMissingImports]
+from test_tower_turn import fit, on_top, shot, side, tour  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, run
-from horilab_robot import Done, Moved, Named, PathTo, Posed, SceneSet, ToolPoses
+from horilab_robot import (
+    Blocked,
+    Done,
+    Joints,
+    Moved,
+    Named,
+    PathTo,
+    Posed,
+    SceneSet,
+    ToolPoses,
+    Unlocked,
+    WaitUnlock,
+)
 from jenga_msgs import Block, Look, PlaceTower, Seen, TowerPlaced
 from jenga_skills import LookFailed, Reach
 from jenga_tower import TowerGeometry
@@ -261,6 +274,230 @@ def test_laid_block_that_fell_is_not_counted_on_top() -> None:
     assert any("떨어졌다" in text for text in g.said)
     look(g, world)
     assert g.fell == [] and len(g.state.top) == 1
+
+
+# ---- 사람이 둔 수 ----
+
+SIDES = [(f"옆/{deg:.0f}", [deg, 0.0, 0.0, 0.0, 0.0, 0.0]) for deg in (135.0, 315.0, 225.0)]
+
+
+class Table(World):
+    """사람과 번갈아 두는 탑: 둘레와 옆에서 본다."""
+
+    def __init__(self, gone: Any = (), tops: Any = (), outs: Any = None) -> None:
+        super().__init__(outs)
+        self.gone, self.tops = set(gone), list(tops)
+        self.shut: set[str] = set()
+        """못 가는 옆 자리"""
+        self.fallen = False
+        """탑이 무너져 아무것도 안 보인다"""
+
+    def answer(self, q: Any) -> Any:
+        if isinstance(q, PathTo) and isinstance(q.to, Joints):
+            assert [m.mm for m in q.margins] == [tl.SIDE_ROOM_MM]  # 옆에서는 탑 곁을 지난다
+            if f"옆/{q.to.q_deg[0]:.0f}" in self.shut:
+                raise Blocked(q, "막혔다")
+        if isinstance(q, Look) and self.fallen:
+            self.log.append(q)
+            return Seen(t_ms=1, blocks=[])
+        return super().answer(q)
+
+    def cloud(self, view: str, camera: Any) -> tuple[Any, Any] | None:
+        n = view.rsplit("/", 1)[-1]
+        if self.fallen or n not in ("03", "04", "135", "315", "225"):
+            return None
+        T = tour(n) if len(n) == 2 else side(float(n))
+        return shot(T, self.gone, self.outs, self.tops)
+
+    @property
+    def side_looks(self) -> list[str]:
+        return [q.view for q in self.log if isinstance(q, Look) and q.view.startswith("옆/")]
+
+
+def facing(world: Table) -> Any:
+    """탑을 한 번 보고 사람에게 차례를 넘긴 게임."""
+    g = quick(world)
+    look(g, world)
+    assert g.hunting  # 로봇이 나와 있던 블록을 막 놓고 넘긴 때도 그렇다
+    g.give_turn()
+    world.log.clear()
+    return g
+
+
+@pytest.mark.parametrize("key", [(1, 1), (4, 0), (7, -1), (9, 1), (12, -1)])
+def test_person_took_one_and_put_it_on_top(key: tuple[int, int]) -> None:
+    world = Table()
+    g = facing(world)
+    T = on_top(1, 6.0, -18.0, 5.0)[0]
+    world.gone, world.tops = {key}, [T]
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.clear and seen.gone == [key]
+    assert len(world.views) - len(world.side_looks) == 1 and len(world.side_looks) <= 2
+    (top,) = g.state.top
+    xy = np.array(top.pose.xyz_mm[:2]) - T[:2, 3] * 1e3
+    assert math.hypot(*xy) < 4.0 and top.pose.xyz_mm[2] == pytest.approx(13.5 * td.LAYER_MM, abs=1)
+    turn = math.degrees(math.atan2(T[1, 0], T[0, 0]))
+    got = top.pose.to_matrix()
+    off = math.degrees(math.atan2(got[1, 0], got[0, 0])) - turn
+    assert abs((off + 90.0) % 180.0 - 90.0) < 3.0
+    assert key in g.state.slot_keys()  # 뺀 자리는 곁이 본 뒤에 뺀다
+    run(g.take_in(seen.gone), world.answer)
+    assert g.state.slot_keys() == set(g.geom.slots()) - {key}
+
+
+def test_second_turn_adds_to_what_is_known() -> None:
+    """앞에 빠진 자리와 앞에 놓은 블록은 다시 세지 않는다."""
+    world = Table()
+    g = facing(world)
+    first = on_top(1, 4.0, 26.0, 0.0)[0]
+    world.gone, world.tops = {(11, 0)}, [first]
+    run(g.take_in(run(g.their_move(SIDES), world.answer).gone), world.answer)
+    g.give_turn()
+    world.gone, world.tops = {(11, 0), (11, 1)}, [first, on_top(1, -6.0, -24.0, -4.0)[0]]
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.clear and seen.gone == [(11, 1)] and len(g.state.top) == 2
+
+
+def test_nothing_done_reads_as_the_same() -> None:
+    world = Table(gone={(10, 0)}, tops=[on_top(1, 4.0, 1.0, 0.0)[0]])
+    g = facing(world)
+    g.state = g.state.model_copy(
+        update={
+            "slots": [b for b in g.state.slots if b.slot.key() != (10, 0)],
+            "top": [Block(pose=Pose.from_matrix(world.tops[0]))],
+        }
+    )
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.same and seen.unread == [] and world.side_looks == [n for n, _ in SIDES]
+
+
+def test_side_that_cannot_be_reached_is_left_out() -> None:
+    world = Table()
+    g = facing(world)
+    world.shut = {"옆/135"}
+    world.gone, world.tops = {(5, 1)}, [on_top(1, 0.0, 0.0, 0.0)[0]]
+    assert run(g.their_move(SIDES), world.answer).gone == [(5, 1)]
+    assert "옆/135" not in world.side_looks
+
+
+def test_taken_block_is_told_even_when_the_new_one_is_not_seen() -> None:
+    """위에 놓은 것이 안 보이면 또렷하지 않다: 뺀 자리만 안다."""
+    world = Table()
+    g = facing(world)
+    world.gone = {(8, 0)}
+    seen = run(g.their_move(SIDES), world.answer)
+    assert not seen.clear and seen.gone == [(8, 0)] and seen.laid == []
+
+
+def test_tall_tower_is_looked_at_from_aside_first() -> None:
+    """새 층이 두 층 넘게 쌓이면 바로 위에서 보는 곳(04, 05)에서는 탑 자리가 안 풀리고, 비스듬히 보는 곳(03, 06, 02)에서는 풀린다."""
+    g = facing(Table())
+    assert [v[-2:] for v in g.views()][:3] == ["03", "06", "02"]
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+def test_lump_over_the_tower_is_one_laid_block_higher(level: int) -> None:
+    """사람이 두고 난 뒤의 덩어리는 눕혀 얹은 블록 하나만큼만 높다: 두 층을 더 높였더니 늘 보던 자리가 막혀 네 곳을 더 돌았다 (12-23 리허설 q1)."""
+    world = Table()
+    g = facing(world)
+    tops = [on_top(k, 0.0, 0.0, 90.0 * (k % 2))[0] for k in range(1, level + 1)]
+    g.state = g.state.model_copy(
+        update={"top": [Block(pose=Pose.from_matrix(T)) for T in tops]},
+    )
+    assert g.levels() == level
+
+    def answer(q: Any) -> Any:
+        return Unlocked(t_ms=1) if isinstance(q, WaitUnlock) else world.answer(q)
+
+    run(g.human_turn(), answer)
+    (box,) = [q for q in world.log if isinstance(q, SceneSet)][-1].boxes.values()
+    high = box.pose.xyz_mm[2] + box.size_mm[2] / 2
+    assert 3.0 <= high - (13 + level + 1) * td.LAYER_MM <= 10.0
+
+
+def test_fallen_tower_ends_the_look_after_three_places() -> None:
+    world = Table()
+    g = facing(world)
+    world.fallen = True
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.lost and len(world.views) == tl.LOST_LOOKS
+
+
+@pytest.mark.parametrize("stands", [2, 6, 9, 11, 12])
+def test_tower_that_lost_its_upper_layers_reads_as_fallen(stands: int) -> None:
+    """위가 무너져도 인식은 남은 아래층으로 탑 자리를 낸다. 깊이로는 어디서도 탑이 안 풀리는데 바뀐 것이 없다고 읽고 차례를 다시 넘겼다 (12-23
+    리허설 u3)."""
+    world = Table()
+    g = facing(world)
+    world.gone = {(k, i) for k in range(stands + 1, 14) for i in (-1, 0, 1)}
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.lost and not seen.clear
+    assert len(world.views) - len(world.side_looks) == tl.LOST_LOOKS
+
+
+@pytest.mark.parametrize("deg", [135.0, 315.0, 225.0])
+def test_nothing_sticks_out_when_seen_from_the_side(deg: float) -> None:
+    points, eye = shot(side(deg), {(3, 1), (8, 0), (11, -1)}, tops=[on_top(1, 14.0, 20.0, 4.0)[0]])
+    assert td.sticking_out(points, fit(points, eye, above=1), 13) == []
+
+
+def test_removing_the_last_support_is_unsafe() -> None:
+    """한쪽 블록만 남은 층에서 가운데를 빼면 탑이 넘어간다."""
+    g = quick(World())
+    whole = g.stands_without((7, 0))
+    assert whole == pytest.approx(37.5, abs=1.0)
+    side_gone = g.state.model_copy(
+        update={"slots": [b for b in g.state.slots if b.slot.key() != (7, -1)]}
+    )
+    g.state = side_gone
+    assert g.stands_without((7, 0)) < 0.0  # 끝 블록 하나로는 못 받친다
+    assert g.stands_without((7, 1)) == pytest.approx(12.5, abs=1.0)  # 가운데 하나로는 받친다
+    assert g.stands_without((9, 0)) > tl.stands_without(side_gone, g.p, (7, 0))
+
+
+def leaning(g: Any, missing: set[tuple[int, int]], out_mm: float) -> Any:
+    """missing이 빠지고, 위에 놓인 블록 셋이 홀수 층의 -1 자리 쪽으로 out_mm 치우친 탑."""
+    whole = {b.slot.key(): b.pose.to_matrix() for b in g.state.slots}
+    aside = whole[(13, -1)][:3, 3] - whole[(13, 0)][:3, 3]
+    tops = []
+    for index in (-1, 0, 1):
+        T = whole[(12, index)].copy()
+        T[:3, 3] += aside / np.linalg.norm(aside) * out_mm * 1e-3
+        T[2, 3] += 2 * td.LAYER_MM * 1e-3
+        tops.append(Block(pose=Pose.from_matrix(T)))
+    slots = [b for b in g.state.slots if b.slot.key() not in missing]
+    return g.state.model_copy(update={"slots": slots, "top": tops})
+
+
+def test_a_weak_layer_above_does_not_forbid_the_blocks_below_it() -> None:
+    """12-23 리허설 r2: 사람이 9층 옆 블록을 뺐고 위에 놓인 블록이 그쪽으로 치우쳤다. 9층 아래의 블록은 빼도 9층이 그대로인데, 모두 위험하다고
+    하고 판을 그만뒀다."""
+    g = quick(World())
+    g.state = leaning(g, {(9, -1), (11, 0), (12, 0)}, 35.0)
+    assert g.stands_without((10, 0)) < 8.0
+    assert min(g.stands_without((8, 0)), g.stands_without((7, 0))) > 20.0
+
+
+def test_push_high_above_a_weak_layer_tips_the_tower_first() -> None:
+    g = quick(World())
+    assert min(g.steadiness((k, 0)) for k in range(4, 13)) > tl.STEADY
+    g.state = leaning(g, {(4, -1)}, 35.0)
+    assert g.steadiness((5, 0)) > g.steadiness((7, 0)) > g.steadiness((9, 0))
+    assert g.steadiness((9, 0)) < tl.STEADY
+    assert (
+        g.steadiness((8, 0)) > tl.STEADY
+    )  # 약한 층의 블록과 나란히 미는 것은 그 층을 넘어뜨리지 않는다
+
+
+def test_block_goes_to_the_side_that_keeps_the_tower_up() -> None:
+    """한쪽이 빠진 층 위에서는 놓는 쪽에 따라 탑이 넘어갈 수 있다."""
+    g = quick(World())
+    g.state = leaning(g, {(9, -1), (11, 0), (12, 0)}, 25.0)
+    at = g.believed((13, 0))[:2, 3]
+    aside = g.believed((13, -1))[:2, 3] - at
+    now = tl.stands_with(g.state, g.p, at)
+    assert tl.stands_with(g.state, g.p, at + aside) < now - 0.5
+    assert tl.stands_with(g.state, g.p, at - aside) > now + 0.5
 
 
 # ---- 쓸 자세만 길까지 ----
