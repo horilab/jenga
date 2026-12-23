@@ -54,6 +54,8 @@ class World:
 
     dropped: tuple[str, ...] = ()
     """탑에 맞춰 옮기지 못한 자세"""
+    depth_off = np.zeros(3)
+    """깊이로 본 탑이 인식으로 본 탑과 이만큼 다르다 [mm, 셀]: 팔이 믿는 자리에 서지 않았다"""
 
     def answer(self, q: Any) -> Any:
         self.log.append(q)
@@ -74,7 +76,10 @@ class World:
 
     def cloud(self, view: str, camera: Any) -> tuple[Any, Any] | None:
         n = view[-2:]
-        return seen(n, self.outs, **self.scene) if n in ("03", "04") else None
+        if n not in ("03", "04"):
+            return None
+        points, eye = seen(n, self.outs, **self.scene)
+        return points + self.depth_off, eye + self.depth_off
 
     def dry(self, name: str, *_: Any) -> str:
         self.checked.append(name)
@@ -139,6 +144,27 @@ def test_first_look_is_two_places_and_later_looks_one() -> None:
     assert not any(
         isinstance(q, PlaceTower) for q in world.log
     )  # 그대로면 자세를 다시 옮기지 않는다
+
+
+def test_arm_that_stands_off_tours_the_tower_only_once() -> None:
+    """팔이 14 mm 틀리게 선 리허설(12-23 L2)은 인식과 깊이가 볼 때마다 그만큼 달라, 블록을 놓을 때마다 아홉 곳을 다 돌았다 (97초). 둘 다
+    앞에 같은 곳에서 본 것과 같으면 탑은 그대로다."""
+    world = World()
+    world.depth_off = np.array([-14.0, 0.0, 0.0])
+    g = quick(world)
+    look(g, world)
+    assert len(world.views) == 9
+    g.hunting = False
+    for _ in range(2):
+        world.log.clear()
+        look(g, world)
+        assert world.views == ["03"]
+        assert not any(isinstance(q, PlaceTower) for q in world.log)
+    # 깊이로 본 탑이 정말 옮겨졌으면 다시 다 본다
+    world.depth_off = np.array([-8.0, 0.0, 0.0])
+    world.log.clear()
+    look(g, world)
+    assert len(world.views) == 9
 
 
 def test_view_that_cannot_follow_the_tower_is_used_as_it_was() -> None:

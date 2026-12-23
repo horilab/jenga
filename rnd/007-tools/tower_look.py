@@ -57,6 +57,9 @@ VIEWS = ("03", "04", "01", "05", "08", "06", "02", "07")
 """보는 차례: 둘레/03은 실물 판 열 개에서 블록이 늘 가장 많이 보인 곳(6 ~ 9개), 둘레/04는 03에서 안 보이는 두 쪽이 보이는 곳이다"""
 AGREE_MM, AGREE_DEG = 6.0, 4.0
 """두 방법으로 푼 탑 자리가 이 안이면 맞은 것이다 (실물 판 열 개의 둘레/03·04: 4.9 mm·3.1° 안)"""
+BUMPED_MM, BUMPED_DEG = 4.0, 1.5
+"""같은 곳에서 다시 본 탑이 앞에 본 것보다 이보다 옮겨졌으면 다시 다 둘러본다. 안이면 믿던 자리를 그대로 쓴다 (12-12·13 실물 아홉
+판: 네 곳으로 찾은 자리는 0.8 mm·0.5° 안으로 되풀이되고, 게임은 2 mm·0.7° 안의 차를 고치지 않는다)"""
 SEEN_MM = 2.0
 """깊이로 잰 나온 길이의 틀림 (12-05 실물 사진: 40 mm를 40 ~ 41로 읽음). 짧은 것은 길을 볼 때(`secure`) 걸러진다"""
 OUT_MM = 38.0
@@ -132,14 +135,14 @@ class QuickGame(ToolGame):
         return place
 
     def look_around(self) -> Steps[TowerState]:
-        """한 곳씩 보며, 두 방법으로 푼 탑 자리가 맞으면 그만 본다 (`_Game.look_around`와 같은 일을 한다: 탑이 믿는 자리에서 벗어났으면
-        탑 자리와 응용 자세를 옮긴다)."""
+        """한 곳씩 보며, 두 방법으로 푼 탑 자리가 맞거나 앞에 본 그대로면(`still`) 그만 본다 (`_Game.look_around`와 같은 일을 한다: 탑이
+        믿는 자리에서 벗어났으면 탑 자리와 응용 자세를 옮긴다)."""
         margins = TOUR_MARGINS if self.tower_scene else None
         self.outs, self.clouds = {}, []
         blocks: list[Block] = []
         found: Located | None = None
         depths: list[td.Place] = []
-        looked = 0
+        looked, still = 0, False
         last: Exception | None = None
         for view in self.views():
             try:
@@ -153,15 +156,18 @@ class QuickGame(ToolGame):
             blocks.extend(seen.blocks)
             found = locate_tower(self.p, blocks)
             guess = self.p.tower if found is None else found.place
+            before = self.depth_at.get(view)
             place = self.depth_look(view, seen.camera, guess)
             if place is not None:
                 depths.append(place)
             fits = found is not None and place is not None and self.agree(found.place, place)
+            still = not fits and self.still(found, place, before)
             self.say(
                 f"{view.split('/', 1)[-1]}: 블록 {len(seen.blocks)}개, 인식 {self.told(found)},"
                 f" 깊이 {'못 풂' if place is None else f'({place.x_mm:.1f}, {place.y_mm:.1f}) {place.yaw_deg:.2f}°'}"
+                f"{' (서로 다르지만 앞에 여기서 본 그대로다)' if still else ''}"
             )
-            if fits and looked >= (2 if self.hunting else 1):
+            if (fits or still) and looked >= (2 if self.hunting else 1):
                 break
         if not looked and last is not None:
             raise last
@@ -169,7 +175,7 @@ class QuickGame(ToolGame):
             found = self.from_depth(depths)
         # 다 보지 않았다: 못 본 자리와 못 본 탑 위 블록은 믿던 그대로 둔다
         self.look_complete, self.last_seen = False, None
-        if found is not None:
+        if found is not None and not still:
             yield from self.move_to(found, blocks)
         if not self.tcps:
             yield from self.tool_poses()
@@ -186,6 +192,20 @@ class QuickGame(ToolGame):
     def agree(a: TowerPlace, b: td.Place) -> bool:
         off = math.hypot(a.center[0] / MM - b.x_mm, a.center[1] / MM - b.y_mm)
         return off <= AGREE_MM and abs(math.degrees(a.yaw) - b.yaw_deg) <= AGREE_DEG
+
+    def still(self, found: Located | None, now: td.Place | None, before: td.Place | None) -> bool:
+        """탑이 앞에 본 그대로다: 깊이로 푼 자리가 앞에 같은 곳에서 푼 것과 같고, 인식한 자리도 믿는 탑과 같다. 팔이 틀리게 서면 두 방법은
+        볼 때마다 같은 만큼 서로 다르다: 한 번 다 둘러본 뒤에는 더 봐도 같다."""
+        if found is None or now is None or before is None:
+            return False
+        off, turn = off_by(before, now)
+        d, angle = moved_by(self.p.tower, found.place)
+        return (
+            off <= BUMPED_MM
+            and turn <= BUMPED_DEG
+            and d <= AGREE_MM * MM
+            and angle <= math.radians(AGREE_DEG)
+        )
 
     def from_depth(self, depths: list[td.Place]) -> Located:
         """인식이 탑을 못 찾았을 때 깊이로 푼 자리 (보기마다의 가운데 값)."""

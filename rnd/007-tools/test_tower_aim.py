@@ -667,7 +667,9 @@ def test_rehearsed_arm_that_is_off_grips_as_far_off_as_it_looks() -> None:
         (t, start - np.pad([[9e-3], [0], [0]], ((0, 1), (3, 0)))),
     ):
         assert world.truth.grasp(tcp, "close", 10.0) is not None
-        gripped.append(world.world._tool_block[:3, 3])
+        held = world.world._tool_block
+        assert held is not None
+        gripped.append(held[:3, 3])
     assert gripped[0] == pytest.approx(gripped[1])
     # 멀리서 둘러본 인식에는 들어가지 않는다: 둘러본 뒤에 탑이 옮겨진 것과 같다
     seen = Seen(t_ms=0, blocks=[Block(pose=Pose.from_matrix(np.eye(4)))])

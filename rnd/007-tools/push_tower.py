@@ -78,7 +78,11 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Sight,
     ToolWorld,
 )
-from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
+from tower_look import (  # pyright: ignore[reportMissingImports]
+    BUMPED_DEG,
+    BUMPED_MM,
+    QuickGame,
+)
 from tower_place import (  # pyright: ignore[reportMissingImports]
     NEED_MM,
     REAL_THICKNESS_MM,
@@ -248,9 +252,6 @@ SURE = 0.3
 """이보다 믿음이 큰 블록만 센다 (`jenga_tower.locate`와 같다)"""
 NEAR_EXPOSURE_US = 10000.0
 """탑 앞에서 노출을 고르기 전에 가까운 장을 남기는 노출"""
-BUMPED_MM, BUMPED_DEG = 4.0, 1.5
-"""도구를 돌려준 뒤 본 탑이 믿는 자리에서 이보다 옮겨졌으면 다시 다 둘러본다. 안이면 밀며 잰 자리를 그대로 쓴다 (12-12·13 실물 아홉
-판: 네 곳으로 찾은 자리는 0.8 mm·0.5° 안으로 되풀이되고, 게임은 2 mm·0.7° 안의 차를 고치지 않는다)"""
 HAND_BLOCK = "로봇이 든 블록을 손으로 받쳐 쥔 뒤 잠금을 풀어 주세요. 풀면 손가락을 엽니다"
 PUT_ON = "도구 머리 홈을 손가락 끝에 끝까지 끼우고, 잡은 채로 잠금을 풀어 주세요"
 CATCH = "도구를 잡고 잠금을 풀어 주세요: 손가락을 모아 놓습니다"
