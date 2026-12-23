@@ -520,10 +520,13 @@ def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:
     assert arm.before_grab(g, tcp) is None
 
 
-@pytest.mark.parametrize("off", [(13.0, 0.0, 0.0), (0.0, 0.0, -13.0), (0.0, 7.0, 0.0)])
+@pytest.mark.parametrize(
+    "off", [(13.0, 0.0, 0.0), (16.0, 0.0, -5.0), (0.0, 0.0, -13.0), (0.0, 7.0, 0.0)]
+)
 def test_offset_that_is_still_there_after_looking_again_is_followed(off) -> None:
     """다시 둘러봐도 그만큼 벗어나 보이면 팔이 그 자세에서 그만큼 틀리게 선 것이다: 셈한 자리로 가면 그만큼 어긋나게 문다. 재는 폭의 끝에
-    걸린 것(위의 25 mm)은 얼마나 벗어났는지 모르므로 따르지 않는다."""
+    걸린 것(위의 25 mm)은 얼마나 벗어났는지 모르므로 따르지 않는다. 옆은 왼쪽으로 20 mm까지 맞게 읽는다 (12-23 리허설 S1: 옆 15.4, 앞뒤
+    -4.7 mm를 두 번 맞게 재고도 셈한 자리로 가서 헛물었다)."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
     arm, g = before(t, tcp)
@@ -586,7 +589,7 @@ def test_side_may_choose_where_to_grip_instead_of_a_tour(
     assert len(arm.desk.asked) == 1 and not arm.away
 
 
-@pytest.mark.parametrize("away", [(0.0, 0.0, -14.8), (16.0, 0.0, 0.0)])
+@pytest.mark.parametrize("away", [(0.0, 0.0, -14.8), (1.0, 0.0, 14.6)])
 def test_side_is_shown_where_the_tower_seems_to_be_however_far_it_is(
     away: tuple[float, float, float],
 ) -> None:

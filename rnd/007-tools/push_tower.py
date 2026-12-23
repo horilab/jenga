@@ -1056,7 +1056,10 @@ class ToolArm:
             off = ta.offset_of(near, d)
         except ta.Elsewhere as error:
             off = error.off
-            far = "" if error.sure and abs(near.up_mm or 0.0) <= ta.UP_LIMIT_MM else str(error)
+            most = max(abs(near.side_mm or 0.0), abs(near.ahead_mm or 0.0))
+            far = str(error)
+            if most <= ta.SURE_MM and abs(near.up_mm or 0.0) <= ta.UP_LIMIT_MM:
+                far = ""
         if off is None:
             return None, "놓을 탑이 안 읽힌다", "go"
         if far:
