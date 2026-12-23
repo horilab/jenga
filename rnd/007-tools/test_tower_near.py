@@ -13,13 +13,13 @@ from pathlib import Path
 from types import SimpleNamespace as Space
 from typing import Any
 
-import cv2
 import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import overlay  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import push_tower as pt  # pyright: ignore[reportMissingImports]
 import tool_sight as ts  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
@@ -447,11 +447,11 @@ def test_push_goes_on_when_the_side_says_so(tmp_path: Path) -> None:
 
 
 class Lamp(Eyes):
-    """노출만큼 밝은 장을 내는 카메라."""
+    """노출만큼 밝은 장을 내는 카메라. room: 탑 밖의 밝기 (탑에만 빛이 드는 어두운 방이면 작다)."""
 
-    def __init__(self, world: ts.ToolWorld, tcp: object) -> None:
+    def __init__(self, world: ts.ToolWorld, tcp: object, room: float = 1.0) -> None:
         super().__init__(world, tcp)
-        self.us = 10000.0
+        self.us, self.room = 10000.0, room
         self.log: list[float] = []
 
     def exposure(self, us: float, gain: float = 16.0) -> None:
@@ -460,21 +460,36 @@ class Lamp(Eyes):
 
     def shots(self, count: int, tag: str) -> ts.Shots:
         s = super().shots(count, tag)
-        light = [np.clip(im * (self.us / 1e4), 0, 255).astype(np.uint8) for im in s.images]
+        lit = [np.where(im.min(axis=2, keepdims=True) > 160, 1.0, self.room) for im in s.images]
+        light = [
+            np.clip(im * part * (self.us / 1.25e4), 0, 255).astype(np.uint8)
+            for im, part in zip(s.images, lit, strict=True)
+        ]
         return ts.Shots(tuple(light), s.depths, s.K, s.T_cam, s.t_ms)
 
 
-@pytest.mark.parametrize(("us", "tried"), [(45848.0, 1), (1000.0, 1), (1e4, 0)])
-def test_picture_for_the_side_is_not_white_or_black(tmp_path: Path, us: float, tried: int) -> None:
-    """하얗게 날아가거나 캄캄한 장으로 묻지 않는다. 그 뒤의 읽기가 쓰는 노출은 그대로 되돌린다."""
+@pytest.mark.parametrize("room", [1.0, 0.1])
+@pytest.mark.parametrize("us", [45848.0, 1000.0, 1e4])
+def test_picture_for_the_side_is_not_white_or_black(tmp_path: Path, us: float, room: float) -> None:
+    """하얗게 날아가거나 캄캄한 장으로 묻지 않는다: 방이 어두워도, 건드리는 블록 둘레가 보여야 한다. 그 뒤의 읽기가 쓰는 노출은 그대로
+    되돌린다."""
     b = Bench(tmp_path, (3.0, 0.0), (0.0, 0.0))
-    b.arm.sight = lamp = Lamp(b.world, lambda: b.robot.T)
+    b.arm.sight = lamp = Lamp(b.world, lambda: b.robot.T, room)
     b.arm.expose(us)
     b.arm.target = (b.blocks, b.key)
+    drawn: list[ts.Shots] = []
+    sketch = b.arm.sketch
+    b.arm.sketch = lambda shots, text="": drawn.append(shots) or sketch(shots, text)  # type: ignore[method-assign]
     b.arm.desk.ask("이대로 민다", {"go": "민다"}, "go")
-    assert len(lamp.log) == 1 + 2 * tried and lamp.log[-1] == us == b.arm.exposed_us
-    picture = cv2.imdecode(np.fromfile(tmp_path / "ask" / "01.jpg", np.uint8), cv2.IMREAD_COLOR)
-    assert picture is not None and 100.0 < float(np.percentile(picture, 90)) < 230.0
+    assert lamp.log[0] == lamp.log[-1] == us == b.arm.exposed_us
+    assert us != 1e4 or len(lamp.log) == 1  # 잘 보이면 다시 찍지 않는다
+    [shots] = drawn
+    face = overlay.front(b.blocks[b.key], HALF, shots.K, shots.T_cam)
+    assert face is not None and (tmp_path / "ask" / "01.jpg").exists()
+    u, v = np.rint(face.mean(axis=0)).astype(int)
+    near = shots.images[-1][v - 60 : v + 60, u - 60 : u + 60].min(axis=2)
+    assert float((near >= 250).mean()) < pt.WHITE_SHARE
+    assert float(np.percentile(near, 90)) > pt.DARK_LEVEL
 
 
 def test_pictures_of_the_push_are_kept_for_the_side(tmp_path: Path) -> None:

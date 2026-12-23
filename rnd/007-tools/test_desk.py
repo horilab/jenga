@@ -214,11 +214,49 @@ def test_outline_lies_on_the_real_block_when_the_offset_is_right() -> None:
 
     plain = np.full((720, 1280, 3), 100, np.uint8)
     drawn = overlay.draw(plain, K, T_cam, blocks, HALF, key, -off, None, "11/0")
-    assert drawn.shape == plain.shape and (plain == 100).all()
-    # 잰 자리의 테두리(초록)가 진짜 블록의 모서리에 있다
-    u, v = np.rint(real.mean(axis=0) + (real[0] - real.mean(axis=0))).astype(int)
+    assert (plain == 100).all()
+    # 잰 자리의 테두리(초록)가 진짜 블록의 모서리에 있다. 오른쪽에 키운 그림에서도 그렇다
+    assert green_at(drawn, real[0])
+    close, at = overlay.closer(plain, K, real.mean(axis=0))
+    assert drawn.shape == (720, 1280 + close.shape[1], 3)
+    big = overlay.front(moved, HALF, at, T_cam)
+    assert big is not None and green_at(drawn[:, 1280:], big[0])
+    assert np.ptp(big, axis=0) == pytest.approx(np.ptp(real, axis=0) * overlay.CLOSER)
+
+
+def green_at(drawn: Any, at: Any) -> bool:
+    """그 화소 둘레에 초록 선이 있다."""
+    u, v = np.rint(at).astype(int)
     around = drawn[v - 3 : v + 4, u - 3 : u + 4].reshape(-1, 3)
-    assert (around == overlay.GREEN).all(axis=1).any()
+    return bool((around == overlay.GREEN).all(axis=1).any())
+
+
+def test_block_to_grip_is_drawn_even_behind_another() -> None:
+    """나온 블록은 옆에서 문다: 같은 층의 앞 블록에 가린 것도 다 그려야 나온 끝이 어디라고 믿는지 보인다 (12-23 리허설의 그림에 없었다)."""
+    blocks = tower()
+    key = (12, 0)
+    along = blocks[key][:3, 0]
+    blocks[key][:3, 3] += along * 0.038
+    z = np.cross(along, overlay.UP)
+    T_cam = np.eye(4)
+    T_cam[:3, :3] = np.stack([-along, -overlay.UP, z], axis=1)
+    T_cam[:3, 3] = blocks[key][:3, 3] + along * 0.03 - z * 0.09
+    assert key not in overlay.shown(blocks, HALF, T_cam, key)
+    plain = np.full((720, 1280, 3), 100, np.uint8)
+    tip = blocks[key].copy()
+    tip[:3, 3] += along * 0.03
+    drawn = overlay.draw(plain, K, T_cam, blocks, HALF, key, np.zeros(3), tip)
+    corner = blocks[key][:3, 3] + blocks[key][:3, :3] @ (HALF * (1.0, 1.0, -1.0))
+    at = overlay.pixels(corner[None], K, T_cam)
+    assert at is not None and green_at(drawn, at[0])
+    # 키운 그림은 가린 블록의 가운데가 아니라 무는 데다
+    at = overlay.pixels(tip[None, :3, 3], K, T_cam)
+    assert at is not None
+    close, near = overlay.closer(plain, K, at[0])
+    big = overlay.pixels(tip[None, :3, 3], near, T_cam)
+    assert big is not None and big[0][0] == pytest.approx(close.shape[1] / 2, abs=2.0)
+    u, v = np.rint(big[0]).astype(int)
+    assert (drawn[v, 1280 + u] == overlay.RED).all()
 
 
 def test_picture_of_a_dark_or_empty_scene_is_drawn_too() -> None:

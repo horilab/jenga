@@ -290,9 +290,9 @@ ASKED = {
 """밀기를 그치는 판정과 곁에 하는 말: 틀린 판정이면 곁이 더 밀게 한다"""
 MORE_MM = 3.0
 """곁이 양을 적지 않고 더 밀라고 하면 이만큼"""
-WHITE_SHARE, DARK_LEVEL, LIGHT_LEVEL = 0.4, 40.0, 150.0
-"""곁에 보일 장이 이 몫 넘게 하얗게 날아갔거나, 밝은 쪽 열에 하나가 DARK_LEVEL보다 어두우면 노출을 바꿔 다시 찍는다: 하야면 넷에 하나로, 어두우면
-그 밝기가 LIGHT_LEVEL이 되게"""
+WHITE_SHARE, DARK_LEVEL, LIGHT_LEVEL, RELIGHTS = 0.4, 40.0, 150.0, 2
+"""곁에 보일 장에서 건드리는 블록 둘레가 이 몫 넘게 하얗게 날아갔거나, 밝은 쪽 열에 하나가 DARK_LEVEL보다 어두우면 노출을 바꿔 다시 찍는다
+(RELIGHTS번까지): 하야면 넷에 하나로, 어두우면 그 밝기가 LIGHT_LEVEL이 되게. 장 전체로 보면, 방이 어두울 때 탑만 하얗게 날아간 것을 모른다"""
 BACK_MM, BACKS = 10.0, 8
 """막힌 뒤 갈 길이 없으면 도구 축 뒤로 BACK_MM씩 BACKS번까지 물러나며 다시 찾는다. 한 번에 40 mm를 물러나면 벽의 안전 거리에 걸렸다
 (12-23 리허설, 미는 도중에 멈춤)"""
@@ -505,7 +505,9 @@ class ToolArm:
         self.away: set[tuple[int, int]] = set()
         """앞에 서 보니 탑이 믿는 자리에 없어 다시 둘러본 블록"""
         self.unread = False
-        """물 블록 앞에서 탑이 안 읽혀 한 번 다시 둘러봤다: 또 안 읽히면 카메라 탓으로 보고 셈한 자리로 간다"""
+        """물 블록 앞에서 탑이 안 읽힌 적이 있다: 또 안 읽히면 카메라 탓으로 보고 다시 둘러보지 않는다"""
+        self.unseen: set[str] = set()
+        """놓을 탑이 안 읽혀 곁에 물은 놓기"""
         self.fixes: dict[str, F] = {}
         """보기 자세 → 인식이 책상 평면으로 바로잡은 카메라 자세가 팔 셈의 자세에서 벗어난 만큼 (4×4). 같은 자세로 다시 서면 같다"""
         self.nudge: F = np.zeros(3)
@@ -815,9 +817,21 @@ class ToolArm:
     def sketch(self, shots: Shots, text: str = "") -> NDArray[np.uint8]:
         """찍은 장에 믿는 블록, 잰 만큼 옮긴 블록, 셈한 도구 끝(맨 손가락이면 무는 점)을 겹친다."""
         blocks, key = self.target or ({}, None)
-        tip = self.robot_tip() if self.on else self.robot_tcp()
         image, off = shots.images[-1], self.tower_off
-        return overlay.draw(image, shots.K, shots.T_cam, blocks, self.half, key, off, tip, text)
+        return overlay.draw(
+            image, shots.K, shots.T_cam, blocks, self.half, key, off, self.fingertip(), text
+        )
+
+    def fingertip(self) -> F:
+        """팔 셈의 도구 끝, 맨 손가락이면 무는 점."""
+        return self.robot_tip() if self.on else self.robot_tcp()
+
+    def looked_at(self, shots: Shots) -> NDArray[np.uint8]:
+        """찍은 장에서 건드리는 블록 둘레 (없으면 장 전체)."""
+        blocks, key = self.target or ({}, None)
+        image, K, T_cam = shots.images[-1], shots.K, shots.T_cam
+        at = overlay.spot(K, T_cam, blocks, self.half, key, self.tower_off, self.fingertip())
+        return image if at is None else overlay.around(image, at)
 
     def keep(self, name: str, shots: Shots, text: str = "") -> None:
         """묻지 않는 때에도 그려 둔다: 곁이 보고 이상하면 끼어든다. 못 그려도 판은 이어 간다."""
@@ -827,18 +841,22 @@ class ToolArm:
             self.note(f"그림을 못 남겼다 ({name}): {type(error).__name__} {error}")
 
     def picture(self, file: Path, us: float | None = None) -> None:
-        """물을 때의 그림. us [µs]를 주지 않으면 지금 노출로 찍고, 하얗거나 어두우면 한 번 바꿔 찍는다. 그 뒤의 읽기가 쓰는 노출은 되돌린다."""
+        """물을 때의 그림. us [µs]를 주지 않으면 지금 노출로 찍고, 건드리는 블록 둘레가 하얗거나 어두우면 RELIGHTS번까지 바꿔 찍는다. 그 뒤의
+        읽기가 쓰는 노출은 되돌린다."""
         before = LOOK_EXPOSURES_US[0] if self.exposed_us is None else self.exposed_us
         tag = f"tool/ask/{file.stem}"
         try:
+            now = before if us is None else us
             if us is not None:
                 self.expose(us)
             shots = self.sight.shots(1, tag)
-            if us is None and (times := relight(shots.images[-1])) != 1.0:
-                self.expose(min(before * times, EXPOSURES_US[-1]))
+            for _ in range(RELIGHTS if us is None else 0):
+                to = min(now * relight(self.looked_at(shots)), EXPOSURES_US[-1])
+                if to == now:
+                    break
+                self.expose(now := to)
                 shots = self.sight.shots(1, tag)
-            text = f"{file.stem}: {self.exposed_us or before:.0f} us"
-            overlay.save(file, self.sketch(shots, text))
+            overlay.save(file, self.sketch(shots, f"{file.stem}: {now:.0f} us"))
         finally:
             if self.exposed_us is not None:
                 self.expose(before)
@@ -900,39 +918,60 @@ class ToolArm:
 
     def before_grab(self, g: ToolGame, tcp: F) -> F | None:
         """물 블록 앞(끝점 tcp)에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 탑이 믿는 자리에 없거나 안 읽히면
-        `Elsewhere`로 그만두어 다시 둘러보게 한다. 그래도 같으면 팔이 그 자세에서 그만큼 벗어나 서는 것이니 잰 만큼 옮기고, 얼마나인지 모르면
-        셈한 자리로 간다."""
+        곁에 묻는다 (`where_to_grab`)."""
         assert g.pending is not None
         layer, index, _ = g.pending
+        key, first = (layer, index), (layer, index) not in self.away
         tag, d = f"물기-{layer:02d}{index:+d}", facing(g.geom, tcp[:3, 2])
-        self.target = (slots_of(g), (layer, index))
+        self.target = (slots_of(g), key)
+        lost: ta.Elsewhere | None = None
+        off: F | None = None
         try:
             found = ta.measure(self, slots_of(g), d, layer, tag)
             off = None if found is None else found.off
-            if off is None and not self.unread:
+            if off is None:
+                lost, first = ta.Elsewhere("탑 면이 안 읽힌다"), first and not self.unread
                 self.unread = True
-                raise ta.Elsewhere("탑 면이 안 읽힌다")
         except ta.Elsewhere as error:
-            if (layer, index) not in self.away:
-                self.away.add((layer, index))
-                self.grabs[(layer, index)] -= 1
-                raise
-            off = error.off
-            way = "셈한 자리로 간다" if off is None else "잰 만큼 옮긴다"
-            self.note(f"{tag}: 다시 둘러봐도 같다: {way}")
+            lost = error
+        if lost is not None:
+            off = self.where_to_grab(key, tag, lost, first)
         close = {k: T for k, T in slots_of(g).items() if abs(k[0] - layer) <= tn.NEAR_LAYERS}
         self.check_near(close, off, tag)
         self.tower_off = np.zeros(3) if off is None else off
         if self.shift.any():
             self.note(f"{tag}: 거기서 {self.shift.tolist()} mm (옆, 위, 앞) 더 옮긴다")
-            off = self.tower_off + axes_of(d).T @ self.shift * 1e-3
+            self.tower_off = off = self.tower_off + axes_of(d).T @ self.shift * 1e-3
         return off
+
+    def where_to_grab(
+        self, key: tuple[int, int], tag: str, lost: ta.Elsewhere, first: bool
+    ) -> F | None:
+        """물 블록 앞에서 탑을 못 믿겠다 (lost): 어디를 물지 곁에 묻는다. 답이 없으면 처음은(first) `Elsewhere`로 그만두어 다시 둘러보고,
+        그래도 같으면 팔이 그 자세에서 그만큼 벗어나 서는 것이니 잰 만큼 옮긴다 (얼마나인지 모르면 셈한 자리로 간다)."""
+        words = {
+            "go": "셈한 자리(노랑)로 문다",
+            "nudge": "초록에서 더 옮긴 데를 문다: 옆(왼쪽이 +) 위 앞 [mm]",
+            "look": "물러나 탑을 다시 둘러본다",
+        }
+        if lost.off is not None:
+            words = {"take": "잰 만큼 옮긴 데(초록)를 문다", **words}
+        default = "look" if first else "go" if lost.off is None else "take"
+        self.tower_off = np.zeros(3) if lost.off is None else lost.off
+        answer = self.desk.ask(f"{tag}: {lost}", words, default)
+        if answer.word == "look":
+            self.away.add(key)
+            self.grabs[key] -= 1
+            raise lost
+        if answer.word == "nudge":
+            self.shift = self.shift + three(answer.values)
+        return None if answer.word == "go" else lost.off
 
     def before_place(
         self, g: ToolGame, d: F, under: tn.Carrier, before: ta.Found | None = None
     ) -> ta.Found | None:
         """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 (before와 합친 것). 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크면 쓰지
-        않는다."""
+        않는다. 못 쟀으면 곁에 묻는다 (`where_to_place`)."""
         tag = f"놓기-{len(g.state.top) + 1}"
         seen, layer = None if before is None else before.near, middle_seen(g.geom)
         try:
@@ -940,11 +979,29 @@ class ToolArm:
         except ta.Elsewhere as error:
             assert error.near is not None
             found = ta.Found(error.near, error.off)
+        self.target = ({**slots_of(g), **under.blocks}, None)
+        if (found is None or found.off is None) and tag not in self.unseen:
+            self.unseen.add(tag)
+            found = self.where_to_place(tag, d) or found
         off = None if found is None else found.off
         self.check_near(under.blocks, off, tag)
-        self.target = ({**slots_of(g), **under.blocks}, None)
-        self.tower_off = np.zeros(3) if off is None else off
+        if off is not None:
+            self.tower_off = off
         return found
+
+    def where_to_place(self, tag: str, d: F) -> ta.Found | None:
+        """놓을 탑이 안 읽힌다: 물 때 잰 만큼 벗어나 있다고 보고 놓을지 곁에 묻는다. 옮길 양을 주면 거기서 그만큼 더 벗어난 것으로 본다."""
+        words = {
+            "go": "초록 자리로 보고 놓는다",
+            "nudge": "탑이 초록에서 더 벗어나 있다: 옆(왼쪽이 +) 위 앞 [mm]",
+        }
+        answer = self.desk.ask(f"{tag}: 놓을 탑이 안 읽힌다", words, "go")
+        if answer.word == "go":
+            return None
+        axes = axes_of(d)
+        off = self.tower_off + axes.T @ three(answer.values) * 1e-3
+        side, up, ahead = (float(v) for v in axes @ off * 1e3)
+        return ta.Found(tn.Near(side_mm=side, up_mm=up, ahead_mm=ahead, grade=3), off)
 
     def check_near(self, blocks: Mapping[tuple[int, int], F], off: F | None, tag: str) -> None:
         """리허설: 가까이서 잰 벗어남이, 그 블록들이 참으로 벗어나 보일 양과 얼마나 다른지 적는다."""

@@ -1,9 +1,11 @@
 """지금 장에 로봇이 믿는 것을 겹쳐 그린다 (갈래 007, 2026-12-23): 곁(Claude)이 사진 한 장으로 어디가 얼마나 어긋났는지 보게 한다.
 
-- 노랑: 믿는 자리의 블록이 카메라를 보는 면. 지금 건드리는 블록은 굵다.
+- 노랑: 믿는 자리의 블록이 카메라를 보는 면. 지금 건드리는 블록은 굵고, 앞 블록에 가렸으면 모서리를 다 그린다 (옆에서 물 때).
 - 초록: 가까이서 잰 만큼 옮긴 자리. 사진 속 블록에 겹치면 바로 잰 것이다. 노랑과 겹치면 (벗어남 0) 초록만 보인다.
 - 빨강: 팔 셈의 도구 끝(십자)과 도구 축의 앞뒤 20 mm.
-- 하늘색 자: 건드리는 블록의 면 가운데에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 금이 10 mm다.
+- 하늘색 자: 건드리는 블록의 면 가운데에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가 뒤집혀 있으면 자도 뒤집혀
+  있다: 값은 자를 보고 적는다.
+- 오른쪽은 건드리는 블록 둘레를 (앞 블록에 가렸으면 무는 데를) CLOSER배로 키운 것이다.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ NEAR_LAYERS = 3
 RULER_MM = (10.0, 20.0)
 UP = np.array([0.0, 0.0, 1.0])
 FAR_PX = 2e4
+CLOSER, PANEL_W = 3.0, 540
+"""키우는 배수와 그 그림의 폭 [px] (높이는 장과 같다)"""
 
 
 def pixels(points: F, K: F, T_cam: F) -> F | None:
@@ -35,6 +39,14 @@ def pixels(points: F, K: F, T_cam: F) -> F | None:
     uv = cam @ K.T
     uv = uv[:, :2] / uv[:, 2:]
     return uv if np.abs(uv).max() < FAR_PX else None
+
+
+def side(T: F, half_m: F, axis: int, s: float) -> tuple[F, F]:
+    """블록의 한 면(블록의 축 axis의 s쪽): 가운데와 네 모서리."""
+    c = T[:3, 3] + T[:3, axis] * s * half_m[axis]
+    a, b = (axis + 1) % 3, (axis + 2) % 3
+    ea, eb = T[:3, a] * half_m[a], T[:3, b] * half_m[b]
+    return c, np.array([c + ea + eb, c + ea - eb, c - ea - eb, c - ea + eb])
 
 
 def face_of(T: F, half_m: F, eye: F) -> tuple[F, F, int]:
@@ -50,15 +62,18 @@ def face_of(T: F, half_m: F, eye: F) -> tuple[F, F, int]:
                 best = (toward, axis, s)
     assert best is not None
     _, axis, s = best
-    c = T[:3, 3] + T[:3, axis] * s * half_m[axis]
-    a, b = (axis + 1) % 3, (axis + 2) % 3
-    ea, eb = T[:3, a] * half_m[a], T[:3, b] * half_m[b]
-    return c, np.array([c + ea + eb, c + ea - eb, c - ea - eb, c - ea + eb]), axis
+    return *side(T, half_m, axis, s), axis
 
 
 def front(T: F, half_m: F, K: F, T_cam: F) -> F | None:
     """블록이 카메라를 마주 보는 면의 네 모서리 화소."""
     return pixels(face_of(T, half_m, T_cam[:3, 3])[1], K, T_cam)
+
+
+def shifted(T: F, off_m: F) -> F:
+    out = T.copy()
+    out[:3, 3] += off_m
+    return out
 
 
 def shown(blocks: Mapping[Slot, F], half_m: F, T_cam: F, key: Slot | None) -> list[Slot]:
@@ -80,7 +95,68 @@ def shown(blocks: Mapping[Slot, F], half_m: F, T_cam: F, key: Slot | None) -> li
     return out
 
 
+def spot(
+    K: F,
+    T_cam: F,
+    blocks: Mapping[Slot, F],
+    half_m: F,
+    key: Slot | None,
+    off_m: F,
+    tip: F | None,
+) -> F | None:
+    """가까이 볼 화소: 건드리는 블록의 면 가운데, 앞 블록에 가렸으면 무는 데 (tip)."""
+    if key is None or key not in blocks:
+        return None
+    c = face_of(blocks[key], half_m, T_cam[:3, 3])[0] + off_m
+    if tip is not None and key not in shown(blocks, half_m, T_cam, key):
+        c = tip[:3, 3]
+    at = pixels(c[None], K, T_cam)
+    return None if at is None else at[0]
+
+
+def corner(image: NDArray[np.uint8], at: F) -> tuple[float, float]:
+    """화소 at 둘레의 네모(폭 PANEL_W / CLOSER, 높이는 장의 CLOSER분의 1)의 왼쪽 위."""
+    h, w = image.shape[:2]
+    left = float(np.clip(at[0] - PANEL_W / CLOSER / 2, 0.0, w - PANEL_W / CLOSER))
+    top = float(np.clip(at[1] - h / CLOSER / 2, 0.0, h - h / CLOSER))
+    return left, top
+
+
+def around(image: NDArray[np.uint8], at: F) -> NDArray[np.uint8]:
+    """화소 at 둘레만 잘라 낸 장."""
+    left, top = (int(v) for v in corner(image, at))
+    return image[top : top + int(image.shape[0] / CLOSER), left : left + int(PANEL_W / CLOSER)]
+
+
+def closer(image: NDArray[np.uint8], K: F, at: F) -> tuple[NDArray[np.uint8], F]:
+    """화소 at 둘레를 키운 장과, 그 장의 K."""
+    (left, top), h = corner(image, at), image.shape[0]
+    A = np.array([[CLOSER, 0.0, -CLOSER * left], [0.0, CLOSER, -CLOSER * top], [0.0, 0.0, 1.0]])
+    big = cv2.warpAffine(image, A[:2], (PANEL_W, h), flags=cv2.INTER_CUBIC)
+    return big.astype(np.uint8), A @ K
+
+
 def draw(
+    image: NDArray[np.uint8],
+    K: F,
+    T_cam: F,
+    blocks: Mapping[Slot, F],
+    half_m: F,
+    key: Slot | None,
+    off_m: F,
+    tip: F | None,
+    text: str = "",
+) -> NDArray[np.uint8]:
+    """장 전체와, 건드리는 블록이 있으면 그 둘레를 키운 것을 나란히 (`paint`)."""
+    out = paint(image, K, T_cam, blocks, half_m, key, off_m, tip, text)
+    at = spot(K, T_cam, blocks, half_m, key, off_m, tip)
+    if at is None:
+        return out
+    big, near = closer(image, K, at)
+    return np.hstack([out, paint(big, near, T_cam, blocks, half_m, key, off_m, tip)])
+
+
+def paint(
     image: NDArray[np.uint8],
     K: F,
     T_cam: F,
@@ -104,12 +180,16 @@ def draw(
             at = np.rint(points).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(out, [at], True, color, thick, cv2.LINE_AA)
 
-    for k in shown(blocks, half_m, T_cam, key):
-        moved = blocks[k].copy()
-        moved[:3, 3] += off_m
+    seen = shown(blocks, half_m, T_cam, key)
+    for k in seen:
         thick = 2 if k == key else 1
         polygon(front(blocks[k], half_m, K, T_cam), YELLOW, thick)
-        polygon(front(moved, half_m, K, T_cam), GREEN, thick)
+        polygon(front(shifted(blocks[k], off_m), half_m, K, T_cam), GREEN, thick)
+    if key is not None and key in blocks and key not in seen:
+        for T, color in ((blocks[key], YELLOW), (shifted(blocks[key], off_m), GREEN)):
+            for axis in range(3):
+                for s in (1.0, -1.0):
+                    polygon(pixels(side(T, half_m, axis, s)[1], K, T_cam), color, 1)
     if key is not None and key in blocks:
         c, _, _ = face_of(blocks[key], half_m, T_cam[:3, 3])
         look = T_cam[:3, 2] * (1.0, 1.0, 0.0)

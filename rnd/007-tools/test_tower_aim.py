@@ -23,6 +23,7 @@ import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
 from arm_error import ArmError, Truth  # pyright: ignore[reportMissingImports]
+from desk import Desk  # pyright: ignore[reportMissingImports]
 from test_tower_near import K, speckle  # pyright: ignore[reportMissingImports]
 from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 
@@ -465,6 +466,9 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
         bare_us=20000.0,
         world=None,
         shift=np.zeros(3),
+        tower_off=np.zeros(3),
+        desk=Desk(),
+        unseen=set(),
     )
     vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
     slots = [
@@ -510,14 +514,85 @@ def test_tower_that_cannot_be_read_is_looked_at_again_once_in_a_run() -> None:
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = t.table_start(1, 20.0)  # 카메라에 너무 가깝다
     arm, g = before(t, tcp)
-    arm.shots = arm.sight.shots = lambda count, tag: ts.Shots(
-        (np.zeros((720, 1280), np.uint8),), (np.zeros((720, 1280), np.float32),), K, tcp, 0
-    )
+    arm.sight.shots = dark
     with pytest.raises(ta.Elsewhere):
         arm.before_grab(g, tcp)
     assert arm.before_grab(g, tcp) is None
     arm.away.clear()
     assert arm.before_grab(g, tcp) is None, "다른 블록 앞에서도 또 둘러보지 않는다"
+
+
+def dark(count: int, tag: str) -> ts.Shots:
+    """아무것도 읽히지 않는 장."""
+    image, depth = np.zeros((720, 1280), np.uint8), np.zeros((720, 1280), np.float32)
+    return ts.Shots((image,), (depth,), K, np.eye(4), 0)
+
+
+def axes_seen(t: Tower, tcp: np.ndarray) -> np.ndarray:
+    """도구가 보는 쪽에서 본 옆, 위, 앞."""
+    d = tp.facing(t.geom, tcp[:3, 2])
+    return np.stack([np.cross(UP, d), UP, d])
+
+
+@pytest.mark.parametrize(
+    ("script", "want"),
+    [
+        ("take", (13.0, 0.0, 0.0)),
+        ("go", (0.0, 0.0, 0.0)),
+        ("nudge 0 1 -2", (13.0, 1.0, -2.0)),
+    ],
+)
+def test_side_may_choose_where_to_grip_instead_of_a_tour(
+    script: str, want: tuple[float, float, float]
+) -> None:
+    """물기 앞에서 탑이 너무 벗어나 보이면 물러나 탑을 다시 다 봤다 (사용자 12-22: "탑은 앆까 봤잖아 왜 또 둘러보냐고"). 곁이 사진을 보고 그
+    자리에서 정할 수 있다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    axes = axes_seen(t, tcp)
+    for T in t.world.blocks.values():
+        T[:3, 3] += axes[0] * 13e-3
+    arm.desk.script.append(script)
+    off = arm.before_grab(g, tcp)
+    assert axes @ (np.zeros(3) if off is None else off) * 1e3 == pytest.approx(want, abs=1.8)
+    assert len(arm.desk.asked) == 1 and not arm.away
+
+
+def test_side_is_asked_at_every_block_when_the_tower_cannot_be_read() -> None:
+    """안 읽히는 면 앞에서는 블록마다 묻는다. 답이 없으면 처음 한 번만 다시 둘러보고, 그 뒤로는 셈한 자리로 간다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    arm.sight.shots = dark
+    arm.desk.script.extend(["-", "nudge 3 0 -1"])
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    off = arm.before_grab(g, tcp)
+    assert off is not None
+    assert axes_seen(t, tcp) @ off * 1e3 == pytest.approx((3.0, 0.0, -1.0))
+    arm.shift = np.zeros(3)
+    assert arm.before_grab(g, tcp) is None
+    assert [row["default"] for row in arm.desk.asked] == ["look", "go", "go"]
+
+
+def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
+    """놓기 앞에서 탑이 안 읽히면 물 때 잰 만큼만 믿고 놓는다. 한 번 묻고, 옮길 양을 주면 거기서 그만큼 더 옮겨 놓는다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    arm.sight.shots = dark
+    axes = axes_seen(t, tcp)
+    arm.tower_off = axes[0] * 1e-3
+    for _ in range(2):  # 다른 곳에서 한 번 더 볼 때는 묻지 않는다
+        found = arm.before_place(g, axes[2], UNDER)
+        assert found is None or found.off is None
+    assert len(arm.desk.asked) == 1 and arm.desk.asked[0]["default"] == "go"
+    arm.unseen.clear()
+    arm.desk.script.append("nudge 4 0 2")
+    found = arm.before_place(g, axes[2], UNDER)
+    assert found is not None and found.whole
+    assert axes @ found.off * 1e3 == pytest.approx((5.0, 0.0, 2.0))
 
 
 # ---- 놓기 전에 탑 앞에 서서 재기 ----
