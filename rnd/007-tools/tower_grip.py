@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -105,6 +105,8 @@ class Side:
     """직선에서 흔들린 양 (나쁜 쪽)"""
     lines: tuple[tuple[float, float, float, float], tuple[float, float, float, float]]
     """장에서 두 모서리의 양 끝 (u, v, u, v)"""
+    end_mm: float | None = None
+    """도구 축 자리에서 길이축을 따라 먼 끝까지 (먼 끝이 보이는 장에서만)"""
 
 
 def steep(image: NDArray[np.uint8]) -> NDArray[np.float32]:
@@ -326,20 +328,31 @@ def read_side(
         if fine is None:
             return None
         lines.append(fine)
-    um, ends = float(u.mean()), np.array([u[0], u[-1]])
+    return _placed(K, E, lines, float(u.mean()), np.array([u[0], u[-1]]), score)
+
+
+def _seen(K: F, E: F, u: F, va: F, vb: F) -> F:
+    """장의 두 모서리 (줄 va, vb)가 세로줄 u에서 이루는 옆면의 가운데 (도구 좌표, mm): 두께가 정해져 있어 벌어진 만큼이 거리다."""
+    far = K[0, 0] * THICK_MM / (vb - va)
+    seen = np.stack(
+        [(u - K[0, 2]) / K[0, 0] * far, ((va + vb) / 2 - K[1, 2]) / K[1, 1] * far, far], axis=1
+    )
+    return seen @ E[:3, :3].T + E[:3, 3]
+
+
+def _placed(
+    K: F,
+    E: F,
+    lines: Sequence[tuple[float, float, float, float]],
+    um: float,
+    ends: F,
+    score: float,
+) -> Side | None:
+    """두 모서리의 직선 (가운데 줄, 기울기, 흔들림, 맞은 몫)에서 옆면을 셈한다."""
     va, vb = (row + slope * (ends - um) for row, slope, _, _ in lines)
     if (vb - va).min() < 30:
         return None
-    far = K[0, 0] * THICK_MM / (vb - va)
-    seen = np.stack(
-        [
-            (ends - K[0, 2]) / K[0, 0] * far,
-            ((va + vb) / 2 - K[1, 2]) / K[1, 1] * far,
-            far,
-        ],
-        axis=1,
-    )
-    P = seen @ E[:3, :3].T + E[:3, 3]
+    P = _seen(K, E, ends, va, vb)
     d = P[1] - P[0]
     if abs(d[1]) < 3.0:
         return None
@@ -361,6 +374,101 @@ def read_side(
 
 
 # ---- 둘레 블록이 따라오나 ----
+
+# ---- 다 빼낸 블록의 옆면 전체 ----
+
+END_STEP_PX = 60
+"""모서리를 이만큼씩 바깥으로 따라간다"""
+END_LAST_PX = 980
+END_INSET_PX, END_BEFORE_PX = 14, 10
+"""옆면의 안쪽만 본다: 위아래 모서리에서, 먼 끝에서"""
+END_TIMES, END_LEAST = 6.0, 1.0
+"""먼 끝으로 치는 세로 모서리의 세기: 옆면 안쪽의 흔들림의 몇 배, 그리고 적어도 (밝기/화소)"""
+WHOLE_FROM_PX = (460.0, 560.0)
+WHOLE_PX, WHOLE_TURN_DEG, WHOLE_X_MM = 2.0, 16.0, 1.2
+"""한 토막으로 읽은 것에서 이보다 벗어나거나 흔들리면 쓰지 않는다. 실물 네 장에서 돈 각이 7°까지 달랐다 (토막 쪽이 틀렸다)"""
+
+
+def whole_side(image: NDArray[np.uint8], K: F, eye: F, side: Side) -> Side | None:
+    """다 빼낸 블록의 옆면을 손가락 앞의 한 토막(side)에서 먼 끝까지 따라가며 다시 읽는다. eye는 도구 ← 카메라다. 토막은 30 mm 남짓이라
+    돈 각이 몇 도씩 흔들리고, 길이 쪽 자리는 먼 끝을 봐야만 안다. 먼 끝이 안 보이면 None이다."""
+    E = eye.copy()
+    E[:3, 3] /= MM
+    (u0, a0, u1, a1), (_, b0, _, b1) = side.lines
+    um = (u0 + u1) / 2
+    pair = [((a0 + a1) / 2, (a1 - a0) / (u1 - u0)), ((b0 + b1) / 2, (b1 - b0) / (u1 - u0))]
+    middle = image[max(int((a0 + b0) / 2) - 15, 0) : int((a0 + b0) / 2) + 15, int(u0) : int(u1)]
+    if not middle.size:
+        return None
+    black = float(np.percentile(image, 2))
+    face = _face(image, black + 0.35 * (float(np.median(middle)) - black))
+    soft = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 1.2)
+    G = np.zeros_like(soft)
+    G[:, 1:-1] = (soft[:, 2:] - soft[:, :-2]) / 2
+    h, w = image.shape[:2]
+
+    def upright(us: F) -> F:
+        """세로줄마다 옆면 안쪽에서 옆으로 밝기가 바뀌는 세기: 먼 끝은 두 모서리에 곧게 서 있다."""
+        out = np.zeros(len(us))
+        lean = -(pair[0][1] + pair[1][1]) / 2
+        for k, x in enumerate(us):
+            top, bottom = (row + slope * (x - um) for row, slope in pair)
+            v = np.arange(top + END_INSET_PX, bottom - END_INSET_PX)
+            at = x + lean * (v - (top + bottom) / 2)
+            ok = (v >= 0) & (v <= h - 1) & (at >= 0) & (at <= w - 1)
+            if ok.sum() < 20:
+                break
+            rows, cols = np.rint(v[ok]).astype(int), np.rint(at[ok]).astype(int)
+            out[k] = abs(float(np.median(G[rows, cols])))
+        return out
+
+    noise = float(np.percentile(upright(np.arange(u0 + 40, u1 - 4)), 95))
+    least = max(END_TIMES * noise, END_LEAST)
+
+    def end_in(first: float, last: float) -> float | None:
+        us = np.arange(first, last)
+        s = upright(us)
+        for k in range(1, len(us) - 1):
+            if s[k] >= max(s[k - 1], s[k + 1]) and s[k] > least:
+                bend = s[k - 1] - 2 * s[k] + s[k + 1]
+                return float(us[k] + (0.5 * (s[k - 1] - s[k + 1]) / bend if bend < 0 else 0.0))
+        return None
+
+    last, end = u1, None
+    fits: list[tuple[float, float, float, float]] = []
+    while end is None and last < min(END_LAST_PX, w - 8):
+        end = end_in(last - 2, last + END_STEP_PX + 4)
+        last = last + END_STEP_PX if end is None else end - END_BEFORE_PX
+        u = np.arange(FROM_PX, int(last) + 1).astype(float)
+        m = float(u.mean())
+        fits = []
+        for (row, slope), out in zip(pair, (-1, 1), strict=True):
+            fit = _fine(face, (row + slope * (m - um), slope), u, out, False)
+            if fit is None:
+                return None
+            fits.append(fit)
+        pair, um = [(fit[0], fit[1]) for fit in fits], m
+    if end is None:
+        return None
+    end = end_in(end - 8, end + 9) or end
+    whole = _placed(K, E, fits, um, np.array([FROM_PX, last]), side.score)
+    if whole is None:
+        return None
+    if (
+        whole.used < SURE_USED
+        or whole.spread_px > WHOLE_PX
+        or abs(whole.turn_deg - side.turn_deg) > WHOLE_TURN_DEG
+        or abs(whole.x_mm - side.x_mm) > WHOLE_X_MM
+    ):
+        return None
+    va, vb = (np.array([row + slope * (end - um)]) for row, slope in pair)
+    at = _seen(K, E, np.array([end]), va, vb)[0]
+    along = np.array(
+        [math.tan(math.radians(whole.roll_deg)), 1.0, math.tan(math.radians(whole.turn_deg))]
+    )
+    along /= np.linalg.norm(along)
+    return replace(whole, end_mm=float((at - (whole.x_mm, 0.0, whole.z_mm)) @ along))
+
 
 FACE_FROM_PX = 450
 """손가락 끝이 440번째 세로줄까지 온다: 그 오른쪽에서만 둘레 블록을 견준다"""
@@ -506,6 +614,24 @@ class Frame:
         side = read_side(self.image, self.K, tool @ self.eye, there, until, opened)
         return None if side is None else trusted(side, there, until, opened)
 
+    def whole(self, block: F, strip: Side) -> Side:
+        """탑에서 다 나온 블록의 옆면을 먼 끝까지 (`whole_side`). 어느 토막에서 따라가기 시작하느냐에 따라 뒤의 선을 물기도 해서, 몇 가지로 해 보고
+        가장 곧게 맞은 것을 쓴다. 다 안 되면 토막(strip) 그대로다."""
+        tool = np.linalg.inv(self.tcp)
+        eye, there = tool @ self.eye, tool @ block
+        starts = [strip]
+        for until in WHOLE_FROM_PX:
+            side = read_side(self.image, self.K, eye, there, until, False)
+            if side is not None:
+                starts.append(side)
+        found = [
+            w
+            for s in starts
+            if (w := whole_side(self.image, self.K, eye, s)) is not None
+            and abs(w.turn_deg - turned(there)) <= SURE_TURN_DEG
+        ]
+        return max(found, key=lambda w: (round(w.used, 1), -w.spread_px), default=strip)
+
 
 EDGE_PX = (6, 20)
 """옆 블록의 모서리에서 이만큼 앞까지만 본다: 넓게 보이면 더 멀찍이. 옆 블록은 믿는 자리에서 4 mm(30줄)까지 끌려 나와 있었다 (12-23)"""
@@ -575,6 +701,10 @@ ROLL_DEG = (-2.4, 3.4)
 """오므린 손가락에 물린 블록의 기울기: 돌아 문 각의 cos과 sin에 하나씩 곱해 더한다 (같은 세 블록에 0.7° 안으로 맞춘 것)"""
 
 
+END_FAR_MM = 12.0
+"""길이 쪽으로 믿는 데서 이보다 멀면 먼 끝을 잘못 본 것이다"""
+
+
 def settled_roll(turn_deg: float) -> float:
     """길이축이 turn_deg 돌아 물린 블록이 오므린 손가락에서 기우는 각 [°]."""
     a = math.radians(turn_deg)
@@ -582,8 +712,8 @@ def settled_roll(turn_deg: float) -> float:
 
 
 def in_hand(side: Side | None, believed: F, half: F) -> F:
-    """문 블록의 자세 (도구 좌표, m): 읽은 옆면에서 셈한다. 길이 쪽 자리는 옆면에 안 나타나 믿는 자세(believed)의 것이고, 못 읽었으면
-    (None) 높이와 기울기만 오므린 손가락의 것으로 둔다."""
+    """문 블록의 자세 (도구 좌표, m): 읽은 옆면에서 셈한다. 길이 쪽 자리는 먼 끝이 보였으면 거기서, 아니면 믿는 자세(believed)의 것이고,
+    못 읽었으면 (None) 높이와 기울기만 오므린 손가락의 것으로 둔다."""
     way = math.copysign(1.0, float(believed[1, 0]))
     x, roll, turn = supposed(believed, opened=False)
     if side is not None:
@@ -604,7 +734,10 @@ def in_hand(side: Side | None, believed: F, half: F) -> F:
     out = B[:3, 1] * (1.0 if B[2, 1] < 0.0 else -1.0)  # 카메라(도구 뒤)를 보는 옆면의 바깥쪽
     face = np.array([x, 0.0, side.z_mm]) * MM
     middle = face - out * half[1]
-    B[:3, 3] = middle + along * float((believed[:3, 3] - middle) @ along)
+    far = float((believed[:3, 3] - middle) @ along)
+    if side.end_mm is not None and abs(side.end_mm * MM - half[0] - far) < END_FAR_MM * MM:
+        far = side.end_mm * MM - half[0]
+    B[:3, 3] = middle + along * far
     return B
 
 
@@ -769,8 +902,8 @@ class Grasp:
     low: float = 0.0
     """오므린 자리에서 낮춘 양 [mm] (올렸으면 음수)"""
 
-    def read(self, tag: str, opened: bool) -> Side | None:
-        """옆면을 읽는다. 안 읽히면 노출을 바꿔 더 찍는다."""
+    def read(self, tag: str, opened: bool, out: bool = False) -> Side | None:
+        """옆면을 읽는다. 안 읽히면 노출을 바꿔 더 찍는다. out은 블록이 탑에서 다 나와 있어 먼 끝까지 보이는지다."""
         for k, us in enumerate((None, *OTHER_US)):
             frame = self.eyes.frame(tag, us, rest=k == 0)
             if frame is None:
@@ -778,6 +911,8 @@ class Grasp:
             if k == 0 or self.last is None:
                 self.last = frame
             side = frame.side(self.block, self.others, self.half, opened)
+            if side is not None and out:
+                side = frame.whole(self.block, side)
             self.eyes.show(f"{tag}{'' if us is None else f'-{us / 1e3:.0f}ms'}", drawn(frame, side))
             if side is not None:
                 return side
@@ -809,6 +944,11 @@ def drawn(frame: Frame, side: Side | None) -> NDArray[np.uint8]:
     for a, b, c, d in side.lines:
         cv2.line(picture, (round(a), round(b)), (round(c), round(d)), (0, 255, 0), 1, cv2.LINE_AA)
     told = f"x {side.x_mm:+.2f} mm  roll {side.roll_deg:+.1f}  turn {side.turn_deg:+.1f}  used {side.used:.2f}"
+    if side.end_mm is not None:
+        (_, _, u, top), (_, _, _, bottom) = side.lines
+        x = round(u) + END_BEFORE_PX
+        cv2.line(picture, (x, round(top)), (x, round(bottom)), (0, 255, 0), 1, cv2.LINE_AA)
+        told += f"  end {side.end_mm:.1f} mm"
     cv2.putText(picture, told, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
     return picture
 
@@ -1043,7 +1183,7 @@ def pull_out(
                 return Taken("stuck", relation, left=True)
         enough = True  # 더 묻지도 도로 넣지도 않는다
 
-    # 탑에서 나온 뒤에는 옆면이 더 넓게 보인다
-    if (side := g.read(f"{layer:02d}{index:+d}-든채", opened=False)) is not None:
+    # 탑에서 나온 뒤에는 옆면이 먼 끝까지 보인다
+    if (side := g.read(f"{layer:02d}{index:+d}-든채", opened=False, out=True)) is not None:
         relation = np.linalg.inv(in_hand(side, B, half))
     return Taken("held", relation)

@@ -67,6 +67,41 @@ def test_side_of_the_block_is_read_in_the_real_pictures(shot) -> None:
     assert side.turn_deg == pytest.approx(turn, abs=2.0)
 
 
+HELD = [
+    ("run1-12 든 채", "run1-12 놓기 앞", 13.0),
+    ("run1-11 든 채(거꾸로)", "run1-11 든 채(기울여)", 10.7),
+]
+"""같은 블록을 문 채 다른 데서 찍은 짝과, 그 돈 각"""
+
+
+@pytest.mark.parametrize("names", HELD, ids=lambda n: n[0])
+def test_whole_side_of_a_held_block_is_read_to_its_far_end(names) -> None:
+    """다 빼낸 블록은 먼 끝까지 보인다: 문 자리에서 끝까지의 거리는 1 mm, 돈 각은 2° 안으로 읽힌다. 손가락 앞의 한 토막으로만 읽으면 돈 각이
+    같은 블록에서 19°와 5°로 엇갈리고, 길이 쪽 자리는 셈한 것을 그대로 믿는다."""
+    for name in names[:2]:
+        shot = next(s for s in SHOTS["shots"] if s["name"] == name)
+        file = RECORDS / shot["file"]
+        if not file.exists():
+            pytest.skip("실물 장이 이 PC에 없다")
+        image = np.asarray(
+            cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE), np.uint8
+        )
+        k, eye, block = (np.array(shot[n]) for n in ("K", "eye", "block"))
+        for until in (460, 500, 560):
+            side = tg.read_side(image, k, eye, block, until, False)
+            assert side is not None
+            whole = tg.Frame(image, k, eye, np.eye(4)).whole(block, side)
+            assert whole.end_mm is not None
+            assert 75.0 - whole.end_mm == pytest.approx(9.2, abs=1.0)  # 끝에서 9 mm를 물었다
+            assert whole.turn_deg == pytest.approx(names[2], abs=2.0)
+            assert whole.x_mm == pytest.approx(shot["want"][0], abs=0.4)
+            B = tg.in_hand(whole, block, HALF)
+            corners = [B @ (a * HALF[0], b * HALF[1], 0.0, 1.0) for a in (-1, 1) for b in (-1, 1)]
+            x, y, z, _ = min(corners, key=lambda c: c[2] - 9.0 * c[1])  # 카메라 쪽 먼 끝의 모서리
+            face = np.array([x, y, z]) * 1e3 - (whole.x_mm, 0.0, whole.z_mm)
+            assert float(np.linalg.norm(face)) == pytest.approx(whole.end_mm, abs=0.1)
+
+
 def frames_at(run_name: str, times: list[int]) -> list[np.ndarray]:
     """판의 손목 영상에서 그 때의 장들."""
     reader = pytest.importorskip("mcap.reader")
@@ -322,6 +357,22 @@ def test_relation_is_measured_when_the_block_is_turned() -> None:
     assert b.pull() == "held"
     far, turn = b.held_wrong()
     assert far < 2.0 and turn < 2.0
+
+
+@pytest.mark.parametrize("deep", (-5.0, 3.0, 6.5))
+@pytest.mark.parametrize("key, sign, eta", WAYS[:3])
+def test_relation_is_measured_along_the_block_too(key, sign, eta, deep) -> None:
+    """손이 길이 쪽으로 어긋나 물었으면 다 빼낸 뒤 먼 끝을 보고 안다. 안 보면 그만큼 탑의 가장자리에 걸치게 놓는다 (12-24 리허설 g1: 6.5 mm
+    깊이 문 것을 몰라, 떨어질 때까지 남은 여유가 2.3 mm였다)."""
+    b = Bench(key, sign, eta)
+    out = b.geom.axis(key[0]) * sign
+    b = Bench(key, sign, eta, off_mm=tuple(-out * deep), turned_deg=-4.0)
+    assert b.pull() == "held"
+    true, told = b.world._tool_block, np.linalg.inv(b.relation)
+    assert true is not None
+    along = float((told[:3, 3] - true[:3, 3]) @ true[:3, 0]) * 1e3
+    far, turn = b.held_wrong()
+    assert abs(along) < 0.5 and far < 1.5 and turn < 1.0
 
 
 @pytest.mark.parametrize("shot", SHOTS["shots"], ids=lambda s: s["name"])
