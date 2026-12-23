@@ -35,6 +35,7 @@ from tower_aim import (  # pyright: ignore[reportMissingImports] (같은 폴더,
 from tower_grip import Eyes  # pyright: ignore[reportMissingImports]
 from tower_grip import pull_out as pull_seeing  # pyright: ignore[reportMissingImports]
 from tower_near import Carrier  # pyright: ignore[reportMissingImports]
+from tower_tuck import tuck_in  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
@@ -110,13 +111,16 @@ FINGER_MM = 6.5
 """무는 가운데에서 탑 쪽으로 손가락이 나온 길이 (12-22 시뮬레이션 로봇의 부딪힘 검사로 잰 것: 틈 = 나옴 − 무는 자리 − 이 값)"""
 HOUSING_MM = 12.0
 """그리퍼 랙 집이 나온 길이 (같은 재기, TURN_DEG만큼 돌려 물었을 때. 곧게 물면 18.4): 가운데 자리와, 옆 자리를 탑 위를 지나 들어가 놓을 때"""
+FLUSH_MM = 14.0
+"""아래 새 층의 끝이 이만큼까지만 나와 있으면 위층의 옆 자리에 탑 바깥에서 들어간다: 그때 그리퍼 몸은 탑 옆면에서 20 mm 넘게 떨어져 있다"""
 FOLLOW_MM = 2.0
 """맨 위층이 제자리에서 이만큼 넘게 끌려가 있으면 놓을 자리도 그만큼 옮긴다 (그 안은 본 자리의 흔들림이다)"""
 PLACE_TRIES = 3
 LEAST_MM, SAFE_MM = 3.5, 5.0
-"""놓을 자리의 여유 (무게 중심이 받침 끝에서 든 깊이). LEAST_MM가 안 되는 자리는 다른 데가 다 막혔을 때만 쓴다. SAFE_MM가 안 되는 자리는 위층의
-넉넉한 자리 다음이고, 넉넉한 자리를 재지 않고 놓아 보는 것보다도 뒤다. 실물에서 잰 틀림을 넣은 12-23 리허설 스무 판에서 78번 놓으니 여유는
-놓으면서 가운데 1.5, 크게는 5.7 mm 줄었다. 셈한 여유가 3.4 mm까지인 넷은 다 떨어졌고, 3.5 mm부터인 74번은 하나도 떨어지지 않았다"""
+"""놓을 자리의 여유 (무게 중심이 받침 끝에서 든 깊이). LEAST_MM가 안 되는 자리에는 놓지 않는다. SAFE_MM가 안 되는 자리는 위층의 넉넉한 자리
+다음이고, 넉넉한 자리를 재지 않고 놓아 보는 것보다도 뒤다. 실물에서 잰 틀림을 넣은 12-23 리허설 스무 판에서 78번 놓으니 여유는 놓으면서 가운데
+1.5, 크게는 5.7 mm 줄었다. 셈한 여유가 3.4 mm까지인 넷은 다 떨어졌고, 3.5 mm부터인 74번은 하나도 떨어지지 않았다. 다른 데가 다 막혔을 때 2.5 mm인
+자리에 놓아 본 것도 떨어졌다 (12-24 리허설 l1)"""
 
 # ---- 놓기 전에 가까이서 재기 ----
 PEEKS_MM = ((45.0, 15.0), (45.0, 75.0), (45.0, 60.0))
@@ -352,6 +356,10 @@ class NewLayer(TowerGeometry):
         return -away if high is not None else away
 
 
+class Fallen(Exception):
+    """블록을 놓으려는데 탑이 서 있지 않다: 놓으면 공중에서 떨어뜨린다."""
+
+
 class ToolGame(_Game):
     """차례를 사람에게 넘기지 않는 게임 (놓은 뒤 대기 자세로 가고, 탑은 다음 둘러보기가 본다). 놓을 자리·내려놓기·탑 높이는 실물
     기록에 맞춘 것이다 (위)."""
@@ -368,10 +376,10 @@ class ToolGame(_Game):
     """다 보고 난 뒤 한 번: 탑이 얼마나 벗어나 있다고 볼지 정해, 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim.Aim.settle`)"""
     nearly = True
     """거짓이면 놓기 전에 재러 서지 않는다"""
-    shallow = False
-    """참이면 설계한 나옴(params [top])으로 놓는다: 깊이 놓는 길이 다 막혔을 때"""
     eyes: Eyes | None = None
     """무는 동안 보는 눈 (`push_tower.ToolArm`). 없으면 전처럼 셈한 자리로 물어 뺀다"""
+    tucks: bool = False
+    """참이면 놓은 블록의 나온 끝을 밀어 넣는다 (`tower_tuck`)"""
     left_in: frozenset[tuple[int, int]] = frozenset()
     """빼다가 위층이 끌려와 그 자리에 두고 물러난 블록"""
     _deep: tuple[tuple[object, ...], dict[int, list[TopSpot]]] | None = None
@@ -707,7 +715,7 @@ class ToolGame(_Game):
 
     def spots_for(self, eta: int) -> list[TopSpot]:
         """도구 축 eta로 놓을 수 있는 자리: 낮은 층부터, 같은 층은 여유가 큰 것부터. 믿는 탑이나 값이 바뀌면 다시 셈한다."""
-        key = (self.state, self.p, self.reach, self.shallow)
+        key = (self.state, self.p, self.reach)
         if self._deep is None or any(a is not b for a, b in zip(self._deep[0], key, strict=True)):
             self._deep = (key, {})
         known = self._deep[1]
@@ -716,16 +724,30 @@ class ToolGame(_Game):
             layers = NewLayer(self.p, self.state)
             found: list[TopSpot] = []
             for outside in (True, False):
-                deep = self.p.top.overhang / MM if self.shallow else overhang_mm(self.p, outside)
+                deep = overhang_mm(self.p, outside)
 
                 def allowed(layer: int, index: int, sign: int, outside: bool = outside) -> bool:
                     there = (layer, index, sign, eta) in place
-                    first = layer == self.geom.layers + 1
-                    return there and from_outside(index, sign, eta, first) == outside
+                    free = layer == self.geom.layers + 1 or (
+                        self.tucks and self.flush(layers, layer - 1, index)
+                    )
+                    return there and from_outside(index, sign, eta, free) == outside
 
                 found += top_spots(layers, self.p, self.state, overhang=deep * MM, allowed=allowed)
             known[eta] = sorted(found, key=lambda s: (s.layer, -round(s.margin / MM, 1)))
         return known[eta]
+
+    def flush(self, layers: NewLayer, layer: int, side: int) -> bool:
+        """새 층 layer의 끝들이 위층의 side 자리 바깥으로 나와 있지 않다: 거기서 들어가는 그리퍼 몸이 걸리지 않는다."""
+        out = layers.axis(layer) * math.copysign(
+            1.0, side * float(layers.axis(layer) @ layers.across(layer + 1))
+        )
+        ends = [
+            float((T[:3, 3] - layers.center) @ out)
+            for block in self.state.top
+            if layer_of(T := block.pose.to_matrix()) == layer
+        ]
+        return max(ends, default=0.0) <= FLUSH_MM * MM
 
     def place_options(self, held: F | None, eta: int) -> Iterator[tuple[TopSpot, int]]:
         """든 블록을 놓을 (자리, 놓기 도구 축): 여유가 넉넉한 자리에서 낮은 층부터, 같은 층은 여유가 큰 것부터. 여유가 적은 자리는 그
@@ -735,7 +757,7 @@ class ToolGame(_Game):
             (spot, e, room)
             for e in ((eta,) if held is None else (eta, -eta))
             for spot in self.spots_for(e)
-            if (room := round(self.room(spot) / MM, 1)) >= LEAST_MM or self.shallow
+            if (room := round(self.room(spot) / MM, 1)) >= LEAST_MM
         ]
         for spot, e, _ in sorted(found, key=lambda f: (f[2] < SAFE_MM, f[0].layer, -f[2])):
             tcp = self.tcps.get(place_start(spot.layer, spot.index, spot.sign, e))
@@ -790,7 +812,14 @@ class ToolGame(_Game):
                 if sure and stuck is not None:
                     raise Blocked(stuck.during, f"탑을 재러 설 곳이 없다 ({stuck})")
                 return False
+            stands = None
+            if found is None or found.blank:
+                stands = yield from self.standing()
+            if stands is False:
+                raise Fallen("놓을 탑이 안 보인다")
             self.aimed(d, under, found)
+            if stands:
+                return False  # 탑을 보러 간 자리다: 거기서 길을 찾아 간다
             # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
             why = ""
             for path, mm in (
@@ -809,13 +838,16 @@ class ToolGame(_Game):
 
         return come
 
+    def standing(self) -> Steps[bool | None]:
+        """놓을 탑이 가까이서 하나도 안 읽혔다: 물러나 보니 서 있나. None이면 보러 가지 않았다 (`QuickGame`이 깊이로 본다)."""
+        yield from ()
+        return None
+
     def place(self) -> Steps[bool]:
-        """든 블록을 탑 위에 놓는다. 여유가 넉넉하고 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 깊이 놓는 자리부터 PLACE_TRIES곳,
-        다 막히면 설계한 나옴으로 다시 해 본다."""
+        """든 블록을 탑 위에 놓는다. 여유가 넉넉하고 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 PLACE_TRIES곳을 해 본다. 다 막히면
+        놓지 않는다: 여유가 LEAST_MM보다 적은 자리에 놓아 본 것은 떨어졌다."""
         assert self.hand is not None and self.held is not None
-        rounds = ((False, SURE_TRIES), (False, 0), (True, 0))
-        for shallow, sure in rounds if self.nearly else rounds[1:]:
-            self.shallow = shallow
+        for sure in (SURE_TRIES, 0) if self.nearly else (0,):
             for spot, eta in islice(self.place_options(self.held, self.eta), sure or PLACE_TRIES):
                 if sure and self.room(spot) < SAFE_MM * MM:
                     break  # 넉넉한 자리를 재지 않고라도 먼저 해 본다
@@ -825,6 +857,7 @@ class ToolGame(_Game):
                     f" {aside:+.1f} mm, 여유 {spot.margin / MM:.1f} mm)"
                 )
                 start = self.tcps[place_start(spot.layer, spot.index, spot.sign, eta)]
+                name = self.hand
 
                 def freed(spot: TopSpot = spot) -> None:
                     """손가락을 벌렸다: 그 뒤로 물러나다 막혀도 블록은 손이 아니라 탑 위에 있다."""
@@ -836,7 +869,7 @@ class ToolGame(_Game):
                 try:
                     come = self.near_first(spot, bool(sure)) if self.nearly else None
                     touch = yield from put_down(
-                        self.p, spot, eta, self.hand, self.held, start, self.see, come, freed
+                        self.p, spot, eta, name, self.held, start, self.see, come, freed
                     )
                 except Blocked as error:
                     if self.hand is None or not (yield from self.still_holding()):
@@ -848,11 +881,24 @@ class ToolGame(_Game):
                     continue
                 felt = "못 느낌" if touch is None else f"셈한 높이에서 {touch:+.1f} mm"
                 self.say(f"놓기 {where}: 닿음 {felt}")
-                self.shallow = False
+                if self.tucks:
+                    yield from self.tuck(name, touch)
                 return (yield from self.end_turn())
-        self.shallow = False
         self.lose("robot", "no_place")
         return True
+
+    def tuck(self, name: str, touch: float | None) -> Steps[None]:
+        """방금 놓은 블록의 나온 끝을 밀어 넣고, 믿는 탑과 장면을 거기에 맞춘다. 장면을 옛 자리로 두면 손가락이 블록 속에 있다고 본다."""
+        block = self.state.top[-1]
+        center = NewLayer(self.p, self.state).center
+        T = yield from tuck_in(self.p, center, block.pose.to_matrix(), name, self.say, touch or 0.0)
+        if T is None:
+            return
+        laid = block.model_copy(update={"pose": Pose.from_matrix(T)})
+        self.state = self.state.model_copy(update={"top": [*self.state.top[:-1], laid]})
+        yield from ask(game_scene(self.state, self.p), Done)
+        along, aside = place_in(self.geom, T)
+        self.say(f"밀어 넣었다: 탑에서 길이로 {along:+.1f}, 옆으로 {aside:+.1f} mm")
 
 
 def touch_down(T_place: F, exit_to: Pose | None) -> Steps[float | None]:

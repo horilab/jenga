@@ -102,6 +102,11 @@ class Found:
         """블록을 받칠 층을 두 모서리로 읽었다: 다른 곳에서 더 볼 것이 없다."""
         return self.off is not None and self.near.grade == 3
 
+    @property
+    def blank(self) -> bool:
+        """탑의 옆도 앞뒤도 못 읽었다: 탑이 거기 없을 수도 있다."""
+        return self.near.side_mm is None and self.near.ahead_mm is None
+
 
 def joined(before: tn.Near | None, now: tn.Near) -> tn.Near:
     """앞 자리에서 잰 것과 지금 잰 것을 합친다: 옆과 앞뒤는 블록을 받칠 층을 더 잘 읽은 쪽, 같으면 끝면이 더 많은 층에서 읽힌 쪽을 쓰고, 거기서

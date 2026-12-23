@@ -17,9 +17,14 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_place as tp  # pyright: ignore[reportMissingImports]
 from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
 from real_hand import HOLDS  # pyright: ignore[reportMissingImports]
-from test_tower_look import NAMES  # pyright: ignore[reportMissingImports]
+from test_tower_look import (  # pyright: ignore[reportMissingImports]
+    NAMES,
+    Table,
+    quick,
+)
 from test_tower_place import RULES, P  # pyright: ignore[reportMissingImports]
 from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 
@@ -292,6 +297,80 @@ def test_known_blocks_are_not_forgotten_and_two_places_are_looked_at_only_when_n
     assert play.looks == [True, False, True, True]
 
 
+class Collapse(Hunt):
+    """첫 블록을 빼다가 탑이 무너지는 판."""
+
+    def __init__(self, *answers: str) -> None:
+        block = (11, 0, 1)
+        super().__init__([[block], [], [], []])
+        self.did: list[str] = []
+        tool: Any = self.tool
+        tool.desk = Desk(script=answers, say=self.did.append)
+        tool.note = self.did.append
+
+    def pull_left(self, block: tuple[int, int, int]) -> bool:
+        self.taken.add(block[:2])
+        self.g.lost = True
+        raise tp.Fallen("탑이 안 보인다")
+
+    def back_off(self) -> None:
+        self.did.append("물러나 건넨다")
+
+
+def test_run_ends_when_the_tower_fell_while_pulling() -> None:
+    """무너진 줄 모르고 다음 블록으로 넘어가거나 다시 둘러보지 않는다: 든 블록을 건넨 뒤 묻고, 답이 없으면 마친다."""
+    play = Collapse()
+    play.play(tries=5, blocks=2)
+    assert len(play.looks) == 1
+    asked = next(i for i, text in enumerate(play.did) if "무너졌나" in text)
+    assert play.did.index("물러나 건넨다") < asked
+
+
+@pytest.mark.parametrize("answer, looks", [("again", 2), ("go", 1)])
+def test_run_goes_on_when_the_side_says_the_tower_stands(answer: str, looks: int) -> None:
+    play = Collapse(answer)
+    play.play(tries=5, blocks=2)
+    assert len(play.looks) == looks and not play.g.lost
+
+
+def test_tower_that_was_never_seen_is_looked_at_again_before_the_run_ends() -> None:
+    """첫 보기에서 탑을 못 찾았는데 설정에 적힌 자리에 있다고 보고 이어 가지 않는다."""
+    play = Collapse()
+
+    def look() -> None:
+        play.looks.append(True)
+        play.g.lost = True
+
+    play.look = look  # type: ignore[method-assign]
+    play.play(tries=5, blocks=2)
+    assert len(play.looks) == pt.LOOKS and not play.looked
+
+
+def seeing() -> Any:
+    """둘러본 뒤의 게임."""
+    return Space(
+        fell=[],
+        p=Space(tower=Space(center=(0.17, 0.196), yaw=0.0)),
+        state=Space(slots=[], top=[], off_tower=[]),
+        top_drift=lambda: None,
+        look_around=lambda: iter(()),
+        accept=lambda seen: iter(()),
+    )
+
+
+def test_tower_read_only_by_the_model_after_the_depth_had_it_is_not_there() -> None:
+    """위가 무너져도 인식은 남은 아래층으로 탑 자리를 낸다: 앞에 깊이로 풀리던 탑이 이제 깊이로 안 풀리면 서 있지 않다."""
+    world = Table()
+    g = quick(world)
+    play = pt.Play(g, Space(note=lambda _: None), lambda steps: run(steps, world.answer))  # type: ignore[arg-type]
+    for _ in range(2):
+        play.look()
+        assert not play.lost
+    world.gone = {(k, i) for k in range(9, 14) for i in (-1, 0, 1)}
+    play.look()
+    assert play.lost
+
+
 def test_block_that_fell_after_it_was_laid_is_not_counted_and_the_run_goes_on() -> None:
     """놓은 블록이 다음 보기에서 그 자리에 없으면 놓은 수에서 뺀다: 떨어진 것까지 세어 다 했다고 끝내지 않는다."""
     laid = {"9층 +0": (14, 1), "8층 +0": (14, -1)}
@@ -300,14 +379,7 @@ def test_block_that_fell_after_it_was_laid_is_not_counted_and_the_run_goes_on() 
         return Pose(xyz_mm=[100.0, 40.0 * laid[name][1], 245.0], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
 
     said: list[str] = []
-    g: Any = Space(
-        fell=[],
-        p=Space(tower=Space(center=(0.17, 0.196), yaw=0.0)),
-        state=Space(slots=[], top=[], off_tower=[]),
-        top_drift=lambda: None,
-        look_around=lambda: iter(()),
-        accept=lambda seen: iter(()),
-    )
+    g = seeing()
     play = pt.Play(g, Space(note=said.append), lambda steps: None)  # type: ignore[arg-type]
     for name in laid:
         play.result.placed.append(name)

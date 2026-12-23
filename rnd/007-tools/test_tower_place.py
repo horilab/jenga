@@ -123,13 +123,11 @@ def test_first_choice_is_the_middle_slot() -> None:
         assert (spot.layer, spot.index) == (14, 0)
 
 
-def test_spots_follow_the_grip_and_the_fallback() -> None:
+def test_spots_follow_the_grip() -> None:
     g = game()
     first = next(iter(g.place_options(None, 1)))[0]
     g.p = tp.grip_at(g.p, 14.0)
     assert next(iter(g.place_options(None, 1)))[0].margin < first.margin - 0.8e-3
-    g.shallow = True
-    assert next(iter(g.place_options(None, 1)))[0].margin == pytest.approx(2.5e-3, abs=2e-4)
 
 
 def lay(g: tp.ToolGame, index: int, inside_mm: float) -> float:
@@ -212,8 +210,6 @@ def test_place_with_room_comes_before_a_lower_one_without() -> None:
     )
     g.spots_for = lambda eta: [low, high, bad]  # type: ignore[method-assign]
     assert [s for s, _ in g.place_options(None, 1)] == [high, low]
-    g.shallow = True  # 다른 데가 다 막혔다: 그래도 손에 든 것은 놓아 본다
-    assert [s for s, _ in g.place_options(None, 1)] == [high, low, bad]
 
 
 def drag(g: tp.ToolGame, lowest: int, x_mm: float, y_mm: float) -> None:

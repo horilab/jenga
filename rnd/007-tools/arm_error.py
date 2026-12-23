@@ -42,10 +42,18 @@ STACK_LAYER_MM, STACK_BLOCK_MM = 1.0, 0.5
 """손으로 쌓은 탑에서 층마다, 블록마다 제자리에서 어긋난 양 (표준편차)"""
 HAND_MM, HAND_DEG = 3.0, 3.0
 """사람이 탑 위에 놓은 블록이 반듯한 자리에서 벗어나는 양 (표준편차, 가정)"""
+HAND_ASIDE_MM = 31.0
+"""사람은 블록을 탑 옆면 밖으로 6 mm 넘게 내어 놓지 않는다 (가정)"""
 
 FINGER_HALF_MM = 4.0
 FINGER_BACK_MM, FINGER_TIP_MM, FINGER_THICK_MM = 40.0, 5.0, 8.0
 """손가락: 폭의 반, 도구 끝점에서 뒤와 앞으로의 길이, 벌어지는 쪽 두께"""
+SHANK_HALF_MM, SHANK_TIP_MM = 6.5, -4.5
+"""손가락의 줄기: 손끝보다 넓다. 도구 끝점에서 여기까지가 줄기다"""
+CLOSED_MM = 2.0
+"""손가락이 이보다 좁게 벌어져 있으면 오므린 것이다"""
+SHOVE_STEP_MM, ROUND_MM = 0.5, 22.0
+"""밀린 블록은 미는 점이 가운데에서 δ 비낀 만큼 1 mm에 δ / (ROUND² + δ²) rad씩 돈다 (바닥에 놓인 판을 천천히 밀 때의 어림)"""
 PAD_WIDE_MM, PAD_DEEP_MM = 5.0, 8.0
 """물렸다고 보는 넓이: 손가락 폭 8 mm 가운데 이만큼, 깊이로 이만큼 블록에 걸쳐야 한다"""
 HIT_MM = 1.0
@@ -88,28 +96,72 @@ def stacked_by_hand(
             blocks[i][:2, 3] += layers[slot[0]] + rng.normal(0.0, STACK_BLOCK_MM * MM, 2)
 
 
+def fill_by_hand(world: Any, mine: int) -> None:
+    """가짜 사람이 놓은 블록을 규칙대로 옮긴다: 맨 위층이 셋이 안 되면 그 층을 채우고, 차 있을 때만 새 층을 시작한다. 기본 가짜 사람은 반듯한
+    자리가 옆 블록과 1 mm만 겹쳐도 한 층 위에 놓는데, 사람은 옆 블록을 밀어 자리를 낸다."""
+    geom, params = world.geom, world.params
+    thick, width = params.block.thickness, params.block.width + 0.3 * MM
+    level = {k: round(float(T[2, 3]) / thick + 0.5) for k, T in world.blocks.items() if k != mine}
+    layer = max(geom.layers + 1, *level.values())
+    mates = [k for k, at in level.items() if at == layer]
+    if len(mates) >= 3:
+        layer, mates = layer + 1, []
+    under = [T for k, T in world.blocks.items() if level.get(k) == geom.layers]
+    center = np.mean([T[:3, 3] for T in under], axis=0)
+    across = geom.across(layer)
+    at = {k: float((world.blocks[k][:3, 3] - center) @ across) for k in mates}
+
+    def room(c: float) -> float:
+        return min((abs(c - a) for a in at.values()), default=math.inf)
+
+    spots = np.arange(-30.0, 30.5, 1.0) * MM
+    free = [c for c in spots if room(c) >= width]
+    if free:  # 층의 옆면에 맞추거나 가운데
+        c = min(free, key=lambda c: min(abs(abs(c) - 25.0 * MM), abs(c)))
+    else:
+        c = max(spots, key=room)
+        for k, a in at.items():
+            short = width - abs(c - a)
+            if short > 0.0:
+                world.blocks[k][:3, 3] += across * math.copysign(short, a - c)
+    T = geom.T_cell_slot(layer, 0)
+    T[:2, 3] = (center + across * c)[:2]
+    T[2, 3] = (layer - 0.5) * thick
+    world.blocks[mine] = T
+
+
 def laid_by_hand(
     world: Any, was: dict[int, tuple[tuple[int, int] | None, F]], rng: np.random.Generator
 ) -> str:
-    """가짜 사람이 방금 탑 위에 놓은 블록을 손으로 놓은 만큼 비뚤게 한다 (이웃과 겹치지 않는 데까지). 무엇을 했는지 한 줄로 낸다. was: 옮기기 전
-    블록마다의 자리와 자세."""
+    """가짜 사람이 방금 탑 위에 놓은 블록을 규칙대로 옮기고(`fill_by_hand`) 손으로 놓은 만큼 비뚤게 한다 (이웃과 겹치지 않는 데까지). 무엇을
+    했는지 한 줄로 낸다. was: 옮기기 전 블록마다의 자리와 자세."""
     told = []
+    moved = {i for i, (_, B) in was.items() if np.abs(world.blocks[i] - B).max() >= 1e-6}
+    for i in moved:
+        if world.blocks[i][2, 3] >= world.geom.layers * world.params.block.thickness:
+            fill_by_hand(world, i)
     for i, (slot, before) in was.items():
         T = world.blocks[i]
-        if np.abs(T - before).max() < 1e-6:
+        if i not in moved:
             continue
         name = "?" if slot is None else f"{slot[0]}층 {slot[1]:+d}"
         if T[2, 3] < world.geom.layers * world.params.block.thickness:
             told.append(f"{name}을 {np.linalg.norm(T[:3, 3] - before[:3, 3]) / MM:.0f} mm 밀었다")
             continue
         others = [box_of(B, world.params) for k, B in world.blocks.items() if k != i]
+
+        def aside(B: F, T: F = T) -> float:
+            return abs(float((B[:3, 3] - world.geom.slot_center(1, 0))[:2] @ T[:2, 1]))
+
+        most = max(HAND_ASIDE_MM * MM, aside(T))
         for small in np.linspace(1.0, 0.0, 21):
             crooked = T.copy()
             turn = math.radians(float(rng.normal(0.0, HAND_DEG))) * small
             crooked[:3, :3] = rotation(np.array([0.0, 0.0, 1.0]), turn) @ T[:3, :3]
             crooked[:2, 3] += rng.normal(0.0, HAND_MM * MM, 2) * small
             box = box_of(crooked, world.params)
-            if small == 0.0 or not any(overlap(box, other) for other in others):
+            free = aside(crooked) <= most and not any(overlap(box, other) for other in others)
+            if small == 0.0 or free:
                 world.blocks[i] = crooked
                 break
         x, y, z = world.blocks[i][:3, 3] / MM
@@ -166,6 +218,22 @@ def depth_of_overlap(a: F, b: F) -> float:
     return best
 
 
+def fingers(T: F) -> list[tuple[F, F]]:
+    """진짜 도구 끝점이 T인 오므린 두 손가락의 상자들 (자세, 반 크기 [m]): 자세의 z가 위다. 줄기와 손끝이 따로다."""
+    out = []
+    up = T[:3, 0] * math.copysign(1.0, float(T[2, 0]))
+    for half, back, tip in (
+        (SHANK_HALF_MM, -FINGER_BACK_MM, SHANK_TIP_MM),
+        (FINGER_HALF_MM, SHANK_TIP_MM, FINGER_TIP_MM),
+    ):
+        C = np.eye(4)
+        C[:3, 0], C[:3, 2] = T[:3, 2], up
+        C[:3, 1] = np.cross(up, T[:3, 2])
+        C[:3, 3] = T[:3, 3] + T[:3, 2] * (back + tip) / 2 * MM
+        out.append((C, np.array([(tip - back) / 2, half, FINGER_THICK_MM]) * MM))
+    return out
+
+
 class Wrong(Protocol):
     """셈한 자리에서 벗어나는 것: 팔만(`ArmError`), 또는 돌림판까지(`tower_table.TableError`)."""
 
@@ -199,6 +267,8 @@ class Truth:
         self.rng = np.random.default_rng(seed + 1000)
         self.landed: list[tuple[bool, float, float]] = []
         """놓은 블록마다: (위에 앉았다, 무게 중심의 여유 [mm], 이웃과 겹친 깊이 [mm])"""
+        self.shoved: list[tuple[float, float, float]] = []
+        """위에서 밀려 간 블록마다: (탑 가운데에서 길이로 [mm], 돈 각 [°], 이웃과 겹친 깊이 [mm])"""
         self.hits: list[str] = []
         """든 블록이나 손가락이 진짜 블록을 친 일"""
         self.before: F | None = None
@@ -213,6 +283,7 @@ class Truth:
         """팔이 셈보다 늦은 양 [m]"""
         self.made = world.grasp, world.release, world.guard
         world.grasp, world.release, world.guard = self.grasp, self.release, self.guard
+        world.topple = self.topple
 
     # ---- 사진 ----
 
@@ -350,6 +421,17 @@ class Truth:
             w.drop(above)
         return f"{why} 위 블록 {len(above)}개가 따라왔다"
 
+    def topple(self) -> None:
+        """일부러 무너뜨린다 (`faults`의 fall): 문 블록보다 위의 층들. 쥔 것이 없으면 8층보다 위다."""
+        w = self.world
+        high = 8 * w.params.block.thickness if w.held is None else w.blocks[w.held][2, 3] + 5 * MM
+        above = [
+            i for i, B in w.blocks.items() if i != w.held and B[2, 3] > high and self.near_tower(B)
+        ]
+        self.falls.append("일부러")
+        self.say(f"[참] 탑이 무너졌다: 일부러 위 블록 {len(above)}개를 떨어뜨렸다")
+        w.drop(above)
+
     def near_tower(self, B: F) -> bool:
         return float(np.linalg.norm((B[:3, 3] - self.world.geom.center)[:2])) < 60 * MM
 
@@ -436,6 +518,8 @@ class Truth:
         if isinstance(q, Attach) or tcp is None:
             return
         before, self.before = self.before, tcp
+        if isinstance(q, GuardedLine) and before is not None and self.world.held is None:
+            self.shove(before, tcp)
         if not isinstance(q, Line | PathTo) or isinstance(q, GuardedLine):
             return
         path = [tcp]
@@ -453,6 +537,55 @@ class Truth:
                 self.hits.append(what)
                 self.say(f"[참] 부딪힘: {what}")
                 return
+
+    def shove(self, start: F, end: F) -> None:
+        """오므린 손가락이 맨 위에 놓인 블록을 밀면 그만큼 밀려 간다: 가운데에서 비껴 밀면 돈다."""
+        w = self.world
+        if self.opened_mm() > CLOSED_MM:
+            return
+        a, b = self.true(start), self.true(end)
+        go = (b[:3, 3] - a[:3, 3]) * (1.0, 1.0, 0.0)
+        run = float(np.linalg.norm(go))
+        if run < MM:
+            return
+        m = go / run
+        n = math.ceil(run / (SHOVE_STEP_MM * MM))
+        was = {i: B.copy() for i, B in w.blocks.items() if B[2, 3] > self.top_of_tower()}
+        for k in range(1, n + 1):
+            T = b.copy()
+            T[:3, 3] = a[:3, 3] + (b[:3, 3] - a[:3, 3]) * k / n
+            for C, half in fingers(T):
+                for i in was:
+                    B = w.blocks[i]
+                    box = box_of(B, w.params)
+                    if abs(C[2, 3] - B[2, 3]) > half[2] + box.half[2] - 0.5 * MM:
+                        continue
+                    foot, tip = footprint(box), footprint(Box3(C, half))
+                    deep = depth_of_overlap(foot, tip)
+                    shared = clip(foot, tip)
+                    if deep <= 0.0 or len(shared) < 3:
+                        continue
+                    lever = shared.mean(axis=0) - B[:2, 3]
+                    off = float(lever[0] * m[1] - lever[1] * m[0])
+                    turn = deep * off / ((ROUND_MM * MM) ** 2 + off**2)
+                    B[:3, :3] = rotation(np.array([0.0, 0.0, 1.0]), turn) @ B[:3, :3]
+                    B[:3, 3] += m * deep
+        for i, B in was.items():
+            now = w.blocks[i]
+            far = float(np.linalg.norm(now[:3, 3] - B[:3, 3])) / MM
+            if far < 1.0:
+                continue
+            turned = math.degrees(math.acos(min(1.0, abs(float(now[:3, 0] @ B[:3, 0])))))
+            (a0, _), (a1, s1) = place_in(w.geom, B), place_in(w.geom, now)
+            foot = footprint(box_of(now, w.params))
+            same = [j for j in was if j != i and abs(w.blocks[j][2, 3] - now[2, 3]) < 5 * MM]
+            beside = [footprint(box_of(w.blocks[j], w.params)) for j in same]
+            hit = max([0.0, *(depth_of_overlap(foot, o) for o in beside)]) / MM
+            self.shoved.append((a1, turned, hit))
+            self.say(
+                f"[참] 밀어 넣음: 길이로 {a0:+.1f} → {a1:+.1f} mm (옆으로 {s1:+.1f}), {turned:.1f}° 돌았다,"
+                f" 이웃과 겹침 {hit:.1f} mm"
+            )
 
     def hand(self, tcp: F) -> tuple[int | None, list[tuple[F, F]]]:
         """그 자리에 선 손을 그릴 상자들 (자세, 반 크기 [m]): 두 손가락과 든 블록. 앞의 것은 든 블록의 번호다."""

@@ -753,3 +753,15 @@ def test_side_cameras_stand_on_the_robots_side() -> None:
 
 def wrap(deg: float) -> float:
     return (deg + 180.0) % 360.0 - 180.0
+
+
+def test_every_new_slot_has_a_way_from_both_sides() -> None:
+    """로봇이 놓은 블록은 끝이 탑 밖으로 나온다: 한쪽이 막히면 다른 쪽에서 들어가 놓는다 (12-24 리허설 i1 ~ i3)."""
+    rows = json.loads((Path(__file__).parent / "table_poses.json").read_text(encoding="utf-8"))
+    places = {tuple(r["at"]) for r in rows["poses"]["jenga/보기/위/14"]}
+    assert len(places) == 2
+    for layer in range(14, 18):
+        for index in ("-1", "0", "+1"):
+            for way in ("+/+", "+/-", "-/+", "-/-"):
+                name = f"jenga/놓기/{layer}/{index}/{way}"
+                assert {tuple(r["at"]) for r in rows["poses"].get(name, ())} == places, name

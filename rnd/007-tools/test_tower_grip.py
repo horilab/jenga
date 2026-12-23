@@ -5,6 +5,7 @@ uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import json
 import math
@@ -26,7 +27,7 @@ from arm_error import ArmError, Truth, rotation  # pyright: ignore[reportMissing
 from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, run
-from horilab_robot import GuardedLine
+from horilab_robot import GuardedLine, Line
 from horilab_robot.fake import FakeRobot
 from jenga_skills import grab_start, slot_name
 from jenga_skills import pull_out as pull_blind
@@ -137,6 +138,27 @@ def test_upper_layer_that_follows_is_seen_in_the_first_step_of_the_real_pulls(pu
     told = [following.add(around.step(a, b)) for a, b in itertools.pairwise(seen)]
     assert told[0] == pull["first"]
     assert ("all" in told) == (pull["first"] == "all")
+
+
+def step_of(run: float, upper: float | None, lower: float | None) -> tg.Step:
+    most = 0.0 if upper is None else upper
+    return tg.Step(run, upper, lower, most, 0 if upper is None else 4, 0.0)
+
+
+@pytest.mark.parametrize(
+    "run, upper, lower",
+    [(2.8, 3.0, 2.3), (4.1, 3.9, 2.5), (3.9, 3.8, 2.4), (3.0, 3.0, None)],
+)
+def test_upper_layer_that_goes_as_far_as_the_arm_is_following(run, upper, lower) -> None:
+    """12-24 리허설 l3: 손에 가린 아래층도 같이 간 것처럼 읽혀, 위층과의 차가 34 %라 그냥 당기다 탑이 무너졌다. 위층이 팔만큼 갔으면 아래층이
+    어떻게 읽히든 끌려오는 것이다 (실물에서 무너진 둘은 95 ~ 115 %, 성공한 하나는 66 %)."""
+    assert tg.Following().add(step_of(run, upper, lower)) == "all"
+
+
+@pytest.mark.parametrize("run, upper, lower", [(2.3, 1.52, 1.17), (4.0, 0.6, 0.2), (1.2, 1.2, 1.1)])
+def test_play_of_the_gears_is_not_following(run, upper, lower) -> None:
+    """팔이 셈보다 덜 간 만큼은 위아래 층이 똑같이 따라온 것처럼 보인다 (12-23 실물 12층의 첫 걸음). 걸음이 짧으면 그것뿐일 수 있다."""
+    assert tg.Following().add(step_of(run, upper, lower)) == ""
 
 
 # ---- 가짜 탑: 그 실패를 똑같이 낸다 ----
@@ -321,6 +343,25 @@ def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
     assert not b.truth.falls and b.moved() < 4.0, b.said
 
 
+@pytest.mark.parametrize("key, sign, eta", WAYS[:3])
+def test_hand_does_not_press_ever_lower_on_a_block_that_rests(monkeypatch, key, sign, eta) -> None:
+    """오므린 뒤의 높이를 0.6 mm 높게 읽으면, 놓여 있는 블록을 뜬 줄 알고 낮춘다. 낮추라고 해도 손이 안 내려가면 블록은 아래층에 놓여 있는 것이다:
+    걸음마다 더 낮추다 3 mm를 눌렀다 (12-24 리허설 o3). 누르면 아래층을 끈다."""
+    read = tg.Frame.side
+
+    def high(self: tg.Frame, block, others, half, opened) -> tg.Side | None:
+        s = read(self, block, others, half, opened)
+        up = math.copysign(1.0, float(self.tcp[2, 0]))
+        return s if s is None or opened else dataclasses.replace(s, x_mm=s.x_mm + 0.6 * up)
+
+    monkeypatch.setattr(tg.Frame, "side", high)
+    b = Bench(key, sign, eta)
+    assert b.pull() == "held"
+    heights = [q.to.xyz_mm[2] for q in b.robot.log if isinstance(q, GuardedLine)]
+    grip = next(q.to.xyz_mm[2] for q in reversed(b.robot.log) if isinstance(q, Line))
+    assert max(grip - z for z in heights) < 1.3, b.said
+
+
 def test_block_that_drags_the_layer_above_is_put_back() -> None:
     """낮춰도 위층이 따라오면 그 자리에 풀어 놓고 물러난다: 무너뜨리느니 다른 블록을 뺀다."""
     b = Bench()
@@ -388,6 +429,67 @@ def test_height_is_still_read_when_little_of_the_side_shows(shot) -> None:
     assert side is not None and abs(side.x_mm - shot["want"][0]) < 0.35
     told = tg.trusted(side, block, 412, opened=False)
     assert told is not None and told.roll_deg == pytest.approx(tg.settled_roll(told.turn_deg))
+
+
+def test_narrow_strips_read_the_height_in_the_real_pictures_or_say_nothing() -> None:
+    """넓게 안 읽힐 때 보는 왼쪽의 좁은 띠들: 실물 장에서 높이가 0.35 mm 안이거나 못 읽었다고 한다. 가린 장은 못 읽었다고 해야 한다."""
+    read = 0
+    for shot in SHOTS["shots"]:
+        file = RECORDS / shot["file"]
+        if not file.exists():
+            pytest.skip("실물 장이 이 PC에 없다")
+        image = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
+        assert image is not None
+        k, eye, block = (np.array(shot[name]) for name in ("K", "eye", "block"))
+        frame = tg.Frame(image.astype(np.uint8), k, eye, np.eye(4))
+        side = frame.narrow(eye, block, shot["opened"])
+        if shot["want"] is None:
+            assert side is None
+        elif side is not None:
+            assert abs(side.x_mm - shot["want"][0]) < 0.35, shot["name"]
+            read += 1
+    assert read >= 7
+
+
+DEEP = [(0.0, 6.0), (2.0, 5.0), (4.0, 0.0), (4.0, 3.0), (6.0, 0.0), (6.0, -3.0)]
+"""손이 믿는 것보다 벗어나 선 양 [mm]: 탑 쪽으로, 카메라에서 먼 쪽 옆으로"""
+
+
+@pytest.mark.parametrize("deep, side", DEEP)
+@pytest.mark.parametrize("key, sign, eta", WAYS[:3])
+def test_side_is_read_when_the_hand_stands_too_deep(key, sign, eta, deep, side) -> None:
+    """손이 탑 쪽으로 깊이 서면 물 블록의 옆면이 늘 보던 줄의 왼쪽에만 보인다. 못 읽고 셈한 자리에서 그대로 물던 것이 셋에 하나였다 (12-24 리허설
+    k, l). 높이가 틀린 채였으면 위층이 끌려온다."""
+    b = Bench(key, sign, eta)
+    out, across = b.geom.axis(key[0]) * sign, b.geom.across(key[0]) * sign * eta
+    off = -out * deep + across * side + np.array([0.0, 0.0, 2.6])
+    b = Bench(key, sign, eta, off_mm=tuple(off))
+    assert b.pull() == "held", b.said
+    assert not b.asked and not b.truth.falls and b.moved() < 1.0, b.said
+
+
+@pytest.mark.parametrize("deep, side", [(4.0, 6.0), (6.0, 3.0), (7.0, 0.0)])
+@pytest.mark.parametrize("key, sign, eta", WAYS[:3])
+def test_hand_steps_out_and_looks_again_when_the_side_is_hidden(key, sign, eta, deep, side) -> None:
+    """좁은 띠로도 안 읽힐 만큼 깊이 섰으면, 안 보고 물지 않고 바깥으로 조금 물러나 다시 본다."""
+    b = Bench(key, sign, eta)
+    out, across = b.geom.axis(key[0]) * sign, b.geom.across(key[0]) * sign * eta
+    off = -out * deep + across * side + np.array([0.0, 0.0, 2.6])
+    b = Bench(key, sign, eta, off_mm=tuple(off))
+    assert b.pull() == "held", b.said
+    assert not b.asked and not b.truth.falls and b.moved() < 1.0, b.said
+
+
+def test_hand_that_sees_nothing_from_further_out_grips_where_it_was_told(monkeypatch) -> None:
+    """물러나서도 안 읽히면 셈한 자리로 돌아가 곁에 묻는다."""
+    monkeypatch.setattr(tg.Frame, "side", lambda self, *a, **k: None)
+    b = Bench()
+    b.answers["안 읽힌다"] = ("leave", 0.0)
+    assert b.pull() == "stuck" and len(b.asked) == 1
+    into, stepped, back = [q.to.to_matrix() for q in b.robot.log if isinstance(q, Line)][1:4]
+    assert np.allclose(into, back, atol=1e-6)
+    away = (stepped - into)[:3, 3] * 1e3
+    assert away @ b.geom.axis(9) == pytest.approx(tg.STEP_OUT_MM) and abs(away[2]) < 1e-6
 
 
 @pytest.mark.parametrize("name, i", [("run1-12 뒤", 0), ("run1-11 뒤", 1), ("run2-9 뒤", 2)])

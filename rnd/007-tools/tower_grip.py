@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -62,6 +63,12 @@ FROM_PX = 370
 """이 줄보다 왼쪽은 그리퍼 몸통의 그림자가 진다 (1280 × 720 장에서)"""
 UNTIL_PX = 560
 """옆 블록이 없어도 이 줄까지만 본다"""
+NARROW_PX = ((350, 392), (330, 372), (310, 352))
+"""넓게 안 읽힐 때 다시 볼 좁은 띠들. 손이 믿는 것보다 탑 쪽으로 4 mm만 깊이 서도 옆 블록이 더 왼쪽부터 가려, 물 블록의 옆면이 FROM_PX 왼쪽에만
+보인다 (12-24 리허설: 물기 셋 가운데 하나가 그래서 안 보고 물었고, 하나는 탑이 무너졌다). 실물 장 10장에서 띠마다 높이가 0.25 mm 안이다. 더 왼쪽은
+그림자에 모서리가 묻힌다"""
+SAME_MM = 0.4
+"""좁은 띠 둘이 이 안에서 같은 높이를 내야 믿는다: 끌려 나온 위 블록에 가린 실물 장은 띠마다 1.1 mm까지 다르다"""
 LEAST_PX, WIDE_PX = 36, 60
 """옆 블록까지 앞의 것만큼은 보여야 읽고, 뒤의 것만큼 보여야 기울기와 돈 각까지 믿는다: 실물 장 10장을 좁혀 보니 30 ~ 50줄로는 높이만 0.35 mm 안이고
 돈 각은 15°까지 틀렸다"""
@@ -292,17 +299,23 @@ def _fine(
 
 
 def read_side(
-    image: NDArray[np.uint8], K: F, eye: F, block: F, until_px: float, opened: bool
+    image: NDArray[np.uint8],
+    K: F,
+    eye: F,
+    block: F,
+    until_px: float,
+    opened: bool,
+    from_px: int = FROM_PX,
 ) -> Side | None:
-    """손가락 사이 블록의 옆면을 읽는다. eye는 도구 ← 카메라, block은 도구에서 본 믿는 블록 자세 [m], until_px는 옆 블록이 시작되는
-    세로줄, opened는 손가락이 아직 벌어져 있는지다. 못 읽으면 None이다."""
+    """손가락 사이 블록의 옆면을 세로줄 from_px ~ until_px에서 읽는다. eye는 도구 ← 카메라, block은 도구에서 본 믿는 블록 자세 [m], until_px는
+    옆 블록이 시작되는 줄, opened는 손가락이 아직 벌어져 있는지다. 못 읽으면 None이다."""
     until = min(until_px, UNTIL_PX)
-    if until - FROM_PX < LEAST_PX:
+    if until - from_px < LEAST_PX:
         return None
     E, B = eye.copy(), block.copy()
     E[:3, 3] /= MM
     B[:3, 3] /= MM
-    u = np.arange(FROM_PX, int(until) + 1).astype(float)
+    u = np.arange(from_px, int(until) + 1).astype(float)
     top, bottom = edges_of(K, E, B, u)
     if not (np.isfinite(top).all() and np.isfinite(bottom).all()) or bottom.min() - top.min() < 60:
         return None
@@ -310,7 +323,7 @@ def read_side(
         int(np.clip((top.mean() * 2 + bottom.mean()) / 3, 0, image.shape[0] - 2)) : int(
             np.clip((top.mean() + bottom.mean() * 2) / 3, 2, image.shape[0])
         ),
-        FROM_PX : int(until),
+        from_px : int(until),
     ]
     if not middle.size:
         return None
@@ -610,9 +623,22 @@ class Frame:
         there = tool @ block
         if there[1, 3] < 0.0:
             return None  # 카메라가 탑의 바깥쪽에 있다: 옆면이 그리퍼 몸통에 가린다
-        until = self.until(block, others, half)
-        side = read_side(self.image, self.K, tool @ self.eye, there, until, opened)
-        return None if side is None else trusted(side, there, until, opened)
+        until, eye = self.until(block, others, half), tool @ self.eye
+        side = read_side(self.image, self.K, eye, there, until, opened)
+        side = None if side is None else trusted(side, there, until, opened)
+        return side or self.narrow(eye, there, opened)
+
+    def narrow(self, eye: F, there: F, opened: bool) -> Side | None:
+        """넓게 안 읽힌 옆면을 왼쪽의 좁은 띠들로 본다: 이웃한 두 띠가 같은 높이를 내면 그 높이만 쓴다 (`trusted`)."""
+        read = [
+            read_side(self.image, self.K, eye, there, until, opened, start)
+            for start, until in NARROW_PX
+        ]
+        clear = [None if s is None else trusted(s, there, NARROW_PX[0][1], opened) for s in read]
+        for a, b in itertools.pairwise(reversed(clear)):
+            if a is not None and b is not None and abs(a.x_mm - b.x_mm) <= SAME_MM:
+                return a
+        return None
 
     def whole(self, block: F, strip: Side) -> Side:
         """탑에서 다 나온 블록의 옆면을 먼 끝까지 (`whole_side`). 어느 토막에서 따라가기 시작하느냐에 따라 뒤의 선을 물기도 해서, 몇 가지로 해 보고
@@ -819,6 +845,9 @@ FOLLOW_SHARE = 0.35
 """한 걸음에 위층이 아래층보다 이 몫 넘게 더 따라오면 끌려오는 것이다. 12-23 실물 세 번의 첫 걸음: 무너진 둘은 51, 100 %, 성공은 14 %"""
 FOLLOW_MM = 0.8
 """따라온 합이 이만큼은 되어야 한다 (재는 흔들림)"""
+WITH_SHARE, WITH_RUN_MM = 0.85, 2.0
+"""위층이 팔이 간 길이의 이 몫 넘게 따라오면 아래층이 어떻게 읽히든 끌려오는 것이다 (걸음이 뒤의 것보다 짧으면 톱니의 놀음일 수 있어 보지 않는다).
+아래층은 손에 가려 같이 간 것처럼 읽히기도 한다. 12-23 실물 세 번: 무너진 둘은 95 ~ 115 %, 성공은 66 %"""
 ONE_MM = 2.0
 """위층에서 한 블록만 따라온 것은 젠가에서 흔한 일이다 (사용자, 12-23). 이만큼 따라오면 낮춰서 다시 빼 보되, 그래도 따라오면 그냥 뺀다"""
 
@@ -838,6 +867,8 @@ class Following:
             return ""
         if step.lead >= FOLLOW_SHARE * step.run and self.all >= FOLLOW_MM:
             return "all"
+        if step.run >= WITH_RUN_MM and (step.upper or 0.0) >= WITH_SHARE * step.run:
+            return "all"
         most = step.most - (step.lower or 0.0)
         return "one" if most >= FOLLOW_SHARE * step.run and self.one >= ONE_MM else ""
 
@@ -851,6 +882,8 @@ MOST_MM, MOST_DEG = 6.0, 8.0
 ROUNDS = 3
 OTHER_US = (20000.0, 5000.0)
 """옆면이 안 읽히면 더 찍어 볼 노출"""
+STEP_OUT_MM = 4.0
+"""그래도 안 읽히면 탑 바깥으로 이만큼 물러나 다시 본다: 손이 탑 쪽으로 깊이 서면 옆 블록이 물 블록을 가린다"""
 RISE_MM = 0.4
 """블록이 이만큼 뜨면 손을 그만큼 낮춘다"""
 DOWN_MM = 0.5
@@ -918,19 +951,23 @@ class Grasp:
                 return side
         return None
 
-    def look(self, tag: str) -> Step | None:
-        """한 장 더 찍어 앞 장과 견준다."""
+    def look(self, tag: str, lowered: float = 0.0) -> Step | None:
+        """한 장 더 찍어 앞 장과 견준다. lowered는 처음 당기기 전에 내리기만 한 양 [mm]이다: 그 반도 안 내려갔으면 블록은 아래층에 얹혀
+        있고, 오므리며 뜬 줄 알았던 것이 틀렸다. 당긴 뒤에는 이렇게 보지 않는다: 팔이 당기는 만큼 떠오른다 (12-23 실물에서 5 mm에 1.4 mm)."""
         after = self.eyes.frame(tag)
         before, self.last = self.last, after or self.last
         if after is None or before is None:
             return None
         step = self.around.step(before, after)
         self.rise += step.raised
+        if lowered >= DOWN_MM and step.raised > -lowered / 2:
+            self.rise = min(self.rise, 0.0)
         return step
 
-    def lower(self, mm: float) -> None:
-        """손을 mm 낮춘다 (다음 움직임부터)."""
-        self.low = min(self.low + mm, DEEPEST_MM)
+    def lower(self, mm: float) -> float:
+        """손을 mm 낮춘다 (다음 움직임부터). 정말 낮추는 양 [mm]을 낸다."""
+        before, self.low = self.low, min(self.low + mm, DEEPEST_MM)
+        return self.low - before
 
 
 def drawn(frame: Frame, side: Side | None) -> NDArray[np.uint8]:
@@ -962,6 +999,10 @@ def square_up(
     name = f"{g.key[0]}층 {g.key[1]:+d}"
     for k in range(ROUNDS + 1):
         side = g.was = g.read(f"{g.key[0]:02d}{g.key[1]:+d}-앞{k + 1}", opened=True)
+        if side is None and k == 0:
+            side = g.was = yield from step_out(g, T, fingers, approach, speed)
+            if side is not None:
+                T = moved(T, g.around.out * STEP_OUT_MM * MM)
         if side is None:
             words = {
                 "go": "셈한 자리에서 그대로 문다",
@@ -1015,6 +1056,30 @@ def square_up(
         if side is None:
             return T
     return T
+
+
+def step_out(
+    g: Grasp, T: F, fingers: list[Contact], approach: Pose, speed: float
+) -> Steps[Side | None]:
+    """무는 자리(T)에서 탑 바깥으로 STEP_OUT_MM 물러나 옆면을 다시 읽는다. 거기서도 안 읽히면 돌아온다."""
+    hidden = (np.linalg.inv(T) @ g.block)[1, 3] < 0.0
+    if hidden or g.last is None:
+        return None  # 카메라가 탑 바깥쪽이거나, 장이 오지 않는다
+    name = f"{g.key[0]}층 {g.key[1]:+d}"
+    for to in (moved(T, g.around.out * STEP_OUT_MM * MM), T):
+        there = Line(to=Pose.from_matrix(to), speed_mm_s=speed, allowed=fingers, exit_to=approach)
+        try:
+            yield from ask(there, Moved)
+        except Blocked as error:
+            g.eyes.note(f"{name}: 물러나 볼 길이 막힘 ({error})")
+            return None
+        if to is not T:
+            side = g.read(f"{g.key[0]:02d}{g.key[1]:+d}-물러나", opened=True)
+            told = "안 읽힌다" if side is None else "읽힌다"
+            g.eyes.note(f"{name}: 옆면이 가려 {STEP_OUT_MM:.0f} mm 물러나 보니 {told}")
+            if side is not None:
+                return side
+    return None
 
 
 @dataclass(eq=False)
@@ -1127,10 +1192,10 @@ def pull_out(
 
     while at < total - 0.1:
         if g.rise > RISE_MM:
-            g.lower(min(g.rise, 1.0) + LOW_MM)
+            lowered = g.lower(min(g.rise, 1.0) + LOW_MM)
             if at == 0.0:  # 당기기 전에 먼저 내려놓는다
                 yield from ask(go(0.0), Guarded)
-                g.look(f"{layer:02d}{index:+d}-낮춤")
+                g.look(f"{layer:02d}{index:+d}-낮춤", lowered if tries == 0 else 0.0)
         to = next_stop(at, total, inside_mm)
         try:
             moved_to = yield from ask(go(to), Guarded)

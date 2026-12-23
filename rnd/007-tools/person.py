@@ -170,6 +170,7 @@ class Person:
                 now = tt.Turned(list(zip(keys[::2], keys[1::2], strict=False)), now.laid)
             break
         play.run(g.take_in(now.gone))
+        g.lost = False  # 탑이 안 보였는지는 위에서 물었다
         play.clean, play.seen_drift = looked, g.top_drift()
         play.result.theirs.append(", ".join(f"{k}층 {i:+d}" for k, i in now.gone) or "모름")
         self.step, self.given_again = "", False

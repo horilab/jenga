@@ -194,14 +194,39 @@ def test_view_that_cannot_follow_the_tower_is_used_as_it_was() -> None:
 
 
 def test_model_that_sees_nothing_is_replaced_by_depth() -> None:
-    """실물 왼쪽 눈 장은 탑이 하얗게 날아가 있다. 인식이 아무것도 못 봐도, 다른 자리를 다 본 뒤 깊이로 푼 자리로 이어 간다."""
+    """실물 왼쪽 눈 장은 탑이 하얗게 날아가 있다. 인식이 아무것도 못 봐도, 깊이로 푼 자리가 두 곳에서 서로 맞으면 그것으로 이어 간다. 12-23 실물
+    run1은 여덟 곳의 깊이가 다 풀렸는데도 끝까지 돌아 2분을 썼다 (먼저 본 두 곳의 가운데가 여덟 곳의 것과 3 mm 안이었다)."""
     world = World()
     world.blind = True
     g = quick(world)
     look(g, world)
-    assert len(world.views) == 9
+    assert world.views == ["03", "04"] and not g.lost
     x, y = (v * 1e3 for v in g.p.tower.center)
     assert math.hypot(x - X, y - Y) < 1.0
+    # 다시 볼 때는 앞에 같은 곳에서 본 것과 같으면 한 곳이다
+    g.hunting = False
+    world.log.clear()
+    look(g, world)
+    assert world.views == ["03"] and not g.lost
+    assert not any(isinstance(q, PlaceTower) for q in world.log)
+
+
+def test_depths_that_do_not_agree_are_not_enough() -> None:
+    """두 곳의 깊이가 서로 다르면 더 본다."""
+    world = World()
+    world.blind = True
+    g = quick(world)
+    cloud = world.cloud
+
+    def apart(view: str, camera: Any) -> Any:
+        found = cloud(view, camera)
+        if found is None or not view.endswith("04"):
+            return found
+        return found[0] + np.array([9.0, 0.0, 0.0]), found[1] + np.array([9.0, 0.0, 0.0])
+
+    g.cloud = apart
+    look(g, world)
+    assert len(world.views) == 9
 
 
 def test_broken_camera_moves_on_to_the_next_place() -> None:
@@ -477,6 +502,49 @@ def test_tower_that_lost_its_upper_layers_reads_as_fallen(stands: int) -> None:
     seen = run(g.their_move(SIDES), world.answer)
     assert seen.lost and not seen.clear
     assert len(world.views) - len(world.side_looks) == tl.LOST_LOOKS
+
+
+def places(world: Table) -> list[str]:
+    """간 보기 자세들."""
+    goals = [q.to for q in world.log if isinstance(q, PathTo)]
+    return [to.name[-2:] for to in goals if isinstance(to, Named)]
+
+
+def test_tower_that_cannot_be_read_from_near_is_looked_at_from_afar() -> None:
+    """놓기 앞에서 하나도 안 읽히면 앞에 깊이로 풀리던 자리에서 본다: 서 있으면 한 곳이면 되고, 위가 무너졌으면 어디서도 안 풀린다. 전에는 무너진 탑
+    위 96 mm에서 블록을 놓았다 (12-24 리허설 l3)."""
+    world = Table()
+    g = facing(world)
+    assert run(g.standing(), world.answer) is True
+    assert places(world) == ["03"] and not g.lost
+    world.gone = {(k, i) for k in range(11, 14) for i in (-1, 0, 1)}
+    world.log.clear()
+    assert run(g.standing(), world.answer) is False
+    assert places(world) == ["03", "04"] and g.lost
+
+
+def test_tower_is_not_called_fallen_when_it_could_not_be_looked_at() -> None:
+    """깊이 장을 못 얻었거나 갈 길이 없으면 무너졌는지 모른다: 서 있다고 본다."""
+    world = Table()
+    g = facing(world)
+    g.cloud = lambda view, camera: None
+    assert run(g.standing(), world.answer) is True and not g.lost
+
+    def shut(q: Any) -> Any:
+        raise Blocked(q, "벽")
+
+    assert run(g.standing(), shut) is True and not g.lost
+
+
+def test_look_ends_after_three_places_when_the_depth_no_longer_shows_the_tower() -> None:
+    """앞에 깊이로 풀리던 탑이 세 곳에서 안 풀리면 여덟 곳을 다 돌지 않는다."""
+    world = Table()
+    g = quick(world)
+    look(g, world)
+    world.gone = {(k, i) for k in range(9, 14) for i in (-1, 0, 1)}
+    world.log.clear()
+    look(g, world)
+    assert len(world.views) == tl.LOST_LOOKS and not g.clouds
 
 
 @pytest.mark.parametrize("deg", [135.0, 315.0, 225.0])

@@ -1082,6 +1082,37 @@ def test_tower_that_was_not_read_is_looked_at_from_another_place(first, blocked:
     assert isinstance(asked[-1], Line) and asked[-1].to.to_matrix() == pytest.approx(hover)
 
 
+@pytest.mark.parametrize("stands", [None, True, False])
+@pytest.mark.parametrize("seen", [None, ta.Found(tn.Near(), None)])
+def test_block_is_not_let_go_over_a_tower_that_is_gone(
+    stands: bool | None, seen: ta.Found | None
+) -> None:
+    """어느 자리에서도 탑이 하나도 안 읽히면 멀리서 서 있는지 본다. 무너졌으면 놓지 않고, 서 있으면 (보러 간 자리에서) 길을 찾아 놓으러 간다."""
+    _, g, spot, G, _ = held_over(0, 0)
+    asked: list[Ask] = []
+
+    def answer(q: Ask) -> object:
+        asked.append(q)
+        return Moved()
+
+    def standing() -> Any:
+        yield from ()
+        return stands
+
+    chose: list[object] = []
+    g.aim, g.standing = lambda d, under, before: seen, standing
+    g.aimed = lambda d, under, seen: chose.append(seen)
+    steps = g.near_first(spot)(tp.hover_over(P, G).to_matrix(), "jenga/놓기/14/0/+/+")
+    if stands is False:
+        with pytest.raises(tp.Fallen):
+            run(steps, answer)
+        assert not chose
+    else:
+        assert run(steps, answer) is (stands is None)
+        assert chose == [seen]
+    assert any(isinstance(q, Line) for q in asked) == (stands is None)
+
+
 @pytest.mark.parametrize("sure", [False, True])
 def test_no_way_to_stand_before_the_tower(sure: bool) -> None:
     """재러 설 길이 없으면, 잴 수 있는 자리를 찾는 동안(sure)은 다른 자리로 넘기고 아니면 재지 않고 간다."""

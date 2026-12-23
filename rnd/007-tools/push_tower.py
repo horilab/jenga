@@ -71,6 +71,7 @@ from arm_error import (  # pyright: ignore[reportMissingImports]
     laid_by_hand,
     stacked_by_hand,
 )
+from calm import Calm  # pyright: ignore[reportMissingImports]
 from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
 from faults import Faults  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
@@ -105,6 +106,7 @@ from tower_look import (  # pyright: ignore[reportMissingImports]
 from tower_place import (  # pyright: ignore[reportMissingImports]
     NEED_MM,
     REAL_THICKNESS_MM,
+    Fallen,
     ToolGame,
     facing,
     grip_at,
@@ -1953,6 +1955,8 @@ class Play:
         """도구가 지금 미는 블록"""
         self.looked = False
         """탑을 한 번은 봤다 (앞 판이 본 것을 이어받았어도)"""
+        self.unseen = 0
+        """둘러봐도 탑이 안 보인 횟수"""
         self.clean = False
         """마지막으로 본 뒤 탑을 건드리지 않았다: 다시 둘러보지 않는다"""
         self.woke = False
@@ -2031,6 +2035,8 @@ class Play:
 
         def steps() -> Steps[None]:
             seen = yield from g.look_around()
+            if g.depth_at and not g.clouds:  # 인식은 위가 무너져도 남은 아래층으로 탑 자리를 낸다
+                g.lost = True
             yield from g.accept(seen)
 
         self.run(steps())
@@ -2190,6 +2196,27 @@ class Play:
         room = any(next(iter(self.g.place_options(None, eta)), None) for eta in (1, -1))
         return "더 밀 수 있는 블록이 없다" if room else "탑 위에 놓을 자리가 없다"
 
+    @property
+    def lost(self) -> bool:
+        """둘러보거나 놓으려고 볼 때 탑이 없었다."""
+        return getattr(self.g, "lost", False)
+
+    def over(self) -> bool:
+        """탑이 안 보인다: 무너졌는지 곁에 묻는다. 한 번도 못 본 탑이면 먼저 다시 본다. 무너졌으면 참이다."""
+        words = {
+            "over": "무너졌다: 판을 마친다",
+            "again": "다시 둘러본다",
+            "go": "서 있다: 믿던 대로 이어 간다",
+        }
+        self.unseen += 1
+        default = "again" if not self.looked and self.unseen < LOOKS else "over"
+        word = self.tool.desk.ask("탑이 안 보인다: 무너졌나", words, default).word
+        self.g.lost, self.clean = False, word == "go"
+        self.looked |= word == "go"
+        if word == "over":
+            self.tool.note("탑이 무너졌다: 판을 마친다")
+        return word == "over"
+
     def goes_on(self, why: str) -> bool:
         """판이 여기서 끝난다: 그래도 이어 갈지 곁에 묻는다."""
         words = {"again": "이어 간다 (고칠 것은 먼저 고친다)", "end": "마치고 쉬러 간다"}
@@ -2222,6 +2249,8 @@ class Play:
         self.run(start())
         blind = 0
         while True:
+            if self.lost and self.over():
+                return
             if self.last():
                 self.tool.note("하던 블록까지만 하고 끝낸다")
                 return
@@ -2234,6 +2263,8 @@ class Play:
                 blind += 1
                 if blind % LOOKS == 0 and not self.goes_on("탑을 한 번도 못 봤다"):
                     return
+                continue
+            if self.lost:
                 continue
             self.looked = True
             self.new_turn()
@@ -2272,7 +2303,7 @@ class Play:
             self.tool.note(why)
             if isinstance(error, Skip) and key is not None:
                 self.carried.add(key)
-            if not isinstance(error, Blocked | Refused | ta.Elsewhere | Skip):
+            if not isinstance(error, Blocked | Refused | ta.Elsewhere | Skip | Fallen):
                 traceback.print_exc()  # 코드의 실수는 어디서 났는지 남긴다
             self.result.trouble.append(why)
         finally:
@@ -2956,6 +2987,11 @@ def main() -> int:
         help="막힌 자리에서 곁의 답을 기다리는 시간 [s] (desk.py). 0이면 물은 것만 남기고 로봇이 정한 대로 간다",
     )
     ap.add_argument(
+        "--tuck",
+        action="store_true",
+        help="놓은 블록의 나온 끝을 오므린 손가락으로 밀어 넣는다 (tower_tuck.py)",
+    )
+    ap.add_argument(
         "--with-person",
         action="store_true",
         help="도구로 민 블록 둘을 놓은 뒤부터 사람과 번갈아 둔다 (person.py)",
@@ -3126,6 +3162,7 @@ def main() -> int:
                 x, y = (v * 1e-3 for v in robot.table.axis_mm)
                 there = TowerPlace(center=(x, y), yaw=0.0, layers=params.tower.layers)
                 params = replace(params, tower=there)
+            robot = Calm(robot)
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
             faults = Faults(args.faults, say)
             hand: RealHand | None = None
@@ -3211,6 +3248,7 @@ def main() -> int:
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 g.forms = getattr(real, "forms", None)
                 g.nearly = not args.far
+                g.tucks = args.tuck
                 aim = ta.Aim(
                     pulling(respond, g, tool),
                     lambda: game_scene(g.state, g.p),
@@ -3341,6 +3379,7 @@ def pretend(
 
     tool.gripped, tool.note = gripped, heard  # type: ignore[method-assign]
     faults.do |= {name: (run_dir / name).touch for name in (STOP_FILE, PAUSE_FILE, LAST_FILE)}
+    faults.do["fall"] = lambda: fakes.world.topple()
     if outside is not None:
         faults.do |= {
             "die": lambda: outside.die(fakes, hand),

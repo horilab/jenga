@@ -301,12 +301,13 @@ class QuickGame(ToolGame):
             self.say(
                 f"{view.split('/', 1)[-1]}: 블록 {len(seen.blocks)}개, 인식 {self.told(found)},"
                 f" 깊이 {'못 풂' if place is None else f'({place.x_mm:.1f}, {place.y_mm:.1f}) {place.yaw_deg:.2f}°'}"
-                f"{' (서로 다르지만 앞에 여기서 본 그대로다)' if still else ''}"
+                f"{' (앞에 여기서 본 그대로다)' if still else ''}"
             )
-            if (fits or still) and looked >= (2 if self.hunting else 1):
+            sure = fits or still or (found is None and self.settled(depths))
+            if sure and looked >= (2 if self.hunting else 1):
                 break
-            if self.facing and looked >= LOST_LOOKS and not depths:
-                break  # 사람이 둔 수는 깊이로 읽는다: 더 돌아도 여기보다 못 읽는다
+            if (self.facing or self.depth_at) and looked >= LOST_LOOKS and not depths:
+                break  # 앞에 깊이로 풀리던 탑이다: 더 돌아도 여기보다 못 읽는다
         if not looked and last is not None:
             raise last
         if found is None and depths:
@@ -332,12 +333,22 @@ class QuickGame(ToolGame):
         off = math.hypot(a.center[0] / MM - b.x_mm, a.center[1] / MM - b.y_mm)
         return off <= AGREE_MM and abs(math.degrees(a.yaw) - b.yaw_deg) <= AGREE_DEG
 
+    @staticmethod
+    def settled(depths: list[td.Place]) -> bool:
+        """깊이로 푼 자리가 둘 이상이고 서로 맞는다: 인식이 탑을 못 찾아도 더 돌지 않는다."""
+        if len(depths) < 2:
+            return False
+        x, y, yaw = np.array([[d.x_mm, d.y_mm, d.yaw_deg] for d in depths]).T
+        return bool(math.hypot(np.ptp(x), np.ptp(y)) <= AGREE_MM and np.ptp(yaw) <= AGREE_DEG)
+
     def still(self, found: Located | None, now: td.Place | None, before: td.Place | None) -> bool:
-        """탑이 앞에 본 그대로다: 깊이로 푼 자리가 앞에 같은 곳에서 푼 것과 같고, 인식한 자리도 믿는 탑과 같다. 팔이 틀리게 서면 두 방법은
-        볼 때마다 같은 만큼 서로 다르다: 한 번 다 둘러본 뒤에는 더 봐도 같다."""
-        if found is None or now is None or before is None:
+        """탑이 앞에 본 그대로다: 깊이로 푼 자리가 앞에 같은 곳에서 푼 것과 같고, 인식한 자리도 (찾았으면) 믿는 탑과 같다. 팔이 틀리게 서면 두
+        방법은 볼 때마다 같은 만큼 서로 다르다: 한 번 다 둘러본 뒤에는 더 봐도 같다."""
+        if now is None or before is None:
             return False
         off, turn = off_by(before, now)
+        if found is None:
+            return off <= BUMPED_MM and turn <= BUMPED_DEG
         d, angle = moved_by(self.p.tower, found.place)
         return (
             off <= BUMPED_MM
@@ -735,14 +746,9 @@ class QuickGame(ToolGame):
             except Blocked as error:
                 self.report.look_errors.append(f"다시 보기 {view}: {error}")
                 continue
-            guess = TowerPlace(
-                center=(before.x_mm * MM, before.y_mm * MM),
-                yaw=math.radians(before.yaw_deg),
-                layers=self.geom.layers,
-            )
             if only is not None:
                 self.outs.pop(only, None)
-            now = self.depth_look(view, None, guess)
+            now = self.depth_look(view, None, self.place_of(before))
             if now is None:
                 continue
             shift = off_by(before, now)
@@ -751,6 +757,36 @@ class QuickGame(ToolGame):
         if shift is not None and self.outs:
             yield from self.put_outs()
         return shift
+
+    def standing(self) -> Steps[bool | None]:
+        """탑이 아직 서 있나: 앞에 깊이로 풀리던 자리들에서 다시 본다. 위층까지 서 있어야 풀린다 (`td.fit_place`). 어디서도 못 찍었으면 무너졌는지
+        모르는 것이라 서 있다고 본다."""
+        margins = TOUR_MARGINS if self.tower_scene else []
+        looked = 0
+        for view in [v for v in self.views() if v in self.depth_at][:LOST_LOOKS]:
+            try:
+                yield from ask(PathTo(to=Named(name=view), precise=True, margins=margins), Moved)
+            except Blocked as error:
+                self.report.look_errors.append(f"탑이 섰나 보기 {view}: {error}")
+                continue
+            cloud = self.cloud(view, None)
+            if cloud is None:
+                continue
+            looked += 1
+            if self.fit(*cloud, self.place_of(self.depth_at[view])) is not None:
+                self.say(f"{view}: 탑은 서 있다")
+                return True
+        self.lost = looked > 0
+        if self.lost:
+            self.say(f"앞에 탑이 보이던 {looked}곳에서 봐도 탑이 없다")
+        return not self.lost
+
+    def place_of(self, at: td.Place) -> TowerPlace:
+        return TowerPlace(
+            center=(at.x_mm * MM, at.y_mm * MM),
+            yaw=math.radians(at.yaw_deg),
+            layers=self.geom.layers,
+        )
 
     def recheck(self) -> Steps[tuple[float, float] | None]:
         shift = yield from self.glance()
