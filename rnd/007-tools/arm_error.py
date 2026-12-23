@@ -143,11 +143,15 @@ class ArmError:
         """팔 셈의 도구 끝점 자세 T에서 벗어난 양."""
         return self.by_place @ (T[:3, 3] - self.center) + self.by_axis @ T[:3, 2] + self.always
 
+    def motion(self, T: F) -> F:
+        """팔 셈의 자세 T로 섰을 때, 셈한 것(끝점, 카메라, 도구)을 실제로 있는 자리로 옮기는 4 × 4."""
+        M = np.eye(4)
+        M[:3, 3] = self.at(T)
+        return M
+
     def true(self, T: F) -> F:
         """팔 셈의 자세 T로 섰을 때 실제로 선 자세."""
-        out = T.copy()
-        out[:3, 3] += self.at(T)
-        return out
+        return self.motion(T) @ T
 
 
 def depth_of_overlap(a: F, b: F) -> float:
@@ -198,13 +202,13 @@ class Truth:
 
     def seen(self, seen: Seen, tcp: F) -> Seen:
         """도구 끝점 tcp에서 본 장으로 읽은 블록: 카메라가 벗어난 만큼 반대로 벗어나고, 블록마다 흔들린다."""
-        off = self.error.always - self.error.at(tcp)
+        back = np.linalg.inv(self.error.motion(tcp))
         blocks = []
         for b in seen.blocks:
-            T = b.pose.to_matrix()
+            T = back @ b.pose.to_matrix()
             turn = rotation(np.array([0.0, 0.0, 1.0]), math.radians(self.rng.normal(0, SEEN_DEG)))
             T[:3, :3] = turn @ T[:3, :3]
-            T[:3, 3] += off + self.rng.normal(0.0, SEEN_MM * MM, 3)
+            T[:3, 3] += self.error.always + self.rng.normal(0.0, SEEN_MM * MM, 3)
             blocks.append(b.model_copy(update={"pose": Pose.from_matrix(T)}))
         return seen.model_copy(update={"blocks": blocks})
 

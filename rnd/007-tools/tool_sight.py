@@ -356,9 +356,11 @@ class ToolWorld:
     tip: F | None = None
     """도구 끝의 실제 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
 
-    def off(self, tcp: F) -> F:
-        """팔 셈의 끝점 tcp에 섰을 때 실제로 벗어난 양 [m]."""
-        return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp)) + self.bend(tcp)
+    def there(self, T: F, tcp: F) -> F:
+        """팔 셈의 끝점 tcp에 섰을 때, 셈한 자세 T(끝점, 카메라, 도구 끝, 믿는 블록)가 실제로 있는 자리."""
+        out = T.copy() if self.error is None else self.error.motion(tcp) @ T
+        out[:3, 3] += self.arm_off_m + self.bend(tcp)
+        return out
 
     def apart(self, believed: Mapping[tuple[int, int], F], tcp: F) -> F | None:
         """팔 셈의 끝점 tcp에 섰을 때, 블록들이 믿는 자리(believed)에서 벗어나 보여야 하는 양 [m, 셀]: 가까이서 잰 값의 참값. 믿는 자리마다 가장
@@ -370,21 +372,20 @@ class ToolWorld:
             ways = [at - B[:3, 3] for at in there]
             near = min(ways, key=lambda v: float(np.linalg.norm(v)), default=None)
             if near is not None and np.linalg.norm(near) < SAME_M:
-                off.append(near)
-        return np.median(off, axis=0) - self.off(tcp) if off else None
+                off.append(near - (self.there(B, tcp) - B)[:3, 3])
+        return np.median(off, axis=0) if off else None
 
     def eye(self, T_cam: F, tcp: F) -> F:
         """팔 셈의 카메라 자리 T_cam일 때 실제 카메라 자리."""
-        eye = T_cam.copy()
-        eye[:3, 3] += self.off(tcp)
+        eye = self.there(T_cam, tcp)
         if self.error is not None:
             eye[:3, :3] = eye[:3, :3] @ self.error.tilt
         return eye
 
     def move(self, tip: F, tcp: F | None = None) -> None:
         """팔 셈으로 도구 끝이 tip에 왔다 (끝점은 tcp)."""
-        tip = tip.copy()
-        tip[:3, 3] += self.off(tip if tcp is None else tcp) + tip[:3, :3] @ self.seat_m
+        tip = self.there(tip, tip if tcp is None else tcp)
+        tip[:3, 3] += tip[:3, :3] @ self.seat_m
         self.tip = tip
         self.flex_mm = 0.0
         for i, T in self.blocks.items():
