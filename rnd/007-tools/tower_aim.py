@@ -60,7 +60,8 @@ LIMIT_MM = 12.0
 SURE_MM = 14.0
 """여기까지는 크게 벗어나 보여도 그 양은 맞다. 더 크면 재는 폭(`tower_near`: 옆 20, 앞뒤 15 mm)의 끝이라 얼마나 벗어났는지 모른다"""
 UP_LIMIT_MM = 6.0
-"""위아래로 이보다 크면 잘못 잰 것이다: 쓰지 않는다 (12-13 실물에서 가장 큰 것이 3 mm)"""
+"""위아래로 이보다 크게 벗어나 보여도 믿는 자리가 틀렸다 (12-13 실물에서 가장 큰 것이 3 mm). 층 사이 줄은 ±8 mm 안에서 읽고, 그보다 크면
+이웃 줄을 읽었을 수 있다"""
 SHOTS = 4
 EXPOSURES_US = (20000.0, 45848.0, 5000.0)
 """앞에서 잘 읽힌 노출로 못 읽으면 차례대로 해 보는 노출"""
@@ -249,15 +250,13 @@ def offset_of(near: tn.Near, d: F) -> F | None:
     """탑이 벗어나 보이는 양 [m, 셀]. 못 읽은 것은 0으로 둔다. 옆도 앞뒤도 못 읽었으면 None이다: 층 사이 줄은 탑이 옆으로 25 mm 옮겨져
     있어도 제자리로 읽힌다."""
     side, up, ahead = near.side_mm, near.up_mm, near.ahead_mm
-    if up is not None and abs(up) > UP_LIMIT_MM:
-        up = None
     if side is None and ahead is None:
         return None
     off = (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
     most = max(abs(side or 0.0), abs(ahead or 0.0))
-    if most > LIMIT_MM:
-        s, a = ("모름" if v is None else f"{v:+.1f} mm" for v in (side, ahead))
-        far = f"탑이 믿는 자리에서 옆으로 {s}, 앞뒤로 {a} 벗어나 보인다"
+    if most > LIMIT_MM or abs(up or 0.0) > UP_LIMIT_MM:
+        s, u, a = ("모름" if v is None else f"{v:+.1f} mm" for v in (side, up, ahead))
+        far = f"탑이 믿는 자리에서 옆으로 {s}, 위아래로 {u}, 앞뒤로 {a} 벗어나 보인다"
         raise Elsewhere(far, off, near, sure=most <= SURE_MM)
     return off
 

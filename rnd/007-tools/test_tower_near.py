@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import sys
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace as Space
@@ -419,6 +420,33 @@ def test_side_decides_where_to_push_when_the_offset_looks_too_large(
     assert b.real()[0] == pytest.approx(side, abs=1.6)
     assert b.real()[2] == pytest.approx(-pt.STAND_MM, abs=1.6)
     assert b.attempt.nudge_mm is not None and not b.attempt.why
+
+
+@pytest.mark.parametrize(
+    ("script", "asked", "side"),
+    [(["-"], 1, -6.4), (["nudge 6.4 0 0", "go"], 2, 0.0), (["skip"], 1, None)],
+)
+def test_side_is_asked_where_to_push_when_the_tower_cannot_be_read(
+    tmp_path: Path, script: list[str], asked: int, side: float | None
+) -> None:
+    """탑 면이 안 읽히면 말없이 셈한 자리로 밀었다 (12-23 리허설 z2). 실물 팔은 탑 앞에서 옆으로 9 mm까지 틀리게 선다: 곁이 사진을 보고 정하고,
+    답이 없을 때만 전처럼 셈한 자리로 민다."""
+    b = Bench(tmp_path, (-6.4, 0.0), (0.0, 0.0))
+    shots = b.arm.sight.shots
+
+    def unread(count: int, tag: str) -> ts.Shots:
+        s = shots(count, tag)
+        return replace(s, depths=tuple(np.zeros_like(z) for z in s.depths))
+
+    b.arm.sight.shots = unread
+    b.arm.desk.script.extend(script)
+    assert (b.centre() is None) == (side is None)
+    first = b.arm.desk.asked[0]
+    assert len(b.arm.desk.asked) == asked
+    assert "안 읽힌다 (옆, 위아래, 앞뒤)" in first["what"]
+    assert first["default"] == "go" and "take" not in first["words"]
+    if side is not None:
+        assert b.real() == pytest.approx((side, 0.0, -pt.STAND_MM), abs=0.3)
 
 
 def test_place_the_side_chose_is_kept_when_the_arm_has_to_stand_again(tmp_path: Path) -> None:

@@ -390,8 +390,6 @@ D = np.array([0.0, 1.0, 0.0])
     [
         (near(-5.0, 2.0, 3.0), (5.0, 3.0, 2.0)),
         (near(None, 2.0, 3.0), (0.0, 3.0, 2.0)),
-        # 위아래로 믿을 수 없게 큰 것은 쓰지 않는다
-        (near(-5.0, 7.0, 3.0), (5.0, 3.0, 0.0)),
     ],
 )
 def test_what_is_seen_is_put_together(seen, want) -> None:
@@ -407,6 +405,15 @@ def test_nothing_seen_is_nothing() -> None:
 def test_tower_far_from_where_it_is_believed_is_told(seen) -> None:
     with pytest.raises(ta.Elsewhere):
         ta.offset_of(seen, D)
+
+
+def test_tower_that_looks_higher_is_told_and_not_passed_over() -> None:
+    """위아래로 6 mm 넘게 벗어나 재지면 그 값만 0으로 두고 들어가, 7 mm 높은 탑에서 손가락이 아래층 블록을 쳤다 (12-23 리허설 z3)."""
+    with pytest.raises(ta.Elsewhere) as told:
+        ta.offset_of(near(-5.0, 7.0, 3.0), D)
+    assert told.value.off is not None and told.value.sure
+    assert told.value.off * 1e3 == pytest.approx((5.0, 3.0, 7.0))
+    assert "위아래로 +7.0 mm" in str(told.value)
 
 
 def looked(side=None, up=None, ahead=None, ends=2, grade=0) -> tn.Near:
@@ -494,22 +501,21 @@ def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:
     assert arm.before_grab(g, tcp) is None
 
 
-@pytest.mark.parametrize("off", [(13.0, 0.0), (0.0, -13.0)])
+@pytest.mark.parametrize("off", [(13.0, 0.0, 0.0), (0.0, 0.0, -13.0), (0.0, 7.0, 0.0)])
 def test_offset_that_is_still_there_after_looking_again_is_followed(off) -> None:
     """다시 둘러봐도 그만큼 벗어나 보이면 팔이 그 자세에서 그만큼 틀리게 선 것이다: 셈한 자리로 가면 그만큼 어긋나게 문다. 재는 폭의 끝에
     걸린 것(위의 25 mm)은 얼마나 벗어났는지 모르므로 따르지 않는다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
     arm, g = before(t, tcp)
-    d = tp.facing(t.geom, tcp[:3, 2])
-    away = np.cross(UP, d) * off[0] + d * off[1]
+    away = axes_seen(t, tcp).T @ off
     for T in t.world.blocks.values():
         T[:3, 3] += away * 1e-3
     with pytest.raises(ta.Elsewhere):
         arm.before_grab(g, tcp)
     found = arm.before_grab(g, tcp)
     assert found is not None
-    assert (found * 1e3)[:2] == pytest.approx(away[:2], abs=1.8)
+    assert found * 1e3 == pytest.approx(away, abs=1.8)
 
 
 def test_tower_that_cannot_be_read_is_looked_at_again_once_in_a_run() -> None:
@@ -603,6 +609,61 @@ def test_side_is_asked_at_every_block_when_the_tower_cannot_be_read() -> None:
     assert [row["default"] for row in arm.desk.asked] == ["look", "go", "go"]
 
 
+@pytest.mark.parametrize(
+    ("seen", "script", "want"),
+    [
+        (looked(None, 1.0, 5.0), "-", (0.0, 1.0, 5.0)),
+        (looked(None, 1.0, 5.0), "nudge 6 0 0", (6.0, 1.0, 5.0)),
+        (looked(4.0, None, 2.0), "-", (4.0, 0.0, 2.0)),
+        (looked(4.0, None, 2.0), "go", (0.0, 0.0, 0.0)),
+    ],
+)
+def test_side_is_asked_when_the_tower_is_half_read_before_the_grip(
+    monkeypatch, seen: tn.Near, script: str, want: tuple[float, float, float]
+) -> None:
+    """물기 앞에서 못 읽은 쪽은 말없이 0으로 두었다. 실물 팔은 옆으로 9, 앞뒤로 7 mm까지 틀리게 선다: 곁이 사진을 보고 채우고, 답이 없으면 전처럼
+    읽은 만큼만 옮긴다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    axes = axes_seen(t, tcp)
+    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(seen, ta.offset_of(seen, axes[2])))
+    arm.desk.script.append(script)
+    off = arm.before_grab(g, tcp)
+    [asked] = arm.desk.asked
+    assert asked["default"] == "take" and "못 읽었다" in asked["what"]
+    assert axes @ (np.zeros(3) if off is None else off) * 1e3 == pytest.approx(want)
+
+
+def test_side_is_asked_when_two_looks_read_the_tower_only_by_half(monkeypatch) -> None:
+    """놓기 앞에서는 다른 곳에서 한 번 더 보고도 옆이나 앞뒤를 못 읽었을 때 묻는다. 위아래는 닿을 때까지 내려가므로 못 읽어도 묻지 않는다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    axes = axes_seen(t, tcp)
+    arm.tower_off = at_grab = axes[0] * 3e-3
+    half = looked(None, None, 5.0)
+    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(half, ta.offset_of(half, axes[2])))
+    first = arm.before_place(g, axes[2], UNDER)
+    assert first is not None and not arm.desk.asked
+    arm.tower_off = at_grab
+    arm.desk.script.extend(["-", "go", "nudge 2 0 0"])
+    for want in ((0.0, 0.0, 5.0), None, (2.0, 0.0, 5.0)):
+        arm.unseen.clear()
+        arm.tower_off = at_grab
+        found = arm.before_place(g, axes[2], UNDER, first)
+        assert found is not None and arm.desk.asked[-1]["default"] == "take"
+        if want is None:
+            assert found.off is None and (arm.tower_off == at_grab).all()
+        else:
+            assert axes @ found.off * 1e3 == pytest.approx(want)
+    whole = looked(1.0, None, 5.0)
+    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(whole, ta.offset_of(whole, axes[2])))
+    arm.unseen.clear()
+    arm.before_place(g, axes[2], UNDER, first)
+    assert len(arm.desk.asked) == 3
+
+
 def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
     """놓기 앞에서 탑이 안 읽히면 물 때 잰 만큼만 믿고 놓는다. 한 번 묻고, 옮길 양을 주면 거기서 그만큼 더 옮겨 놓는다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
@@ -622,15 +683,24 @@ def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
     assert axes @ found.off * 1e3 == pytest.approx((5.0, 0.0, 2.0))
 
 
-def test_side_may_trust_a_far_reading_before_the_block_is_put_down(monkeypatch) -> None:
-    """놓기 앞에서 14 mm 넘게 벗어나 재지면 물 때 잰 만큼을 믿고 놓는다. 곁이 사진을 보고 지금 잰 것을 고를 수 있고, 그러면 다른 곳에서 더 보지
-    않는다."""
+@pytest.mark.parametrize(
+    ("near", "away"),
+    [
+        (looked(1.0, None, -15.0, 1, 2), (0.0, 0.0, -15.0)),
+        (looked(0.0, 7.0, 0.0, 1, 2), (0.0, 7.0, 0.0)),
+    ],
+)
+def test_side_may_trust_a_far_reading_before_the_block_is_put_down(
+    monkeypatch, near: tn.Near, away: tuple[float, float, float]
+) -> None:
+    """놓기 앞에서 옆이나 앞뒤로 14 mm, 위아래로 6 mm 넘게 벗어나 재지면 물 때 잰 만큼을 믿고 놓는다. 곁이 사진을 보고 지금 잰 것을 고를 수 있고,
+    그러면 다른 곳에서 더 보지 않는다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
     arm, g = before(t, tcp)
     axes = axes_seen(t, tcp)
     at_grab = arm.tower_off = axes[2] * -5e-3
-    far = ta.Elsewhere("벗어나 보인다", axes[2] * -15e-3, looked(1.0, None, -15.0, 1, 2))
+    far = ta.Elsewhere("벗어나 보인다", axes.T @ away * 1e-3, near, sure=away[2] == 0.0)
 
     def measure(*_: object) -> None:
         raise far
@@ -647,7 +717,7 @@ def test_side_may_trust_a_far_reading_before_the_block_is_put_down(monkeypatch) 
     found = arm.before_place(g, axes[2], UNDER)
     assert found is not None and found.whole
     for off in (*drawn, axes @ found.off * 1e3, axes @ arm.tower_off * 1e3):
-        assert off == pytest.approx((0.0, 0.0, -15.0))
+        assert off == pytest.approx(away)
 
 
 def test_rehearsed_arm_that_is_off_grips_as_far_off_as_it_looks() -> None:

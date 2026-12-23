@@ -323,6 +323,17 @@ def three(values: Sequence[float]) -> F:
     return np.array([*values, 0.0, 0.0, 0.0][:3])
 
 
+def half_read(found: ta.Found | None, names: Sequence[str]) -> ta.Elsewhere | None:
+    """탑을 읽었지만 names 가운데 못 읽은 것이 있으면 무엇인지: 잰 벗어남은 그것을 0으로 둔 것이다."""
+    if found is None or found.off is None:
+        return None
+    near = found.near
+    seen = {"옆": near.side_mm, "위아래": near.up_mm, "앞뒤": near.ahead_mm}
+    missing = ", ".join(name for name in names if seen[name] is None)
+    why = f"탑 면이 반만 읽힌다 ({missing}: 못 읽었다)"
+    return ta.Elsewhere(why, found.off, near, sure=True) if missing else None
+
+
 def axes_of(d: F) -> F:
     """도구가 가는 쪽 d에서 본 옆(왼쪽), 위, 앞의 축 (행마다 하나, 셀)."""
     up = np.array([0.0, 0.0, 1.0])
@@ -918,8 +929,8 @@ class ToolArm:
         return Pose.from_matrix(ta.behind(tcp, slots_of(g), self.half, d, g.pending[0]))
 
     def before_grab(self, g: ToolGame, tcp: F) -> F | None:
-        """물 블록 앞(끝점 tcp)에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 탑이 믿는 자리에 없거나 안 읽히면
-        곁에 묻는다 (`where_to_grab`)."""
+        """물 블록 앞(끝점 tcp)에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 탑이 믿는 자리에 없거나, 안 읽히거나,
+        반만 읽히면 곁에 묻는다 (`where_to_grab`)."""
         assert g.pending is not None
         layer, index, _ = g.pending
         key, first = (layer, index), (layer, index) not in self.away
@@ -933,6 +944,8 @@ class ToolArm:
             if off is None:
                 lost, first = ta.Elsewhere("탑 면이 안 읽힌다"), first and not self.unread
                 self.unread = True
+            elif lost := half_read(found, ("옆", "위아래", "앞뒤")):
+                first = False
         except ta.Elsewhere as error:
             lost = error
         if lost is not None:
@@ -971,8 +984,9 @@ class ToolArm:
     def before_place(
         self, g: ToolGame, d: F, under: tn.Carrier, before: ta.Found | None = None
     ) -> ta.Found | None:
-        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 (before와 합친 것). 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크면 쓰지
-        않는다. 못 쟀으면 곁에 묻는다 (`where_to_place`)."""
+        """놓을 탑 앞에 선 채, 탑이 벗어나 보이는 양 (before와 합친 것). 블록을 든 채로는 다시 둘러볼 수 없어, 얼마나인지 모를 만큼 크거나
+        위아래로 크면 쓰지 않는다. 못 쟀거나, 다른 곳에서 더 보고도 옆이나 앞뒤를 못 읽었으면 곁에 묻는다 (`where_to_place`). 위아래는
+        닿을 때까지 내려가므로 못 읽어도 된다."""
         tag = f"놓기-{len(g.state.top) + 1}"
         seen, layer = None if before is None else before.near, middle_seen(g.geom)
         lost = ta.Elsewhere("놓을 탑이 안 읽힌다")
@@ -980,23 +994,28 @@ class ToolArm:
             found = ta.measure(self, slots_of(g), d, layer, tag, seen, under)
         except ta.Elsewhere as error:
             assert error.near is not None
-            found, lost = ta.Found(error.near, error.off if error.sure else None), error
+            sure = error.sure and abs(error.near.up_mm or 0.0) <= ta.UP_LIMIT_MM
+            found, lost = ta.Found(error.near, error.off if sure else None), error
         at = self.robot_tcp()[:3, 3]
         far = {k: float(np.linalg.norm(T[:3, 3] - at)) for k, T in under.blocks.items()}
         nearest = min(far, key=far.__getitem__, default=None)
         self.target = ({**slots_of(g), **under.blocks}, nearest)
-        if (found is None or found.off is None) and tag not in self.unseen:
-            self.unseen.add(tag)
-            found = self.where_to_place(tag, d, lost) or found
+        default, asking = "go", tag if found is None or found.off is None else ""
+        if before is not None and (half := half_read(found, ("옆", "앞뒤"))):
+            lost, default, asking = half, "take", f"{tag} 반"
+        if asking and asking not in self.unseen:
+            self.unseen.add(asking)
+            told = self.where_to_place(tag, d, lost, default)
+            found = told or (None if found is None else ta.Found(found.near, None))
         off = None if found is None else found.off
         self.check_near(under.blocks, off, tag)
         if off is not None:
             self.tower_off = off
         return found
 
-    def where_to_place(self, tag: str, d: F, lost: ta.Elsewhere) -> ta.Found | None:
-        """놓을 탑이 안 읽히거나 못 믿을 만큼 벗어나 보인다 (lost): 탑이 어디 있다고 보고 놓을지 곁에 묻는다. 답이 없으면 물 때 잰 만큼 벗어나
-        있다고 본다."""
+    def where_to_place(self, tag: str, d: F, lost: ta.Elsewhere, default: str) -> ta.Found | None:
+        """놓을 탑이 안 읽히거나, 반만 읽히거나, 못 믿을 만큼 벗어나 보인다 (lost): 탑이 어디 있다고 보고 놓을지 곁에 묻는다. 물 때 잰 만큼 벗어나
+        있다고 보면(go) None이다."""
         axes, gripped = axes_of(d), self.tower_off
         told = ", ".join(f"{v:+.1f}" for v in axes @ gripped * 1e3)
         words = {
@@ -1007,7 +1026,7 @@ class ToolArm:
             words = {"take": "지금 잰 자리(초록)로 보고 놓는다", **words}
             self.tower_off = lost.off  # 그림의 초록
         try:
-            answer = self.desk.ask(f"{tag}: {lost}", words, "go")
+            answer = self.desk.ask(f"{tag}: {lost}", words, default)
         finally:
             green, self.tower_off = self.tower_off, gripped
         if answer.word == "go":
@@ -1472,8 +1491,8 @@ class ToolArm:
     ) -> tuple[Shots, fr.Zero | None] | None:
         """STAND_FAR_MM 앞에 선 채 찍은 장으로 도구 끝과 탑의 어긋남(옆, 위, 앞뒤)을 재고, 그만큼 옮긴 자리의 STAND_MM 앞으로 가서
         다시 잰다: 탑이 믿는 자리보다 가까우면 곧장 STAND_MM 앞으로 가다가 건드린다. 마지막 자리의 앞 장들과 휨 영점을 낸다.
-        어긋남이 믿을 수 없게 크거나 옮겨도 남으면 곁에 묻고 (`where_to`), 옮긴 자리에서 끝까지 밀 수 없으면 Restand다. 못 읽은 것은 앞에서
-        배운 만큼을 그대로 둔다."""
+        어긋남이 믿을 수 없게 크거나, 옮겨도 남거나, 옆이나 위아래를 끝내 못 읽으면 곁에 묻고 (`where_to`), 옮긴 자리에서 끝까지 밀 수 없으면
+        Restand다. 못 읽은 것은 앞에서 배운 만큼을 그대로 둔다."""
         d = frame[:3, 0]
         axes = axes_of(d)
         where = f"{a.layer}층 {a.index:+d}"
@@ -1507,6 +1526,11 @@ class ToolArm:
                 why = f"어긋남이 너무 크다 (옆, 위, 앞): {np.round(want, 1).tolist()} mm"
                 return self.where_to(a, frame, s, blocks, tag, near, want, why)
             if k and (fine or (last and (left <= NEAR_LEFT_MM).all())):
+                seen = {"옆": near.side_mm, "위아래": near.up_mm, "앞뒤": near.ahead_mm}
+                missing = [name for name, v in seen.items() if v is None]
+                if {"옆", "위아래"} & set(missing):
+                    why = f"탑 면이 안 읽힌다 ({', '.join(missing)})"
+                    return self.where_to(a, frame, s, blocks, tag, near, want, why, "go")
                 return rest, zero
             if not fine and not last:
                 self.move_over(a, frame, s, want)
@@ -1544,9 +1568,10 @@ class ToolArm:
         near: tn.Near,
         want: F,
         why: str,
+        default: str = "skip",
     ) -> tuple[Shots, fr.Zero | None] | None:
-        """잰 어긋남(near, 옮길 양 want)을 믿지 못한다: 어디로 밀지 곁에 묻는다. 옮기면 거기서 새 그림으로 다시 묻는다. 접으면 None이다
-        (verdict off_face)."""
+        """잰 어긋남(near, 옮길 양 want)을 믿지 못하거나 못 읽었다: 어디로 밀지 곁에 묻는다. 옮기면 거기서 새 그림으로 다시 묻는다. 접으면
+        None이다 (verdict off_face)."""
         axes, tool = (
             axes_of(frame[:3, 0]),
             three((near.tool_side_mm or 0.0, near.tool_up_mm or 0.0)),
@@ -1557,7 +1582,9 @@ class ToolArm:
             "nudge": "지금 자리에서 더 옮긴다: 옆(왼쪽이 +) 위 앞 [mm]",
             "skip": "이 블록은 접는다",
         }
-        where, default = f"{a.layer}층 {a.index:+d}", "skip"
+        if np.allclose(want, axes @ self.nudge * 1e3):
+            del words["take"]  # 읽은 것이 없다
+        where = f"{a.layer}층 {a.index:+d}"
         what = f"{where}: {why}"
         self.note(what)
         while (answer := self.desk.ask(what, words, default)).word != "go":
