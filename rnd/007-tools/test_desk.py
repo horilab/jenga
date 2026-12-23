@@ -217,11 +217,30 @@ def test_outline_lies_on_the_real_block_when_the_offset_is_right() -> None:
     assert (plain == 100).all()
     # 잰 자리의 테두리(초록)가 진짜 블록의 모서리에 있다. 오른쪽에 키운 그림에서도 그렇다
     assert green_at(drawn, real[0])
-    close, at = overlay.closer(plain, K, real.mean(axis=0))
+    near = overlay.spot(K, T_cam, blocks, HALF, key, -off, None)
+    assert near is not None
+    close, at = overlay.closer(plain, K, *near)
     assert drawn.shape == (720, 1280 + close.shape[1], 3)
     big = overlay.front(moved, HALF, at, T_cam)
     assert big is not None and green_at(drawn[:, 1280:], big[0])
-    assert np.ptp(big, axis=0) == pytest.approx(np.ptp(real, axis=0) * overlay.CLOSER)
+    assert np.ptp(big, axis=0) == pytest.approx(np.ptp(real, axis=0) * near[1])
+
+
+@pytest.mark.parametrize("gap_mm", [85.0, 130.0, 230.0])
+def test_whole_face_is_in_the_closer_picture_from_any_distance(gap_mm: float) -> None:
+    """12-13 실물 장(탑 면 85 mm 앞)을 세 배로 키우면 블록의 가장자리가 하나도 안 보였다: 키운 그림에는 늘 SPAN_MM 넓이가 든다."""
+    blocks = tower()
+    key = (11, 0)
+    d = blocks[key][:3, 0]
+    T_cam = np.eye(4)
+    T_cam[:3, :3] = np.stack([np.cross(-overlay.UP, d), -overlay.UP, d], axis=1)
+    T_cam[:3, 3] = blocks[key][:3, 3] - d * (0.0375 + gap_mm * 1e-3)
+    near = overlay.spot(K, T_cam, blocks, HALF, key, np.zeros(3), None)
+    assert near is not None
+    _, at = overlay.closer(np.zeros((720, 1280, 3), np.uint8), K, *near)
+    face = overlay.front(blocks[key], HALF, at, T_cam)
+    assert face is not None and face.min() > 20.0
+    assert face[:, 0].max() < overlay.PANEL_W - 20.0 and np.ptp(face[:, 0]) > overlay.PANEL_W / 4
 
 
 def green_at(drawn: Any, at: Any) -> bool:
@@ -250,9 +269,9 @@ def test_block_to_grip_is_drawn_even_behind_another() -> None:
     at = overlay.pixels(corner[None], K, T_cam)
     assert at is not None and green_at(drawn, at[0])
     # 키운 그림은 가린 블록의 가운데가 아니라 무는 데다
-    at = overlay.pixels(tip[None, :3, 3], K, T_cam)
-    assert at is not None
-    close, near = overlay.closer(plain, K, at[0])
+    spot = overlay.spot(K, T_cam, blocks, HALF, key, np.zeros(3), tip)
+    assert spot is not None
+    close, near = overlay.closer(plain, K, *spot)
     big = overlay.pixels(tip[None, :3, 3], near, T_cam)
     assert big is not None and big[0][0] == pytest.approx(close.shape[1] / 2, abs=2.0)
     u, v = np.rint(big[0]).astype(int)

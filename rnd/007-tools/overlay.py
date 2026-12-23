@@ -5,7 +5,7 @@
 - 빨강: 팔 셈의 도구 끝(십자)과 도구 축의 앞뒤 20 mm.
 - 하늘색 자: 건드리는 블록의 면 가운데에서 side+(미는 쪽을 보고 왼쪽)와 up+로 20 mm, 가운데 점이 10 mm다. 카메라가 뒤집혀 있으면 자도 뒤집혀
   있다: 값은 자를 보고 적는다.
-- 오른쪽은 건드리는 블록 둘레를 (앞 블록에 가렸으면 무는 데를) CLOSER배로 키운 것이다.
+- 오른쪽은 건드리는 블록 둘레 (앞 블록에 가렸으면 무는 데 둘레) SPAN_MM 넓이를 키운 것이다.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ NEAR_LAYERS = 3
 RULER_MM = (10.0, 20.0)
 UP = np.array([0.0, 0.0, 1.0])
 FAR_PX = 2e4
-CLOSER, PANEL_W = 3.0, 540
-"""키우는 배수와 그 그림의 폭 [px] (높이는 장과 같다)"""
+SPAN_MM, PANEL_W, ZOOM = 60.0, 540, (1.0, 4.0)
+"""가까이 볼 넓이 [mm], 그것을 키운 그림의 폭 [px] (높이는 장과 같다), 배수의 한계"""
 
 
 def pixels(points: F, K: F, T_cam: F) -> F | None:
@@ -103,35 +103,38 @@ def spot(
     key: Slot | None,
     off_m: F,
     tip: F | None,
-) -> F | None:
-    """가까이 볼 화소: 건드리는 블록의 면 가운데, 앞 블록에 가렸으면 무는 데 (tip)."""
+) -> tuple[F, float] | None:
+    """가까이 볼 화소와 키울 배수: 건드리는 블록의 면 가운데, 앞 블록에 가렸으면 무는 데 (tip). 그 거리에서 SPAN_MM 넓이가 들게 키운다."""
     if key is None or key not in blocks:
         return None
     c = face_of(blocks[key], half_m, T_cam[:3, 3])[0] + off_m
     if tip is not None and key not in shown(blocks, half_m, T_cam, key):
         c = tip[:3, 3]
     at = pixels(c[None], K, T_cam)
-    return None if at is None else at[0]
+    if at is None:
+        return None
+    far = float((c - T_cam[:3, 3]) @ T_cam[:3, 2])
+    return at[0], float(np.clip(PANEL_W * far / (SPAN_MM * 1e-3 * K[0, 0]), *ZOOM))
 
 
-def corner(image: NDArray[np.uint8], at: F) -> tuple[float, float]:
-    """화소 at 둘레의 네모(폭 PANEL_W / CLOSER, 높이는 장의 CLOSER분의 1)의 왼쪽 위."""
+def corner(image: NDArray[np.uint8], at: F, zoom: float) -> tuple[float, float]:
+    """화소 at 둘레의 네모(폭 PANEL_W / zoom, 높이는 장의 zoom분의 1)의 왼쪽 위."""
     h, w = image.shape[:2]
-    left = float(np.clip(at[0] - PANEL_W / CLOSER / 2, 0.0, w - PANEL_W / CLOSER))
-    top = float(np.clip(at[1] - h / CLOSER / 2, 0.0, h - h / CLOSER))
+    left = float(np.clip(at[0] - PANEL_W / zoom / 2, 0.0, w - PANEL_W / zoom))
+    top = float(np.clip(at[1] - h / zoom / 2, 0.0, h - h / zoom))
     return left, top
 
 
-def around(image: NDArray[np.uint8], at: F) -> NDArray[np.uint8]:
+def around(image: NDArray[np.uint8], at: F, zoom: float) -> NDArray[np.uint8]:
     """화소 at 둘레만 잘라 낸 장."""
-    left, top = (int(v) for v in corner(image, at))
-    return image[top : top + int(image.shape[0] / CLOSER), left : left + int(PANEL_W / CLOSER)]
+    left, top = (int(v) for v in corner(image, at, zoom))
+    return image[top : top + int(image.shape[0] / zoom), left : left + int(PANEL_W / zoom)]
 
 
-def closer(image: NDArray[np.uint8], K: F, at: F) -> tuple[NDArray[np.uint8], F]:
+def closer(image: NDArray[np.uint8], K: F, at: F, zoom: float) -> tuple[NDArray[np.uint8], F]:
     """화소 at 둘레를 키운 장과, 그 장의 K."""
-    (left, top), h = corner(image, at), image.shape[0]
-    A = np.array([[CLOSER, 0.0, -CLOSER * left], [0.0, CLOSER, -CLOSER * top], [0.0, 0.0, 1.0]])
+    (left, top), h = corner(image, at, zoom), image.shape[0]
+    A = np.array([[zoom, 0.0, -zoom * left], [0.0, zoom, -zoom * top], [0.0, 0.0, 1.0]])
     big = cv2.warpAffine(image, A[:2], (PANEL_W, h), flags=cv2.INTER_CUBIC)
     return big.astype(np.uint8), A @ K
 
@@ -149,11 +152,11 @@ def draw(
 ) -> NDArray[np.uint8]:
     """장 전체와, 건드리는 블록이 있으면 그 둘레를 키운 것을 나란히 (`paint`)."""
     out = paint(image, K, T_cam, blocks, half_m, key, off_m, tip, text)
-    at = spot(K, T_cam, blocks, half_m, key, off_m, tip)
-    if at is None:
+    near = spot(K, T_cam, blocks, half_m, key, off_m, tip)
+    if near is None:
         return out
-    big, near = closer(image, K, at)
-    return np.hstack([out, paint(big, near, T_cam, blocks, half_m, key, off_m, tip)])
+    big, K_near = closer(image, K, *near)
+    return np.hstack([out, paint(big, K_near, T_cam, blocks, half_m, key, off_m, tip)])
 
 
 def paint(

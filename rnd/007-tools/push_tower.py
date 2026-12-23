@@ -830,8 +830,8 @@ class ToolArm:
         """찍은 장에서 건드리는 블록 둘레 (없으면 장 전체)."""
         blocks, key = self.target or ({}, None)
         image, K, T_cam = shots.images[-1], shots.K, shots.T_cam
-        at = overlay.spot(K, T_cam, blocks, self.half, key, self.tower_off, self.fingertip())
-        return image if at is None else overlay.around(image, at)
+        near = overlay.spot(K, T_cam, blocks, self.half, key, self.tower_off, self.fingertip())
+        return image if near is None else overlay.around(image, *near)
 
     def keep(self, name: str, shots: Shots, text: str = "") -> None:
         """묻지 않는 때에도 그려 둔다: 곁이 보고 이상하면 끼어든다. 못 그려도 판은 이어 간다."""
