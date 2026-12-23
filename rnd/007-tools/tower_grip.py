@@ -828,7 +828,14 @@ def square_up(
                 "nudge": "위로 옮겨 문다 [mm] (아래는 음수)",
                 "leave": "이 블록은 두고 물러난다",
             }
-            word, value = g.eyes.choose(f"{name}: 물 블록의 옆면이 안 읽힌다", words, "go")
+            # 카메라가 바깥쪽이면 위층이 끌려오는 것도 안 보인다: 그대로 빼다 탑이 무너졌다 (12-24 리허설 e2)
+            hidden = (np.linalg.inv(T) @ g.block)[1, 3] < 0.0
+            why = (
+                "카메라가 탑 바깥쪽이라 물 블록이 안 보인다"
+                if hidden
+                else "물 블록의 옆면이 안 읽힌다"
+            )
+            word, value = g.eyes.choose(f"{name}: {why}", words, "leave" if hidden else "go")
             if word == "leave":
                 return None
             x, roll, turn = supposed(np.linalg.inv(T) @ g.block, opened=True)

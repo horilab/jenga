@@ -20,7 +20,7 @@ import tower_table as tb  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 
 from horilab_msgs import Steps, ask
-from horilab_robot import Done, Joints, PathTo
+from horilab_robot import Blocked, Done, Joints, PathTo
 from horilab_vision.depth import median_depth
 from jenga_msgs import Look, Seen
 from jenga_skills import LookFailed
@@ -66,11 +66,12 @@ def open_table(
     before: Path | None,
     say: Callable[[str], None],
     last: Path | None = None,
+    axis_mm: Sequence[float] | None = None,
 ) -> tb.Table:
-    """before(이어서 하는 앞 판의 폴더)가 있으면 그 판이 잰 돌림판이고, 없으면 마지막으로 잰 자리에서 다시 잴 돌림판이다. 돌릴 때마다 판 폴더에
-    적는다."""
+    """before(이어서 하는 앞 판의 폴더)가 있으면 그 판이 잰 돌림판이고, 없으면 axis_mm(없으면 마지막으로 잰 자리)에서 다시 잴 돌림판이다. 돌릴
+    때마다 판 폴더에 적는다."""
     if before is None:
-        table = tb.Table(drive, last_axis(last), say=say)
+        table = tb.Table(drive, axis_mm or last_axis(last), say=say)
     else:
         kept = before / KEPT
         if isinstance(drive, tb.FakeDrive):
@@ -112,8 +113,7 @@ class FirstLook:
     def find(self) -> None:
         """축을 재고, 믿는 탑과 응용 자세를 거기로 옮긴다. 잘 안 맞으면 노출을 바꿔 다시 재고, 그래도 못 재면 곁에 묻는다."""
         play, robot, tool = self.play, self.station.robot, self.play.tool
-        q_deg = robot.loose(self.station.near(VIEW)[0]["q_deg"])
-        tool.ask(PathTo(to=Joints(q_deg=q_deg)))
+        self.stand()
         cloud = partial(self.cloud, self.desk_fix())
         words = {"again": "다시 잰다", "go": "믿는 축으로 가고, 탑은 둘러보며 찾는다"}
         found: tb.Found | None = None
@@ -137,6 +137,19 @@ class FirstLook:
         x, y = (v * 1e-3 for v in found.tower_mm)
         play.run(self.stand_on(TowerPlace(center=(x, y), yaw=0.0, layers=play.g.geom.layers)))
         self.done = True
+
+    def stand(self) -> None:
+        """위에서 내려다보는 자세로 간다. 판이 어디 있는지 아직 몰라, 못 본 탑의 덩어리가 팔에 걸리면 다른 자리에서 셈한 꼴로 선다."""
+        stuck: Blocked | None = None
+        for row in self.station.near(VIEW):
+            q_deg = self.station.robot.loose(row["q_deg"])
+            try:
+                self.play.tool.ask(PathTo(to=Joints(q_deg=q_deg)))
+                return
+            except Blocked as error:
+                stuck = stuck or error
+        assert stuck is not None
+        raise stuck
 
     @staticmethod
     def fine(found: tb.Found) -> bool:

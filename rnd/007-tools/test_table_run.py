@@ -21,7 +21,7 @@ from test_tower_table import Raw  # pyright: ignore[reportMissingImports]
 from tool_sight import Shots, render_depth  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
-from horilab_robot import Joints, PathTo, SceneSet
+from horilab_robot import Blocked, Joints, PathTo, SceneSet
 from jenga_msgs import Seen
 from jenga_tower import JengaParams, TowerGeometry, load_params
 from jenga_tower.params import TowerPlace
@@ -153,6 +153,31 @@ def test_the_first_look_finds_the_table(tmp_path: Path, axis: tuple[float, float
         isinstance(go.to, Joints)
         and w.robot.turn_of_goal(tb.bus.JointsGoal(q_deg=list(go.to.q_deg))) is None
     ), "축을 재러 갈 때는 판을 돌리지 않는다"
+
+
+def test_another_shape_is_tried_when_the_first_does_not_fit(tmp_path: Path) -> None:
+    """돌림판이 표를 셈한 두 자리의 가운데쯤에 있다고 믿으면, 먼 쪽에서 셈한 꼴은 위팔이 못 본 탑의 덩어리에 걸린다. 그 하나만 해 보고 판이
+    끝났다 (12-24 리허설 g4)."""
+    w = World(tmp_path, (184.0, 192.0))
+    shapes = [[60.0, 40.0, 300.0, 0.0, 0.0, 0.0], [55.0, 45.0, 300.0, 0.0, 0.0, 0.0]]
+    w.station.rows[tr.VIEW] = [{"turn": 106.0, "q_deg": q} for q in shapes]
+    tried: list[list[float]] = []
+
+    def ask(q: Any) -> None:
+        w.asked.append(q)
+        if isinstance(q, PathTo) and isinstance(q.to, Joints):
+            tried.append(list(q.to.q_deg))
+            if len(tried) == 1:
+                raise Blocked(q, "위팔/뒷덮개 ↔ jenga/탑/덩어리")
+
+    w.tool.ask = ask
+    first = w.first()
+    first.find()
+    assert first.done and math.dist(w.table.axis_mm, (184.0, 192.0)) < 0.6
+    assert [round(q[0]) for q in tried] == [60, 55]
+    w.tool.ask = lambda q: (_ for _ in ()).throw(Blocked(q, "막힘"))
+    with pytest.raises(Blocked):
+        w.first().find()
 
 
 def test_a_dark_look_is_taken_again_with_another_exposure(tmp_path: Path) -> None:

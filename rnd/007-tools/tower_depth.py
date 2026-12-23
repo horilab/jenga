@@ -38,6 +38,12 @@ MIN_TOP = 800
 MIN_SIDE = 400
 LEVEL_BINS = 3
 """윗면의 높이를 찾을 때 한 칸(0.5 mm) 둘레로 묶는 칸 수"""
+MIN_LEVEL = 200
+"""윗면의 높이를 찾으려면 한 높이에 모여 있어야 하는 점의 수"""
+CELL_MM, FLAT_MM = 4.0, 5.0
+"""누운 면을 고르는 칸의 크기와, 칸 안의 높이가 고르다고 보는 폭 (`_flat`)"""
+MIN_REACH = 40
+"""윗면이 가렸을 때, 옆면이 맨 위층까지 있다고 보려면 그 층의 옆면에서 읽혀야 하는 점의 수"""
 
 
 def cell_points(depth_m: NDArray[np.float32], K: F, T_cam: F, stride: int = 2) -> F:
@@ -89,14 +95,15 @@ def fit_place(
 ) -> Place | None:
     """점들(셀, mm)에서 탑 자리를 푼다. guess: 어림 자리 (x, y [mm], 방향 [°]). 탑이 안 보이거나, 위에 놓인 블록이 가려 한 방향이라도
     잡을 것이 없으면 None이다 (어림을 답으로 내지 않는다). above: 탑 위에 블록이 놓인 층 수. 0보다 크면 맨 위 면이 다 가렸어도 그 위 블록의
-    윗면으로 높이를 안다 (`_level`)."""
+    윗면으로 높이를 안다 (`_level`). 윗면이 하나도 안 보이면 두 옆면이 맨 위층까지 있을 때만 믿는 높이로 푼다: 옆에서 낮게 보면 앞
+    모서리에 쌓인 블록이 윗면을 다 가린다."""
     x, y, yaw = guess[0], guess[1], math.radians(guess[2])
     height = layers * LAYER_MM
     around = np.abs(points[:, :2] - (x, y)).max(axis=1) < HALF_MM * 1.5 + AROUND_MM
     points = points[around & (points[:, 2] > 20.0) & (points[:, 2] < height + 65.0)]
     if len(points) < MIN_TOP:
         return None
-    top, blur, rms = height, BLUR_MM, 0.0
+    top, blur, rms, hidden = height, BLUR_MM, 0.0, False
     sides: tuple[str, ...] = ()
     edges: list[tuple[int, float, float, float]] = []
     for k in range(rounds):
@@ -104,10 +111,9 @@ def fit_place(
         p = _local(points, x, y, yaw)
         inside = np.abs(p[:, :2]).max(axis=1) < HALF_MM - 6.0
         if above:
-            level = _level(p[inside, 2] - height, above)
-            if level is None:
-                return None
-            top = height + level
+            level = _level(p[inside] - (0.0, 0.0, height), above)
+            hidden = level is None
+            top = height + (level or 0.0)
         else:
             near_top = inside & (np.abs(p[:, 2] - height) < 12.0)
             if int(near_top.sum()) < MIN_TOP // 4:
@@ -162,6 +168,8 @@ def fit_place(
         strips = sum(1 for e in edges if e[0] == axis)
         if strips < MIN_STRIPS and not any(side[0] == "xy"[axis] for side in sides):
             return None
+    if hidden and not _reaches(_local(points, x, y, yaw), sides, height):
+        return None
     width = [
         [float(np.median(e)) if len(e) >= MIN_STRIPS else math.nan for e in ends]
         for ends in (
@@ -172,18 +180,45 @@ def fit_place(
     return Place(x, y, math.degrees(yaw), top, sides, (sum(width[0]), sum(width[1])), rms)
 
 
-def _level(z: F, above: int) -> float | None:
-    """탑의 윗면들이 믿는 높이에서 벗어난 양 [mm]: 맨 위 면과 그 위 above층까지의 블록 윗면은 층 두께만큼씩 떨어져 있으므로 한꺼번에 맞춘다. 블록의
-    옆면은 모든 높이에 고르게 읽혀 어느 쪽으로도 치우치게 하지 않는다. 윗면이 안 보이면 None이다."""
+def _reaches(p: F, sides: tuple[str, ...], height: float) -> bool:
+    """서로 다른 방향의 두 옆면이 맨 위층까지 있는지: 위가 무너진 탑은 남은 옆면이 멀쩡해도 여기까지 없다."""
+    if len({side[0] for side in sides}) < 2:
+        return False
+    layer = (p[:, 2] > height - LAYER_MM + 3.0) & (p[:, 2] < height - 3.0)
+    for side in sides:
+        axis, sign = "xy".index(side[0]), 1.0 if side[1] == "+" else -1.0
+        face = np.abs(sign * p[:, axis] - HALF_MM) < 3.0
+        if int((layer & face & (np.abs(p[:, 1 - axis]) < HALF_MM - 3.0)).sum()) < MIN_REACH:
+            return False
+    return True
+
+
+def _flat(p: F) -> F:
+    """누운 면의 점만: 위에서 본 칸마다 높이가 고른 칸의 것. 블록의 옆면이 든 칸은 높이가 고루 퍼져 있다."""
+    if len(p) == 0:
+        return p
+    column, row = (np.floor(p[:, k] / CELL_MM).astype(np.int64) for k in (0, 1))
+    cell = column * 1000 + row
+    order = np.lexsort((p[:, 2], cell))
+    cell, z = cell[order], p[order, 2]
+    first = np.flatnonzero(np.r_[True, cell[1:] != cell[:-1]])
+    count = np.diff(np.r_[first, len(cell)])
+    low, high = (z[first + (count * share).astype(np.int64)] for share in (0.1, 0.9))
+    return p[order[np.repeat((count >= 4) & (high - low < FLAT_MM), count)]]
+
+
+def _level(p: F, above: int) -> float | None:
+    """탑의 윗면들이 믿는 높이(0)에서 벗어난 양 [mm]: 맨 위 면과 그 위 above층까지의 블록 윗면은 층 두께만큼씩 떨어져 있으므로 한꺼번에 맞춘다.
+    윗면이 안 보이면 None이다."""
     half = LAYER_MM / 2
-    z = z[(z > -half) & (z < above * LAYER_MM + half)]
+    z = _flat(p[(p[:, 2] > -half) & (p[:, 2] < above * LAYER_MM + half)])[:, 2]
     off = (z + half) % LAYER_MM - half
     bins = 36
     count, _ = np.histogram(off, bins, (-half, half))
     wide = np.sum([np.roll(count, k) for k in range(-LEVEL_BINS, LEVEL_BINS + 1)], axis=0)
     k = int(np.argmax(wide))
     flat = (2 * LEVEL_BINS + 1) / bins * len(z)
-    if wide[k] < MIN_TOP // 4 or wide[k] < 1.5 * flat:
+    if wide[k] < MIN_LEVEL or wide[k] < 2.0 * flat:
         return None
     peak = (k + 0.5) * LAYER_MM / bins - half
     near = (off - peak + half) % LAYER_MM - half

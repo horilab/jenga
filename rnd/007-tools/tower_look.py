@@ -15,8 +15,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 
 import numpy as np
 import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
@@ -201,6 +202,8 @@ class QuickGame(ToolGame):
         lambda name, hover, steps: ""
     )
     """든 채로 그 이름의 놓기 출발 자세 위(hover)까지 가서 걸음들을 다 지나는지 (같다)"""
+    forms: Callable[[str], Iterator[Pose | None]] | None = None
+    """그 이름의 자세로 서는 팔 꼴들을 차례로 넣으며 그때의 도구 끝점을 낸다 (돌림판: `tower_table.OnTable`). 없으면 지금 것 하나다"""
     hunting = True
     """참이면 두 곳에서 본다: 사람이 밀어 둔 블록이 있는지 찾는다"""
     facing = False
@@ -379,6 +382,7 @@ class QuickGame(ToolGame):
         self.reach = Reach.from_names([*placed.kept, *views])
         self.tcps = {}
         self._spots = None
+        self.secured.clear()  # 막힌 꼴을 바꿔 넣어 둔 것이 처음 것으로 돌아갔다
 
     def take_up(self) -> Steps[None]:
         """앞 판이 본 탑을 장면에 넣고, 응용 자세를 그 자리로 옮긴다."""
@@ -454,8 +458,9 @@ class QuickGame(ToolGame):
 
     def their_move(self, sides: Iterable[tuple[str, Sequence[float]]]) -> Steps[tt.Turned]:
         """사람이 두고 난 탑을 본다. 위에서 보는 한 곳에서 탑 자리와 나온 블록과 위의 새 블록을, 옆에서 낮게 보는 자리(sides: 이름과 관절
-        각)에서 빈자리를 읽는다. 하나를 빼서 위에 놓은 것이 또렷하면 거기서 그친다. 위의 새 블록은 바로 믿는 탑과 장면에 넣고, 뺀 자리는
-        `take_in`이 뺀다. 거듭 부르면 앞에 본 것에 더한다."""
+        각)에서 빈자리를 읽는다. 하나를 빼서 위에 놓은 것이 또렷하면 거기서 그치고, 세 쪽을 다 보고도 옆에서 하나도 못 읽었으면 그다음
+        자리(같은 쪽의 다른 높이와 거리)도 본다. 위의 새 블록은 바로 믿는 탑과 장면에 넣고, 뺀 자리는 `take_in`이 뺀다. 거듭 부르면 앞에
+        본 것에 더한다."""
         there = self.state.slot_keys()
         self.hunting = False  # 나온 블록은 옆에서 볼 때도 보인다
         seen = yield from self.look_around()
@@ -475,12 +480,14 @@ class QuickGame(ToolGame):
         for cloud in clouds:
             self.their_ends += self.ends_in(*cloud)
         self.theirs = tt.turned(there, self.their_ends, set(self.outs), laid)
-        for name, q_deg in sides:
-            if self.theirs.clear:
+        read = 0
+        for k, (name, q_deg) in enumerate(sides):
+            if self.theirs.clear or (read and k >= len(tt.SIDES_DEG)):
                 break
             shot = yield from self.side_look(name, q_deg)
             if shot is None:
                 continue
+            read += 1
             for out in td.sticking_out(shot[0], shot[2], self.geom.layers):
                 self.outs[(out.layer, out.index)] = out
             self.their_ends += self.ends_in(*shot)
@@ -488,8 +495,12 @@ class QuickGame(ToolGame):
             self.say(f"{name}: {self.theirs.told()}")
         if self.outs:
             yield from self.put_outs()
-        # 인식은 위가 무너져도 남은 아래층으로 탑 자리를 낸다: 깊이로 탑이 어디서도 안 풀렸으면 탑이 그대로 선 것이 아니다
-        self.theirs.lost = not self.their_ends
+        now = self.theirs
+        if not now.gone and len(now.laid) == len(now.unread) == 1:
+            now.gone, now.unread = now.unread, []  # 새 블록은 모르는 자리 하나에서 나왔다
+        # 인식은 위가 무너져도 남은 아래층으로 탑 자리를 낸다: 깊이로 탑이 어디서도 안 풀렸으면 탑이 그대로 선 것이 아니다. 위에서 풀렸으면
+        # 옆에서 한 곳도 못 읽었어도 서 있다
+        self.theirs.lost = not (clouds or read)
         return self.theirs
 
     def take_in(self, gone: Iterable[tuple[int, int]]) -> Steps[None]:
@@ -626,11 +637,28 @@ class QuickGame(ToolGame):
         self.tcps = {k: v for k, v in self.tcps.items() if k not in gone}
         self._spots = None
 
-    def check(self, name: str, out: float, dry: Callable[[], str]) -> bool:
+    def each_form(self, name: str, dry: Callable[[Pose | None], str]) -> str:
+        """그 이름의 자세로 서는 팔 꼴마다 해 본다: 되는 것이 있으면 그것을 넣어 두고 빈 글이다. 꼴이 바뀌면 손의 방향도 바뀔 수 있다."""
+        was = self.tcps.get(name)
+        why: list[str] = []
+        for tcp in iter([was]) if self.forms is None else self.forms(name):
+            if tcp is not None:
+                self.tcps[name] = tcp
+            bad = dry(tcp)
+            if not bad:
+                self._spots = None
+                return ""
+            if bad not in why:
+                why.append(bad)
+        if was is not None:
+            self.tcps[name] = was
+        return " / ".join(why) or "그 모양으로 설 관절 각이 없다"
+
+    def check(self, name: str, out: float, dry: Callable[[Pose | None], str]) -> bool:
         key = (name, round(out))
         if key in self.secured:
             return True
-        why = dry()
+        why = self.each_form(name, dry)
         if why:
             self.say(f"{name.removeprefix('jenga/')}: 지금 탑에서는 안 된다 ({why})")
             self.lose_poses([name])
@@ -661,24 +689,34 @@ class QuickGame(ToolGame):
             return False
         T = moved(T, self.geom.axis(layer) * (sign * (out - self.out_mm(layer, index, sign)) * MM))
         params = pull_at(self.p, out)
-        for eta in (1, -1):
+        name = slot_name(layer, index)
+
+        def bite(tcp: Pose | None, eta: int, grab: str) -> str:
+            tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
+            held = self.expected_held(layer, index, sign, eta, T)
+            if not any(self.place_options(held, eta)):
+                return "그 손 방향으로 놓을 자리가 없다"
+            return self.dry_grab(
+                grab, grab_steps(params, self.geom, layer, sign, eta, T, tool_x, name)
+            )
+
+        def lay(tcp: Pose | None, spot: TopSpot, held: F, start: str) -> str:
+            known = None if tcp is None else place_steps(self.p, spot, held, tcp)
+            hover, steps = (None, []) if known is None else known
+            return self.dry_place(start, hover, steps)
+
+        for eta in sorted((1, -1), key=lambda e: not self.sees_tower(layer, index, sign, e)):
             while (sign, eta) in self.ways(layer, index):
                 grab = grab_start(layer, index, sign, eta)
-                tcp = self.tcps.get(grab)
-                tool_x = None if tcp is None else tcp.to_matrix()[:3, 0]
-                name = slot_name(layer, index)
-                steps = grab_steps(params, self.geom, layer, sign, eta, T, tool_x, name)
-                if not self.check(grab, out, lambda g=grab, s=steps: self.dry_grab(g, s)):
+                if not self.check(grab, out, partial(bite, eta=eta, grab=grab)):
                     break
                 held = self.expected_held(layer, index, sign, eta, T)
-                spot, e = next(iter(self.place_options(held, eta)))
+                option = next(iter(self.place_options(held, eta)), None)
+                if option is None:
+                    break
+                spot, e = option
                 start = place_start(spot.layer, spot.index, spot.sign, e)
-                tcp = self.tcps.get(start)
-                known = None if tcp is None else place_steps(self.p, spot, held, tcp)
-                hover, steps = (None, []) if known is None else known
-                if self.check(
-                    start, out, lambda n=start, h=hover, s=steps: self.dry_place(n, h, s)
-                ):
+                if self.check(start, out, partial(lay, spot=spot, held=held, start=start)):
                     return True
         return False
 

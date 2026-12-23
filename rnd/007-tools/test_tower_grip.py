@@ -121,8 +121,10 @@ class Bench:
         turned_deg: float = 0.0,
         gone: tuple[tuple[int, int], ...] = (),
         blind: bool = False,
+        outside: bool = False,
     ) -> None:
         self.key, self.sign, self.eta, self.blind = key, sign, eta, blind
+        self.outside = outside
         self.world = FakeWorld(P)
         self.geom = TowerGeometry(P)
         self.ids: dict[tuple[int, int], int] = {}
@@ -154,10 +156,10 @@ class Bench:
         self.n = 0
 
     def table_start(self) -> np.ndarray:
-        """표의 물기 출발 자세: 카메라가 탑 쪽에 온다 (도구 y가 탑 쪽)."""
+        """표의 물기 출발 자세: 카메라가 탑 쪽에 온다 (도구 y가 탑 쪽). outside면 바깥쪽이다."""
         T = self.believed[self.key]
         out = self.geom.axis(self.key[0]) * self.sign
-        z, y = np.cross(tg.UP, out) * self.eta, -out
+        z, y = np.cross(tg.UP, out) * self.eta, out if self.outside else -out
         G = np.eye(4)
         G[:3, :3] = np.stack([np.cross(y, z), y, z], axis=1)
         G[:3, 3] = T[:3, 3] + out * (HALF[0] - 20e-3) - z * 46e-3
@@ -293,6 +295,17 @@ def test_block_that_drags_the_layer_above_is_put_back() -> None:
     assert not b.truth.falls and b.world.held is None and not b.robot.holding
     assert any("끌려온다" in what for what in b.asked)
     assert b.moved() < 8.0
+
+
+def test_block_is_left_when_the_camera_is_outside_the_tower() -> None:
+    """옆면도 위층도 안 보이는 채로 빼면 위층이 끌려와도 모른다 (12-24 리허설 e2의 7층 −1: 탑이 무너졌다). 사람이 있으면 정해 줄 수 있다."""
+    b = Bench(off_mm=(0.5, -0.5, 2.6), outside=True)
+    assert b.pull() == "stuck"
+    assert b.moved() < 0.5 and b.world.held is None and not b.robot.holding
+    assert any("바깥쪽" in what for what in b.asked)
+    b = Bench(outside=True)
+    b.answers["바깥쪽"] = ("go", 0.0)
+    assert b.pull() == "held"
 
 
 def test_pull_without_pictures_is_the_old_pull() -> None:

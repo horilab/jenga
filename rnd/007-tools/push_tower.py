@@ -45,7 +45,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from functools import partial
-from itertools import count, islice
+from itertools import count, islice, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -2692,11 +2692,9 @@ class QuickAnswers(RealAnswers):
         robot: Any = self.robot
         return (robot.ik,)
 
-    def side_views(
-        self, place: TowerPlace, hurry: Callable[[], bool]
-    ) -> list[tuple[str, list[float]]]:
-        """탑을 옆에서 낮게 보는 자리 (쪽마다 하나: 이름과 관절 각). 움직이지 않고 길까지 본다. 사람이 두는 동안 찾고, 벌써 두었으면(hurry) 하나만
-        찾고 그친다."""
+    def side_views(self, place: TowerPlace) -> Iterator[tuple[str, list[float]]]:
+        """탑을 옆에서 낮게 보는 자리들 (이름과 관절 각), 볼 차례대로: 쪽마다 하나씩, 그다음은 같은 쪽의 다른 높이와 거리. 움직이지 않고 길까지
+        보고, 하나씩 찾는 대로 낸다."""
         x, y = (v * 1e3 for v in place.center)
         yaw = math.degrees(place.yaw)
         margins = [bus.MarginOverride(object=TOWER, margin_mm=SIDE_ROOM_MM)]
@@ -2710,24 +2708,23 @@ class QuickAnswers(RealAnswers):
             goal = bus.JointsGoal(q_deg=q_deg)
             return robot.path(goal, margins=margins, fingers_mm=wide)[0].found
 
-        found: list[tuple[str, list[float]]] = []
-        for side in tt.SIDES_DEG:
-            if found and hurry():
-                break
-            ways = (
-                [*q_deg[:5], j6]
-                for spot in tt.SIDE_SPOTS
-                for solve in self.arms(side + yaw)
-                for q_deg in tt.stands(
-                    partial(ik, solve),
-                    lambda roll, side=side, spot=spot: tt.side_camera(x, y, yaw, side, spot, roll),
-                    np.linalg.inv(ta.hand_eye()),
+        def at(side: float) -> Iterator[tuple[str, list[float]]]:
+            for spot in tt.SIDE_SPOTS:
+                ways = (
+                    [*q_deg[:5], j6]
+                    for solve in self.arms(side + yaw)
+                    for q_deg in tt.stands(
+                        partial(ik, solve),
+                        lambda roll, spot=spot: tt.side_camera(x, y, yaw, side, spot, roll),
+                        np.linalg.inv(ta.hand_eye()),
+                    )
+                    for j6 in tt.SIDE_J6_DEG
                 )
-                for j6 in tt.SIDE_J6_DEG
-            )
-            if (q_deg := next(filter(clear, ways), None)) is not None:
-                found.append((f"옆/{side:.0f}", q_deg))
-        return found
+                if (q_deg := next(filter(clear, ways), None)) is not None:
+                    yield f"옆/{side:.0f}", q_deg
+
+        for found in zip_longest(*map(at, tt.SIDES_DEG)):
+            yield from filter(None, found)
 
     def dry(self, start: Joints | Named, fingers_mm: float, steps: list[ChainStep]) -> str:
         """start에서 걸음들을 움직이지 않고 해 본다: 다 지나면 빈 글, 아니면 막힌 걸음과 까닭."""
@@ -2978,6 +2975,14 @@ def main() -> int:
         action="store_true",
         help="탑이 돌림판 위에 있다: 판을 돌려 가며 한쪽에서만 한다 (tower_table.py). 리허설은 --errors와 같이 쓴다",
     )
+    ap.add_argument(
+        "--axis",
+        type=float,
+        nargs=2,
+        metavar=("X", "Y"),
+        default=None,
+        help="돌림판의 축이 여기쯤 있다고 보고 재기 시작한다 [mm] (없으면 마지막으로 잰 자리)",
+    )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument(
         "--slips",
@@ -3113,7 +3118,8 @@ def main() -> int:
             last = LAST if args.rehearse is None else None
             if drive is not None:
                 before_run = None if found is None or fresh else found[0]
-                robot = tb.TurnedRobot(raw_robot, open_table(drive, run_dir, before_run, say, last))
+                turning = open_table(drive, run_dir, before_run, say, last, args.axis)
+                robot = tb.TurnedRobot(raw_robot, turning)
                 data = json.loads((HERE / "table_poses.json").read_text(encoding="utf-8"))
                 station = tb.Station(data, robot, fixed)
                 table, tool_table = station.table(), station.tool
@@ -3203,6 +3209,7 @@ def main() -> int:
                 if args.rehearse is None or args.errors is not None:
                     g.eyes = tool  # 틀림 없는 리허설의 장에는 손이 그려지지 않는다
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
+                g.forms = getattr(real, "forms", None)
                 g.nearly = not args.far
                 aim = ta.Aim(
                     pulling(respond, g, tool),

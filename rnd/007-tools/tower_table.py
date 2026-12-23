@@ -36,7 +36,7 @@ from tool_sight import GAIN, Shots  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
 from horilab_robot import Blocked, Box, Go, Joints, Named, PathTo, SceneSet, ToPose
-from horilab_robot.bus import to_bus_pose
+from horilab_robot.bus import from_bus_pose, to_bus_pose
 from jenga_msgs import Look, PlaceTower, PoseTable, SceneState, Seen, TowerPlaced
 from jenga_msgs.scene import SceneBlock
 from jenga_skills.names import TOWER
@@ -765,13 +765,12 @@ class Station:
                 return self.robot.remember(found, deg)
         return None
 
-    def use(self, name: str, k: int) -> bool:
-        """그 이름의 자세를 k째 것으로 바꿔 넣는다."""
+    def use(self, name: str, k: int) -> list[float] | None:
+        """그 이름의 자세를 k째 것으로 바꿔 넣는다: 넣은 관절 각 (설 수 없으면 None이고 그대로다)."""
         q = self.solve(name, k)
-        if q is None:
-            return False
-        self.robot.pose_set(name, q)
-        return True
+        if q is not None:
+            self.robot.pose_set(name, q)
+        return q
 
     def put(self, place: TowerPlace) -> TowerPlaced:
         """찾은 탑 자리로 모든 자세를 옮긴다."""
@@ -779,7 +778,7 @@ class Station:
         self._register()
         kept, dropped = sorted(self.fixed), []
         for name in sorted(self.rows):
-            good = any(self.use(name, k) for k in range(self.ways(name)))
+            good = any(self.use(name, k) is not None for k in range(self.ways(name)))
             (kept if good else dropped).append(name)
         return TowerPlaced(kept=kept, dropped=dropped)
 
@@ -1032,30 +1031,19 @@ class OnTable:
         for camera_deg in CAMERA_SIDE_DEG:
             yield partial(robot.ik_at, wrap(camera_deg - side_deg))
 
-    def _each(self, name: str, does: Callable[[], str]) -> str:
-        """그 이름의 자세를 차례로 넣어 보며 해 본다: 되는 것이 있으면 빈 글이고 그것을 넣어 둔다."""
-        why: list[str] = []
+    def forms(self, name: str) -> Iterator[Pose]:
+        """그 이름의 자세를 차례로 넣으며, 그때의 도구 끝점을 탑 좌표로 낸다 (`tower_look.QuickGame.forms`)."""
         for k in range(self.station.ways(name)):
-            bad = does() if self.station.use(name, k) else "그 모양으로 설 관절 각이 없다"
-            if not bad:
-                return ""
-            if bad not in why:
-                why.append(bad)
-        return " / ".join(why) or "표에 없는 자세다"
+            q_deg = self.station.use(name, k)
+            if q_deg is not None:
+                yield from_bus_pose(self.station.robot.fk(q_deg))
 
     def dry_grab(self, name: str, steps: list[Any]) -> str:
         opened = self.params.extract.open / MM  # type: ignore[attr-defined]
-
-        def does() -> str:
-            found, why = self.station.robot.path(bus.NamedGoal(name=name), fingers_mm=opened)
-            if not found.found:
-                return why or "길이 없다"
-            return self.dry(Named(name=name), opened, steps)  # type: ignore[attr-defined]
-
-        return self._each(name, does)
-
-    def dry_place(self, name: str, hover: Pose | None, steps: list[Any]) -> str:
-        return self._each(name, lambda: super(OnTable, self).dry_place(name, hover, steps))  # type: ignore[misc]
+        found, why = self.station.robot.path(bus.NamedGoal(name=name), fingers_mm=opened)
+        if not found.found:
+            return why or "길이 없다"
+        return self.dry(Named(name=name), opened, steps)  # type: ignore[attr-defined]
 
 
 class TableError:

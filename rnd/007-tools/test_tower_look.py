@@ -289,6 +289,8 @@ class Table(World):
         self.gone, self.tops = set(gone), list(tops)
         self.shut: set[str] = set()
         """못 가는 옆 자리"""
+        self.hidden: set[str] = set()
+        """가서 봐도 탑 자리가 안 풀리는 옆 자리"""
         self.fallen = False
         """탑이 무너져 아무것도 안 보인다"""
 
@@ -307,7 +309,8 @@ class Table(World):
         if self.fallen or n not in ("03", "04", "135", "315", "225"):
             return None
         T = tour(n) if len(n) == 2 else side(float(n))
-        return shot(T, self.gone, self.outs, self.tops)
+        points, eye = shot(T, self.gone, self.outs, self.tops)
+        return (points[:50] if view in self.hidden else points), eye
 
     @property
     def side_looks(self) -> list[str]:
@@ -413,6 +416,47 @@ def test_lump_over_the_tower_is_one_laid_block_higher(level: int) -> None:
     (box,) = [q for q in world.log if isinstance(q, SceneSet)][-1].boxes.values()
     high = box.pose.xyz_mm[2] + box.size_mm[2] / 2
     assert 3.0 <= high - (13 + level + 1) * td.LAYER_MM <= 10.0
+
+
+def test_tower_seen_from_above_is_not_lost_when_no_side_shows_it(monkeypatch: Any) -> None:
+    """옆에서 한 곳도 못 읽었어도 위에서 깊이로 탑이 풀렸으면 탑은 서 있다: 무너졌다고 판을 마쳤다 (12-24 리허설 e1)."""
+    world = Table()
+    g = facing(world)
+    world.gone, world.tops = {(11, -1)}, [on_top(1, 29.0, -6.0, 0.0)[0]]
+    world.hidden = {name for name, _ in SIDES}
+    monkeypatch.setattr(tl.tt, "ends", lambda *a: [])  # 위에서는 끝면이 가파르게 보여 못 읽는다
+    seen = run(g.their_move(SIDES), world.answer)
+    assert not seen.lost and not seen.clear and len(seen.laid) == 1
+    assert world.side_looks == [name for name, _ in SIDES]
+
+
+def test_taken_block_is_the_only_slot_that_cannot_be_read(monkeypatch: Any) -> None:
+    """새 블록이 놓였는데 빈자리가 안 보이고, 세 쪽에서 봐도 모르는 자리가 하나뿐이면 거기서 뺀 것이다."""
+    world = Table()
+    g = facing(world)
+    world.gone, world.tops = {(12, -1)}, [on_top(1, 4.0, 26.0, 0.0)[0]]
+    seen_ends = g.ends_in
+    monkeypatch.setattr(
+        g, "ends_in", lambda *a: [e for e in seen_ends(*a) if (e.layer, e.index) != (12, -1)]
+    )
+    seen = run(g.their_move(SIDES), world.answer)
+    assert seen.clear and seen.gone == [(12, -1)] and seen.unread == []
+    assert world.side_looks == [name for name, _ in SIDES]
+
+
+def test_more_places_are_tried_only_while_no_side_was_read() -> None:
+    """세 쪽 다음의 자리들 (같은 쪽의 다른 높이와 거리)은 아직 어느 옆에서도 못 읽었을 때만 간다."""
+    more = [*SIDES, *SIDES]
+    world = Table()  # 바뀐 것이 없다
+    g = facing(world)
+    assert run(g.their_move(more), world.answer).same
+    assert world.side_looks == [name for name, _ in SIDES]
+    world = Table()
+    g = facing(world)
+    world.shut = {name for name, _ in SIDES[:2]}
+    world.hidden = {SIDES[2][0]}
+    assert not run(g.their_move(more), world.answer).lost
+    assert world.side_looks == [SIDES[2][0]] * 2
 
 
 def test_fallen_tower_ends_the_look_after_three_places() -> None:
@@ -528,6 +572,62 @@ def test_pose_that_cannot_be_reached_is_replaced_before_the_block_is_in_the_hand
     world.closed = {"jenga/잡기/11/0/+/옆-"}
     g.secured.clear()
     assert not g.secure(11, 0, 1)
+
+
+def gripping(g: Any, eta: int, camera_in: bool) -> Pose:
+    """11층 가운데를 + 쪽에서 물려고 서는 도구 끝점: 카메라(도구 y의 + 쪽)가 탑 쪽에 오거나 바깥쪽에 온다."""
+    out = g.geom.axis(11)
+    z = np.cross([0.0, 0.0, 1.0], out) * eta
+    y = -out if camera_in else out
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([np.cross(y, z), y, z])
+    T[:3, 3] = g.geom.slot_center(11, 0)
+    return Pose.from_matrix(T)
+
+
+BITE = {eta: f"jenga/잡기/11/0/+/옆{'+' if eta > 0 else '-'}" for eta in (1, -1)}
+
+
+def test_block_is_gripped_with_the_camera_on_the_tower_side() -> None:
+    """12-24 리허설 e2: 카메라가 탑 바깥쪽에 온 채로 물어 옆면도 위층도 안 보였고, 끌려온 위층을 모른 채 빼서 탑이 무너졌다."""
+    world = World({(11, 0): 38.0})
+    g = quick(world)
+    look(g, world)
+    g.tcps = {BITE[1]: gripping(g, 1, False), BITE[-1]: gripping(g, -1, True)}
+    assert not g.sees_tower(11, 0, 1, 1) and g.sees_tower(11, 0, 1, -1)
+    assert g.secure(11, 0, 1)
+    assert world.checked[0] == BITE[-1] and BITE[1] not in world.checked
+
+
+def test_other_arm_shape_brings_its_own_tool_pose() -> None:
+    """막힌 팔 꼴을 다른 것으로 바꾸면 손의 방향도 바뀔 수 있다: 물기와 놓기를 그 방향으로 셈해 해 본다."""
+    world = World({(11, 0): 38.0})
+    g = quick(world)
+    look(g, world)
+    shapes = [gripping(g, -1, False), gripping(g, -1, True)]
+    g.tcps = {BITE[1]: gripping(g, 1, False), BITE[-1]: shapes[0]}
+    g.forms = lambda name: iter(shapes if name == BITE[-1] else [g.tcps.get(name)])
+    rolls: list[float] = []
+
+    def dry_grab(name: str, steps: Any) -> str:
+        at = steps[0].to.to_matrix()
+        rolls.append(float(at[:3, 1] @ g.geom.axis(11)))
+        return "막힘" if name == BITE[1] or len(rolls) < 3 else ""
+
+    g.dry_grab = dry_grab
+    assert g.secure(11, 0, 1)
+    assert g.tcps[BITE[-1]] is shapes[1] and g.sees_tower(11, 0, 1, -1)
+    assert rolls[-2] > 0.9 and rolls[-1] < -0.9  # 걸음마다 그 꼴의 방향이다
+
+
+def test_poses_moved_to_the_tower_again_are_checked_again() -> None:
+    world = World({(11, 0): 38.0})
+    g = quick(world)
+    look(g, world)
+    assert g.secure(11, 0, 1)
+    run(g.fit_poses(g.p.tower), world.answer)
+    before = len(world.checked)
+    assert g.secure(11, 0, 1) and len(world.checked) == before + 2
 
 
 def test_block_pushed_by_hand_is_checked_as_far_as_it_is_out() -> None:

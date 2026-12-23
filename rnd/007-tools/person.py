@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -41,6 +41,42 @@ HIGH_FILE = Path(__file__).parent / "high_poses.json"
 """16·17층에 놓는 출발 자세"""
 
 
+Side = tuple[str, list[float]]
+"""탑을 옆에서 낮게 볼 자리: (이름, 관절 각)"""
+
+
+class Sides:
+    """옆에서 볼 자리들. 사람이 두는 동안 찾아 두고, 본 것이 모자라면 볼 때 이어 찾는다."""
+
+    def __init__(self, ways: Iterable[Side], say: Callable[[str], None] = lambda text: None):
+        self.found: list[Side] = []
+        self.ways, self.say = iter(ways), say
+
+    def more(self) -> Side | None:
+        """하나 더 찾는다. 더 없거나 찾다 실패하면 None이다."""
+        try:
+            side = next(self.ways, None)
+        except (Stopped, Interrupted):
+            raise
+        except Exception as error:  # 앞에 찾은 자리로만 본다
+            self.say(f"옆에서 볼 자세를 못 찾았다: {type(error).__name__} {error}")
+            return None
+        if side is not None:
+            self.found.append(side)
+        return side
+
+    def find(self, hurry: Callable[[], bool]) -> None:
+        """쪽마다 하나씩 찾아 둔다. 사람이 벌써 두었으면(hurry) 하나만 찾고 그친다."""
+        while len(self.found) < len(tt.SIDES_DEG) and self.more() is not None:
+            if hurry():
+                break
+
+    def __iter__(self) -> Iterator[Side]:
+        yield from list(self.found)
+        while (side := self.more()) is not None:
+            yield side
+
+
 def higher(table: PoseTable) -> PoseTable:
     """16·17층에 놓는 출발 자세를 더한 자세 표. 표에는 15층까지만 있어, 번갈아 두면 위에 여섯 개가 쌓인 뒤 로봇이 놓을 곳이 없다. 다른 탑 자리로
     셈한 표에는 더하지 않는다."""
@@ -63,11 +99,9 @@ class Person:
         """due면 사람이 둘 차례고, look이면 사람이 두었는데 아직 못 봤다 (보다가 팔이 서면 차례를 다시 넘기지 않고 이어 본다)"""
         self.solo: Callable[[], bool] = lambda: False
         """참이면 로봇 혼자 이어 둔다"""
-        self.side_views: Callable[[Any, Callable[[], bool]], list[tuple[str, list[float]]]] = (
-            lambda place, hurry: []
-        )
-        """그 탑을 옆에서 낮게 볼 자리들 (이름, 관절 각). hurry가 참이 되면 찾은 데까지만 낸다"""
-        self.sides: Sequence[tuple[str, list[float]]] = ()
+        self.side_views: Callable[[Any], Iterable[Side]] = lambda place: ()
+        """그 탑을 옆에서 낮게 볼 자리들, 볼 차례대로 (하나씩 찾는 대로 낸다)"""
+        self.sides: Iterable[Side] = ()
         self.given_again = False
         """이번 차례를 한 번 다시 넘겼다"""
 
@@ -94,13 +128,8 @@ class Person:
             tool.note(CALL)
             g.give_turn()
             play.run(g.hand_over())
-            self.sides = ()
-            try:
-                self.sides = self.side_views(g.p.tower, lambda: not tool.waiting())
-            except (Stopped, Interrupted):
-                raise
-            except Exception as error:  # 옆에서 못 보면 위에서만 본다
-                tool.note(f"옆에서 볼 자세를 못 찾았다: {type(error).__name__} {error}")
+            sides = self.sides = Sides(self.side_views(g.p.tower), tool.note)
+            sides.find(lambda: not tool.waiting())
             play.run(g.human_turn())
             self.step = "look"
         return self.see()

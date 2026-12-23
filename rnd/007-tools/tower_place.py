@@ -383,6 +383,11 @@ class ToolGame(_Game):
 
     # ---- 빼기 ----
 
+    def sees_tower(self, layer: int, index: int, sign: int, eta: int) -> bool:
+        """그 도구 축으로 물 때 카메라가 탑 쪽에 온다: 블록의 옆면과 위아래층이 보인다 (바깥쪽이면 그리퍼 몸통에 가린다)."""
+        at = self.tcps.get(grab_start(layer, index, sign, eta))
+        return at is None or float(at.to_matrix()[:3, 1] @ self.geom.axis(layer)) * sign < 0.0
+
     def extract(self) -> Steps[None]:
         """다 민 블록의 나온 끝을 물어 뺀다 (`_Game.extract`와 같은 차례). 눈이 있으면 옆면을 읽어 손을 맞춘 뒤 물고, 위층이 따라오는지 보며
         조금씩 뺀다 (`tower_grip.pull_out`)."""
@@ -400,12 +405,7 @@ class ToolGame(_Game):
             held = self.expected_held(layer, index, sign, eta, T)
             return any(self.place_options(held, eta))
 
-        def near_side(eta: int) -> bool:
-            """물 때 카메라가 탑 쪽에 온다: 블록의 옆면과 위아래층이 보인다 (바깥쪽이면 그리퍼 몸통에 가린다)."""
-            at = self.tcps.get(grab_start(layer, index, sign, eta))
-            return at is None or float(at.to_matrix()[:3, 1] @ self.geom.axis(layer)) * sign < 0.0
-
-        first = next((e for e in ways if lands(e) and near_side(e)), None)
+        first = next((e for e in ways if lands(e) and self.sees_tower(layer, index, sign, e)), None)
         first = next((e for e in ways if lands(e)), ways[0]) if first is None else first
         etas = [first, *(e for e in ways if e != first)]
         slots = {

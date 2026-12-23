@@ -1,6 +1,7 @@
 #!/bin/bash
 # 실물 판을 도는 저녁에 Claude가 쓰는 명령. 뿌리 폴더의 가상환경과 판 폴더를 쓴다.
-#   launch <이름>                      실물 묶음을 띄운다 (로그 build/evening/<이름>.log). "준비됐다" 뒤에도 go가 생기기 전에는 움직이지 않는다
+#   launch <이름> [desk]               실물 묶음을 띄운다 (로그 build/evening/<이름>.log). "준비됐다" 뒤에도 go가 생기기 전에는 움직이지 않는다.
+#                                      탑은 돌림판 위에 있다고 본다. desk면 책상 위의 탑이다
 #   watch <이름> [로그]                답하거나 사람을 부르거나 알릴 줄만 낸다 (Monitor로 연다)
 #   state                              컨트롤러 상태와 게임패드를 본다 (움직이지 않는다)
 #   mark <go|fresh|pause|last|solo|stop>  가장 새 실물 판 폴더에 표시 파일을 만든다
@@ -21,7 +22,16 @@ case "${1:-}" in
 launch)
     mkdir -p build/evening
     export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONUNBUFFERED=1
-    uv run --no-sync horilab-launch build/wt/007-tools/rnd/007-tools/push-tower.toml > "build/evening/$2.log" 2>&1
+    stack=build/wt/007-tools/rnd/007-tools/push-tower.toml
+    case "${3:-table}" in
+    table) ;;
+    desk)
+        sed 's/"--table", //' "$stack" > "build/evening/$2.toml"
+        stack="build/evening/$2.toml"
+        ;;
+    *) echo "table이나 desk" >&2; exit 1 ;;
+    esac
+    uv run --no-sync horilab-launch "$stack" > "build/evening/$2.log" 2>&1
     echo "launcher exit $?" >> "build/evening/$2.log"
     ;;
 watch)
@@ -47,7 +57,7 @@ say)
     echo "$run/tool/ask/$n.txt: $*"
     ;;
 *)
-    sed -n '2,8p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
+    sed -n '2,9p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
     exit 1
     ;;
 esac

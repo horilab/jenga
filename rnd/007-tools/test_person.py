@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tower_turn as tt  # pyright: ignore[reportMissingImports]
 from desk import Desk  # pyright: ignore[reportMissingImports]
-from person import CALL, higher  # pyright: ignore[reportMissingImports]
+from person import CALL, Sides, higher  # pyright: ignore[reportMissingImports]
 
 from horilab_robot import Stopped
 from horilab_runtime import Interrupted
@@ -66,7 +66,7 @@ class Match(pt.Play):
         tool.stopping = lambda: self.quits
         super().__init__(g, tool, self.go)
         self.person.on = True
-        self.person.side_views = lambda place, hurry: [(f"옆/{place}", [0.0])]
+        self.person.side_views = lambda place: iter([(f"옆/{place}", [0.0])])
 
     def their_move(self, sides: Any) -> Any:
         self.did.append("본다")
@@ -121,12 +121,46 @@ def test_turn_goes_on_when_the_side_views_cannot_be_found() -> None:
     """사람이 두는 동안 옆에서 볼 자세를 찾다 실패해도 차례는 이어진다: 위에서 보는 곳으로만 본다."""
     play = Match([MOVE])
 
-    def broken(place: Any, hurry: Any) -> Any:
+    def broken(place: Any) -> Any:
         raise RuntimeError("답이 없다")
+        yield
 
     play.person.side_views = broken
     play.play(tries=99, blocks=2)
     assert play.did[-3:] == ["사람", "본다", "뺌 [(9, 1)]"] and play.sides == []
+
+
+def test_side_views_not_found_yet_are_found_while_looking() -> None:
+    """사람이 금방 두면 옆에서 볼 자리를 하나만 찾고 본다. 그 한 곳에서 탑이 안 보이자 다른 쪽을 보지 않고 무너졌다고 했다 (12-24 리허설 e1)."""
+    found: list[int] = []
+
+    def views(place: Any) -> Any:
+        for k in range(5):
+            found.append(k)
+            yield f"옆/{k}", [float(k)]
+
+    sides = Sides(views("탑"))
+    sides.find(lambda: True)  # 벌써 두었다
+    assert found == [0]
+    assert [name for name, _ in sides] == [f"옆/{k}" for k in range(5)]
+    assert [name for name, _ in sides] == [f"옆/{k}" for k in range(5)] and found == list(range(5))
+    found.clear()
+    sides = Sides(views("탑"))
+    sides.find(lambda: False)  # 사람이 천천히 둔다: 쪽마다 하나씩 찾아 두고 그친다
+    assert found == [0, 1, 2]
+
+
+def test_search_for_side_views_that_breaks_ends_quietly() -> None:
+    """보다가 이어 찾는 일이 실패해도 앞에 찾은 자리로 읽은 것은 남는다."""
+
+    def views(place: Any) -> Any:
+        yield "옆/0", [0.0]
+        raise RuntimeError("답이 없다")
+
+    said: list[str] = []
+    sides = Sides(views("탑"), said.append)
+    sides.find(lambda: True)
+    assert [name for name, _ in sides] == ["옆/0"] and len(said) == 1
 
 
 def test_robot_lays_up_to_the_seventeenth_layer_when_it_plays_with_a_person() -> None:

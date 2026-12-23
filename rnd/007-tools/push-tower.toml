@@ -1,4 +1,4 @@
-# 탑에서 도구 시험 (갈래 007, push_tower.py): 사람이 쌓은 13층 탑에서, 건네받은 휘는 손끝으로 블록을 밀어 내고 맨 손가락으로
+# 탑에서 도구 시험 (갈래 007, push_tower.py): 사람이 돌림판 위에 쌓은 13층 탑에서, 건네받은 휘는 손끝으로 블록을 밀어 내고 맨 손가락으로
 # 빼서 탑 위에 놓는다. 팔은 사용자 곁에서 시작 말을 들은 뒤에만 움직인다 (jenga CLAUDE.md, 아래 --gate). 뿌리 폴더에서 띄운다. 판 폴더는
 # records/games/ 아래에 생긴다. 묶음은 rnd/001-extract-first/extract-one.toml과 같고 마지막 프로그램만 다르다.
 #
@@ -75,6 +75,7 @@ start_timeout_s = 180.0
 #   pause  다음 움직임 앞에서 서서 곁(Claude)에 묻는다
 #   solo   사람과 번갈아 두지 않고 로봇 혼자 이어 둔다
 #
+# --table: 탑이 돌림판 위에 있다 (table_run.py). 책상 위의 탑이면 이것을 뺀다 (evening.sh launch <이름> desk)
 # --tries, --blocks: 되는 데까지 이어 간다 (2026-12-23). 그만할 때는 사용자가 정한다
 # --with-person: 도구로 민 블록 둘을 놓은 뒤부터 사람과 번갈아 둔다 (person.py). 사람은 블록 하나를 빼서 위에 얹고 A를 1초 누른다
 # --ask-s: 막힌 자리에서 사진을 그려 두고 "정해 주세요 NN"이라 말한 뒤 곁의 답을 이만큼 기다린다 [s] (desk.py). 답은 판 폴더의
@@ -83,5 +84,5 @@ start_timeout_s = 180.0
 # stop_timeout_s: 끄라는 말을 듣고도 쥔 도구나 블록을 사람에게 건네고 팔을 쉬러 보낸다. 그 전에 끄면 팔이 토크를 켠 채 서 있다
 [[process]]
 name = "push-tower"
-cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--gate", "--tries", "99", "--blocks", "99", "--ask-s", "60", "--with-person"]
+cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--table", "--gate", "--tries", "99", "--blocks", "99", "--ask-s", "60", "--with-person"]
 stop_timeout_s = 300.0

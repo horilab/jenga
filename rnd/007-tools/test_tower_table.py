@@ -551,6 +551,21 @@ def test_station_tries_the_next_shape() -> None:
     assert robot.turn_of(q) == pytest.approx(8.0)
 
 
+def test_each_shape_comes_with_its_tool_pose() -> None:
+    """꼴을 바꿔 넣으면 손의 방향도 바뀔 수 있다: 게임은 그때의 도구 끝점으로 물기와 놓기를 셈한다."""
+    _, _, robot = rig()
+    answers: Any = tb.OnTable()
+    answers.station = station = tb.Station(table_data(), robot, {})
+    name = "jenga/잡기/05/0/+/옆+"
+    station.put(TowerPlace(center=(0.200, 0.192), yaw=0.0, layers=13))
+    turns = []
+    for tcp in answers.forms(name):
+        q = next(list(p.q_deg) for p in robot.poses() if p.name == name)
+        turns.append(robot.turn_of(q))
+        assert list(tcp.xyz_mm) == pytest.approx(robot.fk(q).xyz_mm)
+    assert turns == pytest.approx([station.near(name)[0]["turn"], 8.0])
+
+
 # ---- 축 재기 ----
 
 

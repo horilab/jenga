@@ -157,6 +157,44 @@ def test_tower_place_from_the_side(stack: str, deg: float) -> None:
     assert p.top_mm == pytest.approx(13 * td.LAYER_MM - 4.0, abs=1.0)
 
 
+CORNER = ((1, -30.8, 36.3, 88.6), (2, -35.1, 38.9, 0.0), (1, 29.2, -7.2, 90.0))
+"""리허설 e1에서 위에 놓인 블록 (층째, 탑 좌표 x, y [mm], 방향 [°]): 135° 쪽 모서리에 둘이 35 mm쯤 나와 쌓여 있다"""
+
+
+def laid_at(level: int, x: float, y: float, turn: float) -> np.ndarray:
+    """탑 좌표로 적은 자리에 누운 블록의 자세."""
+    a, t = math.radians(YAW), math.radians(YAW + turn)
+    T = np.eye(4)
+    T[:2, :2] = [[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]]
+    T[0, 3] = (X + x * math.cos(a) - y * math.sin(a)) * 1e-3
+    T[1, 3] = (Y + x * math.sin(a) + y * math.cos(a)) * 1e-3
+    T[2, 3] = (12.5 + level) * td.LAYER_MM * 1e-3
+    return T
+
+
+@pytest.mark.parametrize("roll", [0.0, 60.0, 120.0])
+@pytest.mark.parametrize("spot", tt.SIDE_SPOTS)
+@pytest.mark.parametrize("deg", tt.SIDES_DEG)
+def test_tower_place_behind_blocks_stacked_on_the_near_corner(
+    deg: float, spot: tt.Spot, roll: float
+) -> None:
+    """앞 모서리에 쌓인 블록이 맨 위 면을 가려도 두 옆면으로 푼다: 탑이 안 보인다고 두 번 읽고 무너졌다며 판을 마쳤다 (12-24 리허설 e1)."""
+    points, eye = shot(side(deg, spot, roll), tops=[laid_at(*at) for at in CORNER])
+    p = fit(points, eye, above=2)
+    assert math.hypot(p.x_mm - X, p.y_mm - Y) < 1.5 and abs(p.yaw_deg - YAW) < 1.0
+    assert p.top_mm == pytest.approx(13 * td.LAYER_MM, abs=1.5)
+
+
+@pytest.mark.parametrize("spot", tt.SIDE_SPOTS)
+@pytest.mark.parametrize("deg", tt.SIDES_DEG)
+@pytest.mark.parametrize("stands", [9, 11, 12])
+def test_side_faces_do_not_stand_for_a_lost_top(stands: int, deg: float, spot: tt.Spot) -> None:
+    """위가 무너진 탑은 옆면이 멀쩡해도 풀지 않는다: 옆면이 맨 위층까지 있어야 한다."""
+    gone = {(k, i) for k in range(stands + 1, 14) for i in (-1, 0, 1)}
+    points, eye = shot(side(deg, spot), gone)
+    assert td.fit_place(points, eye, (X + 5.0, Y - 4.0, YAW + 1.5), above=2) is None
+
+
 @pytest.mark.parametrize("stack", list(STACKS))
 def test_tower_place_from_above_when_the_top_is_covered(stack: str) -> None:
     """둘레/03: 새 층이 다 차 맨 위 면이 하나도 안 보여도 푼다."""
@@ -196,6 +234,19 @@ def test_empty_slot_next_to_known_empty_ones() -> None:
     ]
     out = tt.turned(ALL - gone, seen, (), [])
     assert out.gone == [new] and not out.lost
+
+
+@pytest.mark.parametrize("low", [-4.0, 4.0])
+@pytest.mark.parametrize("spot", tt.SIDE_SPOTS)
+@pytest.mark.parametrize("key", [(1, 0), (5, -1), (8, 1), (11, 0), (12, -1)])
+def test_empty_slot_is_seen_under_a_hidden_top(key: Key, spot: tt.Spot, low: float) -> None:
+    """윗면이 가려 높이를 못 재면 믿는 높이로 읽는다. 팔이 믿는 자리보다 4 mm 낮거나 높게 섰어도 빈자리를 맞힌다. 나와 있는 블록 바로 밑의
+    12층과 구멍이 얕게 보이는 1층은 못 찾을 수 있다: 뺀 자리가 없으면 다른 쪽에서 더 본다."""
+    tops = [laid_at(*at) for at in CORNER]
+    points, eye = shot(side(135.0, spot), {key}, tops=tops, low_mm=low)
+    says = tt.read(tt.ends(points, eye, fit(points, eye, above=2)))
+    empty = [k for k, v in says.items() if v is False]
+    assert empty == [key] or (key[0] in (1, 12) and empty == [])
 
 
 def test_layer_dragged_sideways_is_not_empty() -> None:
