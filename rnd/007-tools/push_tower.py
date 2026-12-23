@@ -281,6 +281,9 @@ LAID_MM = 15.0
 """없어진 블록의 믿는 자리가 놓은 자리에서 이만큼 안이면 그 블록이다 (새 층의 이웃은 31 mm 떨어져 있다)"""
 LOOKS, TAKES = 2, 2
 """첫 둘러보기와 도구 받기가 틀어지면 이만큼까지 해 본다"""
+PRESSED = 4
+"""위에 이만큼의 층이 얹힌 블록부터 민다. 위가 가벼운 층은 미는 블록이 바로 위층의 블록을 끌고 나간다: 12-23 실물에서 12층은 13층 블록을, 11층은 12층
+블록을 끌고 나가 뺄 때 위가 무너졌다. 더 아래에서는 위에 얹힌 층이 그 블록을 붙잡는다."""
 AT_LEAST, ENOUGH = 3, 6
 """도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 3초쯤 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이 벌써
 끼웠으면 AT_LEAST개에서 그친다"""
@@ -1903,13 +1906,15 @@ class Play:
 
     def candidates(self) -> list[tuple[int, int, int]]:
         """규칙이 허락하고, 도구로 밀 자세와 물어 빼서 놓는 길이 있는 블록: 가운데 블록부터, 밀 때 탑이 넘어갈 걱정이 없는 것부터, 빼면 낮은
-        층(짓고 있는 층)에 놓이는 것부터, 맨 위층부터 (위에 얹힌 무게가 가볍다)."""
+        층(짓고 있는 층)에 놓이는 것부터, 위에 PRESSED층은 얹힌 것부터 (그 안에서는 위층부터)."""
         g = self.g
         reachable = {k for k in g.reach.removable() if g.ways(*k)} - self.carried
         legal = self.safe(g.engine.candidates(g.turn, g.state, reachable))
         out = []
         worry = {k: max(0.0, STEADY - g.steadiness(k)) for k in legal}
-        order = sorted(legal, key=lambda k: (k[1] != 0, worry[k], self.lands(*k), -k[0]))
+        top = max((b.slot.key()[0] for b in g.state.slots if b.slot), default=0)
+        light = {k: max(0, PRESSED - (top - k[0])) for k in legal}
+        order = sorted(legal, key=lambda k: (k[1] != 0, worry[k], self.lands(*k), light[k], -k[0]))
         for layer, index in order:
             signs = {s for s, _ in g.ways(layer, index)}
             sign = next(
