@@ -155,7 +155,7 @@ def test_rehearsal_answers_come_in_order() -> None:
 class Paused:
     def __init__(self, tmp_path: Path, *script: str) -> None:
         self.desk = Desk(script=script)
-        self.desk.pause = tmp_path / "pause"
+        self.desk.pause = self.pause = tmp_path / "pause"
         self.sent: list[Any] = []
         self.respond = self.desk.before(self.sent.append)
 
@@ -165,16 +165,16 @@ def test_run_stands_before_the_next_move_when_the_side_steps_in(tmp_path: Path, 
     p = Paused(tmp_path, "go")
     p.respond(q)
     assert not p.desk.asked
-    p.desk.pause.touch()
+    p.pause.touch()
     p.respond(ReadState())  # 읽기는 움직임이 아니다
     assert not p.desk.asked
     p.respond(q)
-    assert len(p.desk.asked) == 1 and p.sent[-1] is q and not p.desk.pause.exists()
+    assert len(p.desk.asked) == 1 and p.sent[-1] is q and not p.pause.exists()
 
 
 def test_job_is_folded_when_the_side_says_so(tmp_path: Path) -> None:
     p = Paused(tmp_path, "skip")
-    p.desk.pause.touch()
+    p.pause.touch()
     p.desk.jobs = 1
     with pytest.raises(Skip):
         p.respond(MOVE)
@@ -184,7 +184,7 @@ def test_job_is_folded_when_the_side_says_so(tmp_path: Path) -> None:
 def test_there_is_nothing_to_fold_outside_a_job(tmp_path: Path) -> None:
     """물러나는 중이나 일어나는 중에 접으면 팔이 탑 앞에 남는다: 그때는 이어 가는 것밖에 없다."""
     p = Paused(tmp_path, "skip", "go")
-    p.desk.pause.touch()
+    p.pause.touch()
     p.respond(Line.model_construct(to=None))
     assert len(p.sent) == 1 and "skip" not in p.desk.asked[0]["words"]
 

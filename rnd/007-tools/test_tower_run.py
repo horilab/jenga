@@ -17,6 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
 from real_hand import HOLDS  # pyright: ignore[reportMissingImports]
 from test_tower_look import NAMES  # pyright: ignore[reportMissingImports]
 from test_tower_place import RULES, P  # pyright: ignore[reportMissingImports]
@@ -180,7 +181,7 @@ def switched_off(bot: Any, hand: str | None = None, pending: Any = None) -> list
     g: Any = QuickGame(P, RULES, Reach.from_names(NAMES))
     g.hand, g.pending = hand, pending
     said: list[str] = []
-    tool: Any = Space(on=False, holding=False, note=said.append, bot=bot, robot=bot)
+    tool: Any = Space(on=False, holding=False, note=said.append, bot=bot, robot=bot, desk=Desk())
     tool.waiting, tool.stopping = lambda: False, lambda: True
     tool.gripped = lambda: "블록" if bot.holding else None
     play = pt.Play(g, tool, lambda steps: run(steps, bot.answer))
@@ -255,15 +256,16 @@ class Hunt(pt.Play):
     """둘러보기와 빼기만 하는 판: 장마다 보이는 나온 블록(sights)을 차례로 준다."""
 
     def __init__(self, sights: list[list[tuple[int, int, int]]]) -> None:
-        self.gone: set[tuple[int, int]] = set()
+        self.taken: set[tuple[int, int]] = set()
         self.looks: list[bool] = []
         self.pulled: list[tuple[int, int, int]] = []
         g: Any = Space(
             hunting=True,
             ready_blocks=lambda: sights[len(self.looks) - 1],
-            believed=lambda k: None if k in self.gone else 1,
+            believed=lambda k: None if k in self.taken else 1,
         )
-        super().__init__(g, Space(note=lambda _: None), lambda steps: None)  # type: ignore[arg-type]
+        tool: Any = Space(note=lambda _: None, desk=Desk())
+        super().__init__(g, tool, lambda steps: None)
 
     def look(self) -> None:
         self.looks.append(self.g.hunting)
@@ -273,7 +275,7 @@ class Hunt(pt.Play):
 
     def pull_left(self, block: tuple[int, int, int]) -> bool:
         self.pulled.append(block)
-        self.gone.add(block[:2])
+        self.taken.add(block[:2])
         return True
 
     def tool_turn(self, tries: int, need: int = 1) -> bool:
@@ -325,7 +327,7 @@ class Bench(pt.Play):
     def __init__(self, ends: dict[tuple[int, int], list[tuple[str, float]]]) -> None:
         self.ends = {k: list(v) for k, v in ends.items()}
         self.outs = {k: 0.0 for k in ends}
-        self.gone: set[tuple[int, int]] = set()
+        self.taken: set[tuple[int, int]] = set()
         """뺀 블록"""
         self.log: list[str] = []
         self.checked: list[tuple[int, int]] = []
@@ -338,7 +340,7 @@ class Bench(pt.Play):
             engine=Space(attempts_left=lambda turn: 3),
             secure=self.secure,
             out_mm=lambda layer, index, sign: self.outs[(layer, index)],
-            believed=lambda key: None if key in self.gone else 1,
+            believed=lambda key: None if key in self.taken else 1,
             still_holding=lambda: None,
             ready_blocks=lambda: [(*k, 1) for k, out in self.outs.items() if out >= 32.0],
         )
@@ -355,6 +357,7 @@ class Bench(pt.Play):
             give_back=self.give_back,
             push=self.push,
             waiting=lambda: self.waits,
+            desk=Desk(),
         )
         super().__init__(g, tool, lambda steps: None)
 
@@ -389,7 +392,7 @@ class Bench(pt.Play):
     def take_out(self, name: str) -> bool:
         assert self.g.pending is not None
         self.log.append(f"빼기 {self.g.pending[0]}")
-        self.gone.add(self.g.pending[:2])
+        self.taken.add(self.g.pending[:2])
         return True
 
 
@@ -515,6 +518,111 @@ def test_first_look_that_failed_is_tried_once_more(broken: int, pushes: int) -> 
     play = Blink({(12, 0): [("out", 38.0)]})
     play.play(tries=1, blocks=1)
     assert play.result.tries == pushes
+
+
+class Whole(Bench):
+    """처음부터 끝까지 두는 판: 둘러보기는 blinks번 뒤부터 되고, 다 민 블록은 늘 빠져 놓인다."""
+
+    def __init__(
+        self,
+        ends: dict[tuple[int, int], list[tuple[str, float]]],
+        script: list[str] | None = None,
+        blinks: int = 0,
+    ) -> None:
+        super().__init__(ends)
+        self.tool.desk.script.extend(script or [])
+        self.blinks = blinks
+
+    @property
+    def asked(self) -> list[str]:
+        return [row["what"] for row in self.tool.desk.asked]
+
+    def start_over(self) -> None:
+        tool: Any = self.tool
+        g: Any = self.g
+        tool.away, tool.nudges, tool.grabs = set(), {}, {}
+        g.fit_poses, g.p, g.grab_blocked = lambda tower: None, Space(tower=None), set()
+        super().start_over()
+
+    def look(self) -> None:
+        if self.blinks:
+            self.blinks -= 1
+            raise RuntimeError("장을 못 받았다")
+        self.log.append("둘러봄")
+        self.clean = True
+
+    def new_turn(self) -> None:
+        pass
+
+    def pull_left(self, block: tuple[int, int, int]) -> bool:
+        self.g.pending = block
+        return self.take_out(f"{block[0]}층 {block[1]:+d}")
+
+    def take_out(self, name: str) -> bool:
+        key = self.g.pending[:2]  # type: ignore[index]
+        super().take_out(name)
+        self.outs[key], self.clean = 0.0, False
+        self.result.placed.append(name)
+        return True
+
+
+def test_run_goes_on_to_the_last_block_with_two_pushes_for_each_hand_over() -> None:
+    """저녁에는 목표 하나로 끝내지 않는다: 밀 수 있는 블록이 있는 한 이어 간다. 도구는 두 블록마다 한 번 건네받는다."""
+    play = Whole({(k, 0): [("out", 38.0)] for k in (12, 11, 10)})
+    play.play(tries=99, blocks=99)
+    pushed = [w for w in play.log if w not in ("둘러봄",) and "받음" not in w]
+    assert pushed == [
+        *("밀기 12", "밀기 11", "돌려줌", "빼기 12", "빼기 11"),
+        *("밀기 10", "돌려줌", "빼기 10"),
+    ]
+    assert len(play.asked) == 1 and "밀 수 있는 블록이 없다" in play.asked[0]
+
+
+def test_side_may_send_the_run_on_when_it_would_end() -> None:
+    """민 블록이 다 빡빡하면 더 밀 것이 없어 판이 끝난다. 곁이 (고친 뒤) 다시 하라고 하면 접은 블록까지 다시 해 본다."""
+    play = Whole({(12, 0): [("tight", 1.0), ("out", 38.0)]}, ["again"])
+    play.play(tries=99, blocks=99)
+    assert [w for w in play.log if "밀기" in w or "빼기" in w] == ["밀기 12", "밀기 12", "빼기 12"]
+    assert len(play.asked) == 2, "둘째에는 답이 없어 끝난다"
+
+
+def test_run_that_has_used_its_tries_ends_without_a_question() -> None:
+    play = Whole({(k, 0): [("tight", 1.0)] for k in (12, 11, 10)}, ["again"] * 9)
+    play.play(tries=2, blocks=2)
+    assert play.result.tries == 2 and not play.asked
+
+
+@pytest.mark.parametrize(("script", "pushes"), [(["again"], 1), ([], 0)])
+def test_tower_that_was_never_seen_is_asked_about(script: list[str], pushes: int) -> None:
+    play = Whole({(12, 0): [("out", 38.0)]}, script, blinks=pt.LOOKS)
+    play.play(tries=99, blocks=99)
+    assert play.result.tries == pushes and "탑을" in play.asked[0]
+
+
+def test_run_ends_after_the_block_in_hand_when_it_is_the_last() -> None:
+    """사용자가 그만하자고 하면 하던 블록까지만 하고 끝낸다: 묻지 않고, 도구를 또 건네받지 않는다."""
+    play = Whole({(k, 0): [("out", 38.0)] for k in (12, 11, 10)})
+    play.last = lambda: bool(play.result.placed)
+    play.play(tries=99, blocks=99)
+    assert play.result.placed == ["12층 +0"] and not play.asked
+    assert play.log[-1] == "빼기 12"
+
+
+def test_block_the_side_gave_up_is_not_touched_again() -> None:
+    """끼어들어 접으라고 한 블록: 나온 만큼 나와 있어도 다시 밀지도 빼지도 않고, 다음 블록으로 간다."""
+
+    class Folded(Whole):
+        def push(self, g: Any, layer: int, index: int, sign: int) -> pt.Attempt:
+            assert self.tool.desk.jobs == 1
+            a = super().push(g, layer, index, sign)
+            if layer == 12:
+                raise Skip("곁에서 접으라고 했다")
+            return a
+
+    play = Folded({(12, 0): [("blocked", 33.0)] * 3, (11, 0): [("out", 38.0)]})
+    play.play(tries=99, blocks=99)
+    assert [w for w in play.log if "밀기" in w or "빼기" in w] == ["밀기 12", "밀기 11", "빼기 11"]
+    assert play.carried == {(12, 0)} and play.tool.desk.jobs == 0
 
 
 def test_push_cut_short_is_tried_once_more_after_the_others() -> None:

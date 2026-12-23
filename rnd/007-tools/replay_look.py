@@ -93,7 +93,7 @@ def play_of(
     run(g.accept(seen), answer)
     tool = pt.ToolArm.__new__(pt.ToolArm)
     tool.table = json.loads((HERE / "tool_poses.json").read_text(encoding="utf-8"))["poses"]
-    play = pt.Play(g, tool, lambda steps: run(steps, answer))
+    play = pt.Play(g, tool, lambda steps: run(steps, answer))  # type: ignore[arg-type]
     play.new_turn()
     return g, play
 

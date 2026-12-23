@@ -464,6 +464,7 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
         half=HALF,
         bare_us=20000.0,
         world=None,
+        shift=np.zeros(3),
     )
     vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
     slots = [

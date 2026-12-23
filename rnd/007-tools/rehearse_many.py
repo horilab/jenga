@@ -164,7 +164,8 @@ def summary(text: str) -> list[str]:
     for line in text.splitlines():
         said = line.split("[push-tower] ", 1)[-1]
         if re.search(
-            r"결과:|멈춤:|이어서 한다|고장 넣음|떨어뜨렸다|떨어졌다|부딪힘|팔이 선 채|\[판 \d", said
+            r"결과:|멈춤:|이어서 한다|고장 넣음|떨어뜨렸다|떨어졌다|부딪힘|팔이 선 채|정해 주세요|정함|\[판 \d",
+            said,
         ):
             out.append(said.removeprefix("[turns] ")[:420])
     return out or ["결과가 없다 (판이 끝까지 가지 못했다)"]

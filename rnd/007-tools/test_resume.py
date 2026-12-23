@@ -697,6 +697,46 @@ def test_arm_that_keeps_stopping_ends_the_run(tmp_path: Path) -> None:
     s.body.trips = set(range(2, 99))
     with pytest.raises(Stopped):
         plays(s, lambda k: s.bot.answer(PathTo(to=Named(name="x"))))
+    assert len(s.tool.desk.asked) == 1
+
+
+def test_arm_that_keeps_stopping_goes_on_when_the_side_says_so(tmp_path: Path) -> None:
+    s = Stage(Body(), tmp_path / "a")
+    s.tool.desk.script.extend(["again", "again"])
+    done: list[int] = []
+
+    def do(k: int) -> None:
+        if k <= pt.RISES + 2:
+            s.body.trips.add(s.body.moves + 1)
+        s.bot.answer(PathTo(to=Named(name="x")))
+        done.append(k)
+
+    plays(s, do)
+    assert done == [pt.RISES + 3] and len(s.tool.desk.asked) == 2
+
+
+@pytest.mark.parametrize("script", [["again"], []])
+def test_mistake_in_the_code_does_not_end_the_run_when_the_side_goes_on(
+    tmp_path: Path, script: list[str]
+) -> None:
+    """예상하지 못한 틀림도 판을 끝내기 전에 묻는다: 곁이 그 자리에서 고치고 이어 간다. 답이 없으면 전처럼 끝난다."""
+    s = Stage(Body(), tmp_path / "a")
+    s.tool.desk.script.extend(script)
+    seen: list[bool] = []
+
+    def do(k: int) -> None:
+        seen.append(s.play.clean)
+        s.play.clean = True
+        if k == 1:
+            raise ValueError("셈이 틀어졌다")
+
+    if script:
+        plays(s, do)
+        assert seen == [False, False] and s.body.phase == "ready"
+        assert any("셈이 틀어졌다" in t for t in s.play.result.trouble)
+    else:
+        with pytest.raises(ValueError, match="틀어졌다"):
+            plays(s, do)
 
 
 def test_arm_that_stopped_is_put_to_rest_after_the_person_frees_it(tmp_path: Path) -> None:

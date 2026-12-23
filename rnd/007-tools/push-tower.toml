@@ -70,9 +70,16 @@ start_timeout_s = 180.0
 #   go     시작한다. 끊긴 앞 판이 있으면 그 자리에서 잇는다
 #   fresh  처음부터 한다 (탑을 새로 쌓았거나 옮겼을 때)
 #   stop   그만둔다. 도는 중에 만들어도 듣는다: 쥔 것을 사람에게 건네고 쉬러 간다
+# 도는 중에 만드는 파일
+#   last   하던 블록까지만 하고 끝낸다
+#   pause  다음 움직임 앞에서 서서 곁(Claude)에 묻는다
+#
+# --tries, --blocks: 되는 데까지 이어 간다 (2026-12-23). 그만할 때는 사용자가 정한다
+# --ask-s: 막힌 자리에서 사진을 그려 두고 "정해 주세요 NN"이라 말한 뒤 곁의 답을 이만큼 기다린다 [s] (desk.py). 답은 판 폴더의
+# tool/ask/NN.txt에 한 낱말(과 값)로 쓴다. 답이 없으면 로봇이 정한 대로 간다
 #
 # stop_timeout_s: 끄라는 말을 듣고도 쥔 도구나 블록을 사람에게 건네고 팔을 쉬러 보낸다. 그 전에 끄면 팔이 토크를 켠 채 서 있다
 [[process]]
 name = "push-tower"
-cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--gate", "--tries", "5", "--blocks", "2"]
+cmd = ["python", "-X", "utf8", "build/wt/007-tools/rnd/007-tools/push_tower.py", "--gate", "--tries", "99", "--blocks", "99", "--ask-s", "60"]
 stop_timeout_s = 300.0

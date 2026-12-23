@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as Space
@@ -19,7 +20,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_aim as ta  # pyright: ignore[reportMissingImports]
+import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
+from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, Steps, run
 from horilab_robot import (
@@ -738,6 +742,10 @@ class Arm:
                 temp_warn_c=60.0,
                 temp_rest_c=70.0,
             )
+        if isinstance(q, Lock):
+            return Locked(t_ms=0)
+        if isinstance(q, WaitUnlock):
+            return Unlocked(t_ms=0)
         return Done()
 
 
@@ -746,8 +754,12 @@ class Notes:
 
     on = holding = False
 
-    def __init__(self, bot: Any = None) -> None:
+    def __init__(self, bot: Any = None, *script: str) -> None:
         self.bot = bot
+        self.desk = Desk(script=script)
+        self.shift = np.zeros(3)
+        self.grabs = Counter[tuple[int, int]]()
+        self.target: Any = None
 
     def note(self, text: str) -> None:
         pass
@@ -817,10 +829,6 @@ class Sticky(Arm):
             return Moved(tcp=q.to)
         if isinstance(q, Chain):
             return Checked(passed=True, steps=[StepChecked(ok=True)] * len(q.steps))
-        if isinstance(q, Lock):
-            return Locked(t_ms=0)
-        if isinstance(q, WaitUnlock):
-            return Unlocked(t_ms=0)
         if isinstance(q, Grip) and q.action == "release":
             self.touching = False
         self.log.pop()
@@ -925,6 +933,146 @@ def test_block_that_was_laid_counts_though_the_way_back_is_blocked() -> None:
     assert isinstance(arm.log[-1], PathTo)  # 물러나 대기 자세로 갔다
 
 
+# ---- 빼기와 놓기가 막혔을 때 곁에 묻기 ----
+
+
+class Hard(tp.ToolGame):
+    """물기는 misses번 헛물고, 놓기는 stuck번 막히는 게임. 물 때마다 그때의 옮길 양을 적는다."""
+
+    misses = stuck = 0
+    tool: Any = None
+
+    def extract(self) -> Steps[None]:
+        self.shifts = [*getattr(self, "shifts", []), self.tool.shift.tolist()]
+        if self.misses:
+            self.misses -= 1
+            self.pending = None
+        else:
+            assert self.pending is not None
+            self.engine.touch(self.turn, self.pending[:2], self.state)
+            self.took(self.pending[:2])
+        yield from ()
+
+    def place(self) -> Steps[bool]:
+        yield from ()
+        assert self.report.result is None, "앞의 놓기가 남긴 끝을 지우고 다시 놓는다"
+        if self.stuck:
+            self.stuck -= 1
+            self.lose("robot", "no_place")
+        else:
+            self.hand = None
+            self.move.placed = (14, 1, 1)
+        return True
+
+
+def hard(misses: int = 0, stuck: int = 0, *script: str) -> tuple[pt.Play, Hard, Notes]:
+    g = Hard(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+    g.state, g.misses, g.stuck = g.leveled(g.state), misses, stuck
+    arm = Arm()
+    tool = g.tool = Notes(arm, *script)
+    tool.grabs[(11, 0)] = 2
+    play = pt.Play(g, tool, lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    play.new_turn()
+    g.pending = (11, 0, 1)
+    return play, g, tool
+
+
+@pytest.mark.parametrize(
+    ("script", "shifts"),
+    [
+        (["again"], [[0.0] * 3] * 3),
+        (["nudge 3 0 -2"], [[0.0] * 3, [0.0] * 3, [3.0, 0.0, -2.0]]),
+    ],
+)
+def test_side_may_send_the_fingers_once_more(script: list[str], shifts: list[list[float]]) -> None:
+    """두 깊이로 다 헛물면 블록을 접었다. 사진을 본 곁이 다시 물게 하거나 옮길 양을 주면 그만큼 옮겨 문다."""
+    play, g, tool = hard(2, 0, *script)
+    assert play.take_out("11층 +0")
+    assert g.shifts == shifts and tool.grabs[(11, 0)] == 0, "다시 잰 뒤에 문다"
+    assert len(tool.desk.asked) == 1 and not tool.shift.any() and tool.target is None
+
+
+def test_shift_is_not_carried_to_the_next_block() -> None:
+    """옮길 양은 그 블록에만 쓴다: 옮겨 물다 도중에 접어도 다음 블록은 잰 자리로 문다."""
+    play, g, tool = hard(2, 0, "nudge 3 0 0")
+    whole = g.extract
+
+    def cut() -> Steps[None]:
+        yield from whole()
+        if tool.shift.any():
+            raise Skip("곁에서 접으라고 했다")
+
+    g.extract = cut  # type: ignore[method-assign]
+    with pytest.raises(Skip):
+        play.take_out("11층 +0")
+    play.new_turn()
+    g.pending, g.hand = (10, 0, 1), None
+    assert play.take_out("10층 +0") and g.shifts[-1] == [0.0, 0.0, 0.0]
+
+
+def test_block_is_left_when_the_side_does_not_answer() -> None:
+    play, g, tool = hard(9)
+    assert play.take_out("11층 +0") is False
+    assert len(g.shifts) == len(pt.GRIP_FROM_END_MM) and len(tool.desk.asked) == 1
+
+
+def test_side_may_send_the_block_to_the_top_once_more() -> None:
+    """놓을 길이 다 막히면 블록을 사람에게 건넸다. 곁이 고친 뒤 다시 놓게 할 수 있다: 무는 자리의 값은 그대로 둔다."""
+    play, g, tool = hard(0, 2, "again", "again")
+    assert play.take_out("11층 +0") and play.result.placed == ["11층 +0"]
+    assert len(tool.desk.asked) == 2 and g.hand is None
+    play, g, tool = hard(0, 9)
+    assert play.take_out("11층 +0") is False
+    assert g.hand is None and not play.result.placed and len(tool.desk.asked) == 1
+
+
+def test_pull_that_was_stopped_goes_on_when_the_side_says_so() -> None:
+    """빼다 지킴이에 서면 쥔 블록을 바로 놓았다 (12-13 실물). 헛걸림이면 쥔 채로 이어서 당긴다."""
+    q = GuardedLine.model_construct(to=Pose.from_matrix(np.eye(4)))
+    there = Guarded(tcp=Pose.from_matrix(np.eye(4)), tripped=False)
+    hit = there.model_copy(update={"tripped": True})
+    g: Any = Space(pending=(11, 0, 1), hand=None)
+
+    def pull(script: list[str], replies: list[Guarded]) -> tuple[Any, list[Any], Notes]:
+        sent: list[Any] = []
+        tool = Notes(None, *script)
+
+        def answer(asked: Any) -> Any:
+            sent.append(asked)
+            return replies[len(sent) - 1]
+
+        return pt.pulling(answer, g, tool)(q), sent, tool
+
+    done, sent, tool = pull(["go", "go"], [hit, hit, there])
+    assert not done.tripped and sent == [q] * 3 and len(tool.desk.asked) == 2
+    done, sent, tool = pull([], [hit])
+    assert done.tripped and len(sent) == 1 and len(tool.desk.asked) == 1
+    # 내려놓을 때(든 채)와 탑에서 떨어져 있을 때 닿은 것은 묻지 않는다
+    for g.pending, g.hand in (((11, 0, 1), "블록"), (None, None)):
+        done, sent, tool = pull(["go"], [hit])
+        assert done.tripped and not tool.desk.asked
+
+
+def test_shift_the_side_chose_is_added_to_what_was_measured(tmp_path: Path, monkeypatch) -> None:
+    g = game()
+    g.pending = (11, 0, 1)
+    d = g.geom.across(11)
+    near = tn.Near(side_mm=1.0, up_mm=0.0, tool_side_mm=None, tool_up_mm=None, ahead_mm=0.0)
+    off = np.cross((0.0, 0.0, 1.0), d) * 1e-3
+    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(near, off))
+    nothing: Any = None
+    arm = pt.ToolArm(nothing, nothing, nothing, P, {}, tmp_path, lambda: False)
+    arm.shift = np.array([2.0, -1.0, 4.0])
+    tcp = np.eye(4)
+    tcp[:3, 2] = d
+    found = arm.before_grab(g, tcp)
+    assert found is not None
+    axes = np.stack([np.cross((0.0, 0.0, 1.0), d), (0.0, 0.0, 1.0), d])
+    assert axes @ found * 1e3 == pytest.approx([3.0, -1.0, 4.0])
+    assert arm.target is not None and arm.target[1] == (11, 0)
+    arm.close()
+
+
 @pytest.mark.parametrize("out_mm", [22.0, 38.0, 50.0])
 def test_block_is_pulled_all_the_way_out_however_far_it_was_pushed(out_mm: float) -> None:
     """사람이 22 mm만 밀어 둔 블록도 끝이 탑을 다 벗어난 뒤에 들어 올린다."""
@@ -1001,7 +1149,7 @@ def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> N
             tcp=None, holding=False, temp_c=[None] * 7, temp_warn_c=60.0, temp_rest_c=70.0
         ),
     }
-    stub = Stub(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+    stub: Any = Stub(P, RULES, Reach.from_names([*PLACES, *GRABS]))
     stub.state = stub.leveled(stub.state)
     tool: Any = Tool(Space(held=None))
     play = Play(stub, tool, lambda steps: run(steps, lambda q: replies.get(type(q), Moved())))
@@ -1045,7 +1193,7 @@ def test_rehearsal_human_takes_the_block_that_has_no_place() -> None:
     )
     g.hand = "블록"
     arm: Any = Notes(Space(held="블록"))
-    play = pt.Play(g, arm, lambda steps: run(steps, answer))
+    play = pt.Play(g, arm, lambda steps: run(steps, answer))  # type: ignore[arg-type]
     play.run(play.hand_block())
     assert len(world.blocks) == 38
     second = grip(9)
@@ -1110,7 +1258,7 @@ def test_run_is_played_with_the_rules_it_asked_for() -> None:
         assert isinstance(q, WaitUnlock)
         return Unlocked(t_ms=0)
 
-    tool = argparse.Namespace(note=lambda _: None)
+    tool = argparse.Namespace(note=lambda _: None, desk=Desk())
     play = pt.Play(g, tool, lambda steps: run(steps, answer))  # type: ignore[arg-type]
     play.one = lambda name, do: None  # type: ignore[method-assign] (탑을 못 봤다: 판이 바로 끝난다)
     play.play(tries=5, blocks=2)

@@ -115,7 +115,9 @@ def draw(
         look = T_cam[:3, 2] * (1.0, 1.0, 0.0)
         axis = max((blocks[key][:3, a] * s for a in (0, 1) for s in (1.0, -1.0)), key=look.dot)
         for way, name in ((np.cross(UP, axis), "side+"), (UP, "up+")):
-            ends = pixels(np.array([c + off_m + way * mm * 1e-3 for mm in (0.0, *RULER_MM)]), K, T_cam)
+            ends = pixels(
+                np.array([c + off_m + way * mm * 1e-3 for mm in (0.0, *RULER_MM)]), K, T_cam
+            )
             if ends is None:
                 continue
             a, half, b = (tuple(int(v) for v in np.rint(p)) for p in ends)
@@ -123,7 +125,9 @@ def draw(
             cv2.circle(out, half, 3, BLUE, -1)
             cv2.putText(out, name, (b[0] + 4, b[1] - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, BLUE, 1)
     if tip is not None:
-        line = pixels(np.array([tip[:3, 3] + tip[:3, 2] * mm * 1e-3 for mm in (-20, 0, 20)]), K, T_cam)
+        line = pixels(
+            np.array([tip[:3, 3] + tip[:3, 2] * mm * 1e-3 for mm in (-20, 0, 20)]), K, T_cam
+        )
         if line is not None:
             a, at, b = (tuple(int(v) for v in np.rint(p)) for p in line)
             cv2.line(out, a, b, RED, 1, cv2.LINE_AA)

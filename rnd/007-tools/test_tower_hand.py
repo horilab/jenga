@@ -22,6 +22,7 @@ from horilab_msgs import Pose, run
 from horilab_robot import (
     Attach,
     Blocked,
+    Detach,
     Done,
     Grip,
     Gripped,
@@ -114,6 +115,8 @@ class Rig:
 
     def tune(self, j6: float) -> bool:
         self.looks.append(len(self.looks) >= self.covered)
+        reader: Any = Space()
+        self.arm.reader = reader if self.looks[-1] else None
         return self.looks[-1]
 
     def asks(self, kind: type) -> list[Any]:
@@ -146,6 +149,30 @@ def test_fingers_do_not_close_before_the_person_holds_the_tool(
     rig.arm.take()
     assert rig.arm.holding and rig.hand.tool == GRIPPED and not rig.hand.drops
     assert len(rig.asks(Lock)) == 6 + 5
+
+
+def test_side_may_say_that_the_tool_is_held(tmp_path: Path, monkeypatch) -> None:
+    """12-22 실물: 문 도구를 세 번 다 "못 잡았다"로 보았다. 사진을 본 곁이 물렸다고 하면 사람을 다시 부르지 않는다. 묻는 때는 잠금을 걸기
+    전이다: 건 잠금은 사람이 눌러야 풀린다."""
+    for word, locks in (("held", 1), ("again", 3)):
+        rig = Rig(tmp_path, monkeypatch, doubts=(1,))
+        rig.arm.desk.script.append(word)
+        when: list[int] = []
+        rig.arm.desk.draw = lambda file, us, rig=rig, when=when: when.append(len(rig.asks(Lock)))
+        rig.arm.take()
+        assert rig.arm.holding and rig.hand.tool == GRIPPED and not rig.hand.drops
+        assert when == [1] and len(rig.asks(Lock)) == locks
+
+
+def test_tool_is_gripped_again_when_the_side_says_so(tmp_path: Path, monkeypatch) -> None:
+    """표식이 하나도 안 보이면 헛물었거나 돌아 물린 것일 수 있다: 곁이 다시 물라고 하면, 사람이 도구를 잡은 뒤에 손가락을 모은다."""
+    rig = Rig(tmp_path, monkeypatch, covered=pt.HAND_TRIES)
+    rig.arm.desk.script.append("again")
+    checked: list[int] = []
+    rig.arm.take(lambda: checked.append(1))
+    assert rig.arm.holding and rig.arm.found is not None and not rig.hand.drops
+    assert [q.reason for q in rig.asks(Lock)] == [pt.PUT_ON, pt.CATCH, pt.PUT_ON]
+    assert len(rig.asks(Attach)) == 2 and len(rig.asks(Detach)) == 1 and checked == [1]
 
 
 def test_camera_that_fails_after_the_grip_does_not_drop_the_tool(
@@ -245,7 +272,8 @@ def test_tool_is_given_back_where_the_arm_stands_when_every_way_is_blocked(
     rig = Rig(tmp_path, monkeypatch)
     rig.arm.take()
     rig.bot.refuse |= {kind: Blocked(Rest(), "막힘") for kind in (PathTo, Line)}
-    play = pt.Play(game(), rig.arm, lambda steps: run(steps, rig.bot.answer))
+    g: Any = game()
+    play = pt.Play(g, rig.arm, lambda steps: run(steps, rig.bot.answer))
     play.return_tool()
     assert not rig.arm.on and not rig.arm.holding
     assert rig.hand.tool == PERSON and not rig.hand.drops

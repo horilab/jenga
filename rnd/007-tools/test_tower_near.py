@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace as Space
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 
@@ -392,6 +393,96 @@ def test_shifted_stroke_that_the_arm_cannot_make_asks_for_another_stand(tmp_path
     b = Bench(tmp_path, (-6.4, 0.0), (0.0, 0.0), blocked=1)
     with pytest.raises(pt.Restand):
         b.centre()
+
+
+# ---- 막힌 자리에서 곁에 묻기 ----
+
+
+@pytest.mark.parametrize(
+    ("script", "asked", "side"),
+    [
+        (["take", "go"], 2, 0.0),
+        (["nudge 16.5", "go"], 2, 0.0),
+        # 옮길 때마다 지금 자리에서 더 옮긴다. 옮긴 뒤에 답이 없으면 민다
+        (["nudge 10 0 0", "nudge 6.5"], 3, 0.0),
+        (["go"], 1, -16.5),
+    ],
+)
+def test_side_decides_where_to_push_when_the_offset_looks_too_large(
+    tmp_path: Path, script: list[str], asked: int, side: float
+) -> None:
+    """잰 어긋남이 커서 못 미는 블록을 접지 않고 묻는다: 잰 만큼, 사진에서 본 만큼, 아니면 그대로."""
+    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0))
+    b.arm.desk.script.extend(script)
+    assert b.centre() is not None
+    assert len(b.arm.desk.asked) == asked
+    assert b.real()[0] == pytest.approx(side, abs=1.6)
+    assert b.real()[2] == pytest.approx(-pt.STAND_MM, abs=1.6)
+    assert b.attempt.nudge_mm is not None and not b.attempt.why
+
+
+def test_place_the_side_chose_is_kept_when_the_arm_has_to_stand_again(tmp_path: Path) -> None:
+    """곁이 정한 자리로 못 밀면 다른 자세로 다시 선다: 거기서 또 재거나 묻지 않는다."""
+    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0), blocked=1)
+    b.arm.desk.script.append("take")
+    with pytest.raises(pt.Restand) as stood_again:
+        b.centre()
+    b.arm.nudge = stood_again.value.nudge
+    b.arm.line(b.frame, -pt.STAND_FAR_MM, b.stand)
+    assert b.centre() is not None
+    assert len(b.arm.desk.asked) == 1 and b.real()[0] == pytest.approx(0.0, abs=1.6)
+
+
+def test_push_goes_on_when_the_side_says_so(tmp_path: Path) -> None:
+    """판단이 틀렸으면 곁이 더 밀게 한다. 그만큼 간 뒤 여전히 그치라고 보면 다시 묻고, 답이 없으면 그친다."""
+    steps = []
+    for k, script in enumerate((["-"], ["more 5", "-"], ["more", "stop"])):
+        b = Laid(tmp_path, (0.0, 0.0, 0.0), drags=True)
+        b.arm.desk.script.extend(script)
+        a = b.arm.push(b.g, *b.KEY, 1)
+        assert a.verdict == "dragged" and len(b.arm.desk.asked) == min(k, 1) + 1
+        assert "더 민다" in b.arm.desk.asked[0]["words"]["more"]
+        steps.append(a.steps)
+    assert steps[1] == steps[0] + 5 and steps[2] == steps[0] + pt.MORE_MM
+
+
+class Lamp(Eyes):
+    """노출만큼 밝은 장을 내는 카메라."""
+
+    def __init__(self, world: ts.ToolWorld, tcp: object) -> None:
+        super().__init__(world, tcp)
+        self.us = 10000.0
+        self.log: list[float] = []
+
+    def exposure(self, us: float, gain: float = 16.0) -> None:
+        self.us = us
+        self.log.append(us)
+
+    def shots(self, count: int, tag: str) -> ts.Shots:
+        s = super().shots(count, tag)
+        light = [np.clip(im * (self.us / 1e4), 0, 255).astype(np.uint8) for im in s.images]
+        return ts.Shots(tuple(light), s.depths, s.K, s.T_cam, s.t_ms)
+
+
+@pytest.mark.parametrize(("us", "tried"), [(45848.0, 1), (1000.0, 1), (1e4, 0)])
+def test_picture_for_the_side_is_not_white_or_black(tmp_path: Path, us: float, tried: int) -> None:
+    """하얗게 날아가거나 캄캄한 장으로 묻지 않는다. 그 뒤의 읽기가 쓰는 노출은 그대로 되돌린다."""
+    b = Bench(tmp_path, (3.0, 0.0), (0.0, 0.0))
+    b.arm.sight = lamp = Lamp(b.world, lambda: b.robot.T)
+    b.arm.expose(us)
+    b.arm.target = (b.blocks, b.key)
+    b.arm.desk.ask("이대로 민다", {"go": "민다"}, "go")
+    assert len(lamp.log) == 1 + 2 * tried and lamp.log[-1] == us == b.arm.exposed_us
+    picture = cv2.imdecode(np.fromfile(tmp_path / "ask" / "01.jpg", np.uint8), cv2.IMREAD_COLOR)
+    assert picture is not None and 100.0 < float(np.percentile(picture, 90)) < 230.0
+
+
+def test_pictures_of_the_push_are_kept_for_the_side(tmp_path: Path) -> None:
+    """묻지 않는 때에도 선 자리와 끝난 자리를 그려 둔다: 곁이 보고 이상하면 끼어든다."""
+    b = Laid(tmp_path, (3.0, 0.0, 0.0))
+    b.arm.push(b.g, *b.KEY, 1)
+    assert len(list(tmp_path.glob("*-stand.jpg"))) == len(list(tmp_path.glob("*-end.jpg"))) == 1
+    assert b.arm.target is None and not b.arm.desk.asked
 
 
 # ---- 위에 놓은 블록 밑에서 밀기 ----
