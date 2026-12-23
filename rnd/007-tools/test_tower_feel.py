@@ -157,6 +157,43 @@ def test_steps_are_wide_where_nothing_can_happen() -> None:
     assert max(widths) == tf.SLIDE_STEP_MM and len(widths) < 20
 
 
+@pytest.mark.parametrize(
+    ("mm", "layer", "want"),
+    [
+        # 11층을 미는 동안 13층은 끝면이, 12층과 10층은 긴 옆면이 보인다. 리허설 w2의 마지막 걸음: 아무것도 끌려가지 않았다
+        ({(13, 0): 0.1, (13, 1): -0.2, (12, 1): -3.1}, 12, 0.0),
+        ({(13, 0): 0.1, (12, 1): 2.5}, 12, 0.0),
+        ({(13, 0): 0.1, (10, 1): -9.6}, 10, 0.0),
+        ({(13, 0): 0.6, (13, 1): -1.5}, 13, 0.0),
+        # 위층이 끌려가면 옆면만 보이는 층도 같이 갔다: 옆면이 달리 읽혀도, 안 읽혀도
+        ({(13, 0): 4.0, (13, 1): 4.4, (12, 1): 2.5}, 12, 4.2),
+        ({(13, 0): 4.0, (13, 1): 4.4}, 12, 4.2),
+        ({(13, 0): 4.0, (13, 1): 4.4, (10, 1): 2.0}, 10, 0.0),
+        # 옆면이라도 흔들림보다 크게 갔으면 잰 대로다
+        ({(13, 0): 0.3, (12, 1): 5.0}, 12, 5.0),
+        ({(10, 1): 4.0}, 10, 4.0),
+    ],
+)
+def test_layer_is_moved_only_by_what_the_depth_can_tell(mm, layer: int, want: float) -> None:
+    """무늬 없는 긴 옆면의 깊이는 가만한 층도 셋에 하나꼴로 1 mm 넘게(-9.6 ~ +2.5 mm) 간 것으로 읽힌다 (리허설의 밀기 130번). 그 값으로
+    믿는 층을 옮겨, 블록을 받칠 층이 8 mm 틀리게 믿어지고 놓은 블록 둘이 떨어졌다 (12-23 w2)."""
+    assert tf.rode_mm(tf.Advances(0.0, mm), 11, layer) == pytest.approx(want)
+
+
+def test_top_layer_goes_with_the_nearest_layer_that_can_be_read() -> None:
+    """10층을 밀면 13층은 긴 옆면만 보인다: 그 밑의 12층이 간 만큼 간다."""
+    adv = tf.Advances(0.0, {(12, 1): 3.6, (13, 0): 0.4})
+    assert tf.rode_mm(adv, 10, 13) == pytest.approx(3.6)
+    assert tf.rode_mm(None, 10, 13) == 0.0
+
+
+def test_blocks_of_a_layer_are_moved_one_by_one() -> None:
+    """끝면은 블록마다 읽힌다. 미는 층의 이웃은 제 끝면이 보인 만큼만 옮긴다."""
+    adv = tf.Advances(0.0, {(13, -1): 1.4, (13, 0): 3.0, (11, 1): 2.0})
+    assert [tf.rode_mm(adv, 11, 13, i) for i in (-1, 0, 1)] == pytest.approx([1.4, 3.0, 2.2])
+    assert [tf.rode_mm(adv, 11, 11, i) for i in (-1, 1)] == pytest.approx([0.0, 2.0])
+
+
 def test_steps_are_narrow_again_when_the_layers_above_move() -> None:
     judge = tf.Judge(tf.PushLimits(goal_mm=38.0))
     for at in range(-3, 12):

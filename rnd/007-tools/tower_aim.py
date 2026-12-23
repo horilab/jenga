@@ -192,6 +192,7 @@ class Aim:
         start: Callable[[str], Pose | None],
         grab: Callable[[F], F | None],
         front: Callable[[F, tn.Carrier, Found | None], Found | None],
+        choose: Callable[[F, tn.Carrier, Found | None], F | None],
     ) -> None:
         self.answer = answer
         self.scene = scene
@@ -202,6 +203,8 @@ class Aim:
         """물 블록 앞(끝점)에 섰을 때 탑이 벗어나 보이는 양 [m]. 못 재면 None이다"""
         self.front = front
         """놓을 탑 앞에 섰을 때 (탑 면의 안쪽, 받칠 층, 앞 자리에서 잰 것)"""
+        self.choose = choose
+        """놓을 탑을 다 보고 난 뒤, 탑이 벗어나 있다고 보고 놓을 양 [m]. 물 때 잰 만큼이라고 보면 None이다"""
         self.off: F = np.zeros(3)
         """지금 자리에서 탑이 믿는 자리보다 벗어나 보이는 양 [m] (셀, 팔 셈의 좌표)"""
 
@@ -212,11 +215,14 @@ class Aim:
         self.answer(shifted(self.scene(), off_m))
 
     def look(self, d: F, under: tn.Carrier, before: Found | None = None) -> Found | None:
-        """놓을 탑 앞에 섰다: 재어 (before와 합쳐) 그 뒤의 움직임을 그만큼 옮긴다. 못 재면 앞에서 잰 것을 그대로 둔다."""
-        found = self.front(d, under, before)
-        if found is not None and found.off is not None:
-            self.set(found.off)
-        return found
+        """놓을 탑 앞에 섰다: 재어 before와 합친다. 다른 곳에서 더 볼 수 있으니 아직 쓰지 않는다."""
+        return self.front(d, under, before)
+
+    def settle(self, d: F, under: tn.Carrier, found: Found | None) -> None:
+        """놓을 탑을 다 봤다: 그 뒤의 움직임을 정한 만큼 옮긴다. 물 때 잰 만큼이라고 보면 그대로다."""
+        off = self.choose(d, under, found)
+        if off is not None:
+            self.set(off)
 
     def approach(self, q: PathTo, name: str) -> object:
         """물기 출발 자세로. 잴 것이면 더 물러난 곳에 서서 재고 끝낸다: 그 뒤의 곧은 길이 거기서 이어진다. 거기 설 길이 없으면 재지 않고

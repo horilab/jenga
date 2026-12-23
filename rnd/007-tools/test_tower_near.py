@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import overlay  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import push_tower as pt  # pyright: ignore[reportMissingImports]
 import tool_sight as ts  # pyright: ignore[reportMissingImports]
+import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
 from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
@@ -263,6 +264,39 @@ def test_layer_that_carries_the_block_is_read_by_its_own_corners(
     assert (None if got is None else (got[0], got[2])) == want
 
 
+@pytest.mark.parametrize(
+    ("others", "want"),
+    [
+        # 리허설 w2: 다른 층은 하나만 읽혔고, 그 층은 믿는 자리가 8 mm 틀렸다. 받칠 층은 바로 읽혔다 (참 3.9)
+        ({12: -4.7}, (3.3, 1)),
+        # 둘이 같이 그렇다면 받칠 층의 모서리를 잘못 읽었을 수 있다
+        ({12: -4.7, 10: -4.1}, (-4.4, 0)),
+        ({12: 1.0, 10: 1.4}, (3.3, 1)),
+    ],
+)
+def test_one_other_layer_does_not_overrule_the_layer_that_carries_the_block(
+    monkeypatch, others: dict[int, float], want: tuple[float, int]
+) -> None:
+    """층 하나의 믿는 자리는 틀려 있을 수 있다. 그 하나로 받칠 층의 읽기를 버리면 놓는 블록이 8 mm 빗나가 떨어진다 (12-23 w2)."""
+    turned = tower()
+    d = turned[(12, 0)][:3, 0]  # 짝수 층은 끝면이 보인다
+    side = np.cross((0.0, 0.0, 1.0), d)
+    under = tn.Carrier({(14, i): turned[(12, i)] for i in (-1, 0, 1)}, -side)
+    T_cam = np.eye(4)
+    T_cam[:3, 3] = np.array([*GEOM.center[:2], 0.25]) - d * 0.16 + side * 0.02
+
+    def read(depth_m, K, T_cam, blocks, half_m, d, far=False):
+        if blocks is not under.blocks:
+            return dict(others), {k: 1.0 for k in others}
+        return ({}, {}) if far else ({14: 3.3}, {14: 1.0})
+
+    monkeypatch.setattr(tn, "edge_offsets", read)
+    blank = np.zeros((720, 1280), np.float32)
+    near = tn.look(blank, blank.astype(np.uint8), K, T_cam, turned, HALF, d, 11, under=under)
+    assert near.side_mm is not None
+    assert (near.side_mm, near.grade) == (pytest.approx(want[0]), want[1])
+
+
 def test_what_was_not_read_keeps_the_nudge_learned_before() -> None:
     now = np.array([4.0, -1.0, 2.0])
     near = tn.Near(side_mm=None, up_mm=-2.0, tool_side_mm=1.0, tool_up_mm=0.5, ahead_mm=None)
@@ -320,6 +354,7 @@ class Bench:
         bot: Any = self.robot
         self.arm = pt.ToolArm(bot, bot, eyes, P, {}, tmp_path, lambda: False, world=self.world)
         self.arm.on = self.arm.holding = self.arm.tuned = True
+        self.arm.proven = {"밀기"}
         self.stand = pt.Stand([0.0] * 6, 1, 0.0, goal + 6.0)
         self.attempt = pt.Attempt(key[0], key[1], 1, "go", goal_mm=goal, room_mm=goal + 6.0)
         self.closest = -math.inf
@@ -447,6 +482,26 @@ def test_side_is_asked_where_to_push_when_the_tower_cannot_be_read(
     assert first["default"] == "go" and "take" not in first["words"]
     if side is not None:
         assert b.real() == pytest.approx((side, 0.0, -pt.STAND_MM), abs=0.3)
+
+
+@pytest.mark.parametrize(
+    ("script", "again"), [(["-"], False), (["go"], False), (["nudge 1 0 0", "go"], True)]
+)
+def test_first_place_to_push_is_shown_before_the_tool_touches(
+    tmp_path: Path, script: list[str], again: bool
+) -> None:
+    """가까이서 재기는 실물에서 돌아 본 적이 없다. 처음 맞춰 선 자리는 닿기 전에 그림으로 보이고, 고쳐 주지 않으면 그 뒤로는 묻지 않는다."""
+    b = Bench(tmp_path, (-6.4, 2.0), (0.0, 0.0))
+    b.arm.proven.clear()
+    b.arm.desk.script.extend(script)
+    assert b.centre() is not None
+    first, asked = b.arm.desk.asked[0], len(b.arm.desk.asked)
+    assert first["default"] == "go" and "처음" in first["what"] and b.closest < 0.0
+    assert asked == len(script)
+    b.arm.decided = None
+    b.arm.line(b.frame, -pt.STAND_FAR_MM, b.stand)
+    assert b.centre() is not None
+    assert len(b.arm.desk.asked) == asked + again
 
 
 def test_place_the_side_chose_is_kept_when_the_arm_has_to_stand_again(tmp_path: Path) -> None:
@@ -633,6 +688,7 @@ class Laid:
             bot, bot, eyes, real, {}, tmp_path, lambda: False, world=self.world
         )
         arm.on = arm.holding = arm.tuned = True
+        arm.proven = {"밀기"}
 
         def stands(frame, *_: Any, far: float = pt.STAND_FAR_MM, **__: Any):
             self.robot.T = pt.tool_pose(arm.aimed(frame), -far, 1, P.block.length)
@@ -684,6 +740,20 @@ def test_tool_backs_out_as_far_as_it_can_when_the_wall_is_behind(tmp_path: Path,
     b.arm.line(b.frame, 40.0, b.stand)
     b.arm.back_out(b.frame, b.stand, pt.STAND_FAR_MM)
     assert -room - 1.0 <= b.arm.tip_at(b.frame)[0] <= -pt.STAND_MM + 1.0
+
+
+def test_noise_of_the_plain_sides_does_not_move_the_tower(tmp_path: Path) -> None:
+    """탑이 가만한데 옆면의 깊이만 흔들렸으면, 민 블록 말고는 믿는 자리가 그대로다: 위에 놓은 블록도."""
+    b = Laid(tmp_path, (0.0, 0.0, 0.0))
+    before = [t.pose.to_matrix() for t in [*b.g.state.slots, *b.g.state.top]]
+    a = pt.Attempt(*b.KEY, 1, "out", block_mm=40.0)
+    adv = tf.Advances(0.0, {(12, 0): 8.0, (12, 1): 0.2, (13, 0): -2.9, (11, 1): -9.6, (13, 1): 2.4})
+    b.arm.believe(b.g, b.KEY, 1, b.frame[:3, 0], a, adv)
+    gone = [
+        np.round((now.pose.to_matrix()[:3, 3] - T[:3, 3]) @ b.frame[:3, 0] * 1e3, 1)
+        for T, now in zip(before, [*b.g.state.slots, *b.g.state.top], strict=True)
+    ]
+    assert gone == [40.0 if k == b.KEY else 0.0 for k in [*b.keys, None, None]]
 
 
 def test_blocks_laid_on_top_ride_along_with_the_dragged_layers(tmp_path: Path) -> None:

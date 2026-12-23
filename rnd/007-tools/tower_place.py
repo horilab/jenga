@@ -346,8 +346,10 @@ class ToolGame(_Game):
     aim: Callable[[F, Carrier, Found | None], Found | None] = staticmethod(
         lambda d, under, before: None
     )
-    """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 재어 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim.Aim.look`): (도구가 보는 탑 면의
-    안쪽, 블록을 받칠 층, 앞 자리에서 잰 것)"""
+    """탑 앞에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양을 잰다 (`tower_aim.Aim.look`): (도구가 보는 탑 면의 안쪽, 블록을 받칠 층, 앞 자리에서
+    잰 것)"""
+    aimed: Callable[[F, Carrier, Found | None], None] = staticmethod(lambda d, under, found: None)
+    """다 보고 난 뒤 한 번: 탑이 얼마나 벗어나 있다고 볼지 정해, 그 뒤의 움직임을 그만큼 옮긴다 (`tower_aim.Aim.settle`)"""
     nearly = True
     """거짓이면 놓기 전에 재러 서지 않는다"""
     shallow = False
@@ -691,6 +693,7 @@ class ToolGame(_Game):
                 if sure and stuck is not None:
                     raise Blocked(stuck.during, f"탑을 재러 설 곳이 없다 ({stuck})")
                 return False
+            self.aimed(d, under, found)
             # 곧장 가고, 먼저 놓은 블록에 가까우면 위로 올린 다음 간다: 그때 든 블록은 17 mm 위를 지나고, 가까운 것은 그리퍼뿐이다
             why = ""
             for path, mm in (

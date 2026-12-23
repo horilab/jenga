@@ -152,6 +152,36 @@ def advances(
     return Advances(base, {k: v - base for k, v in moved.items()}, pushed)
 
 
+MOVED_MM = 1.0
+"""믿는 자리를 고칠 만큼 간 것: 끝면이 보이는 층. 가만한 층에서 이만큼 읽힌 것은 2 % 안쪽이다 (리허설의 밀기 130번)"""
+SIDE_MOVED_MM = 3.0
+"""긴 옆면만 보이는 층. 무늬가 없어 가만한 층도 33 ~ 45 %가 1 mm 넘게 읽힌다 (가장 크게 +2.5, -9.6 mm)"""
+
+
+def rode_mm(adv: Advances | None, pushed: int, layer: int, index: int | None = None) -> float:
+    """pushed층을 미는 동안 layer층(의 index 블록)이 d 쪽으로 끌려간 양 [mm]: 믿는 탑을 이만큼 옮긴다.
+
+    끝면이 보이는 층(pushed와 홀짝이 같다)은 잰 대로 믿는다. 긴 옆면만 보이는 층은 끝면이 보이는 가까운 위층과 같이 갔다고
+    보고, 제 값은 크게 갔을 때만 쓴다. 미는 쪽과 거꾸로 간 값은 버린다: 밀어서 그럴 수 없다."""
+    if adv is None or layer < pushed - 1:
+        return 0.0
+    ends = (layer - pushed) % 2 == 0
+    own = adv.layer(layer)
+    if ends and index is not None:
+        own = adv.mm.get((layer, index), own if layer != pushed else None)
+    if ends and own is not None:
+        return own if own >= MOVED_MM else 0.0
+    if not ends and own is not None and own >= SIDE_MOVED_MM:
+        return own
+    if layer <= pushed:
+        return 0.0
+    read = {k for k, _ in adv.mm if k > pushed and (k - pushed) % 2 == 0}
+    if not read:
+        return 0.0
+    mm = adv.layer(min(read, key=lambda k: abs(k - layer)))
+    return mm if mm is not None and mm >= MOVED_MM else 0.0
+
+
 # ---- 걸음마다의 판단 ----
 
 CLOSE_MM = 3.0

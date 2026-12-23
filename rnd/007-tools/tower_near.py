@@ -165,7 +165,9 @@ def look(
     forward, _ = _settle(ahead, layer, grooved, under is not None)
     grade = 0
     if under is not None:
-        carried = carrier_offset(depth_m, K, T_cam, under, half_m, d, side)
+        # 층 하나로 받칠 층의 읽기를 막지 않는다: 그 층의 믿는 자리가 틀렸을 수 있다 (리허설 w2: 8 mm)
+        rest = side if layers >= MIN_LAYERS else None
+        carried = carrier_offset(depth_m, K, T_cam, under, half_m, d, rest)
         if carried is not None:
             side, forward, grade = carried
     ends = sum(k in grooved and abs(k - layer) <= NEAR_LAYERS for k in edges)
@@ -354,8 +356,8 @@ def carrier_offset(
     side_mm: float | None,
 ) -> tuple[float, float, int] | None:
     """든 블록을 받칠 층 하나로 잰 (옆, 앞뒤) [mm]과 그 정도(`Near.grade`). 두 모서리가 제 폭만큼 떨어져 읽혔으면 둘의 가운데다. 하나만 읽혔거나,
-    폭이 다르거나, 따로 놓인 블록들이면 문 끝이 나갈 쪽 모서리를 먼저 쓴다. 그때는 탑의 다른 층들에서 잰 옆(side_mm)과 APART_MM 안이어야
-    한다. 어느 것이 맞는지 모르면 None이다."""
+    폭이 다르거나, 따로 놓인 블록들이면 문 끝이 나갈 쪽 모서리를 먼저 쓴다. 그때는 탑의 다른 층 둘 넘게에서 잰 옆(side_mm)과 APART_MM
+    안이어야 한다. 어느 것이 맞는지 모르면 None이다."""
     side = np.cross(UP, d)
     faces = _front(under.blocks, half_m, d, side)
     out = math.copysign(1.0, float(under.grip @ side))

@@ -261,12 +261,15 @@ def found(off, side: float | None = 1.0, ahead: float | None = 1.0, ends=2) -> t
 
 
 def aim(
-    grab=lambda tcp: OFF, front=lambda d, under, before: found(OFF), start=lambda name: STAND
+    grab=lambda tcp: OFF,
+    front=lambda d, under, before: found(OFF),
+    start=lambda name: STAND,
+    choose=lambda d, under, seen: None if seen is None else seen.off,
 ) -> tuple[ta.Aim, Robot]:
     robot = Robot()
     boxes = {"jenga/탑/01/0": Box(pose=at(1.0, 2.0, 3.0), size_mm=[75.0, 25.0, 18.0])}
     scene = SceneSet(group="jenga/탑", boxes=boxes)
-    return ta.Aim(robot, lambda: scene, start, grab, front), robot
+    return ta.Aim(robot, lambda: scene, start, grab, front, choose), robot
 
 
 def go(name: str) -> PathTo:
@@ -329,7 +332,9 @@ def test_nothing_measured_means_going_where_it_was_computed() -> None:
     a(go(GRAB))
     assert not any(isinstance(q, SceneSet) for q in robot.asked) and (a.off == 0.0).all()
     n = len(robot.asked)
-    assert a.look(UP, UNDER) is None and len(robot.asked) == n
+    assert a.look(UP, UNDER) is None
+    a.settle(UP, UNDER, None)
+    assert len(robot.asked) == n
 
 
 def test_measuring_place_is_where_the_arm_goes_first() -> None:
@@ -366,12 +371,26 @@ def test_measuring_before_putting_down_replaces_the_one_from_the_grab() -> None:
     new = np.array([-1.0, 2.0, 0.0]) * 1e-3
     a, robot = aim(front=lambda d, under, before: found(new))
     a(go(GRAB))
-    assert a.look(UP, UNDER) is not None and a.off == pytest.approx(new)
-    assert isinstance(robot.asked[-1], SceneSet)
+    a.settle(UP, UNDER, a.look(UP, UNDER))
+    assert a.off == pytest.approx(new) and isinstance(robot.asked[-1], SceneSet)
     # 벗어났지만 얼마나인지 모르면 앞에서 잰 것을 그대로 둔다
     a.front = lambda d, under, before: found(None)
     n = len(robot.asked)
-    assert a.look(UP, UNDER) is not None and a.off == pytest.approx(new) and len(robot.asked) == n
+    a.settle(UP, UNDER, a.look(UP, UNDER))
+    assert a.off == pytest.approx(new) and len(robot.asked) == n
+
+
+def test_reading_before_putting_down_is_not_used_until_it_is_chosen() -> None:
+    """두 곳에서 다 본 뒤에 정한다. 먼저 본 곳에서 반만 읽은 값으로 곧바로 옮기면, 곁이 물 때 잰 만큼(`go`)이라고 답해도 그 값이 남는다."""
+    half = np.array([0.0, 6.0, 0.0]) * 1e-3
+    a, robot = aim(front=lambda d, under, before: found(half), choose=lambda d, under, seen: None)
+    a(go(GRAB))
+    n = len(robot.asked)
+    first = a.look(UP, UNDER)
+    second = a.look(UP, UNDER, first)
+    assert second is not None and a.off == pytest.approx(OFF) and len(robot.asked) == n
+    a.settle(UP, UNDER, second)
+    assert a.off == pytest.approx(OFF) and len(robot.asked) == n
 
 
 # ---- 모아서 정하기 ----
@@ -476,7 +495,7 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
         shift=np.zeros(3),
         tower_off=np.zeros(3),
         desk=Desk(),
-        unseen=set(),
+        proven={"물기", "놓기"},
     )
     vars(arm).update(settle=eye.settle, expose=eye.expose, note=eye.note, sight=eye)
     vars(arm).update(robot_tcp=lambda: tcp)
@@ -587,7 +606,7 @@ def test_side_is_shown_where_the_tower_seems_to_be_however_far_it_is(
     assert arm.before_grab(g, tcp) is None
     arm.desk.script.append("take")
     off = arm.before_grab(g, tcp)
-    assert [row["default"] for row in arm.desk.asked] == ["look", "go", "go"]
+    assert [row["default"] for row in arm.desk.asked] == ["tour", "go", "go"]
     for seen in (*drawn, axes @ off * 1e3):
         assert seen == pytest.approx(away, abs=1.8)
 
@@ -606,7 +625,7 @@ def test_side_is_asked_at_every_block_when_the_tower_cannot_be_read() -> None:
     assert axes_seen(t, tcp) @ off * 1e3 == pytest.approx((3.0, 0.0, -1.0))
     arm.shift = np.zeros(3)
     assert arm.before_grab(g, tcp) is None
-    assert [row["default"] for row in arm.desk.asked] == ["look", "go", "go"]
+    assert [row["default"] for row in arm.desk.asked] == ["tour", "go", "go"]
 
 
 @pytest.mark.parametrize(
@@ -635,89 +654,153 @@ def test_side_is_asked_when_the_tower_is_half_read_before_the_grip(
     assert axes @ (np.zeros(3) if off is None else off) * 1e3 == pytest.approx(want)
 
 
-def test_side_is_asked_when_two_looks_read_the_tower_only_by_half(monkeypatch) -> None:
-    """놓기 앞에서는 다른 곳에서 한 번 더 보고도 옆이나 앞뒤를 못 읽었을 때 묻는다. 위아래는 닿을 때까지 내려가므로 못 읽어도 묻지 않는다."""
+def before_placing() -> tuple[Any, Any, np.ndarray]:
+    """든 블록을 놓을 탑 앞에 선 도구와 게임, 도구가 보는 쪽에서 본 축들 (옆, 위, 앞)."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
     arm, g = before(t, tcp)
-    axes = axes_seen(t, tcp)
-    arm.tower_off = at_grab = axes[0] * 3e-3
+    return arm, g, axes_seen(t, tcp)
+
+
+def chosen(arm: Any, g: Any, axes: np.ndarray, near: tn.Near | None) -> Any:
+    """다 보고 읽은 것이 near일 때, 탑이 벗어나 있다고 보고 놓을 양 [mm] (옆, 위, 앞). 물 때 잰 만큼이라고 보면 None이다."""
+    off = arm.choose_place(g, axes[2], UNDER, None if near is None else ta.Found(near, None))
+    assert off is None or (arm.tower_off == off).all()
+    return None if off is None else pytest.approx(axes @ off * 1e3)
+
+
+def test_side_is_asked_when_the_looks_read_the_tower_only_by_half(monkeypatch) -> None:
+    """놓기 앞에서는 다 보고도 옆이나 앞뒤를 못 읽었을 때 묻는다. 위아래는 닿을 때까지 내려가므로 못 읽어도 묻지 않는다."""
+    arm, g, axes = before_placing()
+    at_grab = arm.tower_off = axes[0] * 3e-3
     half = looked(None, None, 5.0)
     monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(half, ta.offset_of(half, axes[2])))
-    first = arm.before_place(g, axes[2], UNDER)
-    assert first is not None and not arm.desk.asked
-    arm.tower_off = at_grab
+    assert arm.before_place(g, axes[2], UNDER) is not None
+    assert not arm.desk.asked and (arm.tower_off == at_grab).all(), "더 볼 곳이 있다"
     arm.desk.script.extend(["-", "go", "nudge 2 0 0"])
     for want in ((0.0, 0.0, 5.0), None, (2.0, 0.0, 5.0)):
-        arm.unseen.clear()
         arm.tower_off = at_grab
-        found = arm.before_place(g, axes[2], UNDER, first)
-        assert found is not None and arm.desk.asked[-1]["default"] == "take"
-        if want is None:
-            assert found.off is None and (arm.tower_off == at_grab).all()
-        else:
-            assert axes @ found.off * 1e3 == pytest.approx(want)
-    whole = looked(1.0, None, 5.0)
-    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(whole, ta.offset_of(whole, axes[2])))
-    arm.unseen.clear()
-    arm.before_place(g, axes[2], UNDER, first)
+        assert chosen(arm, g, axes, half) == want
+        assert arm.desk.asked[-1]["default"] == "take" and "못 읽었다" in arm.desk.asked[-1]["what"]
+        assert want is not None or (arm.tower_off == at_grab).all()
+    assert chosen(arm, g, axes, looked(1.0, None, 5.0)) == (1.0, 0.0, 5.0)
     assert len(arm.desk.asked) == 3
 
 
-def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
-    """놓기 앞에서 탑이 안 읽히면 물 때 잰 만큼만 믿고 놓는다. 한 번 묻고, 옮길 양을 주면 거기서 그만큼 더 옮겨 놓는다."""
-    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
-    tcp = standing(t, 1)
-    arm, g = before(t, tcp)
-    arm.sight.shots = dark
-    axes = axes_seen(t, tcp)
-    arm.tower_off = axes[0] * 1e-3
-    for _ in range(2):  # 다른 곳에서 한 번 더 볼 때는 묻지 않는다
-        found = arm.before_place(g, axes[2], UNDER)
-        assert found is None or found.off is None
-    assert len(arm.desk.asked) == 1 and arm.desk.asked[0]["default"] == "go"
-    arm.unseen.clear()
-    arm.desk.script.append("nudge 4 0 2")
-    found = arm.before_place(g, axes[2], UNDER)
-    assert found is not None and found.whole
-    assert axes @ found.off * 1e3 == pytest.approx((5.0, 0.0, 2.0))
+def test_one_layer_that_does_not_carry_the_block_is_not_trusted() -> None:
+    """받칠 층이 안 읽히고 다른 층 하나만 읽혔으면, 그 층의 믿는 자리가 틀렸을 수 있다: 그 값으로 옮겨 놓은 블록 둘이 떨어졌다
+    (12-23 리허설 w2: 15층, 7.5 ~ 10 mm 틀림). 물 때 잰 만큼이 낫고, 곁이 사진을 보고 고를 수 있다."""
+    arm, g, axes = before_placing()
+    alone = looked(-4.7, 0.0, 1.0, ends=1, grade=0)
+    assert chosen(arm, g, axes, alone) is None
+    assert arm.desk.asked[0]["default"] == "go" and "받칠 층" in arm.desk.asked[0]["what"]
+    arm.desk.script.append("take")
+    assert chosen(arm, g, axes, alone) == (-4.7, 0.0, 1.0)
+    # 두 층이 같이 그렇거나, 받칠 층의 모서리 하나라도 읽혔으면 묻지 않는다
+    for near in (looked(-4.7, 0.0, 1.0, 2, 0), looked(-4.7, 0.0, 1.0, 1, 1)):
+        assert chosen(arm, g, axes, near) == (-4.7, 0.0, 1.0)
+    assert len(arm.desk.asked) == 2
 
 
 @pytest.mark.parametrize(
-    ("near", "away"),
+    ("script", "want", "again"),
     [
-        (looked(1.0, None, -15.0, 1, 2), (0.0, 0.0, -15.0)),
-        (looked(0.0, 7.0, 0.0, 1, 2), (0.0, 7.0, 0.0)),
+        ("-", (3.0, 0.0, 2.0), False),
+        ("take", (3.0, 0.0, 2.0), False),
+        ("nudge 2 0 0", (5.0, 0.0, 2.0), True),
+        ("go", (0.0, 0.0, 0.0), True),
     ],
 )
-def test_side_may_trust_a_far_reading_before_the_block_is_put_down(
-    monkeypatch, near: tn.Near, away: tuple[float, float, float]
+def test_first_reading_before_the_grip_is_shown_before_it_is_used(
+    monkeypatch, script: str, want: tuple[float, float, float], again: bool
 ) -> None:
-    """놓기 앞에서 옆이나 앞뒤로 14 mm, 위아래로 6 mm 넘게 벗어나 재지면 물 때 잰 만큼을 믿고 놓는다. 곁이 사진을 보고 지금 잰 것을 고를 수 있고,
-    그러면 다른 곳에서 더 보지 않는다."""
+    """가까이서 재기는 실물에서 돌아 본 적이 없다. 처음 잰 값은 닿기 전에 그림으로 보이고, 곁이 맞다고 하면(답이 없어도) 그 뒤로는 묻지 않는다.
+    틀렸다고 고쳐 주면 다음 블록 앞에서 또 묻는다."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    arm.proven = set()
+    axes = axes_seen(t, tcp)
+    seen = looked(3.0, 0.0, 2.0)
+    monkeypatch.setattr(ta, "measure", lambda *_: ta.Found(seen, ta.offset_of(seen, axes[2])))
+    arm.desk.script.append(script)
+    off = arm.before_grab(g, tcp)
+    [asked] = arm.desk.asked
+    assert asked["default"] == "take" and "처음" in asked["what"]
+    assert axes @ (np.zeros(3) if off is None else off) * 1e3 == pytest.approx(want)
+    arm.shift = np.zeros(3)
+    arm.before_grab(g, tcp)
+    assert len(arm.desk.asked) == 1 + again
+
+
+def test_first_reading_before_the_block_is_put_down_is_shown_before_it_is_used() -> None:
+    arm, g, axes = before_placing()
+    arm.proven = set()
+    seen = looked(3.5, None, 2.0, grade=3)
+    arm.desk.script.append("nudge 1 0 0")
+    assert chosen(arm, g, axes, seen) == (4.5, 0.0, 2.0)
+    assert arm.desk.asked[0]["default"] == "take" and "처음" in arm.desk.asked[0]["what"]
+    for asked in (2, 2):  # 고쳐 주었으니 다음 블록에서 또 묻고, 맞다고 하면 그친다
+        assert chosen(arm, g, axes, seen) == (3.5, 0.0, 2.0)
+        assert len(arm.desk.asked) == asked
+
+
+def test_looking_again_and_touring_the_tower_are_different_answers() -> None:
+    """물기 앞 물음의 "다시 둘러보기"가 어느 물음에서나 쓰는 `look`(사진을 다시)과 같은 낱말이라, 그렇게 답해도 사진만 다시 찍었다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
     arm, g = before(t, tcp)
     axes = axes_seen(t, tcp)
+    for T in t.world.blocks.values():
+        T[:3, 3] += axes[0] * 13e-3
+    arm.away.add(t.key)
+    arm.desk.script.extend(["look", "tour"])
+    with pytest.raises(ta.Elsewhere):
+        arm.before_grab(g, tcp)
+    assert len(arm.desk.asked) == 1 and not arm.desk.script
+
+
+def test_side_may_say_where_the_tower_is_before_the_block_is_put_down() -> None:
+    """놓기 앞에서 탑이 안 읽히면 물 때 잰 만큼만 믿고 놓는다. 다 보고 나서 한 번 묻고, 옮길 양을 주면 거기서 그만큼 더 옮겨 놓는다."""
+    arm, g, axes = before_placing()
+    arm.sight.shots = dark
+    arm.tower_off = axes[0] * 1e-3
+    first = arm.before_place(g, axes[2], UNDER)
+    second = arm.before_place(g, axes[2], UNDER, first)
+    assert second is not None and second.off is None and not arm.desk.asked
+    assert arm.choose_place(g, axes[2], UNDER, second) is None
+    assert len(arm.desk.asked) == 1 and arm.desk.asked[0]["default"] == "go"
+    arm.desk.script.append("nudge 4 0 2")
+    assert chosen(arm, g, axes, None) == (5.0, 0.0, 2.0)
+
+
+@pytest.mark.parametrize("away", [(1.0, 0.0, -15.0), (0.0, 7.0, 0.0)])
+def test_side_may_trust_a_far_reading_before_the_block_is_put_down(
+    monkeypatch, away: tuple[float, float, float]
+) -> None:
+    """놓기 앞에서 옆이나 앞뒤로 14 mm, 위아래로 6 mm 넘게 벗어나 재지면 물 때 잰 만큼을 믿고 놓는다. 곁이 사진을 보고 지금 잰 것을 고를 수
+    있다."""
+    arm, g, axes = before_placing()
     at_grab = arm.tower_off = axes[2] * -5e-3
-    far = ta.Elsewhere("벗어나 보인다", axes.T @ away * 1e-3, near, sure=away[2] == 0.0)
-
-    def measure(*_: object) -> None:
-        raise far
-
-    monkeypatch.setattr(ta, "measure", measure)
+    near = looked(*away, ends=1, grade=2)
+    monkeypatch.setattr(tn, "look", lambda *_, **__: near)
+    seen = arm.before_place(g, axes[2], UNDER)
+    assert seen is not None and not seen.whole and not arm.desk.asked, "다른 곳에서 더 본다"
     drawn = []
     ask = arm.desk.ask
     arm.desk.ask = lambda *a: (drawn.append(axes @ arm.tower_off * 1e3), ask(*a))[1]
-    found = arm.before_place(g, axes[2], UNDER)
-    assert found is not None and found.off is None and (arm.tower_off == at_grab).all()
+    assert arm.choose_place(g, axes[2], UNDER, seen) is None and (arm.tower_off == at_grab).all()
     assert arm.desk.asked[0]["default"] == "go"
-    arm.unseen.clear()
     arm.desk.script.append("take")
-    found = arm.before_place(g, axes[2], UNDER)
-    assert found is not None and found.whole
-    for off in (*drawn, axes @ found.off * 1e3, axes @ arm.tower_off * 1e3):
-        assert off == pytest.approx(away)
+    assert chosen(arm, g, axes, seen.near) == away
+    assert [off == pytest.approx(away) for off in drawn] == [True, True], "그림의 초록"
+
+
+def test_reading_that_is_large_but_sure_is_used_before_the_block_is_put_down() -> None:
+    """14 mm까지는 크게 벗어나 보여도 그 양이 맞다: 팔이 그 자세에서 그만큼 틀리게 선 것이다."""
+    arm, g, axes = before_placing()
+    assert chosen(arm, g, axes, looked(13.0, 0.0, 1.0, 2, 3)) == (13.0, 0.0, 1.0)
+    assert not arm.desk.asked
 
 
 def test_rehearsed_arm_that_is_off_grips_as_far_off_as_it_looks() -> None:
@@ -961,6 +1044,7 @@ def test_tower_that_was_not_read_is_looked_at_from_another_place(first, blocked:
     _, g, spot, G, _ = held_over(0, 0)
     asked: list[Ask] = []
     aimed: list[object] = []
+    chose: list[tuple[int, object]] = []
 
     def answer(q: Ask) -> object:
         asked.append(q)
@@ -972,10 +1056,13 @@ def test_tower_that_was_not_read_is_looked_at_from_another_place(first, blocked:
         aimed.append(before)
         return first
 
-    g.aim = look
+    g.aim, g.aimed = look, lambda d, under, seen: chose.append((len(asked), seen))
     hover = tp.hover_over(P, G).to_matrix()
     assert run(g.near_first(spot)(hover, "jenga/놓기/14/0/+/+"), answer) is True
     assert aimed == ([None] if blocked else [None, first])
+    # 다 보고 나서, 놓을 자리로 가기 전에 한 번 정한다
+    ways = [i for i, q in enumerate(asked) if isinstance(q, PathTo)]
+    assert chose == [(len(ways), first)] and isinstance(asked[len(ways)], Line)
     assert isinstance(asked[-1], Line) and asked[-1].to.to_matrix() == pytest.approx(hover)
 
 
@@ -989,6 +1076,7 @@ def test_no_way_to_stand_before_the_tower(sure: bool) -> None:
         asked.append(q)
         raise Blocked(q, "벽")
 
+    g.aimed = lambda *_: pytest.fail("보지 못했다")
     steps = g.near_first(spot, sure)(tp.hover_over(P, G).to_matrix(), "jenga/놓기/14/0/+/+")
     if sure:
         with pytest.raises(Blocked):
