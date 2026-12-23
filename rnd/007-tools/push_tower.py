@@ -16,10 +16,15 @@
    실물 기록에서 잰 틀림에 맞춘 빼기와 놓기).
 5. --blocks번 되풀이하고, 끝나면 탑을 둘러봐 위에 놓인 블록을 센 뒤 쉬는 자세로 가 토크를 끈다.
 
+끊긴 판은 처음부터 다시 하지 않는다 (12-22: 도구를 떨어뜨린 뒤 다시 띄운 판이 탑을 다시 다 둘러봤다).
+- 판 안에서 팔이 서면(B, 보호 정지, 조종권) 까닭이 없어지기를 기다렸다가 그 자리에서 이어 간다 (`halted`, `Play.go_on`).
+- 다시 띄우면 앞 판이 끊긴 데서 잇는다: 탑, 든 것, 다음 일을 판 폴더의 resume.json에서 읽는다 (`resume`).
+
 기록: 판 폴더의 tool/ (걸음 steps.jsonl, 표식 그림, 요약 summary.json, 그때 돈 코드). 물은 장은 카메라 모듈이 남긴다.
 
-    uv run horilab-launch build/wt/007-tools/rnd/007-tools/push-tower.toml       # 실물 (사용자 곁, 시작 말 뒤)
-    uv run horilab-launch build/wt/007-tools/rnd/007-tools/push-tower-sim.toml   # 시뮬레이션 로봇 + 가짜 탑과 장
+    uv run horilab-launch build/wt/007-tools/rnd/007-tools/push-tower.toml   # 실물 (사용자 곁, 시작 말 뒤)
+
+시뮬레이션 로봇과 가짜 탑으로 미리 돌리는 것은 rehearse_many.py다.
 """
 
 from __future__ import annotations
