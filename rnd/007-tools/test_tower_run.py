@@ -569,13 +569,14 @@ class Whole(Bench):
 
 
 def test_run_goes_on_to_the_last_block_with_two_pushes_for_each_hand_over() -> None:
-    """저녁에는 목표 하나로 끝내지 않는다: 밀 수 있는 블록이 있는 한 이어 간다. 도구는 두 블록마다 한 번 건네받는다."""
+    """저녁에는 목표 하나로 끝내지 않는다: 밀 수 있는 블록이 있는 한 이어 간다. 도구는 두 블록마다 한 번 건네받는다. 나와 있는 블록의 바로
+    위아래층은 나중에 민다: 둘레가 움직이면 물기 어렵다."""
     play = Whole({(k, 0): [("out", 38.0)] for k in (12, 11, 10)})
     play.play(tries=99, blocks=99)
     pushed = [w for w in play.log if w not in ("둘러봄",) and "받음" not in w]
     assert pushed == [
-        *("밀기 12", "밀기 11", "돌려줌", "빼기 12", "빼기 11"),
-        *("밀기 10", "돌려줌", "빼기 10"),
+        *("밀기 12", "밀기 10", "돌려줌", "빼기 12", "빼기 10"),
+        *("밀기 11", "돌려줌", "빼기 11"),
     ]
     assert len(play.asked) == 1 and "밀 수 있는 블록이 없다" in play.asked[0]
 
@@ -648,7 +649,8 @@ def test_block_that_carries_the_tower_is_left_alone_even_when_it_sticks_out() ->
     """위층을 끌고 온 블록은 물 만큼 나와 있어도 뽑지 않는다: 뽑으면 위층이 같이 온다."""
     play = Bench({(12, 0): [("dragged", 34.0)], (11, 0): [("tight", 1.0)]})
     assert play.tool_turn(tries=5)
-    assert play.ready() == [] and play.candidates() == []
+    assert play.ready() == [] and play.untried() == []
+    assert play.carried == {(12, 0)}, "조금 밀어 보고 그친 블록은 탑을 옮기지 않았다"
 
 
 def test_person_who_is_quick_does_not_wait_for_the_other_blocks_to_be_checked() -> None:

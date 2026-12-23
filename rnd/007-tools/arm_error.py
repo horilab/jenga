@@ -6,6 +6,8 @@
 - `ArmError`: 그 틀림. 자리와 도구 축을 따라 매끄럽게 달라지고, 씨앗마다 다르게 뽑는다. 크기는 위 숫자에 맞췄다.
 - `Truth`: 가짜 세상의 물기와 놓기를 벗어난 자리에서 일어나게 하고, 사진으로 읽은 블록도 그만큼 벗어나게 한다. 물리는 흉내 내지 않는다. 다만
   비껴 놓았거나 이웃에 걸친 블록은 떨어뜨리고, 든 블록이나 손가락이 진짜 블록을 치면 센다: 셈으로는 놓은 것이라도 위에 올린 것으로 치지 않는다.
+  빼다가 무너지는 것도 낸다 (12-23 실물 세 번을 잰 대로): 손이 높은 채 오므리면 블록이 들리고, 들린 블록을 당기거나 블록의 길이 방향에서
+  비켜 당기면 위층이 따라오고, 많이 따라오면 무너진다.
 """
 
 from __future__ import annotations
@@ -17,7 +19,8 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from tower_place import place_in  # pyright: ignore[reportMissingImports] (같은 폴더)
+from tower_grip import in_hand  # pyright: ignore[reportMissingImports] (같은 폴더)
+from tower_place import place_in  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
 from horilab_robot import Attach, GuardedLine, Line, PathTo
@@ -29,8 +32,8 @@ MM = 1e-3
 
 BY_AXIS_MM = (2.5, 2.5, 0.8)
 """도구 축이 바뀌며 달라지는 양 (셀 x, y, z마다의 표준편차)"""
-BY_PLACE_MM = (1.2, 1.2, 0.4)
-"""자리가 100 mm 바뀌며 달라지는 양"""
+BY_PLACE_MM = (1.2, 1.2, 1.5)
+"""자리가 100 mm 바뀌며 달라지는 양. 위아래는 0.4였는데, 12-23 실물에서 재는 자리와 100 mm 앞의 무는 자리가 1.5 ~ 3 mm 달랐다"""
 TILT_DEG = 0.3
 """손목 카메라가 캘리브레이션과 다르게 돌아가 있는 양"""
 SEEN_MM, SEEN_DEG = 2.0, 0.7
@@ -50,6 +53,20 @@ HIT_MM = 1.0
 STAY_MM = 1.0
 """무게 중심이 받치는 곳 안으로 이만큼은 들어와야 떨어지지 않는다"""
 STEP_MM = 5.0
+
+GIVE = 0.6
+"""손이 이만큼 높은 채 오므리면 그 가운데 블록이 들리는 몫이고, 나머지는 팔이 끌려 내려간다. 12-23 실물 9층: 2.6 mm 가운데 1.6 mm"""
+FOLLOW_RISE_MM = 0.5
+"""탑 속의 블록이 이만큼 넘게 들린 채 당겨지면 위층이 따라온다. 12-23 실물: 1.6 mm는 다 따라왔고, 0.2 ~ 0.7 mm는 안 따라왔다"""
+FOLLOW_TURN_DEG = 12.0
+"""블록의 길이 방향에서 이만큼 넘게 비켜 당겨도 따라온다 (가정: 12-23 실물 9층은 21°였지만 들리기도 했다)"""
+FALL_MM = 10.0
+"""위층이 이만큼 따라오면 무너진다 (블록 폭의 반쯤, 가정)"""
+LAG_MM = 1.0
+"""당기는 쪽이 바뀌면 팔이 톱니의 놀음만큼 늦게 간다: 12-23 실물 두 번 모두 처음 2.5 mm에서 아래층까지 1.2 mm쯤 따라온 것으로 읽혔다"""
+DRAG_STEP_MM = 1.0
+ALONE_MM = 25.0
+"""탑 안에 이보다 짧게 남으면 위층에서 얹힌 것은 바깥 블록 하나다"""
 
 
 def rotation(axis: F, angle: float) -> F:
@@ -166,6 +183,14 @@ class Truth:
         """든 블록이나 손가락이 진짜 블록을 친 일"""
         self.before: F | None = None
         """앞 움직임의 끝점 (팔 셈)"""
+        self.rest: F | None = None
+        """탑 속에서 문 블록이 놓여 있던 자세. 탑에서 다 나오면 없다"""
+        self.carried_mm = 0.0
+        """빼는 동안 위층이 따라온 합"""
+        self.falls: list[str] = []
+        """빼다가 무너진 일"""
+        self.lag = np.zeros(3)
+        """팔이 셈보다 늦은 양 [m]"""
         self.made = world.grasp, world.release, world.guard
         world.grasp, world.release, world.guard = self.grasp, self.release, self.guard
 
@@ -215,12 +240,98 @@ class Truth:
         if best is None:
             return None
         _, i, rel = best
-        off = float(rel[0, 3]) / MM
-        # 손가락이 오므려지며 블록이 두 손가락 한가운데에 온다 (팔이 그만큼 휜다)
-        rel[0, 3] = 0.0
-        w.held, w._tool_block = i, rel
-        self.say(f"[참] 물었다: 위아래로 {off:+.1f} mm 어긋남")
+        # 손가락이 오므려지며 블록이 손가락의 가운데로 오고 그 면에 맞춰 기운다: 팔이 휘거나 블록이 들린다 (`bend`)
+        w.held, w._tool_block = i, in_hand(None, rel, half)
+        self.rest = w.blocks[i].copy() if w.blocks[i][2, 3] < self.top_of_tower() else None
+        self.carried_mm = 0.0
+        self.say(f"[참] 물었다: 블록이 {self.risen(tcp):+.1f} mm 들렸다")
         return float(size.thickness)
+
+    # ---- 탑 속의 블록을 문 손 ----
+
+    def gap(self, tcp: F) -> float:
+        """팔이 휘지 않는다면 문 블록이 놓여 있던 높이에서 뜰 양 [m]."""
+        assert self.rest is not None and self.world._tool_block is not None
+        free = self.error.true(tcp) @ self.world._tool_block
+        return float(free[2, 3] - self.rest[2, 3])
+
+    def bend(self, tcp: F) -> F:
+        """탑 속의 블록을 문 팔이 휜 양 [m]: 블록을 들면 위층의 무게에 끌려 내려가고, 누르면 아래층에 밀려 올라간다. 늦은 양도 더한다."""
+        if self.rest is None or self.world.held is None:
+            return np.zeros(3)
+        gap = self.gap(tcp)
+        return self.lag + np.array([0.0, 0.0, -gap * (1.0 - GIVE) if gap > 0.0 else -gap])
+
+    def risen(self, tcp: F) -> float:
+        """문 블록이 놓여 있던 높이에서 뜬 양 [mm]."""
+        return 0.0 if self.rest is None else GIVE * max(self.gap(tcp), 0.0) / MM
+
+    def true(self, tcp: F) -> F:
+        """팔 셈의 끝점 tcp에 실제로 선 자세."""
+        out = self.error.true(tcp)
+        out[:3, 3] += self.bend(tcp)
+        return out
+
+    def drag(self, start: F, end: F) -> None:
+        """탑 속의 블록을 문 채 간다: 들렸거나 비켜 당기면 위층이 따라오고, FALL_MM 넘게 따라오면 위층이 무너진다."""
+        v = end[:3, 3] - start[:3, 3]
+        n = max(1, math.ceil(float(np.linalg.norm(v)) / (DRAG_STEP_MM * MM)))
+        told, stops = "", [start.copy() for _ in range(n + 1)]
+        for k in range(1, n + 1):
+            stops[k][:3, 3] += v * k / n
+            if self.rest is not None:
+                told = self.drag_a_bit(stops[k - 1], stops[k]) or told
+        if told:
+            self.say(f"[참] {told} (합 {self.carried_mm:+.1f} mm)")
+
+    def drag_a_bit(self, start: F, end: F) -> str:
+        w = self.world
+        assert self.rest is not None and w._tool_block is not None
+        rise = max(self.risen(start), self.risen(end))
+        was = self.true(start) @ w._tool_block
+        v = end[:3, 3] - start[:3, 3]
+        run = float(np.linalg.norm(v[:2]))
+        way = v / max(run, 1e-9) * (1.0, 1.0, 0.0)
+        # 가는 쪽이 바뀌면 놀음만큼 늦는다
+        if run > 0.3 * MM:
+            self.lag = -way * LAG_MM * MM
+        now = self.true(end) @ w._tool_block
+        w.blocks[w.held] = now
+        went = (now[:3, 3] - was[:3, 3]) * (1.0, 1.0, 0.0)
+        out = now[:3, 3] - w.geom.center
+        axis = now[:3, 0] * math.copysign(1.0, float(now[:3, 0] @ out))
+        half = w.params.block.length / 2
+        inside = (2 * half - float(out @ axis)) / MM  # 안쪽 끝에서 탑의 바깥 면까지
+        turn = (
+            math.degrees(math.acos(float(np.clip(abs(way @ axis), 0.0, 1.0)))) if run > 0 else 0.0
+        )
+        if inside <= 0.0:
+            self.rest = None  # 다 나왔다
+            self.lag = np.zeros(3)
+            return ""
+        if run < 0.3 * MM or (rise <= FOLLOW_RISE_MM and turn <= FOLLOW_TURN_DEG):
+            return ""
+        above = [
+            i
+            for i, B in w.blocks.items()
+            if i != w.held and B[2, 3] > self.rest[2, 3] + 5 * MM and self.near_tower(B)
+        ]
+        if inside <= ALONE_MM:  # 바로 위층의 바깥 블록 하나만
+            next_up = [i for i in above if w.blocks[i][2, 3] < self.rest[2, 3] + 27 * MM]
+            above = sorted(next_up, key=lambda i: -float(w.blocks[i][:3, 3] @ axis))[:1]
+        for i in above:
+            w.blocks[i][:3, 3] += went
+        if inside > ALONE_MM:
+            self.carried_mm += float(went @ axis) / MM
+        why = f"블록이 {rise:.1f} mm 들리고 {turn:.0f}° 비켜 당겨져"
+        if self.carried_mm > FALL_MM and above and not self.falls:
+            self.falls.append(f"{why} 위층이 {self.carried_mm:.0f} mm 따라왔다")
+            self.say(f"[참] 탑이 무너졌다: {self.falls[-1]}")
+            w.drop(above)
+        return f"{why} 위 블록 {len(above)}개가 따라왔다"
+
+    def near_tower(self, B: F) -> bool:
+        return float(np.linalg.norm((B[:3, 3] - self.world.geom.center)[:2])) < 60 * MM
 
     def held_wrong(self, believed: F) -> None:
         """문 블록이 손 안에서 믿는 자리(도구에서 본 자세)보다 얼마나 벗어나 있는가: 놓을 때 그대로 비낀다."""
@@ -237,7 +348,7 @@ class Truth:
         w = self.world
         if w.held is None or w._tool_block is None:
             return None
-        return self.error.true(tcp) @ w._tool_block
+        return self.true(tcp) @ w._tool_block
 
     def top_of_tower(self) -> float:
         g = self.world.geom
@@ -250,6 +361,7 @@ class Truth:
             return
         i, w.held, w._tool_block = w.held, None, None
         w.blocks[i] = B
+        self.rest, self.lag = None, np.zeros(3)
         if B[2, 3] < self.top_of_tower():
             return  # 탑 속에 도로 풀었다
         flat = B.copy()
@@ -287,8 +399,11 @@ class Truth:
 
     def guard(self, start: F, end: F, width: float, limit: float):
         move = end[:3, 3] - start[:3, 3]
+        if self.world.held is not None and self.rest is not None:
+            self.drag(start, end)  # 탑 속의 블록: 위아래 블록에 스치며 간다
+            return None, None
         if self.world.held is not None and abs(move[2]) < 0.3 * float(np.linalg.norm(move[:2])):
-            return None, None  # 옆으로 빼는 길: 위아래 블록에 스친다
+            return None, None
         return self.made[2](self.error.true(start), self.error.true(end), width, limit)
 
     # ---- 부딪힘 ----
@@ -322,7 +437,7 @@ class Truth:
     def hand(self, tcp: F) -> tuple[int | None, list[tuple[F, F]]]:
         """그 자리에 선 손을 그릴 상자들 (자세, 반 크기 [m]): 두 손가락과 든 블록. 앞의 것은 든 블록의 번호다."""
         w = self.world
-        T, held = self.error.true(tcp), self.held_at(tcp)
+        T, held = self.true(tcp), self.held_at(tcp)
         parts: list[tuple[F, F]] = []
         if held is not None:
             parts.append((held, box_of(held, w.params).half))

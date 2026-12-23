@@ -1,0 +1,351 @@
+"""블록을 보며 물고, 보며 빼기의 시험 (갈래 007): 12-23 실물 두 판의 장과 영상, 그리고 그 실패를 똑같이 내는 가짜 탑.
+
+uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower_grip.py
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+import tool_sight as ts  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import tower_grip as tg  # pyright: ignore[reportMissingImports]
+import tower_place as tp  # pyright: ignore[reportMissingImports]
+from arm_error import ArmError, Truth, rotation  # pyright: ignore[reportMissingImports]
+from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
+
+from horilab_msgs import Pose, run
+from horilab_robot import GuardedLine
+from horilab_robot.fake import FakeRobot
+from jenga_skills import grab_start, slot_name
+from jenga_skills import pull_out as pull_blind
+from jenga_skills.fake import FakeWorld
+from jenga_tower import TowerGeometry, load_params
+
+ROOT = Path(__file__).resolve().parents[2]
+RECORDS = next((p / "records/games" for p in ROOT.parents if (p / "records/games").is_dir()), ROOT)
+SHOTS: dict[str, Any] = json.loads(
+    (Path(__file__).parent / "grip_shots.json").read_text(encoding="utf-8")
+)
+P = tp.real_params(tp.grip_at(load_params(ROOT / "params" / "jenga.toml"), 9.0))
+HALF = np.array([P.block.length, P.block.width, tp.REAL_THICKNESS_MM * 1e-3]) / 2
+K = np.array([[643.0, 0.0, 635.8], [0.0, 643.0, 358.8], [0.0, 0.0, 1.0]])
+
+
+# ---- 실물 장 ----
+
+
+@pytest.mark.parametrize("shot", SHOTS["shots"], ids=lambda s: s["name"])
+def test_side_of_the_block_is_read_in_the_real_pictures(shot) -> None:
+    """물기 앞, 오므린 뒤, 든 채의 장 11장: 블록 두께의 가운데를 0.3 mm 안으로 읽는다. 손가락과 위 블록에 가린 한 장은 못 읽었다고 해야 한다."""
+    file = RECORDS / shot["file"]
+    if not file.exists():
+        pytest.skip("실물 장이 이 PC에 없다")
+    image = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert image is not None
+    k, eye, block = (np.array(shot[name]) for name in ("K", "eye", "block"))
+    side = tg.read_side(image.astype(np.uint8), k, eye, block, shot["until_px"], shot["opened"])
+    good = side is not None and tg.sure(side, block)
+    if shot["want"] is None:
+        assert not good
+        return
+    assert good and side is not None
+    x, roll, turn = shot["want"]
+    assert side.x_mm == pytest.approx(x, abs=0.3)
+    assert side.roll_deg == pytest.approx(roll, abs=0.7)
+    assert side.turn_deg == pytest.approx(turn, abs=2.0)
+
+
+def frames_at(run_name: str, times: list[int]) -> list[np.ndarray]:
+    """판의 손목 영상에서 그 때의 장들."""
+    reader = pytest.importorskip("mcap.reader")
+    file = RECORDS / run_name / "bus/video.mcap"
+    if not file.exists():
+        pytest.skip("실물 영상이 이 PC에 없다")
+    out = {}
+    with file.open("rb") as stream:
+        span = {"start_time": (times[0] - 2000) * 10**6, "end_time": (times[-1] + 2000) * 10**6}
+        messages = reader.make_reader(stream).iter_messages(topics=["camera/wrist/video"], **span)
+        for _, _, m in messages:
+            n = struct.unpack(">I", m.data[:4])[0]
+            t = json.loads(m.data[4 : 4 + n])["t"]
+            if t in times:
+                jpeg = np.frombuffer(m.data[4 + n :], np.uint8)
+                out[t] = cv2.imdecode(jpeg, cv2.IMREAD_GRAYSCALE)
+    return [out[t].astype(np.uint8) for t in times]
+
+
+@pytest.mark.parametrize("pull", SHOTS["pulls"], ids=lambda s: s["name"])
+def test_upper_layer_that_follows_is_seen_in_the_first_step_of_the_real_pulls(pull) -> None:
+    """12-23 실물 영상: 무너진 두 번은 처음 당긴 걸음에서 위층이 따라온 것이 보이고, 성공한 한 번은 안 보인다."""
+    images = frames_at(pull["run"], [f["t"] for f in pull["frames"]])
+    k = np.array(pull["K"])
+    seen = [
+        tg.Frame(image, k, np.array(f["eye"]), np.array(f["tcp"]))
+        for image, f in zip(images, pull["frames"], strict=True)
+    ]
+    ring = {tuple(b["slot"]): np.array(b["pose"]) for b in pull["blocks"]}
+    half = np.array([75.0, 25.0, 18.0]) / 2e3
+    around = tg.Around(pull["layer"], ring, half, np.array(pull["out"]))
+    following = tg.Following()
+    told = [following.add(around.step(a, b)) for a, b in itertools.pairwise(seen)]
+    assert told[0] == pull["first"]
+    assert ("all" in told) == (pull["first"] == "all")
+
+
+# ---- 가짜 탑: 그 실패를 똑같이 낸다 ----
+
+
+class Bench:
+    """13층 탑에서 블록 하나가 나와 있고, 팔은 셈한 자리에서 off_mm 벗어나 선다. 위아래는 손이 오므리기에 딱 좋은 높이(손가락 사이의 가운데가
+    `NEUTRAL_MM` 벗어나 있다)보다 높은 양이다. turned_deg는 그 블록이 제자리에서 돌아 있는 각이다."""
+
+    def __init__(
+        self,
+        key: tuple[int, int] = (9, 0),
+        sign: int = 1,
+        eta: int = 1,
+        out_mm: float = 34.0,
+        off_mm: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        turned_deg: float = 0.0,
+        gone: tuple[tuple[int, int], ...] = (),
+        blind: bool = False,
+    ) -> None:
+        self.key, self.sign, self.eta, self.blind = key, sign, eta, blind
+        self.world = FakeWorld(P)
+        self.geom = TowerGeometry(P)
+        self.ids: dict[tuple[int, int], int] = {}
+        for layer, index in self.geom.slots():
+            if (layer, index) in gone:
+                continue
+            out = sign * out_mm * 1e-3 if (layer, index) == key else 0.0
+            T = tp.level(self.geom.T_cell_slot(layer, index, out), layer)
+            self.ids[(layer, index)] = self.world.add(T)
+        self.believed = {k: self.world.blocks[i].copy() for k, i in self.ids.items()}
+        T = self.world.blocks[self.ids[key]]
+        T[:3, :3] = rotation(tg.UP, math.radians(turned_deg)) @ T[:3, :3]
+        error = ArmError(np.zeros((3, 3)), np.zeros((3, 3)), np.zeros(3), np.eye(3))
+        start = self.table_start()
+        level = tg.NEUTRAL_MM * math.copysign(1.0, float(start[2, 0]))
+        off = (np.array(off_mm) - (0.0, 0.0, level)) * 1e-3
+        object.__setattr__(error, "at", lambda T: off)
+        name = grab_start(*key, sign, eta)
+        self.robot = FakeRobot(world=self.world, poses={name: Pose.from_matrix(start)})
+        self.said: list[str] = []
+        self.truth = Truth(self.world, error, lambda: self.robot.width_mm, self.said.append)
+        self.sight = ts.ToolWorld(
+            self.world.blocks, HALF, lambda i: None, error=error, hand=self.truth.hand
+        )
+        self.sight.bend = self.truth.bend
+        self.asked: list[str] = []
+        self.answers: dict[str, tuple[str, float]] = {}
+        self.pictures: dict[str, np.ndarray] = {}
+        self.n = 0
+
+    def table_start(self) -> np.ndarray:
+        """표의 물기 출발 자세: 카메라가 탑 쪽에 온다 (도구 y가 탑 쪽)."""
+        T = self.believed[self.key]
+        out = self.geom.axis(self.key[0]) * self.sign
+        z, y = np.cross(tg.UP, out) * self.eta, -out
+        G = np.eye(4)
+        G[:3, :3] = np.stack([np.cross(y, z), y, z], axis=1)
+        G[:3, 3] = T[:3, 3] + out * (HALF[0] - 20e-3) - z * 46e-3
+        return G
+
+    # ---- 보는 길 (`tower_grip.Eyes`) ----
+
+    def frame(self, tag: str, us: float | None = None, rest: bool = False) -> tg.Frame | None:
+        if self.blind:
+            return None
+        tcp = self.robot.tcp
+        assert tcp is not None
+        T_cam = tcp @ hand_eye()
+        eye = self.sight.eye(T_cam, tcp)
+        clean, shown = ts.tool_view(self.sight, K, eye, tcp=tcp)
+        held, hand = self.truth.hand(tcp)
+        self.n += 1
+        noise = np.random.default_rng(self.n).normal(45.0, 1.5, clean.shape)
+        image = np.clip(noise, 0, 255).astype(np.uint8)
+        boxes = [(T, HALF) for i, T in self.world.blocks.items() if i != held]
+        image = ts.paint_tower(image, boxes, K, eye, shown)
+        image = ts.paint_hand(image, held is not None, hand, K, eye, (clean > 0.0) & ~shown)
+        return tg.Frame(image, K, T_cam, tcp.copy())
+
+    def show(self, tag: str, picture: np.ndarray) -> None:
+        self.pictures[tag] = picture
+
+    def note(self, text: str) -> None:
+        self.said.append(text)
+
+    def choose(self, what: str, words: dict[str, str], default: str) -> tuple[str, float]:
+        self.asked.append(what)
+        return next((a for k, a in self.answers.items() if k in what), (default, 0.0))
+
+    # ---- 빼기 ----
+
+    def pull(self, old: bool = False) -> str:
+        layer, index = self.key
+        T = self.believed[self.key]
+        out = float((T[:3, 3] - self.geom.slot_center(layer, index)) @ self.geom.axis(layer))
+        inside = 75.0 - out * self.sign * 1e3
+        params = tp.pull_at(P, 75.0 - inside)
+        others = {k: B for k, B in self.believed.items() if k != self.key}
+        beside = [slot_name(*k) for k in others if abs(k[0] - layer) <= 1]
+        name = slot_name(layer, index)
+        if old:
+            steps = pull_blind(
+                params, self.geom, layer, index, self.sign, self.eta, T, name, beside
+            )
+        else:
+            steps = tg.pull_out(
+                params,
+                self.geom,
+                self.key,
+                self.sign,
+                self.eta,
+                T,
+                name,
+                beside,
+                others,
+                inside,
+                self,
+            )
+        done = run(steps, self.robot.answer)
+        self.relation = done.held
+        return done.outcome
+
+    def held_wrong(self) -> tuple[float, float]:
+        """문 블록이 답한 관계보다 얼마나 벗어나 있나: (거리 mm, 각 °)."""
+        true = self.world._tool_block
+        assert true is not None
+        told = np.linalg.inv(self.relation)
+        far = float(np.linalg.norm(true[:3, 3] - told[:3, 3])) * 1e3
+        return far, math.degrees(math.acos(min(1.0, abs(float(true[:3, 0] @ told[:3, 0])))))
+
+    def moved(self) -> float:
+        """탑에 남은 블록이 제자리에서 옮겨진 가장 큰 양 [mm]."""
+        i = self.ids[self.key]
+        off = [self.world.blocks[j] - self.believed[k] for k, j in self.ids.items() if j != i]
+        return max(float(np.linalg.norm(d[:3, 3])) for d in off) * 1e3
+
+
+WAYS = [((9, 0), 1, 1), ((10, 0), 1, -1), ((8, 0), -1, -1), ((11, -1), 1, 1), ((9, -1), -1, 1)]
+HIGH = [(way, high) for way in WAYS for high in (2.6, 0.0, -2.0)] + [
+    (WAYS[0], 3.6),
+    (WAYS[2], -3.4),
+]
+
+
+@pytest.mark.parametrize("key, sign, eta", WAYS)
+def test_blind_pull_with_the_hand_too_high_brings_the_tower_down(key, sign, eta) -> None:
+    """12-23 실물 9층: 손이 2.6 mm 높은 채 보지 않고 빼면 위층이 따라와 무너진다. 가짜 탑도 그래야 고침을 시험할 수 있다."""
+    b = Bench(key, sign, eta, off_mm=(0.5, -0.5, 2.6))
+    b.pull(old=True)
+    assert b.truth.carried_mm > 9.0, b.said
+    assert b.truth.falls or eta < 0  # 손가락이 위를 볼 때는 덜 들려, 무너지기 직전에 그치기도 한다
+
+
+@pytest.mark.parametrize("way, high", HIGH)
+def test_pull_that_looks_first_leaves_the_tower_standing(way, high) -> None:
+    """손이 어느 쪽으로 어긋나 있어도, 옆면을 읽어 맞춘 뒤 오므리면 블록이 들리지 않고 위층이 따라오지 않는다."""
+    b = Bench(*way, off_mm=(0.8, -0.6, high))
+    assert b.pull() == "held"
+    assert not b.truth.falls and b.moved() < 1.0, b.said
+    far, turn = b.held_wrong()
+    assert far < 1.5 and turn < 1.5
+    assert not b.asked
+
+
+def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
+    """맞춘 뒤에도 팔이 당기며 떠오르면(12-23 실물 12층: 처음 5 mm에 1.4 mm) 장마다 잰 뜬 양으로 낮춘다."""
+    b = Bench()
+    error = b.truth.error
+    start = b.table_start()
+
+    level = tg.NEUTRAL_MM * math.copysign(1.0, float(start[2, 0])) * 1e-3
+
+    def rising(T: np.ndarray) -> np.ndarray:
+        gone = float((T[:3, 3] - start[:3, 3]) @ b.geom.axis(9)) - 11e-3
+        return np.array([0.0, 0.0, min(max(gone, 0.0) * 0.25, 2.5e-3) - level])
+
+    object.__setattr__(error, "at", rising)
+    assert b.pull() == "held"
+    assert not b.truth.falls and b.moved() < 4.0, b.said
+
+
+def test_block_that_drags_the_layer_above_is_put_back() -> None:
+    """낮춰도 위층이 따라오면 그 자리에 풀어 놓고 물러난다: 무너뜨리느니 다른 블록을 뺀다."""
+    b = Bench()
+    drag = b.truth.risen
+    b.truth.risen = lambda tcp: 1.5 if b.truth.rest is not None else drag(tcp)  # type: ignore[method-assign]
+    assert b.pull() == "stuck"
+    assert not b.truth.falls and b.world.held is None and not b.robot.holding
+    assert any("끌려온다" in what for what in b.asked)
+    assert b.moved() < 8.0
+
+
+def test_pull_without_pictures_is_the_old_pull() -> None:
+    """카메라가 안 되면 전처럼 셈한 자리로 물어 뺀다."""
+    b = Bench(blind=True)
+    assert b.pull() == "held"
+    ends = [q.to.xyz_mm for q in b.robot.log if isinstance(q, GuardedLine)]
+    assert len(ends) >= 2
+
+
+def test_relation_is_measured_when_the_block_is_turned() -> None:
+    """12-23 실물 9층: 문 블록은 믿는 것보다 21° 돌아 있었다. 그 관계로 놓으면 14 mm 비낀다."""
+    b = Bench(turned_deg=-9.0)
+    assert b.pull() == "held"
+    far, turn = b.held_wrong()
+    assert far < 2.0 and turn < 2.0
+
+
+@pytest.mark.parametrize("shot", SHOTS["shots"], ids=lambda s: s["name"])
+def test_height_is_still_read_when_little_of_the_side_shows(shot) -> None:
+    """옆 블록이 가까워 40줄 남짓만 보여도 높이는 0.35 mm 안이다. 기울기와 돈 각은 그만큼 흔들려 쓰지 않는다."""
+    file = RECORDS / shot["file"]
+    if not file.exists() or shot["want"] is None:
+        pytest.skip("실물 장이 이 PC에 없거나, 넓게 보여도 못 읽는 장이다")
+    image = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert image is not None
+    k, eye, block = (np.array(shot[name]) for name in ("K", "eye", "block"))
+    side = tg.read_side(image.astype(np.uint8), k, eye, block, 412, shot["opened"])
+    assert side is not None and abs(side.x_mm - shot["want"][0]) < 0.35
+    told = tg.trusted(side, block, 412, opened=False)
+    assert told is not None and told.roll_deg == pytest.approx(tg.settled_roll(told.turn_deg))
+
+
+@pytest.mark.parametrize("name, i", [("run1-12 뒤", 0), ("run1-11 뒤", 1), ("run2-9 뒤", 2)])
+def test_side_is_read_as_far_as_the_believed_tower_lets_it_show(name, i) -> None:
+    """옆 블록이 가리기 시작하는 줄을 믿는 탑에서 셈해 읽어도 높이가 맞다 (옆 블록은 믿는 자리에서 몇 mm 끌려 나와 있다)."""
+    shot = next(s for s in SHOTS["shots"] if s["name"] == name)
+    pull, file = SHOTS["pulls"][i], RECORDS / shot["file"]
+    if not file.exists():
+        pytest.skip("실물 장이 이 PC에 없다")
+    image = cv2.imdecode(np.fromfile(file, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert image is not None
+    tcp = np.array(pull["frames"][0]["tcp"])
+    frame = tg.Frame(image.astype(np.uint8), np.array(shot["K"]), tcp @ np.array(shot["eye"]), tcp)
+    others = {tuple(b["slot"]): np.array(b["pose"]) for b in pull["blocks"] + pull["beside"]}
+    side = frame.side(tcp @ np.array(shot["block"]), others, HALF, opened=False)
+    assert side is not None and abs(side.x_mm - shot["want"][0]) < 0.3
+
+
+def test_side_without_a_reading_is_the_closed_fingers() -> None:
+    """못 읽으면 높이와 기울기만 오므린 손가락의 것이다."""
+    believed = np.linalg.inv(Bench().table_start()) @ Bench().believed[(9, 0)]
+    B = tg.in_hand(None, believed, HALF)
+    at0 = B[:3, 3] - B[:3, 0] * B[1, 3] / B[1, 0]
+    assert at0[0] * 1e3 == pytest.approx(tg.NEUTRAL_MM, abs=1e-6)
+    assert np.allclose(B[1:3, 3], believed[1:3, 3])

@@ -994,8 +994,7 @@ class Hard(tp.ToolGame):
             self.pending = None
         else:
             assert self.pending is not None
-            self.engine.touch(self.turn, self.pending[:2], self.state)
-            self.took(self.pending[:2])
+            self.took(self.pending[:2])  # 건드린 것으로는 물기 전에 적혀 있다 (`Play.touched`)
         yield from ()
 
     def place(self) -> Steps[bool]:

@@ -60,6 +60,7 @@ import resume  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
+import tower_grip as tg  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_turn as tt  # pyright: ignore[reportMissingImports]
 from arm_error import (  # pyright: ignore[reportMissingImports]
@@ -80,6 +81,7 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
     Shots,
     Sight,
     ToolWorld,
+    drawn_slips,
 )
 from tower_look import (  # pyright: ignore[reportMissingImports]
     BUMPED_DEG,
@@ -227,6 +229,8 @@ J6_OK_DEG = 12.0
 SETTLE_S = 0.3
 STILL_DEG = 0.10
 STILL_LIMIT_S = 3.0
+CREEP_S = 1.0
+"""실물 팔은 관절이 선 뒤에도 1초쯤 2 mm까지 더 올라간다 (12-23 물기 앞 영상): 손을 맞추려고 재는 장은 그만큼 더 기다려 찍는다"""
 """선 자리에서는 관절마다 SETTLE_S 동안 STILL_DEG 안에 머물 때까지 기다린다 (horibot 0053의 3과 같은 창). 12-13 실물 기록에서
 "도착" 때 손끝은 명령보다 0.7 ~ 2.9 mm 뒤에 있었고, 1 ~ 2초에 걸쳐 다가갔다"""
 TWIST_DEG = (0.0, 4.0, -4.0, 8.0, -8.0)
@@ -287,19 +291,18 @@ PRESSED = 4
 AT_LEAST, ENOUGH = 3, 6
 """도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 3초쯤 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이 벌써
 끼웠으면 AT_LEAST개에서 그친다"""
-CARRIED = ("tight", "dragged", "slid")
-"""위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다"""
+CARRIED = ("dragged", "slid")
+"""위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다. 빡빡해서("tight") 그친 것은 1 ~ 2 mm 민 때라 탑이 거의 그대로다"""
 CUT_SHORT = ("blocked", "guard", "blind")
 """블록이 아니라 로봇이나 사진 탓에 도중에 그친 판정: 한 번 더 민다"""
 ASKED = {
-    "tight": "빡빡하다고 본다",
     "dragged": "위층이나 바로 아래층을 끌고 간다고 본다",
     "slid": "탑이 통째로 밀린다고 본다",
     "missed": "믿는 끝면을 지나도 닿지 않는다",
     "blind": "휨도 깊이도 읽히지 않는다",
     "guard": "지킴이가 거듭 선다",
 }
-"""밀기를 그치는 판정과 곁에 하는 말: 틀린 판정이면 곁이 더 밀게 한다"""
+"""밀기를 그치는 판정과 곁에 하는 말: 틀린 판정이면 곁이 더 밀게 한다. 잘 읽히는 까닭(`Judge.sure`)으로 그친 것은 묻지 않는다"""
 MORE_MM = 3.0
 """곁이 양을 적지 않고 더 밀라고 하면 이만큼"""
 WHITE_SHARE, DARK_LEVEL, LIGHT_LEVEL, RELIGHTS = 0.4, 40.0, 150.0, 2
@@ -571,10 +574,12 @@ class ToolArm:
     def ask(self, q: Ask) -> Any:
         r = self.bot.answer(q)
         tcp = getattr(r, "tcp", None)
-        if self.world is not None and self.on and tcp is not None:
-            tip = tcp.to_matrix()
+        if self.world is not None and self.on and (tcp is not None or isinstance(r, Gripped)):
+            # 물었다는 답에는 끝점이 없다: 도구는 팔이 선 자리에서 손가락에 생긴다
+            T = self.robot_tcp() if tcp is None else tcp.to_matrix()
+            tip = T.copy()
             tip[:3, 3] += tip[:3, 2] * TIP_BELOW_TCP_MM * 1e-3
-            self.world.move(tip, tcp.to_matrix())
+            self.world.move(tip, T)
         return r
 
     # ---- 건네받기와 돌려주기 ----
@@ -982,6 +987,38 @@ class ToolArm:
             raise failed
         self.look_us = best[1]
         return best[2]
+
+    # ---- 무는 동안 보기 (`tower_grip.Eyes`) ----
+
+    def frame(self, tag: str, us: float | None = None, rest: bool = False) -> tg.Frame | None:
+        """팔이 선 뒤 한 장. 카메라와 끝점은 탑이 벗어나 보인 만큼 되돌려 믿는 탑의 좌표로 낸다. 못 찍으면 None이다: 보지 않고 이어 간다."""
+        try:
+            self.settle()
+            if rest and self.world is None:
+                time.sleep(CREEP_S)
+            self.expose(self.near_us if us is None else us)
+            shots = self.sight.shots(1, f"tool/grip/{tag}")
+        except (Stopped, Interrupted):
+            raise
+        except Exception as error:
+            self.note(f"무는 동안 장을 못 받았다 ({tag}): {type(error).__name__} {error}")
+            return None
+        tcp = self.robot_tcp()
+        tcp[:3, 3] -= self.tower_off
+        image = shots.images[-1]
+        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        return tg.Frame(np.asarray(gray, np.uint8), shots.K, self.view(shots.T_cam), tcp)
+
+    def show(self, tag: str, picture: NDArray[np.uint8]) -> None:
+        """읽은 것을 그린 장을 남긴다. 못 그려도 판은 이어 간다."""
+        try:
+            overlay.save(self.out / "grip" / f"{tag}.jpg", picture)
+        except Exception as error:
+            self.note(f"그림을 못 남겼다 ({tag}): {type(error).__name__} {error}")
+
+    def choose(self, what: str, words: dict[str, str], default: str) -> tuple[str, float]:
+        answer = self.desk.ask(what, words, default)
+        return answer.word, float(answer.values[0]) if answer.values else 0.0
 
     # ---- 맨 손가락으로 물기 직전과 놓기 직전에 재기 ----
 
@@ -1554,11 +1591,17 @@ class ToolArm:
                 false_trips += 1
                 if false_trips > 3:
                     verdict, a.why = "guard", f"지킴이 (부하 변화 {g.load_change_percent})"
-            if verdict in ASKED:
+            if verdict in ASKED and not judge.sure:
                 if at >= until:
                     until = at + self.further(a, st, verdict)
                 if at < until:
                     verdict, a.why, false_trips = "go", "", 0
+        if touched:
+            # 걸음마다의 두 장으로는 위층의 무늬 없는 옆면이 빠지거나 1 mm 넘게 흔들린다: 믿는 탑은 선 자리에서 여러 장으로 다시 읽어 고친다
+            shots = self.sight.shots(STEP_FRAMES_NOISY, f"tool/{tag}/{a.steps:02d}-end")
+            eye = self.view(shots.T_cam)
+            now = tf.face_offsets(median_depth(shots.depths), shots.K, eye, blocks, self.half, d)
+            adv = tf.filled(tf.advances(faces, now, a.layer, a.index), adv)
         if shots is not None:
             self.keep(f"{tag}-end", shots, f"{a.layer}/{a.index:+d} end: {verdict}")
         a.verdict = verdict
@@ -2116,8 +2159,6 @@ class Play:
     def start_over(self) -> None:
         """접어 둔 것을 잊고 남은 블록을 처음부터 다시 해 본다. 탑도 다시 본다. 위층을 끌고 간 블록과 곁에서 접은 블록은 그대로 접어 둔다."""
         g, tool = self.g, self.tool
-        last = {(a.layer, a.index): a.verdict for a in tool.attempts}
-        self.carried -= {key for key, verdict in last.items() if verdict == "tight"}
         self.stuck.clear()
         self.fails.clear()
         self.dropped, self.clean = 0, False
@@ -2384,6 +2425,8 @@ class Play:
                 self.result.pushed.append(slot_name(layer, index))
                 self.stuck.add(key)
                 self.left.append(block)
+                # 바로 위아래층을 밀면 나와 있는 블록 둘레가 움직여 물기 어렵다: 다른 층부터 민다
+                queue = deque(sorted(queue, key=lambda b, k=layer: abs(b[0] - k) == 1))
                 continue
             self.stuck.add(key)
             if tried and verdict in CUT_SHORT and key not in again | self.carried:
@@ -2402,12 +2445,21 @@ class Play:
         assert g.pending is not None
         self.clean = False
         pending, blocked = g.pending, set(g.grab_blocked)
+        self.touched(pending[:2])
+        g.left_in -= {pending[:2]}
         tool.shift = np.zeros(3)
         out = self.bite(name, pending, blocked)
-        while not out and (shift := self.once_more(name, pending)) is not None:
+        while (
+            not out
+            and pending[:2] not in g.left_in
+            and (shift := self.once_more(name, pending)) is not None
+        ):
             tool.shift = shift
             out = self.bite(name, pending, blocked)
         tool.shift, tool.target = np.zeros(3), None
+        if pending[:2] in g.left_in:
+            tool.note(f"{name}: 위층이 끌려와 그 자리에 두었다: 다시 빼지 않는다")
+            self.carried.add(pending[:2])
         if not out:
             g.p = grip_at(g.p, GRIP_FROM_END_MM[0])
             self.run(go_wait())
@@ -2432,6 +2484,16 @@ class Play:
             self.run(self.hand_block())
             return False
         return True
+
+    def touched(self, key: tuple[int, int]) -> None:
+        """뺄 블록을 이번 차례에 마지막으로 건드린 것으로 적는다. 여럿을 밀다 차례를 새로 적으면(`push_some`) 앞에서 건드린 것이 지워지는데,
+        그대로 빼면 다 뺀 뒤에 규칙이 어긋나 든 블록을 공중에서 놓는다. 여기서 어긋나면 물기 전이라 접기만 한다."""
+        g = self.g
+        if g.turn.extracted is None and g.turn.touched[-1:] == [key]:
+            return
+        if key not in g.engine.candidates(g.turn, g.state):
+            g.turn = Turn("robot")
+        g.engine.touch(g.turn, key, g.state)
 
     def once_more(self, name: str, pending: tuple[int, int, int]) -> F | None:
         """두 깊이로 다 못 물었다: 한 번 더 물지 곁에 묻는다. 물 때 잰 자리에서 더 옮길 양 (옆, 위, 앞) [mm]을 낸다. 접으면 None이다."""
@@ -2480,6 +2542,8 @@ class Play:
             tool.note(f"{name}: 끝에서 {mm:.0f} mm를 물어 못 뺐다 ({g.report.blocked[-2:]})")
             g.report.result = None
             g.pending = g.held = None
+            if pending[:2] in g.left_in:
+                break  # 더 안쪽을 물어도 위층은 똑같이 끌려온다
         return False
 
     def hand_block(self, here: bool = False) -> Steps[None]:
@@ -2518,8 +2582,11 @@ def pulling(answer: Callable[[Ask], Any], g: Any, tool: Any) -> Callable[[Ask], 
     return respond
 
 
-def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], object]:
-    """블록을 물고 놓는 물음 앞뒤로 손목 장을 남긴다. 인식 모델이 보는 장(둘러보기)은 그 모델이 배운 노출로 찍는다."""
+def watched(
+    answer: Callable[[Ask], object], tool: ToolArm, seeing: bool = False
+) -> Callable[[Ask], object]:
+    """블록을 물고 놓는 물음 앞뒤로 손목 장을 남긴다. 인식 모델이 보는 장(둘러보기)은 그 모델이 배운 노출로 찍는다. seeing: 보며 문다
+    (`ToolGame.eyes`)."""
 
     def respond(q: Ask) -> object:
         if isinstance(q, Look):
@@ -2527,6 +2594,8 @@ def watched(answer: Callable[[Ask], object], tool: ToolArm) -> Callable[[Ask], o
                 return tool.best_look(lambda: answer(q))  # type: ignore[arg-type, return-value]
             tool.expose(tool.look_us)
         if not isinstance(q, Grip) or q.action not in ("close", "release"):
+            return answer(q)
+        if q.action == "close" and seeing:  # 무는 동안의 장은 `ToolArm.frame`이 남긴다
             return answer(q)
         name = "물기" if q.action == "close" else "놓기"
         tool.see(f"{name}-앞")
@@ -2848,7 +2917,11 @@ def main() -> int:
         help='리허설: 물음마다의 답을 차례로 "held,-,nudge_3_0_0" (빈칸은 _, 답하지 않는 것은 -)',
     )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
-    ap.add_argument("--slips", default="", help='리허설: 자리마다 미끄러지는 휨 [mm] "12/0:4"')
+    ap.add_argument(
+        "--slips",
+        default="",
+        help='리허설: 자리마다 미끄러지는 휨 [mm] "12/0:4" (--errors면 적지 않은 자리는 실물처럼 뽑는다: `drawn_slips`)',
+    )
     ap.add_argument(
         "--ready", default="", help='리허설: 사람이 미리 밀어 둔 블록 "11/0:38,9/0:-40" [mm]'
     )
@@ -3035,6 +3108,8 @@ def main() -> int:
                     m.publish(keys.steps(m.app, m.name), step)
 
                 g.see, g.say, g.cloud = tool.see, tool.note, tool.cloud
+                if args.rehearse is None or args.errors is not None:
+                    g.eyes = tool  # 틀림 없는 리허설의 장에는 손이 그려지지 않는다
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 g.nearly = not args.far
                 aim = ta.Aim(
@@ -3047,7 +3122,10 @@ def main() -> int:
                 )
                 g.aim, g.aimed = aim.look, aim.settle
                 executor = Executor(
-                    watched(aim, tool), record=record, clock=m.clock, stopping=m.stopping
+                    watched(aim, tool, g.eyes is not None),
+                    record=record,
+                    clock=m.clock,
+                    stopping=m.stopping,
                 )
                 play = Play(g, tool, executor.run, table.poses_deg)
                 play.last = (run_dir / LAST_FILE).exists
@@ -3213,6 +3291,9 @@ def rehearsal(
     )
     truth: Truth | None = None
     if args.errors is not None:
+        slips, drags = drawn_slips(params.tower.layers, args.errors)
+        world.slips = slips | world.slips
+        world.drags |= drags - set(parse_slots(args.slips))
         error = ArmError.draw(args.errors, np.array([x, y, 150.0]) * 1e-3)
         # 어긋난 팔은 카메라와 도구만이 아니라 무는 손가락도 어긋난다
         error, world.arm_off_m = replace(error, always=world.arm_off_m), np.zeros(3)
@@ -3223,7 +3304,7 @@ def rehearsal(
             lambda text: print(text, flush=True),
             args.errors,
         )
-        world.error, world.hand = error, truth.hand
+        world.error, world.hand, world.bend = error, truth.hand, truth.bend
     both = Rehearsal(real, fakes)
     rng = np.random.default_rng(args.errors or 0)
     if args.person:

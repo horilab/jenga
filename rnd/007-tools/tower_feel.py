@@ -13,10 +13,10 @@
   간 양이 대부분 0.5 mm 안, 가장 큼 1.6 mm. 톡 친 앞뒤 장에서는 움직인 블록이 2 ~ 4.5 mm로 나왔다. 도구로 밀 때는
   170 ~ 220 mm에서 17° 비스듬히 본다.
 
-판단(`Judge`): 멈추는 까닭은 다 밀었음, 빡빡함(휨이 멈춤턱 앞인데 블록이 나아가지 않음), 블록이 미끄러지지 않고 위층이나
-바로 아래층을 업고 같이 감, 탑이 통째로 밀림, 닿지 않음, 안 보임이다. 이웃이 조금 끌려오다 떨어지는 것은 그치는 까닭이
-아니다 (사용자: 이웃 끌림은 재미이고 지는 건 무너질 때다). 업고 가면 더 밀어도 블록이 나오지 않고, 끌려간 층이 그리퍼를 막아
-다른 블록도 못 뺀다 (12-22 표식 없는 리허설). 문턱은 시작 값이고 첫 실물 판의 기록으로 고친다.
+판단(`Judge`): 멈추는 까닭은 다 밀었음, 빡빡함(도구가 휜다), 블록이 미끄러지지 않고 위층이나 바로 아래층이나 옆 블록을 업고
+같이 감, 탑이 통째로 밀림, 닿지 않음, 안 보임이다. 이웃이 조금 끌려오다 떨어지는 것은 그치는 까닭이 아니다 (사용자: 이웃 끌림은
+재미이고 지는 건 무너질 때다). 업고 가면 더 밀어도 블록이 나오지 않고, 끌려간 층이 그리퍼를 막아 다른 블록도 못 뺀다 (12-22 표식
+없는 리허설). 문턱은 12-23 실물에서 민 여섯 번의 걸음(`push_steps.json`)으로 정했다.
 """
 
 from __future__ import annotations
@@ -158,6 +158,16 @@ SIDE_MOVED_MM = 3.0
 """긴 옆면만 보이는 층. 무늬가 없어 가만한 층도 33 ~ 45 %가 1 mm 넘게 읽힌다 (가장 크게 +2.5, -9.6 mm)"""
 
 
+def filled(new: Advances, old: Advances | None) -> Advances:
+    """새로 읽은 것에, 이번에 안 읽힌 블록만 앞에서 읽은 것을 더한다."""
+    if old is None or not old.mm:
+        return new
+    if not new.mm:
+        return old
+    pushed = old.pushed_mm if new.pushed_mm is None else new.pushed_mm
+    return Advances(new.base_mm, {**old.mm, **new.mm}, pushed)
+
+
 def rode_mm(adv: Advances | None, pushed: int, layer: int, index: int | None = None) -> float:
     """pushed층을 미는 동안 layer층(의 index 블록)이 d 쪽으로 끌려간 양 [mm]: 믿는 탑을 이만큼 옮긴다.
 
@@ -192,12 +202,9 @@ SLIDING_MM = 6.0
 SLIDE_STEP_MM = 4.0
 """블록이 SLIDING_MM 미끄러져 나갔고 위층이 가만하면 걸음을 이만큼 넓힌다. 위층이 STILL_MM 가면 다시 STEP_MM다"""
 STILL_MM = 1.0
-STILL_SHARE = 0.35
-"""탑이 가만하다고 볼 양: 끝이 간 양의 이 몫과 STILL_MM 가운데 큰 것 안"""
 
 Verdict = Literal["go", "out", "tight", "dragged", "slid", "missed", "blind"]
-"""go: 이어 민다. out: 다 밀었다. tight: 빡빡하다 (멈춤턱에 닿은 채 탑이 같이 간다). dragged: 위층이나 바로 아래층을 업고 간다.
-slid: 탑이 통째로 밀린다. missed: 믿는 끝면을 지나도 닿지 않는다. blind: 휨도 깊이도 잇달아 읽히지 않는다"""
+"""go: 이어 민다. out: 다 밀었다. tight: 빡빡하다 (도구가 휜다). dragged: 위층이나 바로 아래층이나 옆 블록을 업고 간다. slid: 탑이 통째로 밀린다. missed: 믿는 끝면을 지나도 닿지 않는다. blind: 휨도 깊이도 잇달아 읽히지 않는다"""
 
 
 @dataclass(frozen=True)
@@ -227,11 +234,17 @@ class PushLimits:
     touch_mm: float = 0.15
     """휨이 이만큼 넘으면 닿았다"""
     moved_mm: float = 0.8
-    """표식이 없을 때: 블록이 깊이로 이만큼 넘게 가면 닿았다"""
-    tight_mm: float = 2.6
-    """휨이 여기 이르면 멈춤턱(3 mm) 앞이다: 블록이 나아가는 것이 보일 때만 이어 민다"""
+    """블록이 깊이로 이만큼 넘게 가면 닿았다 (휨이 읽히는데 거의 없으면 두 걸음 잇달아: 아주 헐거운 블록이다)"""
+    tight_mm: float = 0.7
+    """휨이 이만큼 넘는 것이 tight_steps걸음 잇달면 그 블록이 위층을 받치고 있는 것이다. 12-23 실물에서 잘 빠진 셋(9·11·12층)은 가장 큰 휨이
+    0.22 ~ 0.53이었고, 위층을 5 ~ 7 mm 끌고 간 둘(7·8층)은 닿자마자 0.8 ~ 1.5였다"""
+    tight_steps: int = 2
     drag_mm: float = 10.0
-    """위층이 모두 합쳐 이만큼 가면 그친다 (조금씩 자주 끌려오는 것)"""
+    """위층이 모두 합쳐 이만큼 가면 그친다 (조금씩 자주 끌려오는 것). 위층은 한 장에 10 mm까지도 틀려 읽혀 요즘 세 걸음의 가운데 값으로 본다"""
+    beside_mm: float = 1.5
+    """같은 층 옆 블록이 이만큼 넘게 갔고, 요즘 블록이 나아간 양의 beside_share 넘게 같이 오면 끌고 가는 것이다 (끝면끼리라 0.3 mm 안으로
+    읽힌다). 12-23 실물 10층은 17 mm부터 옆 블록이 같이 왔고, 23 mm까지 미니 위층도 7 mm 가 있었다"""
+    beside_share: float = 0.5
     ride_mm: float = 8.0
     """블록이 가장 가까운 이만큼을 나아가는 동안의 걸음들로, 위층이나 바로 아래층이 가만한지 같이 가는지 본다"""
     ride_noise_mm: float = 0.9
@@ -245,8 +258,6 @@ class PushLimits:
     """아래층이 팔 셈에 견주어 이만큼 가면 탑이 통째로 밀린 것으로 본다 (팔 셈의 틀림 1 ~ 2 mm보다 크게)"""
     miss_mm: float = 12.0
     """믿는 끝면을 이만큼 지나도 닿지 않으면 그친다 (12-09: 9층 끝면이 셈보다 6 ~ 8 mm 멀었다)"""
-    stiff_steps: int = 2
-    """멈춤턱에 닿은 뒤 이만큼 더 밀어 보고 탑이 가만한지 본다 (한 걸음 1 mm): 빡빡한 블록이면 위층이 이만큼 끌려간다"""
     blind_steps: int = 3
 
 
@@ -260,10 +271,14 @@ class Judge:
     """닿은 때 블록 끝면의 자리 (믿는 끝면에서): 믿는 자리가 얼마나 틀렸나"""
     touched_at: int = 0
     """닿았다고 본 걸음의 번호"""
-    stiff_since: int | None = None
-    """멈춤턱에 닿은 채인 첫 걸음"""
+    heavy: int = 0
+    """tight_mm 넘게 휜 것이 잇달아 읽힌 걸음 수"""
     riding: int = 0
     """업고 가는 것이 잇달아 보인 걸음 수"""
+    pulling: int = 0
+    """옆 블록이 같이 오는 것이 잇달아 보인 걸음 수"""
+    sure: bool = False
+    """그치는 까닭이 잘 읽히는 것(휨, 옆 블록의 끝면)이다: 곁에 묻지 않는다"""
 
     def block_at(self, st: PushStep) -> float | None:
         """블록 끝면이 믿는 자리에서 있는 곳 [mm]: 표식이 읽히면 끝 깊이에서 휨을 뺀 것, 아니면 닿은 자리 + 깊이로 잰
@@ -283,8 +298,10 @@ class Judge:
         if self.touch_mm is None:
             if st.flex_mm is not None and st.flex_mm > lim.touch_mm:
                 self.touch_mm, self.touched_at = st.at_mm - st.flex_mm, k
-            elif st.flex_mm is None and st.block_mm is not None and st.block_mm > lim.moved_mm:
-                self.touch_mm, self.touched_at = st.at_mm - st.block_mm, k
+            elif st.block_mm is not None and st.block_mm > lim.moved_mm:
+                last = self.steps[k - 1].block_mm if k else None
+                if st.flex_mm is None or (last is not None and last > lim.moved_mm):
+                    self.touch_mm, self.touched_at = st.at_mm - st.block_mm, k
         elif k - self.touched_at <= 2 and self.untouched(st):
             self.touch_mm = None  # 한 걸음만 넘은 흔들림이었다
         recent = self.steps[-lim.blind_steps :]
@@ -297,25 +314,20 @@ class Judge:
         where = self.block_at(st)
         if where is not None and where >= lim.goal_mm - 1e-6:
             return "out"
+        if st.flex_mm is not None:
+            self.heavy = self.heavy + 1 if st.flex_mm >= lim.tight_mm else 0
+        self.pulling = self.pulling + 1 if self.pulls_neighbour() else 0
+        self.sure = self.heavy >= lim.tight_steps or self.pulling >= lim.ride_steps
+        if self.sure:
+            return "tight" if self.heavy >= lim.tight_steps else "dragged"
         self.riding = self.riding + 1 if self.rides() else 0
         if self.riding >= lim.ride_steps:
             return "dragged"
-        if st.above_mm is not None and st.above_mm >= lim.drag_mm:
+        above = [s.above_mm for s in self.steps[-3:] if s.above_mm is not None]
+        if above and float(np.median(above)) >= lim.drag_mm:
             return "dragged"
         if st.base_mm is not None and st.base_mm >= lim.slide_mm:
             return "slid"
-        if st.flex_mm is None or st.flex_mm < lim.tight_mm:
-            self.stiff_since = None
-            return "go"
-        # 멈춤턱에 닿았다: 여기부터는 단단한 밀대라 힘이 얼마인지 모른다. 몇 걸음 밀어 보고, 탑이 같이 가면 빡빡한 것이다
-        if self.stiff_since is None:
-            self.stiff_since = len(self.steps) - 1
-        if st.base_mm is None and st.above_mm is None:
-            return "tight"
-        if len(self.steps) - 1 - self.stiff_since >= lim.stiff_steps and not self.tower_still(
-            self.stiff_since
-        ):
-            return "tight"
         return "go"
 
     def untouched(self, st: PushStep) -> bool:
@@ -334,6 +346,17 @@ class Judge:
         if a.block_mm is not None and b.block_mm is not None:
             return b.block_mm - a.block_mm
         return None
+
+    def pulls_neighbour(self) -> bool:
+        """같은 층 옆 블록이 지금 블록과 같이 가고 있다: 조금 끌려오다 선 것은 아니다."""
+        lim, now = self.limits, self.steps[-1]
+        if now.beside_mm is None or now.beside_mm < lim.beside_mm:
+            return False
+        for a in reversed(self.steps[:-1]):
+            gone = self.gone(a, now)
+            if gone is not None and gone >= STEP_MM and a.beside_mm is not None:
+                return now.beside_mm - a.beside_mm >= lim.beside_share * gone
+        return False
 
     def rides(self) -> bool:
         """블록이 가까운 걸음들에서 나아가는 동안 위층이나 바로 아래층이 같이 갔다."""
@@ -371,7 +394,7 @@ class Judge:
         return min(SLIDE_STEP_MM, max(self.limits.goal_mm - where, STEP_MM))
 
     def sliding(self, mm: float) -> bool:
-        """블록이 믿는 자리에서 mm 넘게 나아갔고, 멈춤턱 앞이며, 위층이 가만하다: 걸음을 넓혀도 된다."""
+        """블록이 믿는 자리에서 mm 넘게 나아갔고, 빡빡하지 않으며, 위층이 가만하다: 걸음을 넓혀도 된다."""
         st = self.steps[-1] if self.steps else None
         where = self.block_at(st) if st is not None else None
         return (
@@ -382,24 +405,6 @@ class Judge:
             and st.above_mm is not None
             and st.above_mm < STILL_MM
         )
-
-    def tower_still(self, since: int) -> bool:
-        """since번째 걸음부터 지금까지 탑(위층, 같은 층 이웃, 아래층)이 가만히 있었다: 끝이 나아갔는데 탑이 가만하면
-        블록이 미끄러진 것이다. 깊이가 없으면 거짓이다 (멈춤턱에 닿은 채 보지 못하고 밀지 않는다)."""
-        a, b = self.steps[since], self.steps[-1]
-        allowed = max(STILL_MM, STILL_SHARE * (b.at_mm - a.at_mm))
-        seen = False
-        for x, y in (
-            (a.above_mm, b.above_mm),
-            (a.beside_mm, b.beside_mm),
-            (a.base_mm, b.base_mm),
-        ):
-            if x is None or y is None:
-                continue
-            seen = True
-            if y - x > allowed:
-                return False
-        return seen
 
 
 def step_of(

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace as Space
 from typing import Any
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 from real_hand import GRIPPED, PERSON, RealHand  # pyright: ignore[reportMissingImports]
 from test_tower_place import game  # pyright: ignore[reportMissingImports]
+from tool_sight import ToolWorld  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, run
 from horilab_robot import (
@@ -42,6 +44,7 @@ from horilab_runtime import Interrupted
 from jenga_tower import load_params
 
 P = load_params(Path(__file__).resolve().parents[2] / "params" / "jenga.toml")
+HALF = np.array([P.block.length, P.block.width, P.block.thickness]) / 2
 UP = Pose(xyz_mm=[170.0, -165.0, 206.0], quat_xyzw=[1.0, 0.0, 0.0, 0.0])
 
 
@@ -130,6 +133,24 @@ def test_tool_in_the_fingers_is_seen_as_held(tmp_path: Path, monkeypatch) -> Non
     assert rig.arm.holding and rig.arm.on and rig.hand.tool == GRIPPED
     assert [q.action for q in rig.asks(Grip)].count("expand") == 1
     assert rig.looks == [True] and not rig.hand.drops
+
+
+def test_rehearsal_sees_the_tool_as_soon_as_it_is_gripped(tmp_path: Path, monkeypatch) -> None:
+    """12-24 리허설: 문 직후의 가짜 장에 도구가 없어, 표식을 한 번도 못 찾고 판 내내 깊이로만 밀었다."""
+    rig = Rig(tmp_path, monkeypatch)
+    world = ToolWorld({}, HALF, lambda i: None)
+    rig.arm.world = world
+    seen: list[bool] = []
+
+    def tune(j6: float) -> bool:
+        seen.append(world.tip is not None)
+        return rig.tune(j6)
+
+    monkeypatch.setattr(rig.arm, "tune", tune)
+    rig.arm.take()
+    assert seen == [True]
+    rig.arm.hand_over()
+    assert world.tip is None
 
 
 def test_marks_are_looked_for_again_until_the_hand_is_away(tmp_path: Path, monkeypatch) -> None:

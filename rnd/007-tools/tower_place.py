@@ -32,6 +32,8 @@ from tower_aim import (  # pyright: ignore[reportMissingImports] (같은 폴더,
     Found,
     behind,
 )
+from tower_grip import Eyes  # pyright: ignore[reportMissingImports]
+from tower_grip import pull_out as pull_seeing  # pyright: ignore[reportMissingImports]
 from tower_near import Carrier  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, Steps, ask
@@ -57,7 +59,17 @@ from horilab_robot import (
 )
 from jenga_game.game import LOOK_AGAIN_VIEWS, OUT_ACROSS_MM, OUT_ALONG_MM, _Game
 from jenga_msgs import Block, TowerState
-from jenga_skills import TOUR_MARGINS, TOWER, LookFailed, go_wait, look, place_start, place_tool
+from jenga_skills import (
+    TOUR_MARGINS,
+    TOWER,
+    LookFailed,
+    go_wait,
+    grab_start,
+    look,
+    place_start,
+    place_tool,
+    slot_name,
+)
 from jenga_skills.scene import game_scene
 from jenga_skills.top import HOVER, RETREAT_CLEAR
 from jenga_tower import (
@@ -358,12 +370,87 @@ class ToolGame(_Game):
     """거짓이면 놓기 전에 재러 서지 않는다"""
     shallow = False
     """참이면 설계한 나옴(params [top])으로 놓는다: 깊이 놓는 길이 다 막혔을 때"""
+    eyes: Eyes | None = None
+    """무는 동안 보는 눈 (`push_tower.ToolArm`). 없으면 전처럼 셈한 자리로 물어 뺀다"""
+    left_in: frozenset[tuple[int, int]] = frozenset()
+    """빼다가 위층이 끌려와 그 자리에 두고 물러난 블록"""
     _deep: tuple[tuple[object, ...], dict[int, list[TopSpot]]] | None = None
     """놓을 자리를 셈한 상태와 그 답 (도구 축마다)"""
 
     def end_turn(self) -> Steps[bool]:
         yield from go_wait()
         return True
+
+    # ---- 빼기 ----
+
+    def extract(self) -> Steps[None]:
+        """다 민 블록의 나온 끝을 물어 뺀다 (`_Game.extract`와 같은 차례). 눈이 있으면 옆면을 읽어 손을 맞춘 뒤 물고, 위층이 따라오는지 보며
+        조금씩 뺀다 (`tower_grip.pull_out`)."""
+        if self.eyes is None:
+            yield from super().extract()
+            return
+        assert self.pending is not None
+        layer, index, sign = self.pending
+        key = (layer, index)
+        ways = [eta for s, eta in self.reach.ways(layer, index) if s == sign]
+        T = yield from self.block_pose(key, sign, "out_end")
+
+        def lands(eta: int) -> bool:
+            """그 도구 축으로 물면 놓을 자리가 있다."""
+            held = self.expected_held(layer, index, sign, eta, T)
+            return any(self.place_options(held, eta))
+
+        def near_side(eta: int) -> bool:
+            """물 때 카메라가 탑 쪽에 온다: 블록의 옆면과 위아래층이 보인다 (바깥쪽이면 그리퍼 몸통에 가린다)."""
+            at = self.tcps.get(grab_start(layer, index, sign, eta))
+            return at is None or float(at.to_matrix()[:3, 1] @ self.geom.axis(layer)) * sign < 0.0
+
+        first = next((e for e in ways if lands(e) and near_side(e)), None)
+        first = next((e for e in ways if lands(e)), ways[0]) if first is None else first
+        etas = [first, *(e for e in ways if e != first)]
+        slots = {
+            b.slot.key(): b.pose.to_matrix()
+            for b in self.state.slots
+            if b.slot is not None and b.slot.key() != key
+        }
+        beside = [slot_name(*k) for k in slots if abs(k[0] - layer) <= 1]
+        laid = [b.pose.to_matrix() for b in self.state.top]
+        others = slots | {(layer_of(B), 10 + i): B for i, B in enumerate(laid)}
+        inside = self.p.extract.pull / MM - PULL_CLEAR_MM
+        missed = False
+        for _ in range(self.p.extract.retries + 1):
+            if not etas:
+                break
+            if missed:  # 못 문 뒤에는 나온 끝을 다시 본다
+                again = yield from self.look_again(key, sign)
+                T = T if again is None else again
+            self.eta = eta = etas[0]
+            # 물다 서서 이어 가면(`recover`) 문 관계를 모른다: 출발 자세로 셈한 관계를 먼저 둔다
+            self.held = self.expected_held(layer, index, sign, eta, T)
+            name = slot_name(layer, index)
+            try:
+                pull = yield from pull_seeing(
+                    self.p, self.geom, key, sign, eta, T, name, beside, others, inside, self.eyes
+                )
+            except Blocked as error:
+                if (yield from self.still_holding()):
+                    raise  # 문 뒤에 막혔다: 쥔 채로 다른 길을 찾지 않는다
+                self.report.blocked.append(f"빼기 {layer}층 {index:+d} 옆{eta:+d}: {error}")
+                self.grab_blocked.add((layer % 2, index, sign, eta))
+                etas.pop(0)
+                continue
+            if pull.outcome == "held":
+                self.held = pull.held
+                self.took(key)
+                return
+            if pull.outcome == "stuck":
+                if pull.left:
+                    self.left_in |= {key}
+                break
+            missed = True
+        self.pending = self.held = None
+        if not self.engine.may_abandon(self.turn):
+            self.lose("robot", "stuck")
 
     # ---- 믿는 탑 ----
 

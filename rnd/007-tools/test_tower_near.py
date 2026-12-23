@@ -829,4 +829,5 @@ def test_blocks_laid_on_top_ride_along_with_the_dragged_layers(tmp_path: Path) -
     for k, (T, now) in enumerate(zip(before, b.g.state.top, strict=True)):
         real = b.world.blocks[len(b.keys) + k][:3, 3] - T[:3, 3]
         assert np.linalg.norm(real) > 2e-3
-        assert (now.pose.to_matrix()[:3, 3] - T[:3, 3]) * 1e3 == pytest.approx(real * 1e3, abs=1.0)
+        # 위층은 무늬 없는 옆면으로 읽어 1 ~ 2 mm 틀린다: 놓기 앞에서 다시 잰다
+        assert (now.pose.to_matrix()[:3, 3] - T[:3, 3]) * 1e3 == pytest.approx(real * 1e3, abs=2.0)

@@ -26,6 +26,10 @@ MARKS_SHIFT_PX = (11.0, -7.0)
 """가짜 장의 표식을 셈한 자리에서 옮기는 양: 실물에서 어긋날 것을 흉내 낸다"""
 STOP_MM = 3.0
 """도구의 멈춤턱"""
+SLIP_MM = 0.2
+"""잘 미끄러지는 블록을 밀 때의 휨: 12-23 실물 9·10·11·12층의 가운데 값이 0.04 ~ 0.16이었다"""
+TIGHT_MM, TIGHT_SHARE = 1.1, 1 / 3
+"""위층을 받치고 있는 블록의 휨과, 그런 블록의 몫: 12-23 실물에서 민 여섯 가운데 둘(7·8층)이 0.8 ~ 1.5였고 위층을 끌고 갔다"""
 
 
 @dataclass(frozen=True)
@@ -228,11 +232,29 @@ def like_real(
     return [z.astype(np.float32) for z in out]
 
 
+GROOVES_MM = (-7.5, -1.3, 4.2, 8.1)
+"""끝면의 까만 줄 네 개 (가운데에서 옆으로, 12-23 실물 장에서 잰 자리): 로봇이 잡는 홈이다"""
+GROOVE_MM = (1.2, 7.6)
+"""까만 줄의 너비와 위아래 반 길이"""
+
+
+def grooves(T: F, half: F, s: float) -> list[F]:
+    """블록 T의 s 쪽 끝면에 난 줄마다 네 꼭짓점 (4 × 3, m)."""
+    c = T[:3, 3] + T[:3, 0] * s * half[0]
+    wide, high = (v * 1e-3 for v in GROOVE_MM)
+    out = []
+    for at in GROOVES_MM:
+        m = c + T[:3, 1] * s * at * 1e-3
+        a, b = T[:3, 1] * wide / 2, T[:3, 2] * high
+        out.append(np.array([m + a + b, m + a - b, m - a - b, m - a + b]))
+    return out
+
+
 def paint_tower(
     image: NDArray[np.uint8], boxes: Sequence[Cuboid], K: F, T_cam: F, shown: NDArray[np.bool_]
 ) -> NDArray[np.uint8]:
-    """회색이나 색 그림에 블록들을 그려 넣는다: 먼 것부터 면마다 밝기를 달리해 칠하고 모서리를 어둡게 긋는다 (층 사이 줄).
-    shown: 탑이 앞을 가리는 것 없이 보이는 화소."""
+    """회색이나 색 그림에 블록들을 그려 넣는다: 먼 것부터 면마다 밝기를 달리해 칠하고 모서리를 어둡게 긋는다 (층 사이 줄). 끝면에는 홈의 까만
+    줄도 긋는다. shown: 탑이 앞을 가리는 것 없이 보이는 화소."""
     h, w = shown.shape
     layer = np.zeros((h, w), np.uint8)
     T_inv = np.linalg.inv(T_cam)
@@ -256,9 +278,39 @@ def paint_tower(
                     continue
                 points = at.astype(np.int32)
                 cv2.fillConvexPoly(layer, points, light, cv2.LINE_AA, 3)
+                for bar in grooves(T, half, s) if axis == 0 else ():
+                    seen = (bar @ T_inv[:3, :3].T + T_inv[:3, 3]) @ K.T
+                    line = np.rint(seen[:, :2] / seen[:, 2:] * 8.0).astype(np.int32)
+                    cv2.fillConvexPoly(layer, line, 60, cv2.LINE_AA, 3)
                 cv2.polylines(layer, [points], True, 90, 1, cv2.LINE_AA, 3)
     out = image.copy()
     out[shown] = layer[shown] if image.ndim == 2 else layer[shown][:, None]
+    return out
+
+
+FINGER_LIGHT = 22
+"""손가락의 밝기: 까만 부품이다"""
+
+
+def paint_hand(
+    image: NDArray[np.uint8],
+    held: bool,
+    parts: Sequence[Cuboid],
+    K: F,
+    T_cam: F,
+    front: NDArray[np.bool_],
+) -> NDArray[np.uint8]:
+    """회색 그림에 맨 손을 그려 넣는다: 까만 손가락과, 쥐고 있으면(held, parts의 처음 것) 블록. front: 손이 앞에 보이는 화소."""
+    if not parts:
+        return image
+    label = np.full(front.shape, -1, np.int32)
+    render_depth(parts, K, T_cam, front.shape, label)
+    out = image
+    block = front & (label >= 0) & (label < 3) if held else np.zeros_like(front)
+    if held:
+        out = paint_tower(out, parts[:1], K, T_cam, block)
+    out = out.copy()
+    out[front & (label >= 0) & ~block] = FINGER_LIGHT
     return out
 
 
@@ -269,6 +321,11 @@ SAME_M = 0.02
 def no_hand(tcp: F) -> tuple[int | None, list[Cuboid]]:
     """그리지 않는 손."""
     return None, []
+
+
+def no_bend(tcp: F) -> F:
+    """문 것에 휘지 않는 팔."""
+    return np.zeros(3)
 
 
 @dataclass
@@ -282,7 +339,7 @@ class ToolWorld:
     slot_of: Callable[[int], tuple[int, int] | None]
     """블록 번호 → 자리"""
     slips: dict[tuple[int, int], float] = field(default_factory=dict)
-    """자리 → 미끄러지는 휨 [mm] (없으면 1.0)"""
+    """자리 → 미끄러지는 휨 [mm] (없으면 SLIP_MM)"""
     drags: set[tuple[int, int]] = field(default_factory=set)
     """밀면 위층이 다 같이 가는 자리"""
     arm_off_m: F = field(default_factory=lambda: np.zeros(3))
@@ -293,13 +350,15 @@ class ToolWorld:
     """자세마다 다르게 벗어나는 팔 (`arm_error`)"""
     hand: Callable[[F], tuple[int | None, list[Cuboid]]] = no_hand
     """도구를 쥐지 않은 손: 팔 셈의 끝점 → (든 블록 번호, 손가락과 든 블록의 상자)"""
+    bend: Callable[[F], F] = no_bend
+    """탑 속의 블록을 문 팔이 그 블록에 눌리거나 끌려 휜 양 [m] (`arm_error.Truth.bend`)"""
     flex_mm: float = 0.0
     tip: F | None = None
     """도구 끝의 실제 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
 
     def off(self, tcp: F) -> F:
         """팔 셈의 끝점 tcp에 섰을 때 실제로 벗어난 양 [m]."""
-        return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp))
+        return self.arm_off_m + (0.0 if self.error is None else self.error.at(tcp)) + self.bend(tcp)
 
     def apart(self, believed: Mapping[tuple[int, int], F], tcp: F) -> F | None:
         """팔 셈의 끝점 tcp에 섰을 때, 블록들이 믿는 자리(believed)에서 벗어나 보여야 하는 양 [m, 셀]: 가까이서 잰 값의 참값. 믿는 자리마다 가장
@@ -340,7 +399,7 @@ class ToolWorld:
             if not 0.0 < depth < 2e3 * self.half[0]:
                 continue
             key = self.slot_of(i)
-            slip = min(self.slips.get(key, 1.0) if key is not None else 1.0, STOP_MM)
+            slip = min(self.slips.get(key, SLIP_MM) if key is not None else SLIP_MM, STOP_MM)
             self.flex_mm = min(depth, slip)
             gone = depth - slip
             if gone > 0.0:
@@ -351,6 +410,20 @@ class ToolWorld:
                         moved[:3, 3] += d * gone * 1e-3
                         self.blocks[j] = moved
             return
+
+
+def drawn_slips(
+    layers: int, seed: int
+) -> tuple[dict[tuple[int, int], float], set[tuple[int, int]]]:
+    """실물처럼 뽑은 가짜 탑: 자리마다 미끄러지는 휨 [mm]과, 밀면 위층이 같이 가는 자리."""
+    rng = np.random.default_rng(seed + 3000)
+    slips, drags = {}, set()
+    for key in ((k, i) for k in range(1, layers + 1) for i in (-1, 0, 1)):
+        tight = rng.random() < TIGHT_SHARE
+        slips[key] = float(max(rng.normal(TIGHT_MM, 0.2), 0.8) if tight else rng.uniform(0.05, 0.4))
+        if tight:
+            drags.add(key)
+    return slips, drags
 
 
 def tool_view(
@@ -381,6 +454,10 @@ def tool_view(
     if label is not None:
         label[front] = -1
     return np.where(front, tool, tower).astype(np.float32), (tower > 0.0) & ~front
+
+
+BEHIND_LIGHT = 45.0
+"""탑 뒤로 보이는 방의 밝기"""
 
 
 class FakeSight:
@@ -424,7 +501,8 @@ class FakeSight:
         eye = self.world.eye(T_cam, tcp)
         label = np.full((720, 1280), -1, np.int32)
         clean, tower = tool_view(self.world, self.K, eye, tcp=tcp, label=label)
-        held = self.world.hand(tcp)[0]
+        held, hand = self.world.hand(tcp)
+        bare = self.world.tip is None
         blocks: list[Cuboid] = [
             (T, self.world.half) for i, T in self.world.blocks.items() if i != held
         ]
@@ -439,7 +517,15 @@ class FakeSight:
                 seed=self.n,
                 inked=self.marks,
             )
-            images.append(paint_tower(plain, blocks, self.K, eye, tower))
+            if bare:
+                noise = self.rng.normal(BEHIND_LIGHT, 1.5, plain.shape)
+                plain = np.clip(noise, 0, 255).astype(np.uint8)
+            image = paint_tower(plain, blocks, self.K, eye, tower)
+            if bare:
+                image = paint_hand(
+                    image, held is not None, hand, self.K, eye, (clean > 0.0) & ~tower
+                )
+            images.append(image)
         depths = like_real(clean, label, self.rng, count, self.tower)
         return Shots(tuple(images), tuple(depths), self.K, T_cam, 0)
 

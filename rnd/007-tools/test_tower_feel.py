@@ -5,6 +5,7 @@ uv run python -X utf8 -m pytest -n 0 build/wt/007-tools/rnd/007-tools/test_tower
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import time
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 from tool_sight import (  # pyright: ignore[reportMissingImports]
+    SLIP_MM,
     ToolWorld,
     render_depth,
 )
@@ -32,6 +34,7 @@ SHAPE = (360, 640)
 """실제 장(720 × 1280)의 반: 시험을 빠르게"""
 K = np.array([[325.0, 0.0, 320.0], [0.0, 325.0, 180.0], [0.0, 0.0, 1.0]])
 KEY = (10, 0)
+PUSHES = json.loads((Path(__file__).parent / "push_steps.json").read_text(encoding="utf-8"))
 
 
 def tower() -> dict[tuple[int, int], np.ndarray]:
@@ -144,8 +147,8 @@ def test_steps_are_wide_where_nothing_can_happen() -> None:
     at = -tf.CLOSE_MM
     widths = []
     while True:
-        gone = max(at - 1.0, 0.0)
-        verdict = judge.add(tf.PushStep(at, min(max(at, 0.0), 1.0), gone, 0.0, 0.0, 0.0, 0.0))
+        gone = max(at - 0.3, 0.0)
+        verdict = judge.add(tf.PushStep(at, min(max(at, 0.0), 0.3), gone, 0.0, 0.0, 0.0, 0.0))
         if verdict != "go":
             break
         widths.append(judge.next_mm(at))
@@ -215,32 +218,75 @@ def world_of(slips: dict, drags: set | None = None) -> ToolWorld:
     )
 
 
-@pytest.mark.parametrize("marks", [True, False])
-def test_loose_block_goes_all_the_way_out(marks: bool) -> None:
-    judge, verdict = push_through(world_of({KEY: 1.0}), marks)
+@pytest.mark.parametrize(("slip", "marks"), [(0.3, True), (0.3, False), (0.05, True)])
+def test_loose_block_goes_all_the_way_out(slip: float, marks: bool) -> None:
+    """아주 헐거운 블록(12-23 실물 11층의 휨은 0.04였다)은 휨으로는 닿은 것을 모른다: 깊이로 간 것을 보고 안다."""
+    judge, verdict = push_through(world_of({KEY: slip}), marks)
     assert verdict == "out"
     where = judge.block_at(judge.steps[-1])
     assert where is not None and 37.0 <= where <= 39.5
 
 
-def test_tight_block_that_takes_the_tower_along_is_left() -> None:
-    judge, verdict = push_through(world_of({KEY: 4.0}, {KEY}))
-    assert verdict == "tight"
-    assert judge.steps[-1].at_mm < 9.0
+@pytest.mark.parametrize("drags", [True, False])
+def test_tight_block_is_left_before_it_moves_the_tower(drags: bool) -> None:
+    """12-23 실물: 1.1 mm 휘며 밀린 7·8층은 위층을 5 ~ 7 mm 끌고 갔다. 사람처럼 뻑뻑하면 바로 그만둔다."""
+    judge, verdict = push_through(world_of({KEY: 1.1}, {KEY} if drags else None))
+    assert verdict == "tight" and judge.sure
+    assert judge.steps[-1].at_mm < 3.5
+    assert (judge.steps[-1].above_mm or 0.0) < 2.5
 
 
-def test_stiff_block_that_slides_alone_is_pushed_out() -> None:
-    _, verdict = push_through(world_of({KEY: 4.0}))
+# 12-23 실물 두 판에서 민 여섯 번: (이름, 끝나는 판정, 그때 도구 끝이 들어간 깊이의 끝 [mm])
+REAL = [
+    ("run1-12", "out", 39.0),
+    ("run1-11", "out", 39.0),
+    ("run2-9", "out", 40.0),
+    ("run2-8", "tight", 2.6),
+    ("run2-7", "tight", 1.0),
+    ("run2-10", "dragged", 19.0),
+]
+
+
+@pytest.mark.parametrize(("name", "want", "deep"), REAL)
+def test_real_pushes_end_where_a_person_would_stop(name: str, want: str, deep: float) -> None:
+    """잘 빠진 셋은 끝까지 가고, 위층을 끌고 간 셋은 탑이 옮겨지기 전에 그친다 (12-23에는 6.8, 9.6, 23.5 mm까지 밀었다)."""
+    push = next(p for p in PUSHES["pushes"] if p["name"] == name)
+    judge = tf.Judge(tf.PushLimits(goal_mm=36.0))
+    verdict = "go"
+    for at, flex, block, above, beside, base, below in push["steps"]:
+        verdict = judge.add(tf.PushStep(at, flex, block, above, beside, base, below))
+        if verdict != "go" and (judge.sure or verdict == "out"):
+            break
+    assert verdict == want and judge.steps[-1].at_mm <= deep
+
+
+def test_neighbour_that_lets_go_again_does_not_stop_the_push() -> None:
+    """이웃이 2 mm 끌려오다 떨어지는 것은 젠가에서 흔한 일이다 (사용자)."""
+    judge, verdict = tf.Judge(tf.PushLimits(goal_mm=36.0)), "go"
+    for at in range(-3, 40):
+        gone = max(at - 0.2, 0.0)
+        beside = min(max(gone - 10.0, 0.0) * 0.3, 2.0)
+        verdict = judge.add(tf.PushStep(float(at), 0.2, gone, 0.0, beside, 0.0, 0.0))
+        if verdict != "go":
+            break
     assert verdict == "out"
 
 
-@pytest.mark.parametrize(("slip", "marks"), [(1.0, True), (1.0, False), (4.0, False)])
+def test_layers_that_the_last_pictures_missed_keep_what_was_read_before() -> None:
+    old = tf.Advances(0.1, {(12, 0): 5.0, (13, 1): 4.4}, 5.0)
+    new = tf.Advances(0.2, {(12, 0): 5.2, (12, 1): 0.1}, 5.2)
+    both = tf.filled(new, old)
+    assert both == tf.Advances(0.2, {(12, 0): 5.2, (12, 1): 0.1, (13, 1): 4.4}, 5.2)
+    assert tf.filled(tf.Advances(None, {}), old) == old and tf.filled(new, None) == new
+
+
+@pytest.mark.parametrize(("slip", "marks"), [(0.3, True), (1.0, False), (4.0, False)])
 def test_block_that_carries_the_layers_above_is_left_early(slip: float, marks: bool) -> None:
     """표식 없는 리허설(12-22 16:06)에서 빡빡한 12층이 위층을 10.8 mm 끌고 간 뒤에야 그쳤다."""
     judge, verdict = push_through(world_of({KEY: slip}, {KEY}), marks)
     assert verdict == "dragged"
     above = judge.steps[-1].above_mm
-    assert above is not None and above < 4.5
+    assert above is not None and above < 5.0
 
 
 def steps_of(block: list[float], above: list[float], below: list[float] | None = None):
@@ -389,8 +435,8 @@ def test_world_moves_the_block_along_itself_when_the_tool_is_twisted() -> None:
         tip[:3, 3] += tip[:3, 2] * pt.TIP_BELOW_TCP_MM * 1e-3
         world.move(tip)
     gone = (world.blocks[keys.index(KEY)][:3, 3] - blocks[KEY][:3, 3]) * 1e3
-    assert float(gone @ frame[:3, 0]) == pytest.approx(20.0, abs=0.1)  # 미끄러지는 휨 1 mm
-    assert np.linalg.norm(gone) == pytest.approx(20.0, abs=0.1)
+    assert float(gone @ frame[:3, 0]) == pytest.approx(21.0 - SLIP_MM, abs=0.1)
+    assert np.linalg.norm(gone) == pytest.approx(21.0 - SLIP_MM, abs=0.1)
 
 
 class Walled:

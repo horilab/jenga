@@ -1,0 +1,1042 @@
+"""블록을 보며 물고, 보며 빼기 (갈래 007, 2026-12-24).
+
+12-23 저녁 실물에서 문 블록 셋 가운데 둘은 빼다가 탑이 무너졌다. 그 판의 영상을 재어 보니 셋이 이렇게 갈린다.
+
+| | 오므릴 때 블록이 들린 양 | 처음 2 ~ 3 mm를 당길 때 위층이 (아래층보다 더) 따라온 몫 | 끝 |
+|---|---|---|---|
+| 12층 | 0.2 mm | 14 % | 빼서 놓음 |
+| 11층 | 위 손가락이 끌려 나온 위 블록 밑에 끼었다 | 100 % | 무너짐 |
+| 9층 | 1.6 mm (손이 2.6 mm 높았다) | 51 % (팔이 간 만큼 다) | 무너짐 |
+
+앞에서 재는 것(`tower_aim`)은 탑 면만 보고, 손을 대는 높이는 팔 셈에 맡겼다: 재는 자리에서 무는 자리까지 100 mm를 가며 팔이 벗어나는 만큼이
+그대로 남았고, 빼는 동안은 아무것도 보지 않았다. 여기서는 무는 자리에 서서 블록의 옆면을 읽어 손을 맞춘 뒤 오므리고, 조금씩 빼면서 장마다
+위아래층의 끝면이 따라오는지와 블록이 뜨는지를 재어, 따라오면 도로 넣고 낮춰서 다시 뺀다 (`pull_out`).
+
+- 좌표: 도구 끝점의 좌표다. x는 손가락이 벌어지는 쪽(위아래), y는 블록의 길이를 따라 탑 쪽, z는 도구가 나아가는 쪽이다.
+- `read_side`: 장에서 블록 옆면의 위아래 모서리 짝을 찾아 자리와 기울기를 낸다. 두 모서리의 사이가 블록 두께라 거리도 나온다. 그 거리에서 깊이는
+  읽히지 않아(92 mm보다 가깝다) 적외선 장만 쓴다. 손가락의 모서리는 까만 것(손가락)이 바깥에 있어 가른다.
+- `shifted`: 앞 장에서 오린 끝면을 뒤 장에서 찾아, 탑이 가만히 있었다면 보였을 자리와 견준다.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import Protocol
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from horilab_msgs import Pose, Steps, ask
+from horilab_robot import (
+    Attach,
+    Blocked,
+    Box,
+    Contact,
+    Detach,
+    Done,
+    Grip,
+    Gripped,
+    Guarded,
+    GuardedLine,
+    Line,
+    Moved,
+    Named,
+    PathTo,
+    ReadState,
+    RobotState,
+)
+from jenga_skills import TOWER, grab_start
+from jenga_skills.pull import Pull, grab_tool
+from jenga_tower import JengaParams, TowerGeometry, moved, push_frame
+
+F = NDArray[np.float64]
+Key = tuple[int, int]
+MM = 1e-3
+THICK_MM = 18.17
+"""블록의 두께 (12-22 실물 탑의 높이로 잰 값)"""
+
+FROM_PX = 370
+"""이 줄보다 왼쪽은 그리퍼 몸통의 그림자가 진다 (1280 × 720 장에서)"""
+UNTIL_PX = 560
+"""옆 블록이 없어도 이 줄까지만 본다"""
+LEAST_PX, WIDE_PX = 36, 60
+"""옆 블록까지 앞의 것만큼은 보여야 읽고, 뒤의 것만큼 보여야 기울기와 돈 각까지 믿는다: 실물 장 10장을 좁혀 보니 30 ~ 50줄로는 높이만 0.35 mm 안이고
+돈 각은 15°까지 틀렸다"""
+UP_PX = 50
+"""믿는 자리에서 위아래로 이만큼 안에서 찾는다 (6.7 mm)"""
+SLOPE = 0.10
+"""믿는 기울기에서 이만큼 안에서 찾는다"""
+WIDE = 0.14
+"""믿는 거리에서 이만큼 달라도 찾는다 (두 모서리 사이의 몫)"""
+TAPER = 0.08
+"""두 모서리의 기울기 차이: 블록이 돌아 있으면 한쪽이 더 멀다"""
+CAP = 6.0
+"""이보다 센 모서리는 같은 세기로 친다"""
+FINGER_SHARE = 0.4
+"""벌린 손가락에 닿아 보이는 모서리는 손가락의 것일 수 있어 이만큼만 친다"""
+OUT_SHARE = 0.5
+"""모서리 둘레에 줄이 여럿이면, 가장 센 것의 이 몫을 넘는 것 가운데 가장 바깥 것이 블록의 끝이다 (안쪽은 비쳐 빛나는 띠)"""
+
+
+AROUND_PX = 9
+"""모서리의 세기를 견줄 위아래 둘레"""
+
+
+@dataclass(frozen=True)
+class Side:
+    """손가락 사이로 보이는 블록의 옆면 (도구 좌표)."""
+
+    x_mm: float
+    """도구 축 자리(y = 0)에서 두께 가운데의 높이"""
+    roll_deg: float
+    """길이축이 도구 y에서 x 쪽으로 기운 각"""
+    turn_deg: float
+    """길이축이 도구 y에서 z 쪽으로 돈 각"""
+    z_mm: float
+    """도구 축 자리에서 옆면까지 (도구 끝점보다 뒤면 음수)"""
+    score: float
+    """모서리 짝이 얼마나 뚜렷한가"""
+    used: float
+    """직선에 맞은 세로줄의 몫 (두 모서리 가운데 나쁜 쪽)"""
+    spread_px: float
+    """직선에서 흔들린 양 (나쁜 쪽)"""
+    lines: tuple[tuple[float, float, float, float], tuple[float, float, float, float]]
+    """장에서 두 모서리의 양 끝 (u, v, u, v)"""
+
+
+def steep(image: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """줄마다 위아래로 밝기가 바뀌는 세기 (화소마다)."""
+    g = cv2.GaussianBlur(image.astype(np.float32), (7, 1), 2.0)
+    g = cv2.GaussianBlur(g, (1, 3), 0.8)
+    d = np.zeros_like(g)
+    d[1:-1] = np.abs(g[2:] - g[:-2]) / 2
+    return np.asarray(d, np.float32)
+
+
+def edges_of(K: F, E: F, B: F, u: F) -> tuple[F, F]:
+    """도구 좌표에서 믿는 블록(B, mm)의 카메라 쪽 옆면이 장의 세로줄 u에서 지날 위아래 줄. E는 도구 ← 카메라 (mm)."""
+    inv = np.linalg.inv(E)
+    out = B[:3, 1] * (1.0 if B[:3, 1] @ (E[:3, 3] - B[:3, 3]) > 0 else -1.0)
+    rows = []
+    for up in (1.0, -1.0):
+        middle = B[:3, 3] + out * 12.5 + B[:3, 2] * up * THICK_MM / 2
+        ends = np.array([middle + B[:3, 0] * k for k in (-37.5, 37.5)])
+        cam = ends @ inv[:3, :3].T + inv[:3, 3]
+        uv = cam @ K.T
+        x, y = uv[:, 0] / uv[:, 2], uv[:, 1] / uv[:, 2]
+        rows.append(y[0] + (y[1] - y[0]) / (x[1] - x[0]) * (u - x[0]))
+    top, bottom = sorted(rows, key=lambda v: float(v.mean()))
+    return top, bottom
+
+
+@dataclass(frozen=True)
+class _Face:
+    """장에서 뽑아 둔 것."""
+
+    steep: NDArray[np.float32]
+    sharp: NDArray[np.float32]
+    """모서리다운 정도 (0 ~ 1): 둘레의 가장 센 줄에 견준다. 빛나는 띠가 서서히 밝아지는 곳은 모서리가 아니다"""
+    above: NDArray[np.bool_]
+    """그 줄 바로 위가 손가락처럼 까맣다"""
+    below: NDArray[np.bool_]
+
+
+def _face(image: NDArray[np.uint8], dark: float) -> _Face:
+    soft = cv2.blur(image.astype(np.float32), (5, 3))
+    above, below = np.zeros(soft.shape, bool), np.zeros(soft.shape, bool)
+    above[4:] = soft[:-4] < dark
+    below[:-4] = soft[4:] < dark
+    G = steep(image)
+    most = cv2.dilate(G, np.ones((2 * AROUND_PX + 1, 1), np.uint8))
+    sharp = np.minimum(G / CAP * 1.6, 1.0) * np.minimum(G / np.maximum(OUT_SHARE * most, 1.0), 1.0)
+    return _Face(G, sharp, above, below)
+
+
+def _coarse(
+    face: _Face, u: F, top: F, bottom: F, opened: bool
+) -> tuple[float, tuple[float, float], tuple[float, float]] | None:
+    """모서리 짝의 어림: (점수, 위 (가운데 줄, 기울기), 아래 (가운데 줄, 기울기))."""
+    h = face.steep.shape[0]
+    um, ui = float(u.mean()), np.rint(u).astype(int)
+    a0, b0 = float(np.interp(um, u, top)), float(np.interp(um, u, bottom))
+    s0 = float((top[-1] - top[0] + bottom[-1] - bottom[0]) / 2 / (u[-1] - u[0]))
+    wide0 = b0 - a0
+    slopes = s0 + np.arange(-SLOPE - TAPER, SLOPE + TAPER + 1e-6, 0.01)
+    lo = max(int(a0 - UP_PX - WIDE * wide0) - 2, 1)
+    hi = min(int(b0 + UP_PX + WIDE * wide0) + 3, h - 1)
+    rows = np.arange(lo, hi)
+    if len(rows) < wide0:
+        return None
+    # 기울기 × 줄마다 그 직선을 따라 고른 값
+    at = np.clip(
+        np.rint(rows[None, :, None] + slopes[:, None, None] * (u - um)[None, None]), 0, h - 1
+    ).astype(np.int32)
+    strong = cv2.GaussianBlur(face.sharp, (1, 5), 1.2) * 1.6
+    weak = FINGER_SHARE if opened else 1.0
+    lines = []
+    for dark in (face.above, face.below):
+        lines.append(np.where(dark, strong * weak, strong)[at, ui].mean(-1))
+    inside = np.cumsum(np.minimum(face.steep / CAP, 1.0), axis=0)[at, ui].mean(-1)
+    n = len(rows)
+    base = np.arange(int(a0 - UP_PX) - lo, int(a0 + UP_PX) - lo + 1)
+    base = base[(base >= 0) & (base < n)]
+    ks = np.flatnonzero(np.abs(slopes - s0) <= SLOPE + 1e-6)
+    best: tuple[float, tuple[float, float], tuple[float, float]] | None = None
+    for wide in np.arange(round(wide0 * (1 - WIDE)), round(wide0 * (1 + WIDE)) + 1):
+        i = base[base + wide < n]
+        if not len(i):
+            continue
+        j = i + int(wide)
+        edge = round(0.1 * wide)
+        for dq in range(-round(TAPER / 0.01), round(TAPER / 0.01) + 1, 2):
+            k, m = ks, ks + dq
+            ok = (m >= 0) & (m < len(slopes))
+            k, m = k[ok], m[ok]
+            e1, e2 = lines[0][np.ix_(k, i)], lines[1][np.ix_(m, j)]
+            within = (inside[np.ix_(m, j - edge)] - inside[np.ix_(k, i + edge)]) / (wide - 2 * edge)
+            score = np.minimum(e1, e2) * 0.5 + (e1 + e2) * 0.25 - 1.5 * within
+            p, q = np.unravel_index(int(np.argmax(score)), score.shape)
+            if best is None or float(score[p, q]) > best[0]:
+                first = (float(rows[i[q]]), float(slopes[k[p]]))
+                second = (float(rows[j[q]]), float(slopes[m[p]]))
+                best = (float(score[p, q]), first, second)
+    return best
+
+
+def _closer(
+    face: _Face, line: tuple[float, float], u: F, out: int, opened: bool
+) -> tuple[float, float]:
+    """어림한 직선 둘레에서 모서리가 가장 뚜렷한 직선 (가운데 줄, 기울기)."""
+    h = face.steep.shape[0]
+    um = float(u.mean())
+    dark = face.above if out < 0 else face.below
+    lo, hi = max(int(line[0]) - 24, 0), min(int(line[0]) + 25, h)
+    band = cv2.GaussianBlur(face.sharp[lo:hi], (1, 3), 0.8)
+    if opened:
+        band = np.where(dark[lo:hi], band * FINGER_SHARE, band)
+    rows = line[0] + np.arange(-7.0, 7.01, 0.5)
+    slopes = line[1] + np.arange(-0.07, 0.0701, 0.005)
+    v = rows[:, None, None] + slopes[None, :, None] * (u - um)[None, None]
+    at = np.clip(np.rint(v).astype(int) - lo, 0, hi - lo - 1)
+    score = band[at, np.rint(u).astype(int)].mean(-1)
+    a, b = np.unravel_index(int(np.argmax(score)), score.shape)
+    return float(rows[a]), float(slopes[b])
+
+
+def _straight(points: F, um: float) -> tuple[float, float, float, NDArray[np.bool_]] | None:
+    """세기로 무게를 둔 직선: (가운데 줄, 기울기, 흔들림, 맞은 점)."""
+    keep = np.ones(len(points), bool)
+    fit = np.zeros(2)
+    apart = np.zeros(len(points))
+    for _ in range(8):
+        if keep.sum() < 12:
+            return None
+        p = points[keep]
+        fit = np.polyfit(p[:, 0] - um, p[:, 1], 1, w=np.sqrt(p[:, 2]))
+        apart = points[:, 1] - np.polyval(fit, points[:, 0] - um)
+        spread = 1.48 * float(np.median(np.abs(apart[keep])))
+        keep = np.abs(apart) < max(2.5 * spread, 0.35)
+    return float(fit[1]), float(fit[0]), float(np.std(apart[keep])), keep
+
+
+def _fine(
+    face: _Face, line: tuple[float, float], u: F, out: int, opened: bool
+) -> tuple[float, float, float, float] | None:
+    """어림한 직선 둘레에서 세로줄마다 모서리의 줄을 화소 아래까지 읽어 직선으로: (가운데 줄, 기울기, 흔들림, 맞은 몫). out: 블록의
+    바깥이 위(-1)인가 아래(+1)인가."""
+    um = float(u.mean())
+    dark = face.above if out < 0 else face.below
+    G = face.steep
+    v = line[0] + line[1] * (u - um)
+    got: tuple[float, float, float, float] | None = None
+    for half in (7, 4, 3):
+        rows: list[tuple[float, float, float, bool]] = []
+        for x, y in zip(np.rint(u).astype(int), v, strict=True):
+            r = round(float(y))
+            if not half + 1 < r < G.shape[0] - half - 2:
+                continue
+            a = np.arange(r - half, r + half + 1)
+            w = G[a, x]
+            most = max(OUT_SHARE * float(w[1:-1].max()), 2.0)
+            peak = [
+                k for k in range(1, len(a) - 1) if w[k] >= max(w[k - 1], w[k + 1]) and w[k] >= most
+            ]
+            if not peak:
+                continue
+            free = [k for k in peak if not dark[a[k], x]] if opened else peak
+            pick = free or peak
+            k = pick[0] if out < 0 else pick[-1]
+            bend = w[k - 1] - 2 * w[k] + w[k + 1]
+            sub = 0.5 * (w[k - 1] - w[k + 1]) / bend if abs(bend) > 1e-6 else 0.0
+            rows.append((float(x), float(a[k] + sub), min(float(w[k]), 20.0), bool(free)))
+        clear = [r[:3] for r in rows if r[3]]
+        across = clear[-1][0] - clear[0][0] if clear else 0.0
+        use = (
+            clear if len(clear) >= 20 and across >= 0.45 * (u[-1] - u[0]) else [r[:3] for r in rows]
+        )
+        if len(use) < 15:
+            return None
+        points = np.array(use)
+        fit = _straight(points, um)
+        if fit is None:
+            return None
+        row, slope, spread, keep = fit
+        got = (row, slope, spread, float(keep.sum()) / len(u))
+        v = row + slope * (u - um)
+    return got
+
+
+def read_side(
+    image: NDArray[np.uint8], K: F, eye: F, block: F, until_px: float, opened: bool
+) -> Side | None:
+    """손가락 사이 블록의 옆면을 읽는다. eye는 도구 ← 카메라, block은 도구에서 본 믿는 블록 자세 [m], until_px는 옆 블록이 시작되는
+    세로줄, opened는 손가락이 아직 벌어져 있는지다. 못 읽으면 None이다."""
+    until = min(until_px, UNTIL_PX)
+    if until - FROM_PX < LEAST_PX:
+        return None
+    E, B = eye.copy(), block.copy()
+    E[:3, 3] /= MM
+    B[:3, 3] /= MM
+    u = np.arange(FROM_PX, int(until) + 1).astype(float)
+    top, bottom = edges_of(K, E, B, u)
+    if not (np.isfinite(top).all() and np.isfinite(bottom).all()) or bottom.min() - top.min() < 60:
+        return None
+    middle = image[
+        int(np.clip((top.mean() * 2 + bottom.mean()) / 3, 0, image.shape[0] - 2)) : int(
+            np.clip((top.mean() + bottom.mean() * 2) / 3, 2, image.shape[0])
+        ),
+        FROM_PX : int(until),
+    ]
+    if not middle.size:
+        return None
+    black = float(np.percentile(image, 2))
+    face = _face(image, black + 0.35 * (float(np.median(middle)) - black))
+    rough = _coarse(face, u[::3], top[::3], bottom[::3], opened)
+    if rough is None:
+        return None
+    score, first, second = rough
+    shift = float(u.mean() - u[::3].mean())
+    lines = []
+    for (row, slope), out in ((first, -1), (second, 1)):
+        near = _closer(face, (row + slope * shift, slope), u, out, opened)
+        fine = _fine(face, near, u, out, opened)
+        if fine is None:
+            return None
+        lines.append(fine)
+    um, ends = float(u.mean()), np.array([u[0], u[-1]])
+    va, vb = (row + slope * (ends - um) for row, slope, _, _ in lines)
+    if (vb - va).min() < 30:
+        return None
+    far = K[0, 0] * THICK_MM / (vb - va)
+    seen = np.stack(
+        [
+            (ends - K[0, 2]) / K[0, 0] * far,
+            ((va + vb) / 2 - K[1, 2]) / K[1, 1] * far,
+            far,
+        ],
+        axis=1,
+    )
+    P = seen @ E[:3, :3].T + E[:3, 3]
+    d = P[1] - P[0]
+    if abs(d[1]) < 3.0:
+        return None
+    if d[1] < 0:
+        d = -d
+    return Side(
+        x_mm=float(P[0, 0] - d[0] / d[1] * P[0, 1]),
+        roll_deg=math.degrees(math.atan2(d[0], d[1])),
+        turn_deg=math.degrees(math.atan2(d[2], d[1])),
+        z_mm=float(P[0, 2] - d[2] / d[1] * P[0, 1]),
+        score=score,
+        used=min(line[3] for line in lines),
+        spread_px=max(line[2] for line in lines),
+        lines=(
+            (float(ends[0]), float(va[0]), float(ends[1]), float(va[1])),
+            (float(ends[0]), float(vb[0]), float(ends[1]), float(vb[1])),
+        ),
+    )
+
+
+# ---- 둘레 블록이 따라오나 ----
+
+FACE_FROM_PX = 450
+"""손가락 끝이 440번째 세로줄까지 온다: 그 오른쪽에서만 둘레 블록을 견준다"""
+FACE_LEAST_PX = 60
+"""면이 가로세로로 이만큼은 보여야 견준다"""
+FACE_INSET_PX = 5
+UP = np.array([0.0, 0.0, 1.0])
+MARGIN_PX = 9.0
+"""탑이 가만히 있을 때와 팔을 다 따라올 때의 자리 둘레로 이만큼 더 찾는다"""
+
+
+@dataclass(frozen=True)
+class Shift:
+    """둘레 블록 하나가 두 장 사이에 움직인 양 [mm]."""
+
+    along_mm: float
+    """당기는 쪽으로"""
+    up_mm: float
+    score: float
+    """두 장의 무늬가 맞은 정도 (1이 똑같다)"""
+
+
+def _project(K: F, eye: F, points: F) -> F:
+    """셀의 점들 (n × 3, m)이 장에서 보일 자리 (n × 2). eye는 셀 ← 카메라."""
+    cam = (points - eye[:3, 3]) @ eye[:3, :3]
+    uv = cam @ K.T
+    return uv[:, :2] / uv[:, 2:]
+
+
+def near_face(T: F, half: F, eye: F) -> F | None:
+    """블록의 네 옆면 가운데 카메라를 가장 바로 보는 면의 네 꼭짓점 (4 × 3, m)."""
+    best: tuple[float, F] | None = None
+    for axis, other in ((0, 1), (1, 0)):
+        for s in (1.0, -1.0):
+            n = T[:3, axis] * s
+            c = T[:3, 3] + n * half[axis]
+            sight = eye[:3, 3] - c
+            facing = float(n @ sight) / float(np.linalg.norm(sight))
+            if facing > 0.3 and (best is None or facing > best[0]):
+                a, b = T[:3, other] * half[other], T[:3, 2] * half[2]
+                best = (facing, np.array([c + a + b, c + a - b, c - a - b, c - a + b]))
+    return None if best is None else best[1]
+
+
+def shifted(
+    before: NDArray[np.uint8],
+    after: NDArray[np.uint8],
+    K: F,
+    eyes: tuple[F, F],
+    T: F,
+    half: F,
+    d: F,
+    most_mm: float,
+) -> Shift | None:
+    """앞 장(before)의 블록 T(셀, m)가 뒤 장(after)에서 얼마나 움직여 있나. eyes는 두 장의 셀 ← 카메라, d는 당기는 쪽(단위), most_mm는 블록이
+    팔을 다 따라왔을 때 갔을 길이다. 그 면이 장에 덜 보이거나 뒤 장에 없으면 None이다."""
+    face = near_face(T, half, eyes[0])
+    if face is None:
+        return None
+    if ((face - eyes[0][:3, 3]) @ eyes[0][:3, 2]).min() < 0.02:
+        return None
+    h, w = before.shape
+    uv = _project(K, eyes[0], face)
+    lo = np.maximum(np.ceil(uv.min(axis=0)) + FACE_INSET_PX, (FACE_FROM_PX, 2)).astype(int)
+    hi = np.minimum(np.floor(uv.max(axis=0)) - FACE_INSET_PX, (w - 3, h - 3)).astype(int)
+    if (hi - lo).min() < FACE_LEAST_PX:
+        return None
+    middle = (lo + hi) / 2.0
+    n = np.cross(face[1] - face[0], face[2] - face[1])
+    ray = eyes[0][:3, :3] @ np.linalg.solve(K, np.array([middle[0], middle[1], 1.0]))
+    at = eyes[0][:3, 3] + ray * float((face[0] - eyes[0][:3, 3]) @ n) / float(ray @ n)
+    ways = np.array([at, at + d * MM, at + UP * MM, at + d * most_mm * MM])
+    still, along, rise, follow = _project(K, eyes[1], ways)
+    along, rise = along - still, rise - still
+    ends = np.array([still, follow]) - middle
+    a = np.floor(np.maximum(lo + ends.min(axis=0) - MARGIN_PX, 0)).astype(int)
+    b = np.ceil(np.minimum(hi + ends.max(axis=0) + MARGIN_PX, (w, h))).astype(int)
+    patch = before[lo[1] : hi[1], lo[0] : hi[0]]
+    window = after[a[1] : b[1], a[0] : b[0]]
+    if window.shape[0] < patch.shape[0] + 3 or window.shape[1] < patch.shape[1] + 3:
+        return None
+    match = np.asarray(cv2.matchTemplate(window, patch, cv2.TM_CCOEFF_NORMED), float)
+    _, score, _, (px, py) = cv2.minMaxLoc(match)
+
+    def finer(values: F) -> float:
+        bend = values[0] - 2 * values[1] + values[2]
+        return 0.5 * float(values[0] - values[2]) / float(bend) if abs(bend) > 1e-9 else 0.0
+
+    u, v = float(px), float(py)
+    if 0 < px < match.shape[1] - 1:
+        u += finer(match[py, px - 1 : px + 2])
+    if 0 < py < match.shape[0] - 1:
+        v += finer(match[py - 1 : py + 2, px])
+    found = np.array([a[0] + u - lo[0], a[1] + v - lo[1]]) + middle - still
+    went = np.linalg.solve(np.stack([along, rise], axis=1), found)
+    return Shift(float(went[0]), float(went[1]), float(score))
+
+
+# ---- 선 채 찍은 장 ----
+
+
+@dataclass(frozen=True)
+class Frame:
+    """선 채 찍은 장과 그때의 카메라, 도구 끝점 (셀, 믿는 탑의 좌표로 옮긴 것, m)."""
+
+    image: NDArray[np.uint8]
+    K: F
+    eye: F
+    tcp: F
+
+    def until(self, block: F, others: Mapping[Key, F], half: F) -> float:
+        """물 블록의 옆면을 다른 블록이 가리기 시작하는 세로줄."""
+        u = np.arange(FROM_PX, UNTIL_PX + EDGE_PX[1] + 1)
+        E, B = self.eye.copy(), block.copy()
+        E[:3, 3] /= MM
+        B[:3, 3] /= MM
+        top, bottom = edges_of(self.K, E, B, u.astype(float))
+        if not (np.isfinite(top).all() and np.isfinite(bottom).all()):
+            return FROM_PX
+        rows = np.arange(self.image.shape[0])[:, None]
+        strip = (rows > top - EDGE_PX[0]) & (rows < bottom + EDGE_PX[0])
+        mask = np.zeros(self.image.shape, np.uint8)
+        corners = np.array([[a, b, c] for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)]) * half
+        for T in others.values():
+            points = corners @ T[:3, :3].T + T[:3, 3]
+            if ((points - self.eye[:3, 3]) @ self.eye[:3, 2]).min() < 0.02:
+                continue
+            around = cv2.convexHull(_project(self.K, self.eye, points).astype(np.float32))
+            cv2.fillConvexPoly(mask, np.rint(around).astype(np.int32), (1,))
+        hidden = (mask[:, u].astype(bool) & strip).any(axis=0)
+        if not hidden.any():
+            return float(UNTIL_PX)
+        first = int(u[hidden][0])
+        return min(first - float(np.clip(first - FROM_PX - WIDE_PX, *EDGE_PX)), float(UNTIL_PX))
+
+    def side(self, block: F, others: Mapping[Key, F], half: F, opened: bool) -> Side | None:
+        """믿는 자리가 block인 블록의 옆면. 못 믿을 만큼 흐리거나 벗어나 읽히면 None이다."""
+        tool = np.linalg.inv(self.tcp)
+        there = tool @ block
+        if there[1, 3] < 0.0:
+            return None  # 카메라가 탑의 바깥쪽에 있다: 옆면이 그리퍼 몸통에 가린다
+        until = self.until(block, others, half)
+        side = read_side(self.image, self.K, tool @ self.eye, there, until, opened)
+        return None if side is None else trusted(side, there, until, opened)
+
+
+EDGE_PX = (6, 20)
+"""옆 블록의 모서리에서 이만큼 앞까지만 본다: 넓게 보이면 더 멀찍이. 옆 블록은 믿는 자리에서 4 mm(30줄)까지 끌려 나와 있었다 (12-23)"""
+SURE_USED, SURE_PX = 0.6, 0.6
+SURE_MM, SURE_ROLL_DEG, SURE_TURN_DEG = 8.0, 8.0, 32.0
+"""이 안으로 읽힌 옆면만 쓴다. 12-23 실물 장 11장 가운데 10장이 이 안이고, 나머지 하나는 손가락과 위 블록에 가려 틀리게 읽힌 것이다"""
+
+
+def turned(believed: F) -> float:
+    """도구에서 본 블록의 길이축이 도구 y에서 z 쪽으로 돈 각 [°]."""
+    axis = believed[:3, 0] * math.copysign(1.0, float(believed[1, 0]))
+    return math.degrees(math.atan2(float(axis[2]), float(axis[1])))
+
+
+def supposed(believed: F, opened: bool) -> tuple[float, float, float]:
+    """보지 않고 두는 옆면: (도구 축 자리의 높이 [mm], 기울기, 돈 각 [°]). 벌린 채면 믿는 블록(도구에서 본 것) 그대로, 오므렸으면 손가락에 맞춰진 것이다."""
+    turn = turned(believed)
+    if not opened:
+        return NEUTRAL_MM, settled_roll(turn), turn
+    axis = believed[:3, 0] / believed[1, 0]
+    x = float(believed[0, 3] - axis[0] * believed[1, 3]) / MM
+    return x, math.degrees(math.atan(float(axis[0]))), turn
+
+
+def trusted(side: Side, believed: F, until_px: float, opened: bool) -> Side | None:
+    """읽은 옆면에서 믿을 만한 것만: 좁게 보였으면 높이만 쓴다. believed는 도구에서 본 믿는 블록이다."""
+    if until_px - FROM_PX < WIDE_PX:
+        _, roll, turn = supposed(believed, opened)
+        side = replace(side, turn_deg=turn, roll_deg=roll)
+    return side if sure(side, believed) else None
+
+
+def sure(side: Side, believed: F) -> bool:
+    """읽은 옆면을 믿을 만한가. believed는 도구에서 본 믿는 블록이다."""
+    turn = turned(believed)
+    return (
+        side.used >= SURE_USED
+        and side.spread_px <= SURE_PX
+        and abs(side.x_mm) <= SURE_MM
+        and abs(side.roll_deg) <= SURE_ROLL_DEG
+        and abs(side.turn_deg - turn) <= SURE_TURN_DEG
+    )
+
+
+class Eyes(Protocol):
+    """무는 동안 보고 묻는 길 (`push_tower.ToolArm`)."""
+
+    def frame(self, tag: str, us: float | None = None, rest: bool = False) -> Frame | None:
+        """팔이 선 뒤 한 장 (us는 노출 µs). rest면 선 뒤에도 조금 더 기다린다: 실물 팔은 선 뒤 1초쯤 2 mm까지 더 움직인다"""
+        ...
+
+    def show(self, tag: str, picture: NDArray[np.uint8]) -> None: ...
+
+    def note(self, text: str) -> None: ...
+
+    def choose(self, what: str, words: dict[str, str], default: str) -> tuple[str, float]:
+        """곁에 묻는다: (답, 같이 온 값 하나)"""
+        ...
+
+
+# ---- 손 안의 블록 ----
+
+NEUTRAL_MM = 1.4
+"""오므린 손가락 사이에서 블록 두께의 가운데가 오는 자리 (도구 x). 12-23 실물에서 세 블록을 물어 1.2 ~ 1.5 mm였고, 손을 위아래로 뒤집어
+물어도 같았다: 두 손가락이 똑같이 움직이지 않는다"""
+ROLL_DEG = (-2.4, 3.4)
+"""오므린 손가락에 물린 블록의 기울기: 돌아 문 각의 cos과 sin에 하나씩 곱해 더한다 (같은 세 블록에 0.7° 안으로 맞춘 것)"""
+
+
+def settled_roll(turn_deg: float) -> float:
+    """길이축이 turn_deg 돌아 물린 블록이 오므린 손가락에서 기우는 각 [°]."""
+    a = math.radians(turn_deg)
+    return ROLL_DEG[0] * math.cos(a) + ROLL_DEG[1] * math.sin(a)
+
+
+def in_hand(side: Side | None, believed: F, half: F) -> F:
+    """문 블록의 자세 (도구 좌표, m): 읽은 옆면에서 셈한다. 길이 쪽 자리는 옆면에 안 나타나 믿는 자세(believed)의 것이고, 못 읽었으면
+    (None) 높이와 기울기만 오므린 손가락의 것으로 둔다."""
+    way = math.copysign(1.0, float(believed[1, 0]))
+    x, roll, turn = supposed(believed, opened=False)
+    if side is not None:
+        x, roll, turn = side.x_mm, side.roll_deg, side.turn_deg
+    along = np.array([math.tan(math.radians(roll)), 1.0, math.tan(math.radians(turn))])
+    along /= np.linalg.norm(along)
+    thick = np.array([1.0, 0.0, 0.0]) - along * along[0]
+    thick *= math.copysign(1.0, float(believed[0, 2])) / float(np.linalg.norm(thick))
+    B = np.eye(4)
+    B[:3, 0], B[:3, 2] = along * way, thick
+    B[:3, 1] = np.cross(B[:3, 2], B[:3, 0])
+    if side is None:
+        # 도구 축 자리(y = 0)에서 두께의 가운데가 x에 온다
+        at = believed[:3, 3].copy()
+        at[0] = x * MM + along[0] / along[1] * at[1]
+        B[:3, 3] = at
+        return B
+    out = B[:3, 1] * (1.0 if B[2, 1] < 0.0 else -1.0)  # 카메라(도구 뒤)를 보는 옆면의 바깥쪽
+    face = np.array([x, 0.0, side.z_mm]) * MM
+    middle = face - out * half[1]
+    B[:3, 3] = middle + along * float((believed[:3, 3] - middle) @ along)
+    return B
+
+
+# ---- 둘레를 보며 당기기 ----
+
+CLEAR_RUN_MM = 6.5
+"""끝면의 홈 무늬가 4 ~ 5.5 mm마다 되풀이되어, 이보다 긴 걸음은 얼마나 따라왔는지 가를 수 없다"""
+FACE_SCORE = 0.9
+"""끝면이 이만큼은 맞아야 그 움직임을 쓴다: 12-23 실물 영상에서 가려진 면은 0.8 밑이었다"""
+
+
+@dataclass(frozen=True)
+class Step:
+    """두 장 사이에 일어난 일 [mm]."""
+
+    run: float
+    """팔이 당기는 쪽으로 간 길이"""
+    upper: float | None
+    """위 두 층이 따라온 길이 (잘 읽힌 끝면들의 가운데 값)"""
+    lower: float | None
+    """아래 두 층이 따라온 길이: 톱니의 놀음만큼 팔이 덜 갔으면 여기에도 나온다"""
+    most: float
+    """위층에서 가장 많이 따라온 블록"""
+    seen: int
+    """잘 읽힌 위층 끝면의 수"""
+    raised: float
+    """손이 탑에 견주어 올라간 양"""
+
+    @property
+    def lead(self) -> float:
+        """위층이 아래층보다 더 따라온 길이."""
+        return 0.0 if self.upper is None else self.upper - (self.lower or 0.0)
+
+
+@dataclass
+class Around:
+    """당기는 블록의 위아래 두 층: 장마다 움직인 만큼 옮겨 둔다."""
+
+    layer: int
+    at: dict[Key, F]
+    half: F
+    out: F
+    """당기는 쪽 (단위, 셀)"""
+
+    def step(self, before: Frame, after: Frame) -> Step:
+        v = after.tcp[:3, 3] - before.tcp[:3, 3]
+        level = np.array([v[0], v[1], 0.0])
+        length = float(np.linalg.norm(level))
+        run = float(level @ self.out) / MM
+        d = level / length if length > 0.5 * MM else self.out
+        way = math.copysign(1.0, float(d @ self.out))
+        most = length / MM if length > 0.5 * MM else 0.0
+        found: dict[Key, Shift] = {}
+        if most > CLEAR_RUN_MM:
+            return Step(run, None, None, 0.0, 0, 0.0)
+        for key, T in self.at.items():
+            s = shifted(
+                before.image, after.image, before.K, (before.eye, after.eye), T, self.half, d, most
+            )
+            if s is None or s.score < FACE_SCORE:
+                continue
+            found[key] = s
+            T[:3, 3] += d * s.along_mm * MM
+        above = [s.along_mm * way for k, s in found.items() if k[0] > self.layer]
+        below = [s.along_mm * way for k, s in found.items() if k[0] < self.layer]
+        ups = [s.up_mm for k, s in found.items() if k[0] == self.layer - 1]
+        ups = ups or [s.up_mm for k, s in found.items() if k[0] < self.layer]
+        return Step(
+            run=run,
+            upper=float(np.median(above)) if above else None,
+            lower=float(np.median(below)) if below else None,
+            most=max(above, default=0.0),
+            seen=len(above),
+            raised=float(v[2]) / MM - (float(np.median(ups)) if ups else 0.0),
+        )
+
+
+FOLLOW_SHARE = 0.35
+"""한 걸음에 위층이 아래층보다 이 몫 넘게 더 따라오면 끌려오는 것이다. 12-23 실물 세 번의 첫 걸음: 무너진 둘은 51, 100 %, 성공은 14 %"""
+FOLLOW_MM = 0.8
+"""따라온 합이 이만큼은 되어야 한다 (재는 흔들림)"""
+ONE_MM = 2.0
+"""위층에서 한 블록만 따라온 것은 젠가에서 흔한 일이다 (사용자, 12-23). 이만큼 따라오면 낮춰서 다시 빼 보되, 그래도 따라오면 그냥 뺀다"""
+
+
+@dataclass
+class Following:
+    """위층이 따라온 합 [mm]: 도로 넣으면 그만큼 준다."""
+
+    all: float = 0.0
+    one: float = 0.0
+
+    def add(self, step: Step) -> str:
+        """이번 걸음까지 보고: "all" (위층이 끌려온다), "one" (한 블록만), ""."""
+        self.all += step.lead
+        self.one += step.most - (step.lower or 0.0) if step.seen else 0.0
+        if step.run <= 0.0:
+            return ""
+        if step.lead >= FOLLOW_SHARE * step.run and self.all >= FOLLOW_MM:
+            return "all"
+        most = step.most - (step.lower or 0.0)
+        return "one" if most >= FOLLOW_SHARE * step.run and self.one >= ONE_MM else ""
+
+
+LOW_MM = 0.2
+"""오므린 자리보다 이만큼 낮게 문다: 블록을 들면 위층이 블록에 얹혀 따라오지만, 누르면 아래층이 받친다"""
+CLOSE_MM, CLOSE_DEG = 0.4, 1.5
+"""손이 이 안으로 맞으면 오므린다"""
+MOST_MM, MOST_DEG = 6.0, 8.0
+"""이보다 많이 고쳐야 하면 곁에 묻는다"""
+ROUNDS = 3
+OTHER_US = (20000.0, 5000.0)
+"""옆면이 안 읽히면 더 찍어 볼 노출"""
+RISE_MM = 0.4
+"""블록이 이만큼 뜨면 손을 그만큼 낮춘다"""
+DOWN_MM = 0.5
+"""위층이 따라오는데 뜬 것이 안 보이면 이만큼 낮춘다"""
+DEEPEST_MM = 3.0
+"""오므린 자리에서 낮추는 양의 끝. 너무 누르면 블록의 안쪽 끝이 들려 위층을 민다"""
+OWN_DEG = (4.0, 35.0)
+"""블록이 탑의 축에서 이 사이로 돌아 있으면 블록의 길이 방향으로 당긴다: 그 쪽이 옆 블록과 위층을 가장 덜 쓸고 간다. 12-23 실물 9층은 21° 돌아
+있었는데 탑의 축으로 당겼다"""
+RETRIES = 3
+STOPS_MM = (3.0, 4.0, 4.0, 4.0, 5.0)
+"""당기다 서서 보는 걸음 (`CLEAR_RUN_MM`보다 짧게)"""
+HALF_WAY_MM = 25.0
+"""탑 안에 남은 길이가 이보다 짧으면 위층에서 얹힌 것은 바깥 블록 하나뿐이다: 그 뒤로는 두 걸음에 다 뺀다"""
+BACK_FROM_MM = 9.0
+"""이만큼까지 뺀 것은 도로 넣고 다시 뺀다: 위층이 블록과 같이 제자리로 돌아간다"""
+
+
+def next_stop(at: float, total: float, inside: float) -> float:
+    """at mm를 당긴 곳에서 다음에 설 곳 [mm]. inside는 당기기 전에 탑 안에 있던 길이다."""
+    if inside - at > HALF_WAY_MM:
+        gone = 0.0
+        for step in STOPS_MM:
+            gone += step
+            if gone > at + 0.5:
+                return min(gone, total)
+        return min(at + STOPS_MM[-1], total)
+    left = total - at
+    return total if left <= HALF_WAY_MM / 2 else at + left / 2
+
+
+@dataclass
+class Grasp:
+    """블록 하나를 물어 빼는 동안의 것."""
+
+    eyes: Eyes
+    key: Key
+    block: F
+    """믿는 블록 (셀, m)"""
+    others: dict[Key, F]
+    half: F
+    around: Around
+    last: Frame | None = None
+    was: Side | None = None
+    """오므리기 전에 읽은 옆면"""
+    rise: float = 0.0
+    """블록이 탑에 놓여 있던 높이에서 뜬 양 [mm]"""
+    following: Following = field(default_factory=Following)
+    low: float = 0.0
+    """오므린 자리에서 낮춘 양 [mm] (올렸으면 음수)"""
+
+    def read(self, tag: str, opened: bool) -> Side | None:
+        """옆면을 읽는다. 안 읽히면 노출을 바꿔 더 찍는다."""
+        for k, us in enumerate((None, *OTHER_US)):
+            frame = self.eyes.frame(tag, us, rest=k == 0)
+            if frame is None:
+                continue
+            if k == 0 or self.last is None:
+                self.last = frame
+            side = frame.side(self.block, self.others, self.half, opened)
+            self.eyes.show(f"{tag}{'' if us is None else f'-{us / 1e3:.0f}ms'}", drawn(frame, side))
+            if side is not None:
+                return side
+        return None
+
+    def look(self, tag: str) -> Step | None:
+        """한 장 더 찍어 앞 장과 견준다."""
+        after = self.eyes.frame(tag)
+        before, self.last = self.last, after or self.last
+        if after is None or before is None:
+            return None
+        step = self.around.step(before, after)
+        self.rise += step.raised
+        return step
+
+    def lower(self, mm: float) -> None:
+        """손을 mm 낮춘다 (다음 움직임부터)."""
+        self.low = min(self.low + mm, DEEPEST_MM)
+
+
+def drawn(frame: Frame, side: Side | None) -> NDArray[np.uint8]:
+    """읽은 옆면을 장에 그린 그림."""
+    picture = np.asarray(cv2.cvtColor(frame.image, cv2.COLOR_GRAY2BGR), np.uint8)
+    if side is None:
+        cv2.putText(
+            picture, "side: not read", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2
+        )
+        return picture
+    for a, b, c, d in side.lines:
+        cv2.line(picture, (round(a), round(b)), (round(c), round(d)), (0, 255, 0), 1, cv2.LINE_AA)
+    told = f"x {side.x_mm:+.2f} mm  roll {side.roll_deg:+.1f}  turn {side.turn_deg:+.1f}  used {side.used:.2f}"
+    cv2.putText(picture, told, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+    return picture
+
+
+def square_up(
+    g: Grasp, T: F, fingers: list[Contact], approach: Pose, speed: float
+) -> Steps[F | None]:
+    """무는 자리에 선 채 블록의 옆면을 읽어 손의 높이와 기울기를 맞춘다: 맞춘 명령 자세. 곁이 이 블록을 두라고 하면 None이다."""
+    up = math.copysign(1.0, float(T[2, 0]))
+    want = NEUTRAL_MM + LOW_MM * up
+    name = f"{g.key[0]}층 {g.key[1]:+d}"
+    for k in range(ROUNDS + 1):
+        side = g.was = g.read(f"{g.key[0]:02d}{g.key[1]:+d}-앞{k + 1}", opened=True)
+        if side is None:
+            words = {
+                "go": "셈한 자리에서 그대로 문다",
+                "nudge": "위로 옮겨 문다 [mm] (아래는 음수)",
+                "leave": "이 블록은 두고 물러난다",
+            }
+            word, value = g.eyes.choose(f"{name}: 물 블록의 옆면이 안 읽힌다", words, "go")
+            if word == "leave":
+                return None
+            x, roll, turn = supposed(np.linalg.inv(T) @ g.block, opened=True)
+            dx = x - want + (value * up if word == "nudge" else 0.0)
+            roll = settled_roll(turn) - roll
+        else:
+            dx, roll = side.x_mm - want, settled_roll(side.turn_deg) - side.roll_deg
+            told = (
+                f"손이 {dx * up:+.1f} mm 낮고 {roll:+.1f}° 기울어 있다"
+                if k == 0
+                else (f"{k}번 맞춘 뒤 {dx * up:+.1f} mm, {roll:+.1f}°")
+            )
+            g.eyes.note(f"{name}: 옆면을 읽었다: {told}")
+            if abs(dx) > MOST_MM or abs(roll) > MOST_DEG:
+                words = {"take": "읽은 만큼 맞춘다", "go": "그대로 문다", "leave": "두고 물러난다"}
+                word, _ = g.eyes.choose(f"{name}: 손이 너무 벗어나 읽힌다", words, "go")
+                if word == "leave":
+                    return None
+                if word == "go":
+                    return T
+            dx = 0.0 if abs(dx) <= CLOSE_MM else dx
+            roll = 0.0 if abs(roll) <= CLOSE_DEG else roll
+        if k == ROUNDS or (dx == 0.0 and roll == 0.0):
+            return T
+        c, s = math.cos(math.radians(roll)), math.sin(math.radians(roll))
+        fix = np.array([[c, -s, 0, dx * MM], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+        to = T @ fix
+        try:
+            pose = Pose.from_matrix(to)
+            yield from ask(
+                Line(to=pose, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
+            )
+        except Blocked as error:
+            g.eyes.note(f"{name}: 맞추는 길이 막힘: 선 자리에서 문다 ({error})")
+            return T
+        T = to
+        if side is None:
+            return T
+    return T
+
+
+@dataclass(eq=False)
+class Taken(Pull):
+    """`pull_out`의 답."""
+
+    left: bool = False
+    """두고 물러났다: 위층이 끌려왔거나 곁이 두라고 했다. 더 안쪽을 물어도 같다"""
+
+
+def own_way(block: F, out: F) -> F:
+    """당길 쪽 (수평 단위 벡터): block은 문 블록의 자세(셀), out은 탑의 축에서 나온 쪽이다."""
+    axis = block[:3, 0] * math.copysign(1.0, float(block[:3, 0] @ out)) * (1.0, 1.0, 0.0)
+    axis = axis / np.linalg.norm(axis)
+    turned = math.degrees(math.acos(float(np.clip(axis @ out, -1.0, 1.0))))
+    return axis if OWN_DEG[0] < turned < OWN_DEG[1] else out
+
+
+def pull_out(
+    params: JengaParams,
+    geom: TowerGeometry,
+    key: Key,
+    sign: int,
+    eta: int,
+    T_block: F,
+    name: str,
+    neighbours: list[str],
+    others: Mapping[Key, F],
+    inside_mm: float,
+    eyes: Eyes,
+) -> Steps[Taken]:
+    """sign 쪽으로 나온 블록(믿는 자세 T_block, 장면의 name)을 보며 물어 뺀다 (`jenga_skills.pull_out`과 같은 길). neighbours는 빼는 동안 쥔
+    블록이 닿아도 되는 블록의 장면 이름, others는 믿는 탑의 다른 블록들, inside_mm는 탑 안에 있는 길이다. 위층이 끌려와 도로 놓았으면
+    "stuck"이다."""
+    e = params.extract
+    layer, index = key
+    out = push_frame(geom, layer, sign, T_block)[:3, 0]
+    speed, open_mm = e.speed / MM, e.open / MM
+    fingers = [Contact(part="fingers", other=name)]
+    held = [Contact(part="held", other=n) for n in neighbours]
+    b = params.block
+    half = np.array([b.length, b.width, b.thickness]) / 2
+    near = {k: T.copy() for k, T in others.items() if abs(k[0] - layer) <= 1}
+    ring = {k: T.copy() for k, T in others.items() if 1 <= abs(k[0] - layer) <= 2}
+    g = Grasp(eyes, key, T_block, near, half, Around(layer, ring, half, out))
+    where = f"{layer}층 {index:+d}"
+
+    start = yield from ask(PathTo(to=Named(name=grab_start(layer, index, sign, eta))), Moved)
+    tool_x = None if start.tcp is None else start.tcp.to_matrix()[:3, 0]
+    T = grab_tool(params, geom, layer, sign, eta, T_block, tool_x)
+    approach = Pose.from_matrix(moved(T, -T[:3, 2] * e.approach))
+    yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
+    yield from ask(Line(to=approach, allowed=fingers, exit_to=approach), Moved)
+    into = Line(to=Pose.from_matrix(T), speed_mm_s=speed, allowed=fingers, exit_to=approach)
+    yield from ask(into, Moved)
+
+    squared = yield from square_up(g, T, fingers, approach, speed)
+    relation = np.linalg.inv(T_block) @ T
+    if squared is None:
+        yield from ask(
+            Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
+        )
+        return Taken("stuck", relation, left=True)
+    T = squared
+    got = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
+    if not got.holding:
+        yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
+        yield from ask(
+            Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
+        )
+        return Taken("missed", relation)
+
+    before, was = g.last, g.was
+    side = g.read(f"{layer:02d}{index:+d}-뒤", opened=False)
+    B = in_hand(side, np.linalg.inv(T) @ T_block, half)
+    relation = np.linalg.inv(B)
+    box = Box(pose=Pose.from_matrix(T @ B), size_mm=[2 * v / MM for v in half])
+    yield from ask(Attach(name=name, box=box, mass_g=params.block.mass * 1e3), Done)
+    if before is not None and g.last is not None and before is not g.last:
+        moved_up = g.around.step(before, g.last).raised
+        if side is not None and was is not None:
+            up = math.copysign(1.0, float(T[2, 0]))
+            g.rise = (side.x_mm - was.x_mm) * up + moved_up
+            eyes.note(f"{where}: 오므리며 블록이 {g.rise:+.1f} mm 떴다")
+
+    total = e.pull / MM
+    way = own_way(T @ B, out) if side is not None else out
+    g.around.out = way
+    if way is not out:
+        eyes.note(
+            f"{where}: 블록이 {math.degrees(math.acos(float(way @ out))):.0f}° 돌아 있어 그 길이 방향으로 당긴다"
+        )
+    at, tries, enough = 0.0, 0, False
+
+    def go(to_mm: float) -> GuardedLine:
+        return GuardedLine(
+            to=Pose.from_matrix(moved(T, way * to_mm * MM - UP * g.low * MM)),
+            speed_mm_s=speed,
+            load_change_percent=e.guard_load_change_percent,
+            allowed=held,
+            exit_to=Pose.from_matrix(moved(T, way * e.pull)),
+        )
+
+    def let_go(tcp: Pose, holding: bool) -> Steps[None]:
+        """그 자리에 풀어 놓고 들어온 쪽으로 물러난다."""
+        yield from ask(Grip(action="release" if holding else "move", width_mm=open_mm), Gripped)
+        yield from ask(Detach(name=name, group=TOWER), Done)
+        back = Pose.from_matrix(moved(tcp.to_matrix(), -T[:3, 2] * e.approach))
+        yield from ask(Line(to=back, speed_mm_s=speed, allowed=fingers, exit_to=back), Moved)
+
+    while at < total - 0.1:
+        if g.rise > RISE_MM:
+            g.lower(min(g.rise, 1.0) + LOW_MM)
+            if at == 0.0:  # 당기기 전에 먼저 내려놓는다
+                yield from ask(go(0.0), Guarded)
+                g.look(f"{layer:02d}{index:+d}-낮춤")
+        to = next_stop(at, total, inside_mm)
+        try:
+            moved_to = yield from ask(go(to), Guarded)
+        except Blocked:
+            if way is out or at > 0.0:
+                raise
+            eyes.note(f"{where}: 블록의 길이 방향으로는 길이 막혀 탑의 축으로 당긴다")
+            g.around.out = way = out
+            continue
+        state = yield from ask(ReadState(), RobotState)
+        if moved_to.tripped or not state.holding:
+            yield from let_go(moved_to.tcp, state.holding)
+            return Taken("stuck" if state.holding else "missed", relation)
+        at = to
+        step = g.look(f"{layer:02d}{index:+d}-당김{at:02.0f}")
+        if step is None:
+            continue
+        what = g.following.add(step)
+        told = "안 읽힘" if step.upper is None else f"{step.upper:+.1f}"
+        eyes.note(
+            f"{where}: {at:.0f} mm 당김 (이번 {step.run:.1f}): 위층 {told}, 아래층"
+            f" {'안 읽힘' if step.lower is None else f'{step.lower:+.1f}'}, 가장 많이 {step.most:+.1f} mm,"
+            f" 뜬 양 {g.rise:+.1f}{' → 끌려온다' if what == 'all' else ' → 한 블록만' if what else ''}"
+        )
+        if not what or enough or at >= total - 0.1:
+            continue
+        if tries < RETRIES:
+            tries += 1
+            if at <= BACK_FROM_MM:
+                yield from ask(go(0.0), Guarded)
+                at = 0.0
+                if (step := g.look(f"{layer:02d}{index:+d}-도로{tries}")) is not None:
+                    g.following.add(step)
+            g.lower(max(DOWN_MM, min(g.rise, 1.5) + LOW_MM))
+            yield from ask(go(at), Guarded)
+            g.look(f"{layer:02d}{index:+d}-낮춤{tries}")
+            eyes.note(
+                f"{where}: 손을 {g.low:.1f} mm 낮춘 데서 다시 당긴다 ({tries}번째, 뜬 양 {g.rise:+.1f})"
+            )
+            g.following = Following()
+            continue
+        if what == "all":
+            words = {"leave": "그 자리에 풀어 놓고 물러난다", "go": "이대로 마저 뺀다"}
+            asked = f"{where}: {tries}번 낮춰도 위층이 끌려온다 (이번에 {step.lead:+.1f} mm)"
+            word, _ = eyes.choose(asked, words, "leave")
+            if word == "leave":
+                state = yield from ask(ReadState(), RobotState)
+                assert state.tcp is not None
+                yield from let_go(state.tcp, state.holding)
+                return Taken("stuck", relation, left=True)
+        enough = True  # 더 묻지도 도로 넣지도 않는다
+
+    # 탑에서 나온 뒤에는 옆면이 더 넓게 보인다
+    if (side := g.read(f"{layer:02d}{index:+d}-든채", opened=False)) is not None:
+        relation = np.linalg.inv(in_hand(side, B, half))
+    return Taken("held", relation)

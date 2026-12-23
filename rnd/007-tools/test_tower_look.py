@@ -124,8 +124,8 @@ def test_two_real_views_are_enough(path: Path) -> None:
     """실물 판은 아홉 곳을 도는 데 125초를 썼다. 두 곳에서 그친 탑 자리가 아홉 곳을 다 본 것과 맞고, 멀쩡한 탑에서 나온 블록을 지어내지
     않는다."""
     heard = rl.replies(path)
-    if heard is None:
-        pytest.skip("둘러보기를 마치지 못한 판")
+    if heard is None or len(heard.seen) < 5:
+        pytest.skip("아홉 곳을 다 둘러본 판이 아니다")
     folder = Path(__file__).resolve().parents[2] / "params"
     looked: list[str] = []
     cloud = rl.clouds(path.parent, heard)
