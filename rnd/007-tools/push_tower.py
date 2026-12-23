@@ -41,9 +41,10 @@ import threading
 import time
 import traceback
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from itertools import count, islice
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,7 @@ import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
 import tower_grip as tg  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
+import tower_table as tb  # pyright: ignore[reportMissingImports]
 import tower_turn as tt  # pyright: ignore[reportMissingImports]
 from arm_error import (  # pyright: ignore[reportMissingImports]
     ArmError,
@@ -75,6 +77,13 @@ from horibot_bus import bus
 from outside import Outside  # pyright: ignore[reportMissingImports]
 from person import Person, higher  # pyright: ignore[reportMissingImports]
 from real_hand import RealHand  # pyright: ignore[reportMissingImports]
+from table_run import (  # pyright: ignore[reportMissingImports]
+    KEPT,
+    LAST,
+    FirstLook,
+    open_drive,
+    open_table,
+)
 from tool_sight import (  # pyright: ignore[reportMissingImports]
     FakeSight,
     RealSight,
@@ -151,7 +160,7 @@ from jenga_game.module import (
     WAIT_S,
     load_rule_sets,
 )
-from jenga_game.real import RealAnswers, ScreenDefaults, place_poses
+from jenga_game.real import FIXED, RealAnswers, ScreenDefaults, place_poses
 from jenga_msgs import (
     Block,
     GameInfo,
@@ -248,6 +257,9 @@ NEAR_LEFT_MM = (3.5, 2.5, 4.0)
 NEAR_LIMIT_MM = (12.0, 6.0, 12.0)
 """이보다 크게 어긋나 보이면 잘못 잰 것으로 보고 밀지 않는다 (12-13 실물에서 가장 큰 것: 옆 9, 위아래 3 mm). 앞뒤는 STAND_FAR_MM
 앞에서 처음 재므로 탑이 이만큼 가까워도 닿지 않는다"""
+NEAR_SAME_MM = 3.0
+"""그보다 커도, 같은 자세로 앞서 민 블록에서 배운 양과 이 안으로 같으면 믿는다: 팔이 늘 그만큼 벗어나 서는 것이다 (12-23 실물: 벽 쪽에서 밀 때마다
+위로 3.7 ~ 7.5 mm)"""
 NEAR_TRIES = 2
 ZERO_FRAMES = 10
 STEP_FRAMES = 2
@@ -540,7 +552,9 @@ class ToolArm:
         self.nudge: F = np.zeros(3)
         """지금 미는 면에서 도구를 믿는 자리보다 옮겨 겨누는 양 [m] (셀): 팔이 셈과 다르게 서는 만큼"""
         self.nudges: dict[tuple[int, int], F] = {}
-        """미는 쪽(축) → 앞에서 배운 옮길 양. 같은 면에서는 비슷하게 틀리므로 다음 블록은 여기서 시작한다"""
+        """미는 쪽(축) → 앞에서 배운 옮길 양 (옆, 위, 앞) [m]. 같은 자세로 서면 비슷하게 틀리므로 다음 블록은 여기서 시작한다 (`learned`)"""
+        self.one_side = False
+        """탑이 돌림판에 있다: 어느 면이든 같은 팔 자세로 민다"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
         self.tool_off: F = np.zeros(3)
@@ -585,12 +599,13 @@ class ToolArm:
     # ---- 건네받기와 돌려주기 ----
 
     def hand_joints(self) -> list[float]:
-        """건네받는 자리에서 도구가 아래를 보고 J6가 0°에 가장 가까운 관절 각."""
+        """건네받는 자리에서 도구가 아래를 보고 J6가 0°에 가장 가까운 관절 각. 탑이 돌림판에 있어도 이 자리는 셀에 붙어 있다."""
+        robot = getattr(self.robot, "raw", self.robot)
         z = TIP_BELOW_TCP_MM + HAND_TIP_MM
         best: tuple[float, list[float]] | None = None
         for turn in (0, 5, -5, 10, -10, 20, -20, 30, -30, 45, -45):
             pose = Pose.from_matrix(down_pose(*AT_MM, z, HAND_YAW_DEG + turn))
-            for q in self.robot.ik(to_bus_pose(pose), near_deg=HAND_NEAR_DEG, every=True):
+            for q in robot.ik(to_bus_pose(pose), near_deg=HAND_NEAR_DEG, every=True):
                 near = max(abs(a - b) for a, b in zip(q[:5], HAND_NEAR_DEG[:5], strict=True))
                 if near <= 60.0 and (best is None or abs(q[5]) < best[0]):
                     best = (abs(q[5]), list(q))
@@ -1140,7 +1155,7 @@ class ToolArm:
             off = error.off
             most = max(abs(near.side_mm or 0.0), abs(near.ahead_mm or 0.0))
             far = str(error)
-            if most <= ta.SURE_MM and abs(near.up_mm or 0.0) <= ta.UP_LIMIT_MM:
+            if most <= ta.SURE_MM and abs(near.up_mm or 0.0) <= ta.up_limit(near):
                 far = ""
         if off is None:
             return None, "놓을 탑이 안 읽힌다", "go"
@@ -1418,8 +1433,8 @@ class ToolArm:
             )
             self.note(f"{where}: {a.why}")
             return a
-        face = (round(float(d[0])), round(float(d[1])))
-        self.nudge = self.nudges.get(face, np.zeros(3))
+        known = self.learned(d)
+        self.nudge = np.zeros(3) if known is None else known
         self.tower_off, self.decided = self.nudge, None
         moved: tf.Advances | None = None
         for _ in range(NEAR_TRIES + 1):
@@ -1463,13 +1478,26 @@ class ToolArm:
                 break
             self.nudge = again
         if a.steps:
-            self.nudges[face] = self.nudge
+            self.learn(d, self.nudge)
         self.believe(g, key, sign, d, a, moved)
         self.target = None
         a.seconds = round(time.monotonic() - t0, 1)
         row = {k: round(v, 3) if isinstance(v, float) else v for k, v in asdict(a).items()}
         self.note(f"{where}: {json.dumps(row, ensure_ascii=False)}")
         return a
+
+    def _pose_key(self, d: F) -> tuple[int, int]:
+        """d 쪽으로 미는 팔 자세: 책상에서는 면마다 다르고, 돌림판에서는 하나다."""
+        return (0, 0) if self.one_side else (round(float(d[0])), round(float(d[1])))
+
+    def learn(self, d: F, nudge: F) -> None:
+        """d 쪽으로 밀 때 도구를 nudge(탑 좌표 [m])만큼 옮겨 겨누면 맞았다."""
+        self.nudges[self._pose_key(d)] = axes_of(d) @ nudge
+
+    def learned(self, d: F) -> F | None:
+        """d 쪽으로 미는 팔 자세에서 앞서 배운 옮길 양 (탑 좌표 [m])."""
+        known = self.nudges.get(self._pose_key(d))
+        return None if known is None else axes_of(d).T @ known
 
     def line(self, frame: F, at_mm: float, s: Stand, speed: float = 20.0) -> None:
         assert isinstance(self.ask(self.push_line(frame, at_mm, s, speed)), Moved)
@@ -1672,7 +1700,12 @@ class ToolArm:
             self.note(f"{where} 가까이서 잰 어긋남 {json.dumps(a.near[-1], ensure_ascii=False)}")
             left = np.abs(want - now)
             fine, last = bool((left <= NEAR_OK_MM).all()), k == NEAR_TRIES
-            if (np.abs(want) > NEAR_LIMIT_MM).any():
+            known = self.learned(d)
+            side_ok, up_ok, ahead_ok = NEAR_LIMIT_MM
+            far = np.abs(want) > (side_ok, side_ok if near.sure_up else up_ok, ahead_ok)
+            if known is not None:
+                far &= np.abs(want - axes @ known * 1e3) > NEAR_SAME_MM
+            if far.any():
                 why = f"어긋남이 너무 크다 (옆, 위, 앞): {np.round(want, 1).tolist()} mm"
                 return self.where_to(a, frame, s, blocks, tag, want, why)
             if k and (fine or (last and (left <= NEAR_LEFT_MM).all())):
@@ -1932,6 +1965,8 @@ class Play:
         """사람과 번갈아 두기"""
         self.unsafe: list[tuple[int, int]] = []
         """빼면 탑이 넘어갈 수 있어 건드리지 않는 블록"""
+        self.first: FirstLook | None = None
+        """탑이 돌림판에 있으면: 처음 보기 앞에서 판의 축을 잰다"""
 
     def cut_off(self) -> None:
         """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
@@ -1991,6 +2026,8 @@ class Play:
 
     def look(self) -> None:
         g = self.g
+        if self.first is not None and not self.looked and not self.first.done:
+            self.first.find()
 
         def steps() -> Steps[None]:
             seen = yield from g.look_around()
@@ -2064,6 +2101,8 @@ class Play:
                 robot.pose_set(name, list(q_deg))
         if self.looked and not g.tower_scene:
             self.run(g.take_up())
+        elif self.first is not None and not self.looked and not self.first.done:
+            self.first.cover()
         heard = tool.waiting()
         if heard:
             tool.unlock()
@@ -2648,6 +2687,11 @@ class QuickAnswers(RealAnswers):
                     return self.dry(Joints(q_deg=list(q_deg)), wide, steps)
         return f"서는 길이 없다: {why}"
 
+    def arms(self, side_deg: float) -> Iterable[Callable[..., list[list[float]]]]:
+        """탑의 side_deg 쪽을 볼 때 쓸 IK (돌림판이면 판의 각마다 하나씩이다: `tower_table.OnTable`)."""
+        robot: Any = self.robot
+        return (robot.ik,)
+
     def side_views(
         self, place: TowerPlace, hurry: Callable[[], bool]
     ) -> list[tuple[str, list[float]]]:
@@ -2659,8 +2703,8 @@ class QuickAnswers(RealAnswers):
         wide = self.params.extract.open * 1e3
         robot: Any = self.robot
 
-        def ik(tcp: F, near: list[float] | None) -> list[list[float]]:
-            return robot.ik(to_bus_pose(Pose.from_matrix(tcp)), near_deg=near, every=near is None)
+        def ik(solve: Any, tcp: F, near: list[float] | None) -> list[list[float]]:
+            return solve(to_bus_pose(Pose.from_matrix(tcp)), near_deg=near, every=near is None)
 
         def clear(q_deg: list[float]) -> bool:
             goal = bus.JointsGoal(q_deg=q_deg)
@@ -2673,8 +2717,9 @@ class QuickAnswers(RealAnswers):
             ways = (
                 [*q_deg[:5], j6]
                 for spot in tt.SIDE_SPOTS
+                for solve in self.arms(side + yaw)
                 for q_deg in tt.stands(
-                    ik,
+                    partial(ik, solve),
                     lambda roll, side=side, spot=spot: tt.side_camera(x, y, yaw, side, spot, roll),
                     np.linalg.inv(ta.hand_eye()),
                 )
@@ -2697,6 +2742,18 @@ class QuickAnswers(RealAnswers):
             if step.end_deg is not None and (why := at_limit(step.end_deg)):
                 return f"{k}번째 걸음: {why}"
         return ""
+
+
+class TurnedAnswers(tb.OnTable, QuickAnswers):
+    """돌림판 위의 탑에서 답한다: 자세마다 판의 각이 딸려 있고, 막히면 같은 일을 하는 다른 자세로 해 본다."""
+
+    def __init__(self, *args: Any, station: tb.Station, say: Callable[[str], None]) -> None:
+        super().__init__(*args)
+        self.station, self.say = station, say
+
+    def look_raw(self, q: Look) -> Seen:
+        """인식을 셀 좌표 그대로."""
+        return RealAnswers.look(self, q)
 
 
 RANGES_DEG = ((-160.0, 160.0),) * 3 + ((20.0, 340.0),) + ((-160.0, 160.0),) * 2
@@ -2916,6 +2973,11 @@ def main() -> int:
         default="",
         help='리허설: 물음마다의 답을 차례로 "held,-,nudge_3_0_0" (빈칸은 _, 답하지 않는 것은 -)',
     )
+    ap.add_argument(
+        "--table",
+        action="store_true",
+        help="탑이 돌림판 위에 있다: 판을 돌려 가며 한쪽에서만 한다 (tower_table.py). 리허설은 --errors와 같이 쓴다",
+    )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument(
         "--slips",
@@ -2976,6 +3038,8 @@ def main() -> int:
         help="리허설: 손목 카메라 값 파일",
     )
     args = ap.parse_args()
+    if args.table and args.rehearse is not None and args.errors is None:
+        ap.error("돌림판 리허설은 --errors와 같이 쓴다: 축을 틀리게 아는 것까지 넣는다")
     params: JengaParams = grip_at(
         real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
     )
@@ -3000,8 +3064,13 @@ def main() -> int:
                 return 2
         rule_sets = load_rule_sets(args.params / "rules")
         table = PoseTable.model_validate_json(args.poses.read_text(encoding="utf-8"))
+        fixed = {n: q for n, q in table.poses_deg.items() if n.startswith(FIXED)}
         table = higher(table) if args.with_person else table
         tool_table = json.loads((HERE / "tool_poses.json").read_text(encoding="utf-8"))["poses"]
+        # 돌림판과는 시작 말 앞에서 줄을 열어 둔다: 말이 안 되면 사람이 오기 전에 안다
+        drive = open_drive(args.rehearse, args.errors or 0) if args.table else None
+        if drive is not None and args.rehearse is not None:
+            args.rehearse = [*args.rehearse[:2], 0.0]  # 돌아 있는 만큼은 가짜 판이 안다
         info = GameInfo(
             app=m.app,
             name=run_dir.name,
@@ -3022,6 +3091,8 @@ def main() -> int:
             target=stop_when, args=(run_dir / STOP_FILE, m.stopping), daemon=True
         ).start()
         found = resume.latest(run_dir, time.time()) if args.gate or args.resume else None
+        if found is not None and args.table and not (found[0] / KEPT).is_file():
+            found = None  # 돌림판 없이 둔 판은 돌림판에서 이어 가지 못한다
         saved = None if found is None else found[1]
         fresh = False
         if args.gate:
@@ -3036,7 +3107,19 @@ def main() -> int:
                 return 0
             fresh = word == FRESH_FILE
         over = threading.Event()
-        with Robot(m.session, sender=m.name, robot="horibot") as robot:
+        with Robot(m.session, sender=m.name, robot="horibot") as raw_robot:
+            robot: Any = raw_robot
+            station: tb.Station | None = None
+            last = LAST if args.rehearse is None else None
+            if drive is not None:
+                before_run = None if found is None or fresh else found[0]
+                robot = tb.TurnedRobot(raw_robot, open_table(drive, run_dir, before_run, say, last))
+                data = json.loads((HERE / "table_poses.json").read_text(encoding="utf-8"))
+                station = tb.Station(data, robot, fixed)
+                table, tool_table = station.table(), station.tool
+                x, y = (v * 1e-3 for v in robot.table.axis_mm)
+                there = TowerPlace(center=(x, y), yaw=0.0, layers=params.tower.layers)
+                params = replace(params, tower=there)
             bot = BusRobot(robot, app=m.app, margin_mm=SCENE_MARGIN_MM)
             faults = Faults(args.faults, say)
             hand: RealHand | None = None
@@ -3048,10 +3131,17 @@ def main() -> int:
             bot.answer = not_the_end(bot.answer)  # type: ignore[method-assign]
             if args.rehearse is not None:
                 bot.answer = faults.robot(bot.answer)  # type: ignore[method-assign]
+            if station is not None:
+                bot.answer = tb.Turner(robot, bot.answer, say).answer  # type: ignore[method-assign]
             bot.answer = asked_again(halted(bot.answer, robot), say)  # type: ignore[method-assign]
             reach = Reach.from_names(table.poses_deg)
             screen = ScreenDefaults(rules="normal@1", first="robot", now_ms=m.clock.now_ms)
-            real = QuickAnswers(m.session, m.app, bot, robot, table, params, screen)
+            asked = (m.session, m.app, bot, robot, table, params, screen)
+            real = (
+                QuickAnswers(*asked)
+                if station is None
+                else TurnedAnswers(*asked, station=station, say=say)
+            )
             respond: Callable[[Ask], object] = real.answer
             world: ToolWorld | None = None
             calibration: Calibration | None = None
@@ -3061,10 +3151,11 @@ def main() -> int:
             if args.rehearse is None:
                 calibration = Calibration(m.session, sender=m.name, cameras=("wrist",))
                 sight = RealSight(Camera(m.session, "wrist", sender=m.name), calibration)
+                sight = sight if station is None else tb.TurnedSight(sight, robot.table)
             else:
                 assert hand is not None
                 before = (lambda f: outside.back(f, hand)) if outside and args.resume else None
-                respond, world, fakes = rehearsal(args, params, rule_sets, real, before)
+                respond, world, fakes = rehearsal(args, params, rule_sets, real, before, drive)
                 hand.block = lambda: fakes.world.held is not None
 
                 def links() -> object:
@@ -3092,6 +3183,7 @@ def main() -> int:
             tool = ToolArm(
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
+            tool.one_side = drive is not None
             desk = tool.desk
             desk.wait_s, desk.pause = args.ask_s, run_dir / PAUSE_FILE
             desk.script.extend(args.answers.replace("_", " ").split(",") if args.answers else [])
@@ -3132,9 +3224,15 @@ def main() -> int:
                 play.person.on = args.with_person
                 play.person.solo = (run_dir / SOLO_FILE).exists
                 play.person.side_views = real.side_views
+                if station is not None:
+                    assert isinstance(real, TurnedAnswers)
+                    look = real.look_raw if args.rehearse is None else None
+                    margin = SCENE_MARGIN_MM
+                    play.first = FirstLook(play, station, margin, LOOK_EXPOSURES_US, look, last)
                 keeper = resume.Keeper(run_dir, g, play, tool)
                 bot.answer = desk.before(keeper.before(bot.answer))  # type: ignore[method-assign]
                 here = {"play": play, "tool": tool, "g": g, "bot": bot, "robot": robot, "np": np}
+                here |= {"station": station}
                 desk.names = lambda: {**here, "pt": sys.modules[__name__]}
                 try:
                     now = robot.wait_state(lambda s: s.controller is not None, WAIT_S).controller
@@ -3180,6 +3278,8 @@ def main() -> int:
                         )
                         if calibration is not None:
                             calibration.close()
+                        if drive is not None:
+                            drive.close()
     return 0
 
 
@@ -3248,6 +3348,7 @@ def rehearsal(
     rule_sets: dict[str, Any],
     real: Any,
     before: Callable[[Any], bool] | None = None,
+    drive: Any = None,
 ) -> tuple[Callable[[Ask], object], ToolWorld, Any]:
     """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다. before는 앞 판이 남긴 탑으로
     되돌린다 (남긴 것이 없으면 거짓). 답하는 함수와 가짜 탑, 가짜 세상을 낸다."""
@@ -3294,9 +3395,10 @@ def rehearsal(
         slips, drags = drawn_slips(params.tower.layers, args.errors)
         world.slips = slips | world.slips
         world.drags |= drags - set(parse_slots(args.slips))
-        error = ArmError.draw(args.errors, np.array([x, y, 150.0]) * 1e-3)
+        arm = ArmError.draw(args.errors, np.array([x, y, 150.0]) * 1e-3)
         # 어긋난 팔은 카메라와 도구만이 아니라 무는 손가락도 어긋난다
-        error, world.arm_off_m = replace(error, always=world.arm_off_m), np.zeros(3)
+        arm, world.arm_off_m = replace(arm, always=world.arm_off_m), np.zeros(3)
+        error = arm if drive is None else tb.TableError(arm, real.robot.table, drive)
         truth = Truth(
             fakes.world,
             error,

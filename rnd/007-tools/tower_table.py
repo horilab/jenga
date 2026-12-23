@@ -21,8 +21,9 @@ import queue
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -31,9 +32,10 @@ import tower_depth as td  # pyright: ignore[reportMissingImports] (같은 폴더
 from arm_error import ArmError  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
 from numpy.typing import NDArray
+from tool_sight import GAIN, Shots  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
-from horilab_robot import Blocked, Go, Joints, Named, PathTo, ToPose
+from horilab_robot import Blocked, Box, Go, Joints, Named, PathTo, SceneSet, ToPose
 from horilab_robot.bus import to_bus_pose
 from jenga_msgs import Look, PlaceTower, PoseTable, SceneState, Seen, TowerPlaced
 from jenga_msgs.scene import SceneBlock
@@ -61,6 +63,10 @@ RETREAT_DEG = 60.0
 """물러난 자세가 지금 자세에서 어느 관절이든 이만큼 넘게 바뀌면 팔 꼴이 뒤집힌 것으로 보고 쓰지 않는다"""
 APART_DEG = 2e-4
 """판의 각이 다른데 관절 각이 똑같은 자세를 가르려고 옮기는 양 (끝점으로 1 µm 남짓)"""
+SETTLE_S = 0.5
+"""판이 선 뒤 탑의 흔들림이 멎기를 기다리는 시간"""
+UNSEEN_MM, UNSEEN_LAYERS = 170.0, 17
+"""아직 못 본 탑을 덮는 덩어리의 폭과 층 수: 탑이 믿는 축에서 30 mm쯤 떨어져 어느 쪽으로 서 있어도, 위에 네 층까지 더 쌓여 있어도 든다"""
 
 
 def wrap(deg: float) -> float:
@@ -136,6 +142,9 @@ class Drive(Protocol):
 
     def close(self) -> None: ...
 
+    settle_s: float
+    """돌린 뒤 기다리는 시간"""
+
 
 class Table:
     """돌림판: 축이 셀의 어디에 있고 지금 몇 도 돌아 있나. 0°는 탑 좌표가 셀과 나란한 때다."""
@@ -159,6 +168,8 @@ class Table:
         self.say = say
         self.turns: list[dict[str, float]] = []
         """돌린 기록"""
+        self.file: Path | None = None
+        """돌릴 때마다 여기에 적는다: 다음 판이 이어받는다"""
 
     @property
     def deg(self) -> float:
@@ -190,9 +201,12 @@ class Table:
                     "s": round(took, 2),
                 }
             )
+            if self.file is not None:
+                self.save(self.file)
         self.say(
             f"돌림판: {start:.0f}°에서 {by_deg:+.0f}° 돌려 {self.deg:.1f}°에 섰다 ({took:.1f} s)"
         )
+        time.sleep(self.drive.settle_s)
         return self.deg
 
     def know(self, found: Found) -> None:
@@ -218,6 +232,8 @@ class Table:
 
 class PipeDrive:
     """hori3에서 도는 `turn_server.py`와 줄로 말한다. 줄이 끊기면 한 번 다시 연다: 서보는 전원이 있는 한 제 각을 잊지 않는다."""
+
+    settle_s = SETTLE_S
 
     def __init__(self, command: Sequence[str], start_s: float = 40.0, turn_s: float = 30.0) -> None:
         self.command = list(command)
@@ -298,16 +314,30 @@ def ssh_drive(host: str = "hori3") -> PipeDrive:
 class FakeDrive:
     """리허설의 돌림판: 시킨 각에서 벗어나 서고, 읽은 각도 정말 각과 조금 다르다. 축은 믿는 자리에 있지 않다."""
 
-    def __init__(self, seed: int = 0, axis_mm: Sequence[float] = AXIS_MM, s_per_deg: float = 0.0):
+    settle_s = 0.0
+
+    def __init__(
+        self,
+        seed: int = 0,
+        axis_mm: Sequence[float] = AXIS_MM,
+        s_per_deg: float = 0.0,
+        yaw_deg: float | None = None,
+    ) -> None:
         self.rng = np.random.default_rng(seed + 4000)
         self.at = self.true_deg = float(self.rng.uniform(-300.0, 700.0))
-        self.zero_deg = self.at + float(self.rng.uniform(-40.0, 40.0))
-        """정말로 탑 좌표가 셀과 나란한 서보 각"""
+        turned = float(self.rng.uniform(-40.0, 40.0))
+        self.zero_deg = self.at - (turned if yaw_deg is None else yaw_deg)
+        """정말로 탑 좌표가 셀과 나란한 서보 각. 처음에 탑은 셀에서 yaw_deg만큼 돌아 있다"""
         self.axis_mm = (float(axis_mm[0]), float(axis_mm[1]))
         self.high_mm = TOP_MM + float(self.rng.uniform(-1.0, 1.0))
         self.off_deg = float(self.rng.uniform(-0.15, 0.15))
         """읽은 각이 정말 각과 다른 만큼"""
         self.s_per_deg = s_per_deg
+
+    def put(self, deg: float) -> None:
+        """앞 판이 두고 간 각에 있다."""
+        self.at = deg
+        self.true_deg = deg + self.off_deg
 
     def read(self) -> float:
         return self.at
@@ -388,6 +418,13 @@ class TurnedRobot:
         while (known := self.spots.get(_key(q))) is not None and apart(known, deg) > 1e-3:
             q[0] += APART_DEG
         self.spots[_key(q)] = wrap(deg)
+        return q
+
+    def loose(self, q_deg: Sequence[float]) -> list[float]:
+        """판의 각이 딸려 있지 않은, 거의 같은 관절 각: 판을 돌리지 않고 그 자세로 간다."""
+        q = [float(v) for v in q_deg]
+        while _key(q) in self.spots:
+            q[0] += APART_DEG / 2
         return q
 
     def _real(self, deg: float | None) -> float:
@@ -641,14 +678,12 @@ class Turner:
         self.inner(PathTo(to=Named(name=STANDBY)))
 
     def clear(self, q_deg: list[float]) -> bool:
-        """그 자세의 팔이 판이 도는 동안 탑에 안 닿는가: 탑에서 SWEEP_MM 떨어져 있는지 로봇 모듈에 묻는다. 시작 자세에서 벌써 여유 안인 짝은 길
-        보기가 봐주므로, 대기에서 거기로 오는 길로 묻는다."""
+        """그 자세의 팔이 판이 도는 동안 탑에 안 닿는가: 탑에서 SWEEP_MM 떨어져 있는지 로봇 모듈에 묻는다. 그 자세에 그대로 있는 길로 묻는다: 끝
+        자세는 모든 여유로 보고, 찾을 길이 없어 바로 답한다."""
         self.robot.sync(self.robot.table.deg)
-        found, _ = self.robot.raw.path(
-            bus.JointsGoal(q_deg=q_deg),
-            start=bus.NamedGoal(name=STANDBY),
-            margins=[bus.MarginOverride(object=TOWER, margin_mm=SWEEP_MM)],
-        )
+        here = bus.JointsGoal(q_deg=q_deg)
+        sweep = [bus.MarginOverride(object=TOWER, margin_mm=SWEEP_MM)]
+        found, _ = self.robot.raw.path(here, start=here, margins=sweep)
         return bool(found.found)
 
 
@@ -667,7 +702,7 @@ class Station:
         x, y, _ = (float(v) for v in data["made"]["tower"].split(",")[0].split())
         self.made = dict(data["made"])
         self.design = np.array([x, y, float(data["made"]["base_mm"])])
-        """자세를 셈한 탑의 밑면 가운데 (셀)"""
+        """자세를 셈한 탑의 밑면 가운데 (셀). 자세마다 따로 적힌 자리("at")가 있으면 그것이다"""
         self.rows: dict[str, list[dict[str, Any]]] = data["poses"]
         self.tool_rows: dict[str, list[dict[str, Any]]] = data["tool"]
         self.robot = robot
@@ -683,15 +718,26 @@ class Station:
         for name, rows in self.tool_rows.items():
             self.tool[name] = [
                 {**row, "q_deg": self.robot.remember(row["q_deg"], row["turn"] - yaw)}
-                for row in rows
+                for row in sorted(rows, key=self._far)
             ]
+
+    def _made_at(self, row: Mapping[str, Any]) -> F:
+        return np.array([*row.get("at", self.design[:2]), self.design[2]])
+
+    def _far(self, row: Mapping[str, Any]) -> float:
+        """그 자세를 셈한 자리가 지금 판에서 떨어진 거리 [mm]."""
+        return round(float(np.linalg.norm(self._made_at(row)[:2] - self.robot.table.axis_mm)), 1)
+
+    def near(self, name: str) -> list[dict[str, Any]]:
+        """그 이름의 자세들: 지금 판에 가까운 데서 셈한 것이 먼저이고, 같은 데 것은 표의 차례다."""
+        return sorted(self.rows[name], key=self._far)
 
     def table(self) -> PoseTable:
         """이름마다 첫 자세를 모은 표: 어떤 자세가 있는지를 게임이 이것으로 안다."""
         yaw = math.degrees(self.place.yaw)
         first = {
-            name: self.robot.remember(rows[0]["q_deg"], rows[0]["turn"] - yaw)
-            for name, rows in self.rows.items()
+            name: self.robot.remember(row["q_deg"], row["turn"] - yaw)
+            for name, row in ((n, self.near(n)[0]) for n in self.rows)
         }
         made = {k: str(v) for k, v in self.made.items()}
         return PoseTable(made=made, poses_deg={**self.fixed, **first})  # type: ignore[arg-type]
@@ -702,7 +748,7 @@ class Station:
 
     def solve(self, name: str, k: int) -> list[float] | None:
         """그 이름의 k째 자세를 지금 탑 자리로 옮긴 관절 각 (탑과 팔의 사이는 셈한 그대로다)."""
-        row = self.rows[name][k]
+        row = self.near(name)[k]
         q = list(row["q_deg"])
         deg = row["turn"] - math.degrees(self.place.yaw)
         x, y = (v / MM for v in self.place.center)
@@ -711,7 +757,7 @@ class Station:
         )
         at = self.robot.raw.fk(q)
         moved = bus.Pose(
-            xyz_mm=(np.array(at.xyz_mm) + np.array(now.xyz_mm) - self.design).tolist(),
+            xyz_mm=(np.array(at.xyz_mm) + np.array(now.xyz_mm) - self._made_at(row)).tolist(),
             quat_xyzw=list(at.quat_xyzw),
         )
         for found in self.robot.raw.ik(moved, near_deg=q, every=True):
@@ -806,13 +852,28 @@ LOOKS_DEG = (0.0, 100.0, 90.0, 90.0)
 YAWS_DEG = tuple(range(0, 90, 15))
 ON_MM = 2.5
 """점이 이 안에 있으면 그 옆면의 점이다"""
+FAR_MM = 110.0
+"""탑이 믿는 축에서 벗어나 있어도 윗면이 이 안에는 든다 (탑 모서리까지 53 mm에, 판을 옮겨 둔 양을 더한 것)"""
+MIN_ROOF = 400
+"""윗면의 점이 이만큼은 있어야 그 가운데에서 시작한다"""
+
+
+def roof_center(points: F, center: Sequence[float], high: float) -> tuple[float, float] | None:
+    """윗면의 가운데: 네모가 어느 쪽으로 돌아 있든 가장 끝의 점들의 한가운데다."""
+    near = np.linalg.norm(points[:, :2] - np.asarray(center[:2]), axis=1) < FAR_MM
+    roof = points[near & (np.abs(points[:, 2] - high) < 8.0), :2]
+    if len(roof) < MIN_ROOF:
+        return None
+    x, y = np.percentile(roof, (1.0, 99.0), axis=0).mean(axis=0)
+    return float(x), float(y)
 
 
 def fit_any(points: F, eye: F, center: Sequence[float], layers: int) -> td.Place | None:
-    """방향을 모르는 탑의 자리 (점과 카메라는 판의 윗면이 높이 0인 셀 좌표 [mm]). 여러 방향에서 풀어 보고, 옆면의 점은 네모의 둘레에, 맨 위
-    면의 점은 네모 안에 가장 많이 드는 것을 낸다."""
+    """방향을 모르는 탑의 자리 (점과 카메라는 판의 윗면이 높이 0인 셀 좌표 [mm]). 윗면의 가운데에서 시작해 여러 방향으로 풀어 보고, 옆면의
+    점은 네모의 둘레에, 맨 위 면의 점은 네모 안에 가장 많이 드는 것을 낸다."""
     best: tuple[float, td.Place] | None = None
     high = layers * td.LAYER_MM
+    center = roof_center(points, center, high) or center
     near = points[np.linalg.norm(points[:, :2] - np.asarray(center[:2]), axis=1) < 90.0]
     wall = near[(near[:, 2] > 25.0) & (near[:, 2] < high - 8.0)]
     top = near[np.abs(near[:, 2] - high) < 5.0]
@@ -867,6 +928,15 @@ def find_axis(
     return found
 
 
+def unseen_tower(place: TowerPlace) -> SceneSet:
+    """아직 못 본 탑을 덮는 덩어리 (탑 좌표): 축을 재러 가는 길이 여기를 피한다."""
+    high = UNSEEN_LAYERS * td.LAYER_MM
+    x, y = (v / MM for v in place.center)
+    pose = Pose(xyz_mm=[x, y, high / 2], quat_xyzw=[0.0, 0.0, 0.0, 1.0])
+    box = Box(pose=pose, size_mm=[UNSEEN_MM, UNSEEN_MM, high])
+    return SceneSet(group=TOWER, boxes={f"{TOWER}/덩어리": box})
+
+
 # ---- 보기와 답 ----
 
 
@@ -879,7 +949,10 @@ class TurnedSight:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.sight, name)
 
-    def shots(self, count: int, tag: str) -> Any:
+    def exposure(self, us: float, gain: float = GAIN) -> None:
+        self.sight.exposure(us, gain)
+
+    def shots(self, count: int, tag: str) -> Shots:
         shots = self.sight.shots(count, tag)
         back = np.linalg.inv(self.table.at().matrix())
         return replace(shots, T_cam=back @ shots.T_cam)
@@ -952,6 +1025,12 @@ class OnTable:
         if dropped:
             self.say(f"{q.view}: 책상에 떨어진 블록 {dropped}개는 뺐다")
         return seen
+
+    def arms(self, side_deg: float) -> Iterator[Callable[..., list[list[float]]]]:
+        """탑의 side_deg 쪽(탑 좌표)을 볼 때 쓸 IK들: 그쪽이 팔 앞에 오게 판을 돌려 둔 각마다 하나다."""
+        robot = self.station.robot
+        for camera_deg in CAMERA_SIDE_DEG:
+            yield partial(robot.ik_at, wrap(camera_deg - side_deg))
 
     def _each(self, name: str, does: Callable[[], str]) -> str:
         """그 이름의 자세를 차례로 넣어 보며 해 본다: 되는 것이 있으면 빈 글이고 그것을 넣어 둔다."""

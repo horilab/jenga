@@ -147,6 +147,24 @@ def test_near_look_reads_how_far_the_arm_is_off(key: tuple[int, int], up: int) -
         assert near.ahead_mm == pytest.approx(-2.0, abs=0.8)
 
 
+@pytest.mark.parametrize("key", [(9, 0), (8, 0)])
+@pytest.mark.parametrize("high", [-9.0, 7.5, 10.0, -13.0])
+def test_height_is_read_by_the_grooves_when_the_arm_is_half_a_layer_off(
+    key: tuple[int, int], high: float
+) -> None:
+    """층 사이 줄은 18 mm마다 똑같아 보인다. 12-23 실물 11층에서 탑이 7 ~ 9 mm 높게 보였고 (돌림판 위의 9층이 그 높이다), 믿는 높이가 그만큼
+    틀리면 한 층 아래의 줄을 제 줄로 읽었다. 홈 있는 끝면과 매끈한 옆면이 제 층에 있는지 보면 갈린다."""
+    near, _, _ = stood(key, 1, 1, 0.0, (3.0, high, 1.0), (0.0, 0.0))
+    assert near.up_mm == pytest.approx(-high, abs=0.8) and near.sure_up
+    assert near.side_mm == pytest.approx(-3.0, abs=1.2)
+    assert near.ahead_mm == pytest.approx(-1.0, abs=1.0)
+
+
+def test_height_a_whole_layer_off_is_not_read_as_right() -> None:
+    near, _, _ = stood((9, 0), 1, 1, 0.0, (0.0, 18.2), (0.0, 0.0))
+    assert near.up_mm is None and not near.sure_up
+
+
 @pytest.mark.parametrize("twist", [0.0, 8.0, -8.0])
 @pytest.mark.parametrize("seat", [(1.5, -2.5), (-1.5, 2.0)])
 def test_near_look_reads_a_tool_that_sits_crooked(twist: float, seat: tuple[float, float]) -> None:
@@ -419,10 +437,44 @@ def test_tool_that_stands_right_is_not_moved(tmp_path: Path) -> None:
     assert b.real() == pytest.approx((0.0, 0.0, -pt.STAND_MM), abs=1.0)
 
 
+def test_height_told_by_the_grooves_is_followed_without_asking(tmp_path: Path) -> None:
+    """12-23 실물: 벽 쪽에서 밀 때 위로 6.6 mm를 옮겨야 했는데 6 mm를 넘어 물었다."""
+    b = Bench(tmp_path, (0.0, -7.5), (0.0, 0.0))
+    assert b.centre() is not None and not b.arm.desk.asked
+    assert b.real()[1] == pytest.approx(0.0, abs=1.2)
+
+
 def test_offset_too_large_to_be_true_is_not_pushed(tmp_path: Path) -> None:
     b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0))
     assert b.centre() is None
     assert b.robot.lines == 1 and "너무 크다" in b.attempt.why
+
+
+@pytest.mark.parametrize(("learned", "asked"), [((0.0, -11.5, 0.0), 0), ((0.0, 2.0, 0.0), 1)])
+def test_large_offset_is_believed_when_the_last_push_learned_the_same(
+    tmp_path: Path, learned: tuple[float, float, float], asked: int
+) -> None:
+    """앞 블록을 그렇게 옮겨 밀었으면 다음 블록에서 또 묻지 않는다."""
+    b = Bench(tmp_path, (0.0, 12.6), (0.0, 0.0))
+    b.arm.learn(b.d, pt.axes_of(b.d).T @ np.array(learned) * 1e-3)
+    known = b.arm.learned(b.d)
+    assert known is not None
+    b.arm.nudge = known
+    b.arm.desk.script.extend(["skip"] * asked)
+    assert (b.centre() is None) == bool(asked)
+    assert len(b.arm.desk.asked) == asked
+
+
+def test_on_the_table_every_face_starts_from_what_the_last_push_learned(tmp_path: Path) -> None:
+    """돌림판에서는 어느 면이든 같은 팔 자세로 민다: 배운 양은 미는 쪽에서 본 것으로 나눈다. 책상에서는 면마다 따로 배운다."""
+    arm = Bench(tmp_path, (0.0, 0.0), (0.0, 0.0)).arm
+    x, y = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    arm.learn(x, np.array([0.001, 0.002, 0.003]))  # 앞 1, 왼쪽 2, 위 3 mm
+    assert arm.learned(y) is None
+    assert arm.learned(x) == pytest.approx([0.001, 0.002, 0.003])
+    arm.one_side = True
+    arm.learn(x, np.array([0.001, 0.002, 0.003]))
+    assert arm.learned(y) == pytest.approx([-0.002, 0.001, 0.003])
 
 
 def test_shifted_stroke_that_the_arm_cannot_make_asks_for_another_stand(tmp_path: Path) -> None:

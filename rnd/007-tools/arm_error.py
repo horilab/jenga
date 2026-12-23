@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -166,13 +166,29 @@ def depth_of_overlap(a: F, b: F) -> float:
     return best
 
 
+class Wrong(Protocol):
+    """셈한 자리에서 벗어나는 것: 팔만(`ArmError`), 또는 돌림판까지(`tower_table.TableError`)."""
+
+    @property
+    def tilt(self) -> F: ...
+
+    @property
+    def always(self) -> F: ...
+
+    def motion(self, T: F) -> F: ...
+
+    def true(self, T: F) -> F: ...
+
+    def at(self, T: F) -> F: ...
+
+
 class Truth:
     """가짜 세상(`jenga_skills.fake.FakeWorld`)을 벗어난 팔로 만진다."""
 
     def __init__(
         self,
         world: Any,
-        error: ArmError,
+        error: Wrong,
         opened_mm: Callable[[], float],
         say: Callable[[str], None],
         seed: int = 0,

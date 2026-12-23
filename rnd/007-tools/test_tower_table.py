@@ -144,6 +144,8 @@ class Copyable(SimpleNamespace):
 class Wheel:
     """돌림판 흉내: 시킨 각에서 off만큼 벗어나 선다."""
 
+    settle_s = 0.0
+
     def __init__(self, at: float = 0.0, off: float = 0.0) -> None:
         self.at, self.off = at, off
         self.went: list[float] = []
@@ -405,6 +407,18 @@ def test_the_arm_backs_away_before_the_table_turns() -> None:
     assert done[0][2] == Named(name="jenga/대기")
 
 
+def test_room_around_the_arm_is_asked_without_looking_for_a_way() -> None:
+    """대기에서 거기로 오는 길로 물으면 로봇 모듈이 넓힌 탑을 돌아가는 길을 찾느라 5 ~ 8초 걸렸다 (12-24). 선 자세에서 그대로 있는 길이면 끝
+    자세만 본다."""
+    raw, _, robot = rig()
+    q = [270.0, 188.0, 102.4, 0.0, 0.0, 0.0]
+    raw.asked.clear()
+    assert tb.Turner(robot, lambda q: None, print).clear(q)
+    (kind, (to, start, more, _)), *_ = [a for a in raw.asked if a[0] == "path"]
+    assert kind == "path" and to == start == bus.JointsGoal(q_deg=q)
+    assert [(m.object, m.margin_mm) for m in more["margins"]] == [(tb.TOWER, tb.SWEEP_MM)]
+
+
 def test_goal_kinds_that_carry_an_angle() -> None:
     raw, wheel, robot = rig()
     robot.pose_set("jenga/보기/둘레/03", robot.ik_at(106.0, pose(300.0, 188.0, 200.0))[0])
@@ -507,6 +521,25 @@ def test_station_registers_the_tool_shapes_with_their_angle() -> None:
     assert tb.apart(robot.turn_of(b), -90.0) < 1e-6
 
 
+def test_station_starts_with_the_poses_made_for_the_nearest_place() -> None:
+    """돌림판이 로봇 쪽으로 3 cm 들어와 있으면 그 자리에서 셈해 둔 자세가 먼저다 (멀리 두고 셈한 보기 자세는 팔이 접혀 막힌다)."""
+    data = table_data()
+    name = "jenga/보기/둘레/03"
+    closer = {"at": [168.0, 192.0], "turn": 100.0, "q_deg": [60.0, 95.0, 420.0, 0.0, 0.0, 0.0]}
+    data["poses"][name].append(closer)
+    for axis, turn, x in (((203.0, 188.0), 106.0, 90.0), ((170.0, 191.0), 100.0, 60.0)):
+        raw, _, robot = rig()
+        robot.table.axis_mm = axis
+        station = tb.Station(data, robot, {})
+        assert station.near(name)[0]["turn"] == turn
+        place = TowerPlace(center=(axis[0] * 1e-3, axis[1] * 1e-3), yaw=0.0, layers=13)
+        assert not station.put(place).dropped
+        q = next(list(p.q_deg) for p in robot.poses() if p.name == name)
+        assert robot.turn_of(q) == pytest.approx(turn)
+        made_at = 200.0 if x == 90.0 else 168.0
+        assert raw.fk(q).xyz_mm[0] == pytest.approx(x + axis[0] - made_at)
+
+
 def test_station_tries_the_next_shape() -> None:
     _, _, robot = rig()
     station = tb.Station(table_data(), robot, {})
@@ -566,6 +599,12 @@ def test_fake_drive_stops_off_the_mark_and_knows_the_truth() -> None:
     read = drive.turn(90.0)
     assert 0.0 < abs(read - 90.0) < 0.8
     assert abs(drive.true_deg - read) < 0.2
+
+
+def test_fake_table_starts_with_the_tower_turned_as_told() -> None:
+    """리허설에서 탑을 돌려 둔 만큼은 판이 안다: 탑 좌표의 탑은 반듯해야 참값과 믿는 것의 방향이 같다 (12-24 c2: 당기는 쪽이 70° 비켜 보였다)."""
+    drive = tb.FakeDrive(3, AXIS, yaw_deg=-20.0)
+    assert drive.at - drive.zero_deg == pytest.approx(-20.0)
 
 
 def test_table_error_is_nothing_when_all_is_known() -> None:
@@ -646,6 +685,55 @@ def test_saved_table_comes_back(tmp_path: Path) -> None:
     assert kept["axis_mm"] == list(AXIS)
     back = tb.Table.load(tmp_path / "table.json", Wheel(340.0), say=lambda _: None)
     assert back.zero_deg == 130.0 and back.deg == pytest.approx(wrap(340.0 - 130.0))
+
+
+def test_every_turn_is_kept_for_the_next_run(tmp_path: Path) -> None:
+    table = tb.Table(Wheel(700.0), AXIS, HIGH, say=lambda text: None)
+    table.file = tmp_path / "table.json"
+    table.turn_by(90.0)
+    drive = tb.FakeDrive(3, AXIS)
+    drive.put(json.loads(table.file.read_text(encoding="utf-8"))["servo_deg"])
+    back = tb.Table.load(table.file, drive)
+    assert back.deg == pytest.approx(table.deg)
+    assert drive.true_deg == pytest.approx(790.0 + drive.off_deg)
+
+
+def test_loose_joints_do_not_turn_the_table() -> None:
+    _raw, _, robot = rig()
+    q = robot.remember([200.0, 60.0, 150.0, 90.0, 0.0, 0.0], 70.0)
+    free = robot.loose(q)
+    assert max(abs(a - b) for a, b in zip(free, q, strict=True)) < 1e-3
+    assert robot.turn_of_goal(bus.JointsGoal(q_deg=free)) is None
+    assert robot.turn_of_goal(bus.JointsGoal(q_deg=q)) == pytest.approx(70.0)
+
+
+def test_the_tower_is_looked_for_at_its_roof_when_the_table_was_moved() -> None:
+    """돌림판을 3 cm 옮겨 두어도, 탑이 어느 쪽을 보고 있어도 윗면의 가운데를 안다."""
+    rng = np.random.default_rng(5)
+    a = math.radians(33.0)
+    flat = rng.uniform(-37.5, 37.5, (3000, 2)) @ np.array(
+        [[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]]
+    )
+    roof = np.column_stack([flat + np.array((168.0, 200.0)), rng.normal(236.0, 0.5, 3000)])
+    low = np.column_stack([rng.uniform(80.0, 300.0, (3000, 2)), np.full(3000, 5.0)])
+    found = tb.roof_center(np.vstack([roof, low]), (200.0, 192.0), 236.2)
+    assert found is not None and math.dist(found, (168.0, 200.0)) < 2.0
+    assert tb.roof_center(low, (200.0, 192.0), 236.2) is None
+
+
+def test_side_cameras_stand_on_the_robots_side() -> None:
+    """탑의 어느 쪽을 보든 카메라는 팔이 서기 좋은 쪽(셀)에 선다: 판이 그만큼 돌아 있다."""
+    _raw, _, robot = rig()
+
+    class Answers(tb.OnTable):
+        station = SimpleNamespace(robot=robot)  # type: ignore[assignment]
+
+    for side in (135.0, 315.0, 225.0):
+        near = robot.table.at().back(pose(0.0, 0.0, 0.0))
+        for arm, camera_deg in zip(Answers().arms(side), tb.CAMERA_SIDE_DEG, strict=True):
+            [q_deg] = arm(near)
+            assert robot.turn_of(q_deg) + side == pytest.approx(tb.wrap(camera_deg), abs=360.0)
+            assert abs(tb.wrap(robot.turn_of(q_deg) + side - camera_deg)) < 1.5
 
 
 def wrap(deg: float) -> float:

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -80,6 +80,16 @@ MIN_COLUMNS = 12
 MIN_SEAMS = 3
 SEAM_AGREE_MM = 1.5
 """줄을 다 모은 자리와 줄마다 찾은 자리의 가운데 값이 이보다 다르면 쓰지 않는다"""
+SEAM_FROM_MM = (0.0, 8.0, -8.0)
+"""믿는 높이에서 이만큼 벗어난 데를 한가운데로 해서도 줄을 찾는다 (합쳐 ± 16 mm)"""
+GROOVES = 0.3
+"""줄은 18 mm마다 똑같아 보이므로, 찾은 높이에서 홈 있는 끝면과 매끈한 옆면이 제 층에 있는지로 층을 가린다 (`groove_match`). 12-23 실물 장
+16개: 맞는 높이면 +0.75 ~ +0.87, 한 층 어긋나면 -0.72 ~ -0.88. 이보다 작으면 무늬를 못 읽은 것이다"""
+GROOVE_LAYERS = 4
+GROOVE_ROWS_MM = np.arange(-5.0, 5.1, 1.0)
+"""층마다 무늬를 보는 줄: 층의 가운데에서 위아래로"""
+LIFT_MM = 4.0
+"""탑이 믿는 것보다 이만큼 넘게 높거나 낮으면, 옆과 앞뒤를 제 높이의 층에서 다시 잰다"""
 
 # ---- 도구의 목 (깊이) ----
 NECK_HALF_MM = 4.0
@@ -124,6 +134,8 @@ class Near:
     """읽은 층 사이 줄 수"""
     tool_here: bool = False
     """도구를 이 장에서 읽었다. 거짓이면 건네받은 자리에서 잰 값(seat)이거나, 그것도 없다"""
+    sure_up: bool = False
+    """홈의 무늬까지 맞아, 높이를 한 층 잘못 알았을 리 없다"""
     grade: int = 0
     """옆과 앞뒤를 블록을 받칠 층에서 잰 정도: 3은 두 모서리가 제 폭만큼 떨어져 읽힌 것 (따로 놓인 블록들이면 문 끝이 나갈 쪽 모서리), 2는 문
     끝이 나갈 쪽 모서리만, 1은 반대쪽 모서리만이고, 0은 그 층을 못 읽어 탑의 다른 층들로 정한 것이다"""
@@ -141,6 +153,38 @@ class Near:
 
 
 def look(
+    depth_m: NDArray[np.float32],
+    image: NDArray[np.uint8],
+    K: F,
+    T_cam: F,
+    blocks: Mapping[Slot, F],
+    half_m: F,
+    d: F,
+    layer: int,
+    tip: F | None = None,
+    seat: tuple[float, float] | None = None,
+    under: Carrier | None = None,
+) -> Near:
+    """`_look`에서 높이가 많이 벗어난 것이 확실하면, 옆과 앞뒤를 제 높이의 층에서 다시 잰다."""
+    near = _look(depth_m, image, K, T_cam, blocks, half_m, d, layer, tip, seat, under)
+    if near.up_mm is None or not near.sure_up or abs(near.up_mm) <= LIFT_MM:
+        return near
+    up = near.up_mm
+
+    def lifted(old: Mapping[Slot, F]) -> dict[Slot, F]:
+        out = {k: T.copy() for k, T in old.items()}
+        for T in out.values():
+            T[2, 3] += up * 1e-3
+        return out
+
+    under = None if under is None else replace(under, blocks=lifted(under.blocks))
+    again = _look(depth_m, image, K, T_cam, lifted(blocks), half_m, d, layer, tip, seat, under)
+    if again.up_mm is None:
+        return replace(again, up_mm=up, seams=near.seams, sure_up=True)
+    return replace(again, up_mm=up + again.up_mm)
+
+
+def _look(
     depth_m: NDArray[np.float32],
     image: NDArray[np.uint8],
     K: F,
@@ -171,7 +215,7 @@ def look(
         if carried is not None:
             side, forward, grade = carried
     ends = sum(k in grooved and abs(k - layer) <= NEAR_LAYERS for k in edges)
-    up, seams = seam_offset(
+    up, seams, sure_up = seam_offset(
         depth_m, image, K, T_cam, blocks, half_m, d, layer, side or 0.0, forward or 0.0
     )
     here = tool_offset(depth_m, K, T_cam, tip) if tip is not None else None
@@ -183,7 +227,7 @@ def look(
         shift = tip[:3, 0] * tool[0] + tip[:3, 1] * tool[1]
         tool_side, tool_up = float(shift @ side_axis), float(shift @ UP)
     found = here is not None
-    return Near(side, up, tool_side, tool_up, forward, layers, ends, seams, found, grade)
+    return Near(side, up, tool_side, tool_up, forward, layers, ends, seams, found, sure_up, grade)
 
 
 def _settle(
@@ -389,14 +433,88 @@ def seam_offset(
     layer: int,
     side_mm: float,
     ahead_mm: float,
-) -> tuple[float | None, int]:
-    """층 사이 줄들이 믿는 높이에서 벗어난 양 [mm]과 읽은 줄 수. 깊이가 탑 면인 곳만 본다 (도구와 그리퍼에 가린 곳을 뺀다)."""
+) -> tuple[float | None, int, bool]:
+    """층 사이 줄들이 믿는 높이에서 벗어난 양 [mm]과 읽은 줄 수, 층의 무늬까지 맞는지. 무늬가 어긋난 높이는 내지 않는다."""
+    gray = np.asarray(cv2.GaussianBlur(image.astype(np.float32), (0, 0), 0.8), np.float32)
+    faces = _front(blocks, half_m, d, np.cross(UP, d))
+    ends = {k: abs(float(T[:3, 0] @ d)) > 0.7 for (k, _), T in blocks.items()}
+    seen = (depth_m, gray, K, T_cam, faces, d, layer, side_mm, ahead_mm)
+    near_place: float | None = None
+    lines = 0
+    for start in SEAM_FROM_MM:
+        at, count = _seams(*seen, start)
+        lines = max(lines, count)
+        if at is None:
+            continue
+        match = groove_match(*seen, ends, at)
+        if match >= GROOVES:
+            return at, count, True
+        if start == 0.0 and match > -GROOVES:
+            near_place = at
+    return near_place, lines, False
+
+
+def groove_match(
+    depth_m: NDArray[np.float32],
+    gray: NDArray[np.float32],
+    K: F,
+    T_cam: F,
+    faces: Mapping[int, list[tuple[F, float]]],
+    d: F,
+    layer: int,
+    side_mm: float,
+    ahead_mm: float,
+    ends: Mapping[int, bool],
+    up_mm: float,
+) -> float:
+    """탑이 믿는 것보다 up_mm 높다고 볼 때, 홈 있는 끝면의 층(ends)은 옆으로 가며 밝기가 바뀌고 옆면의 층은 고른가: +1이면 꼭 맞고, -1이면
+    거꾸로다. 두 꼴의 층이 다 보이지 않으면 0이다."""
     side = np.cross(UP, d)
-    faces = _front(blocks, half_m, d, side)
-    heights = {k: float(np.mean([f[0][2] for f in v])) for k, v in faces.items()}
-    gray = cv2.GaussianBlur(image.astype(np.float32), (0, 0), 0.8)
     T_inv = np.linalg.inv(T_cam)
-    offs = np.arange(-SEAM_MM, SEAM_MM + 1e-6, SEAM_STEP_MM)
+    rough: dict[bool, list[float]] = {True: [], False: []}
+    for k, fronts in faces.items():
+        if abs(k - layer) > GROOVE_LAYERS:
+            continue
+        lo = min(float(f[0] @ side) - f[1] for f in fronts)
+        hi = max(float(f[0] @ side) + f[1] for f in fronts)
+        front = float(np.median([f[0] @ d for f in fronts])) + ahead_mm * 1e-3
+        s = np.arange(lo + 2e-3, hi - 2e-3, 0.5e-3) + side_mm * 1e-3
+        z = float(np.mean([f[0][2] for f in fronts])) + (up_mm + GROOVE_ROWS_MM) * 1e-3
+        pts = d * front + s[None, :, None] * side + z[:, None, None] * UP
+        cell, got = _seen(depth_m, pts, K, T_cam)
+        off = cell @ d - front
+        u, v, ok = _pick(depth_m, pts, K, T_inv)
+        on, hidden = got & (np.abs(off) < 6e-3), got & (off < -6e-3)
+        columns = (on.mean(axis=0) > 0.3) & (hidden.mean(axis=0) < 0.05) & ok.all(axis=0)
+        if int(columns.sum()) < 2 * MIN_COLUMNS:
+            continue
+        light = cv2.remap(gray, u.astype(np.float32), v.astype(np.float32), cv2.INTER_LINEAR)
+        steps = np.abs(np.diff(light, axis=1))[:, columns[1:] & columns[:-1]]
+        rough[ends[k]].append(float(steps.mean()) / max(float(np.median(light[:, columns])), 1.0))
+    if not rough[True] or not rough[False]:
+        return 0.0
+    grooved, smooth = (float(np.median(rough[kind])) for kind in (True, False))
+    return (grooved - smooth) / max(grooved + smooth, 1e-6)
+
+
+def _seams(
+    depth_m: NDArray[np.float32],
+    gray: NDArray[np.float32],
+    K: F,
+    T_cam: F,
+    faces: Mapping[int, list[tuple[F, float]]],
+    d: F,
+    layer: int,
+    side_mm: float,
+    ahead_mm: float,
+    start_mm: float,
+) -> tuple[float | None, int]:
+    """믿는 높이보다 start_mm 높은 데에서 위아래로 SEAM_MM 안의, 층 사이 줄들의 자리와 읽은 줄 수. 깊이가 탑 면인 곳만 본다 (도구와 그리퍼에
+    가린 곳을 뺀다)."""
+    side = np.cross(UP, d)
+    heights = {k: float(np.mean([f[0][2] for f in v])) for k, v in faces.items()}
+    T_inv = np.linalg.inv(T_cam)
+    offs = start_mm + np.arange(-SEAM_MM, SEAM_MM + 1e-6, SEAM_STEP_MM)
     total = np.zeros(len(offs))
     each: list[float] = []
     for k in sorted(faces):

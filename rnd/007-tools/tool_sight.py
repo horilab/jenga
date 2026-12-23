@@ -17,7 +17,7 @@ from typing import Protocol
 import cv2
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import numpy as np
-from arm_error import ArmError  # pyright: ignore[reportMissingImports]
+from arm_error import Wrong  # pyright: ignore[reportMissingImports]
 from numpy.typing import NDArray
 
 F = NDArray[np.float64]
@@ -346,7 +346,7 @@ class ToolWorld:
     """팔이 셈한 자리에서 벗어나 선 양 [m] (셀): 도구와 카메라가 같이 벗어난다"""
     seat_m: F = field(default_factory=lambda: np.zeros(3))
     """도구가 손가락에 어긋나게 물려 끝이 벗어난 양 [m] (도구 x, y, z)"""
-    error: ArmError | None = None
+    error: Wrong | None = None
     """자세마다 다르게 벗어나는 팔 (`arm_error`)"""
     hand: Callable[[F], tuple[int | None, list[Cuboid]]] = no_hand
     """도구를 쥐지 않은 손: 팔 셈의 끝점 → (든 블록 번호, 손가락과 든 블록의 상자)"""

@@ -62,8 +62,8 @@ SURE_MM = 14.0
 SURE_LEFT_MM = 20.0
 """옆은 왼쪽(+)으로 여기까지 맞다 (가짜 탑에서 +22 mm까지 맞게 읽고, 오른쪽은 -13 mm에서 더 늘지 않는다)"""
 UP_LIMIT_MM = 6.0
-"""위아래로 이보다 크게 벗어나 보여도 믿는 자리가 틀렸다 (12-13 실물에서 가장 큰 것이 3 mm). 층 사이 줄은 ±8 mm 안에서 읽고, 그보다 크면
-이웃 줄을 읽었을 수 있다"""
+"""위아래로 이보다 크게 벗어나 보이면 이웃 층의 줄을 읽었을 수 있다 (층 사이 줄은 18.17 mm마다 같은 모양이다). 끝면의 홈으로 층까지 맞게
+읽은 높이(`Near.sure_up`)는 `LIMIT_MM`까지 믿는다"""
 SHOTS = 4
 EXPOSURES_US = (20000.0, 45848.0, 5000.0)
 """앞에서 잘 읽힌 노출로 못 읽으면 차례대로 해 보는 노출"""
@@ -119,6 +119,7 @@ def joined(before: tn.Near | None, now: tn.Near) -> tn.Near:
         side_mm=pick(first.side_mm, second.side_mm),
         ahead_mm=pick(first.ahead_mm, second.ahead_mm),
         up_mm=pick(now.up_mm, before.up_mm),
+        sure_up=before.sure_up if now.up_mm is None else now.sure_up,
         layers=first.layers,
         ends=first.ends,
         seams=max(now.seams, before.seams),
@@ -254,6 +255,11 @@ class Aim:
         return told(reply, self.off)
 
 
+def up_limit(near: tn.Near) -> float:
+    """위아래로 이만큼까지는 믿는다 [mm]."""
+    return LIMIT_MM if near.sure_up else UP_LIMIT_MM
+
+
 def offset_of(near: tn.Near, d: F) -> F | None:
     """탑이 벗어나 보이는 양 [m, 셀]. 못 읽은 것은 0으로 둔다. 옆도 앞뒤도 못 읽었으면 None이다: 층 사이 줄은 탑이 옆으로 25 mm 옮겨져
     있어도 제자리로 읽힌다."""
@@ -263,7 +269,7 @@ def offset_of(near: tn.Near, d: F) -> F | None:
     off = (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
     most = max(abs(side or 0.0), abs(ahead or 0.0))
     sure = -SURE_MM <= (side or 0.0) <= SURE_LEFT_MM and abs(ahead or 0.0) <= SURE_MM
-    if most > LIMIT_MM or abs(up or 0.0) > UP_LIMIT_MM:
+    if most > LIMIT_MM or abs(up or 0.0) > up_limit(near):
         s, u, a = ("모름" if v is None else f"{v:+.1f} mm" for v in (side, up, ahead))
         far = f"탑이 믿는 자리에서 옆으로 {s}, 위아래로 {u}, 앞뒤로 {a} 벗어나 보인다"
         raise Elsewhere(far, off, near, sure)

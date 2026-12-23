@@ -521,7 +521,7 @@ def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:
 
 
 @pytest.mark.parametrize(
-    "off", [(13.0, 0.0, 0.0), (16.0, 0.0, -5.0), (0.0, 0.0, -13.0), (0.0, 7.0, 0.0)]
+    "off", [(13.0, 0.0, 0.0), (16.0, 0.0, -5.0), (0.0, 0.0, -13.0), (0.0, 13.5, 0.0)]
 )
 def test_offset_that_is_still_there_after_looking_again_is_followed(off) -> None:
     """다시 둘러봐도 그만큼 벗어나 보이면 팔이 그 자세에서 그만큼 틀리게 선 것이다: 셈한 자리로 가면 그만큼 어긋나게 문다. 재는 폭의 끝에
@@ -538,6 +538,19 @@ def test_offset_that_is_still_there_after_looking_again_is_followed(off) -> None
     found = arm.before_grab(g, tcp)
     assert found is not None
     assert found * 1e3 == pytest.approx(away, abs=1.8)
+
+
+@pytest.mark.parametrize("up", [7.0, -9.0])
+def test_height_told_by_the_grooves_is_followed_at_once(up: float) -> None:
+    """끝면의 홈으로 층까지 맞게 읽은 높이는 다시 둘러보지 않고 따른다. 실물의 다섯 층에서 7.2 ~ 9.3 mm였다 (12-23)."""
+    t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
+    tcp = standing(t, 1)
+    arm, g = before(t, tcp)
+    for T in t.world.blocks.values():
+        T[2, 3] += up * 1e-3
+    found = arm.before_grab(g, tcp)
+    assert found is not None
+    assert found * 1e3 == pytest.approx([0.0, 0.0, up], abs=1.8)
 
 
 def test_tower_that_cannot_be_read_is_looked_at_again_once_in_a_run() -> None:
