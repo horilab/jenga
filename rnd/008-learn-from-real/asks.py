@@ -71,35 +71,92 @@ def turntable() -> Found:
 
 
 def one_loop() -> Found:
-    mixed = []
+    """넷이 다 있어야 됨이다: (1) 값 망이 트윈에서 둔 밀기를 그림으로 써서 SmolVLA를 가르침 (2) 그 SmolVLA가 트윈 안에서 직접 밂
+    (3) SmolVLA가 제 손으로 간 걸음에 값 망의 답을 붙여 SmolVLA를 다시 가르침 (4) SmolVLA가 둔 판이 값 망의 학습 기록에 듦."""
+    by_value, relabeled = 0, set()
+    for file in B.glob("vla-twin/*/*/meta.json"):
+        meta = json.loads(file.read_text(encoding="utf-8"))
+        by_value += meta.get("who") == "q"
+        if meta.get("who") == "vla" and meta.get("labels"):
+            relabeled.add(file.parent.parent.name)
+    mixed, again = [], []
     for file in B.glob("vla-twin/hold-*/result.json"):
         done = json.loads(file.read_text(encoding="utf-8"))
         if done.get("learn_sim_steps", 0) > 0 and (file.parent / MARK).exists():
             mixed.append(file.parent.name)
-    by_policy = 0
-    for file in B.glob("vla-twin/v*/*/meta.json"):
-        if json.loads(file.read_text(encoding="utf-8")).get("who") == "q":
-            by_policy += 1
+            if relabeled & {Path(d).name for d in done.get("data", [])}:
+                again.append(file.parent.name)
+    acted = sum(1 for m in metas("extract-*/**/part-*.npz") if m.get("who") == "vla")
+    fed = []
+    for file in B.glob("extract-fit/*/fit.json"):
+        note = json.loads(file.read_text(encoding="utf-8"))
+        if note.get("vla_tries", 0) > 0 and (file.parent / MARK).exists():
+            fed.append(f"{file.parent.name}({note['vla_tries']})")
     return (
-        bool(mixed) and by_policy > 0,
-        f"값 망이 트윈에서 둔 밀기 {by_policy}개를 그림으로 써서 가르친 SmolVLA 학습 {len(mixed)}개"
-        + (f" ({', '.join(mixed[:3])})" if mixed else ""),
+        by_value > 0 and bool(mixed) and acted > 0 and bool(again) and bool(fed),
+        f"(1) 값 망이 둔 밀기 {by_value}개를 그림으로 가르친 SmolVLA 학습 {len(mixed)}개"
+        f" (2) SmolVLA가 트윈 안에서 직접 민 시도 {acted}개"
+        f" (3) 그 걸음에 값 망의 답을 붙여 다시 가르친 SmolVLA 학습: {', '.join(again) or '없음'}"
+        f" (4) SmolVLA가 둔 판으로 배운 값 망: {', '.join(fed) or '없음'}",
     )
 
 
 def cycle() -> Found:
-    rounds = [f.parent.name for f in B.glob("extract-fit/*/fit.json") if summary(f.parent.name)]
+    """셋이 다 있어야 됨이다: 트윈에서 배우고 견준 바퀴, 배운 정책이 실물에서 둔 판, 그 판의 밀기를 넣어 다시 배우고 견준 값 망.
+    규칙이 둔 실물 판의 밀기만 든 학습은 돌아오는 길이 놓인 것이고, 순환이 한 바퀴 돈 것은 아니다."""
+    fits = {
+        f.parent.name: json.loads(f.read_text(encoding="utf-8"))
+        for f in B.glob("extract-fit/*/fit.json")
+    }
+    rounds = sorted(name for name in fits if summary(name))
     file = B / "real-learned-runs.json"
     real = len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
+    with_real = sorted(n for n, note in fits.items() if note.get("real_tries", 0) > 0)
+    back = sorted(n for n in rounds if fits[n].get("real_learned_tries", 0) > 0)
     return (
-        len(rounds) >= 2 and real >= 1,
-        f"트윈 안에서 배우고 견준 바퀴 {len(rounds)} ({', '.join(sorted(rounds))}), 배운 정책이 실물에서 둔 판 {real}",
+        len(rounds) >= 2 and real >= 1 and bool(back),
+        f"트윈 안에서 배우고 견준 바퀴 {len(rounds)} ({', '.join(rounds)}), 배운 정책이 실물에서 둔 판 {real},"
+        f" 실물 밀기가 학습 기록에 든 값 망: {', '.join(with_real) or '없음'},"
+        f" 배운 정책이 둔 실물 판으로 다시 배우고 견준 값 망: {', '.join(back) or '없음'}",
     )
 
 
 def motion() -> Found:
-    runs = [f for f in B.glob("motion-*/**/" + MARK)]
-    return bool(runs), f"팔의 움직임을 배운 학습 {len(runs)}개"
+    """셋이 다 있어야 됨이다: (1) 실물 관절 기록으로 배운 팔의 응답 모형 (2) 그 안에서 강화학습으로 배운 정책이, 빼 둔 판에서 지금의
+    팔(기록의 보정을 다시 보낸 것)보다 벗어남·서 있을 때 움직임·떨림 다섯 가지가 모두 나쁘지 않다 (3) 그 정책을 실물 팔에서 돌린 기록.
+    모형 안의 숫자만으로는 됨이 아니다."""
+    models, policies, good = 0, 0, []
+    for file in B.glob("motion-*/**/motion.json"):
+        if not (file.parent / MARK).exists():
+            continue
+        note = json.loads(file.read_text(encoding="utf-8"))
+        if note.get("kind") == "model":
+            models += 1
+        if note.get("kind") != "policy":
+            continue
+        policies += 1
+        m = note["metrics"]
+        less = [
+            m[f"greedy_{k}"] <= m[f"before_{k}"]
+            for k in (
+                "moved_still_ticks_per_s",
+                "off_still_ticks",
+                "off_moving_ticks",
+                "still_shake_over1",
+                "moving_shake_over1",
+            )
+            if f"before_{k}" in m
+        ]
+        if len(less) == 5 and all(less):
+            good.append(file.parent.name)
+    file = B / "real-motion-runs.json"
+    real = len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
+    return (
+        models > 0 and bool(good) and real >= 1,
+        f"실물 관절 기록으로 배운 팔 응답 모형 {models}개, 그 안에서 강화학습으로 배운 정책 {policies}개"
+        f" (모형 안에서 지금의 팔보다 벗어남·움직임·떨림이 모두 나쁘지 않은 것: {', '.join(good) or '없음'}),"
+        f" 그 정책을 실물 팔에서 돌린 판 {real}",
+    )
 
 
 def stacking() -> Found:

@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VALUE, VLA, TEACHER = "extract-value", "push-vla", "push-teacher"
+VALUE, VLA, TEACHER, MOTION = "extract-value", "push-vla", "push-teacher", "arm-motion"
 MARK = "mlflow_run.txt"
 HERE = Path(__file__).parent
 BRANCH = "rnd/008-learn-from-real"
@@ -329,7 +329,30 @@ def teacher(o: argparse.Namespace) -> None:
     print(f"{TEACHER}: {o.name or folder.name} → 실행 {run}")
 
 
-KINDS = {"value": "fit.json", "vla": "loss.jsonl", "teacher": "log.jsonl"}
+def motion(o: argparse.Namespace) -> None:
+    """팔 움직임 학습(`arm_motion.py`의 fit과 learn): 폴더에 motion.json(설정, 결과, 걸음마다의 숫자)과 모델 파일이 있다."""
+    from horilab_learn.tracking import log_training
+
+    folder = Path(o.folder)
+    note = json.loads((folder / "motion.json").read_text(encoding="utf-8"))
+    files = {f.stem: f for f in sorted(folder.iterdir()) if f.suffix in (".json", ".pt", ".npz")}
+    run = log_training(
+        uri(),
+        experiment=MOTION,
+        run_name=o.name or folder.name,
+        params={**note["params"], **extra(o.param)},
+        metrics=note["metrics"],
+        dataset=(note["dataset"], note["digest"]),
+        files=files,
+        tags=tags(f"motion-{note['kind']}"),
+        history=[(str(k), float(v), int(i)) for k, v, i in note["history"]],
+        window=(float(note["started"]), float(note["ended"])),
+    )
+    remember(folder, run)
+    print(f"{MOTION}: {o.name or folder.name} → 실행 {run}")
+
+
+KINDS = {"value": "fit.json", "vla": "loss.jsonl", "teacher": "log.jsonl", "motion": "motion.json"}
 """학습의 갈래마다, 그 학습 폴더에만 있는 파일"""
 
 
@@ -375,7 +398,12 @@ def sync(o: argparse.Namespace) -> None:
     for kind, sign in KINDS.items():
         for file in sorted(Path(o.root).rglob(sign)):
             folder = file.parent
-            done = {"value": "q.npz", "vla": "result.json", "teacher": "policy.npz"}[kind]
+            done = {
+                "value": "q.npz",
+                "vla": "result.json",
+                "teacher": "policy.npz",
+                "motion": "motion.json",
+            }[kind]
             if (folder / MARK).exists() or not (folder / done).exists():
                 continue
             try:
@@ -424,6 +452,15 @@ def table(o: argparse.Namespace) -> None:
         mark = folder / MARK
         run = mark.read_text(encoding="utf-8") if mark.exists() else "안 올라감"
         print(row(folder.name, s, str(note["tries"]), real, run))
+    # 단계를 갈라 섞은 정책과 SmolVLA가 민 판: 값 망 하나의 결과가 아니라 따로 적는다
+    shown = {"rule", "always", "rule-t"} | {file.parent.name for file in fits}
+    for file in sorted(evals.glob("*/summary.json"), key=lambda f: f.stat().st_mtime):
+        if file.parent.name in shown:
+            continue
+        s = json.loads(file.read_text(encoding="utf-8"))
+        mark = file.parent / MARK
+        run = mark.read_text(encoding="utf-8") if mark.exists() else "안 올라감"
+        print(row(f"섞음 {file.parent.name}", s, "-", "-", run))
 
 
 def listing(o: argparse.Namespace) -> None:
@@ -473,6 +510,10 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("folder")
     t.add_argument("--name", default="")
     t.add_argument("--param", action="append", default=[])
+    m = sub.add_parser("motion")
+    m.add_argument("folder")
+    m.add_argument("--name", default="")
+    m.add_argument("--param", action="append", default=[])
     s = sub.add_parser("sync")
     s.add_argument("root")
     sub.add_parser("list")
@@ -487,6 +528,7 @@ def main(argv: list[str] | None = None) -> None:
         "baseline": baseline,
         "vla": vla,
         "teacher": teacher,
+        "motion": motion,
         "sync": sync,
         "list": listing,
         "table": table,

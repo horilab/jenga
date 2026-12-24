@@ -24,11 +24,13 @@ export PYTHONUTF8=1
 say() { echo "$(date +%H:%M:%S) [$NAME] $*"; }
 
 # 1. 가져오기 (꺼진 PC는 건너뛴다)
+# extract-a는 돌림판을 넣기 전의 연습 판, extract-t0은 돌림판이 든 환경의 연습 판, extract-q<k>는 k째 정책이 둔 판이다
 for h in macbook laptop; do
   bash $B/fetch.sh $h extract-a $B/extract-a/$h
+  bash $B/fetch.sh $h extract-t0 $B/extract-t0/$h
   for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
-DATA=$(ls -d $B/extract-a/*/ $B/extract-q*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
+DATA=$(ls -d $B/extract-a/*/ $B/extract-t*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
   ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
 done)
 say "기록 폴더 $(echo "$DATA" | wc -l)곳"

@@ -119,8 +119,11 @@ def write_episode(
         raise ValueError(f"걸음 수나 칸 수가 다르다: 상태 {state.shape}, 움직임 {action.shape}")
     if not np.isfinite(action).all() or not np.isin(action[:, 1], (0, 1)).all():
         raise ValueError("움직임에 빈 칸이 있거나 그만 칸이 0·1이 아니다")
-    if action[:-1, 1].any() or (action[-1, 1] == 1 and action[-1, 0] != 0):
-        raise ValueError("그만은 마지막 걸음에만, 더 갈 양 0과 같이 적는다")
+    if ((action[:, 1] == 1) & (action[:, 0] != 0)).any():
+        raise ValueError("그만은 더 갈 양 0과 같이 적는다")
+    if action[:-1, 1].any() and not meta.get("labels"):
+        # 교사의 답을 걸음마다 붙인 것(labels)은 한 줄이 한 답이다: 배우는 쪽이 지나친 걸음에서도 교사는 그만이라고 답한다
+        raise ValueError("그만은 마지막 걸음에만 적는다")
     if missing := {"source", "end"} - meta.keys():
         raise ValueError(f"meta에 없는 것: {sorted(missing)}")
     if not images or any(len(v) != n for v in images.values()):
@@ -203,9 +206,18 @@ class Stats:
         return z * self.action_std + self.action_mean
 
 
-def chunk_of(action: F, t: int, n: int) -> tuple[F, NDArray[np.bool_]]:
-    """걸음 t부터 n걸음의 움직임과, 모르는 칸 표시. 그만둔 뒤는 계속 그만 (0, 1)이고, 그만 없이 끊긴 뒤는 모르는 칸이다."""
+def chunk_of(action: F, t: int, n: int, alone: bool = False) -> tuple[F, NDArray[np.bool_]]:
+    """걸음 t부터 n걸음의 움직임과, 모르는 칸 표시. 그만둔 뒤는 계속 그만 (0, 1)이고, 그만 없이 끊긴 뒤는 모르는 칸이다.
+
+    alone이면 줄마다 따로 붙인 답이다 (배우는 쪽이 간 걸음에 교사가 붙인 답): 다음 줄들은 교사가 갔을 길이 아니므로 첫 걸음만 알고,
+    그만이면 그 뒤도 그만이다."""
     out = np.zeros((n, action.shape[1]), dtype=np.float32)
+    if alone:
+        out[0] = action[t]
+        if action[t, 1] == 1:
+            out[1:] = (0, 1)
+            return out, np.zeros(n, dtype=bool)
+        return out, np.arange(n) > 0
     part = action[t : t + n]
     out[: len(part)] = part
     pad = np.zeros(n, dtype=bool)

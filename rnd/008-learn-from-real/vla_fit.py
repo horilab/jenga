@@ -79,7 +79,7 @@ class Steps(Dataset[Batch]):
         i, t = self.at[n]
         e = self.episodes[i]
         state = np.full_like(e.state[t], np.nan) if self.no_state else e.state[t]
-        action, pad = chunk_of(e.action, t, CHUNK)
+        action, pad = chunk_of(e.action, t, CHUNK, alone=bool(e.meta.get("labels")))
         return {
             VIEW: torch.from_numpy(e.image(t).copy()).permute(2, 0, 1),
             "observation.state": torch.from_numpy(self.stats.state_in(state)),
@@ -499,6 +499,10 @@ def main() -> None:
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = True
     a.run(a)
+    # 다 쓰고 올린 뒤 바로 끝낸다: 윈도에서 남아 있는 DataLoader 일꾼 때문에 학습이 끝난 뒤에도
+    # 프로세스가 한 시간 동안 안 꺼지고 메모리 5.6 GB를 쥐고 있었다 (2026-12-24).
+    print("", end="", flush=True)
+    os._exit(0)
 
 
 if __name__ == "__main__":

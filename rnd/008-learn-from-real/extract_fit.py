@@ -100,19 +100,82 @@ def one(job: tuple[F, dict[str, Any], tuple[str, ...], int, int, sn.Reward]) -> 
         "done": np.tile(done, draws),
         "mask": np.tile(masks[:-1], draws),
         "nmask": np.tile(masks[1:], draws),
+        "known": np.ones(steps * draws, dtype=np.bool_),
     }
 
 
-def dataset(folders: list[str], draws: int, jobs: int, reward: sn.Reward) -> dict[str, Any]:
+def real_items(
+    path: str, times: int, reward: sn.Reward
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """실물 밀기(`real_judge.py tries`가 쓴 파일)를 걸음 묶음으로 (묶음들, 적어 둔 것들).
+
+    읽기는 실물에서 잰 그대로 쓰고 새로 뽑지 않는다: times번 되풀이해 무게만 준다 (트윈의 시도는 읽기를 draws번 새로 뽑는다).
+    끝 점수는 실물의 끝에서 온다. 물기에서 자른 시도("cut": 손짓이 읽기보다 하나 적다)는 끝이 없다: 끝 점수를 모르는 걸음이라
+    (known이 False) 끝 점수에 맞추는 첫 단계에서는 빼고, 다음 걸음의 값을 이어 받는 단계에서만 쓴다.
+    씨앗은 음수로 적는다: 떼어 두는 탑에 들지 않고 늘 배우는 쪽에 든다."""
+    book = json.loads(Path(path).read_text(encoding="utf-8"))["tries"]
+    items: list[dict[str, Any]] = []
+    meta: list[dict[str, Any]] = []
+    for i, p in enumerate(book):
+        reads = np.array(p["reads"], dtype=np.float64)
+        f = np.stack(
+            [sn.features(reads[: t + 1], p["layer"], p["index"]) for t in range(len(reads))]
+        )
+        masks = np.array(p["masks"], dtype=np.int64)
+        steps = len(p["actions"])
+        ended = steps == len(reads)
+        r = np.full(steps, reward.look)
+        done = np.zeros(steps, dtype=np.bool_)
+        nxt, nmask = f[1:], masks[1:]
+        if ended:
+            r[-1] += reward.end(p["result"], p["over_mm"])
+            done[-1] = True
+            nxt, nmask = np.concatenate([nxt, f[-1:]]), np.concatenate([nmask, masks[-1:]])
+        items.append(
+            {
+                "x": np.tile(f[:steps], (times, 1)),
+                "nx": np.tile(nxt, (times, 1)),
+                "a": np.tile(np.array(p["actions"], dtype=np.int64), times),
+                "r": np.tile(r, times),
+                "g": np.tile(np.cumsum(r[::-1])[::-1], times),
+                "done": np.tile(done, times),
+                "mask": np.tile(masks[:steps], times),
+                "nmask": np.tile(nmask, times),
+                "known": np.full(steps * times, ended),
+            }
+        )
+        meta.append(
+            {
+                "seed": -1 - i,
+                "real": True,
+                "who": p["who"],
+                "game": p["game"],
+                "layer": p["layer"],
+                "place": p["index"],
+                "result": p["result"],
+                "over_mm": p["over_mm"],
+            }
+        )
+    return items, meta
+
+
+def dataset(
+    folders: list[str], draws: int, jobs: int, reward: sn.Reward, real: str = "", times: int = 0
+) -> dict[str, Any]:
     rows, meta, cols = read_parts(folders)
     keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
     work = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
     with ProcessPoolExecutor(jobs) as pool:
         got = list(pool.map(one, work, chunksize=64))
+    kept = [meta[i] for i in keep]
+    if real:
+        items, more = real_items(real, times, reward)
+        got += items
+        kept += more
     sizes = [len(g["a"]) for g in got]
     out: dict[str, Any] = {k: np.concatenate([g[k] for g in got]) for k in got[0]}
     out["group"] = np.repeat(np.arange(len(got)), sizes)
-    out["meta"] = [meta[i] for i in keep]
+    out["meta"] = kept
     return out
 
 
@@ -126,9 +189,15 @@ def fit(o: argparse.Namespace) -> None:
 
     began = time.time()
     torch.set_num_threads(o.threads)
-    reward = sn.Reward()
+    # 떨어뜨린 끝의 점수만 바꿔 배울 수 있다: 더 빼기와 덜 떨어뜨리기 사이에서 어디에 설지를 정하는 손잡이다.
+    # 견줄 때의 점수(extract.py show)는 늘 같은 잣대(-5)다
+    reward = sn.Reward(fell=o.fell)
     parts, digest = digest_of(o.data)
-    d = dataset(o.data, o.draws, o.jobs, reward)
+    if o.real:
+        import hashlib
+
+        digest = hashlib.sha256(digest.encode() + Path(o.real).read_bytes()).hexdigest()
+    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times)
     meta = d["meta"]
     n_try = len(meta)
     ends: dict[str, int] = {}
@@ -151,7 +220,10 @@ def fit(o: argparse.Namespace) -> None:
     rng = np.random.default_rng(o.seed)
     # 같은 탑의 시도는 서로 닮았다: 떼어 두는 것은 탑(씨앗)째로 한다
     towers = sorted({m["seed"] for m in meta})
-    apart = {s for s, u in zip(towers, rng.random(len(towers)), strict=True) if u < o.hold}
+    # 실물 시도(씨앗이 음수)는 떼어 두지 않는다: 몇 개뿐이라 모두 배우는 쪽에 둔다
+    apart = {
+        s for s, u in zip(towers, rng.random(len(towers)), strict=True) if u < o.hold and s >= 0
+    }
     hold = np.array([m["seed"] in apart for m in meta])
     test = hold[d["group"]]
     mean = d["x"][~test].mean(axis=0)
@@ -167,6 +239,7 @@ def fit(o: argparse.Namespace) -> None:
     low, high = float(d["g"].min()), float(d["g"].max())
     a, r, g = t(d["a"], torch.int64), t(d["r"]), t(d["g"])
     done, nmask = t(d["done"]), t(bits(d["nmask"]), torch.bool)
+    known = t(d["known"], torch.bool)
     group = d["group"]
 
     def net() -> Any:
@@ -184,10 +257,11 @@ def fit(o: argparse.Namespace) -> None:
     huber = nn.SmoothL1Loss()
     log: list[dict[str, Any]] = []
     # 견줄 바닥: 손짓마다 배운 쪽의 평균 점수만 내는 것 (칸을 안 본다)
+    ends_known = t(train_idx[d["known"][train_idx]], torch.int64)
     flat = torch.stack(
         [
-            g[t(train_idx, torch.int64)][a[t(train_idx, torch.int64)] == k].mean()
-            if bool((a[t(train_idx, torch.int64)] == k).any())
+            g[ends_known][a[ends_known] == k].mean()
+            if bool((a[ends_known] == k).any())
             else g.mean()
             for k in range(ACTIONS)
         ]
@@ -202,10 +276,12 @@ def fit(o: argparse.Namespace) -> None:
         )
         idx = t(np.repeat(train_idx, weight.astype(np.int64)), torch.int64)
         picks_of.append(idx)
+        # 끝 점수에 맞추는 이 단계는 끝을 아는 걸음만 쓴다 (물기에서 자른 실물 걸음은 뒤 단계에서 다음 걸음의 값을 이어 받는다)
+        ended = idx[known[idx]]
         opt = torch.optim.Adam(q.parameters(), lr=o.lr, weight_decay=o.decay)
         best: tuple[float, int, Any] = (np.inf, 0, None)
         for epoch in range(o.epochs):
-            perm = idx[torch.randperm(len(idx), device=dev)]
+            perm = ended[torch.randperm(len(ended), device=dev)]
             total = 0.0
             for i in range(0, len(perm), o.batch):
                 b = perm[i : i + o.batch]
@@ -365,6 +441,9 @@ def fit(o: argparse.Namespace) -> None:
         "digest": digest,
         "towers": len(towers),
         "turned_tries": sum(1 for m in meta if m.get("quarters", 0) > 0),
+        "vla_tries": sum(1 for m in meta if m.get("who") == "vla"),
+        "real_tries": sum(1 for m in meta if m.get("real")),
+        "real_learned_tries": sum(1 for m in meta if m.get("who") == "real-q"),
         "data": o.data,
         "tries": n_try,
         "steps": len(d["a"]) // o.draws,
@@ -484,6 +563,13 @@ def main() -> None:
     f.add_argument("--threads", type=int, default=4, help="학습에 쓰는 CPU 스레드 수")
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--cuda", action="store_true")
+    f.add_argument(
+        "--fell", type=float, default=sn.Reward().fell, help="다른 블록을 떨어뜨린 끝의 점수"
+    )
+    f.add_argument("--real", default="", help="실물 밀기 기록 (real_judge.py tries가 쓴 파일)")
+    f.add_argument(
+        "--real-times", type=int, default=40, help="실물 시도 하나를 이만큼 되풀이해 넣는다 (무게)"
+    )
     r = sub.add_parser("real")
     r.add_argument("policy")
     r.add_argument("drive")

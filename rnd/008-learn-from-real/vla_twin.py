@@ -22,12 +22,14 @@ VLA는 그림을 보고 움직임을 낸다. 트윈에서 배운 정책이 한 �
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
+import senses as sn
 import vla_data as vd
 from numpy.typing import NDArray
 
@@ -422,19 +424,6 @@ def check(o: argparse.Namespace) -> None:
 
 PUSH_MM = {0: 1.0, 1: 4.0}
 """빼기 환경의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만(3)은 밀기를 끝낸다"""
-READ = (
-    "phase",
-    "sent",
-    "at",
-    "flex",
-    "block",
-    "above",
-    "beside",
-    "below",
-    "end_up",
-    "width",
-    "nudge",
-)
 
 
 def mat(pose: NDArray[Any]) -> F:
@@ -446,20 +435,97 @@ def mat(pose: NDArray[Any]) -> F:
     return T
 
 
+@dataclass(frozen=True)
+class Shot:
+    """밀기 하나를 그리는 동안 그대로인 것: 실물 걸음에서 뽑은 카메라 자리와 렌즈, 겉모습, 뒤 배경, 까만 그리퍼가 가리는 화소,
+    보낸 양을 실물의 바닥 블록 읽기로 옮기는 표. 데이터셋을 쓸 때(`write`)도 정책이 트윈 안에서 볼 때(`vla_act.py`)도 이것으로 그린다."""
+
+    name: str
+    cam: F
+    tool_R: F
+    K: F
+    style: dict[str, Any]
+    back: NDArray[np.uint8]
+    shade: NDArray[np.bool_] | None
+    sent: F
+    base: F
+
+    def picture(self, hand: NDArray[Any], flex_mm: float, poses: NDArray[Any]) -> NDArray[np.uint8]:
+        """밀대 끝의 자세(7칸)와 휨, 블록 자세들(N × 7)에서 손목 카메라 그림 (`vla_data.SIZE`)."""
+        tip = mat(hand)
+        flex_m = flex_mm * 1e-3
+        A = tool_frame(tip[:3, 3] + tip[:3, 0] * (TIP + flex_m), tip[:3, 0])
+        blocks = [mat(q) for q in poses if np.abs(q[3:]).sum() > 0.5]
+        image = render(
+            blocks,
+            self.K,
+            A @ self.cam,
+            self.style,
+            (A[:3, 3], A[:3, :3] @ self.tool_R),
+            flex_m,
+            self.shade,
+            back=self.back,
+        )
+        return np.asarray(cv2.resize(image, vd.SIZE, interpolation=cv2.INTER_AREA), np.uint8)
+
+    def state(self, read: Mapping[str, float], layer: int, place: int) -> list[float | None]:
+        """정책이 읽은 숫자(`senses.READ`의 이름 → 값)에서 VLA의 상태 9칸 (`vla_data.STATE`). 못 읽은 것은 None이다."""
+
+        def one(k: str) -> float | None:
+            return None if np.isnan(read[k]) else float(read[k])
+
+        return [
+            *(one(k) for k in ("at", "flex", "block", "above", "beside")),
+            float(np.interp(read["sent"], self.sent, self.base)),
+            one("below"),
+            layer,
+            place,
+        ]
+
+
+class Shots:
+    """실물에서 뽑은 카메라 자리들, 가리는 화소, 바닥 블록 표를 읽어 두고 밀기마다 `Shot`을 하나 뽑는다."""
+
+    def __init__(self, views: Path, dark: Path) -> None:
+        book = json.loads(views.read_text(encoding="utf-8"))
+        self.sides = {odd: [p for p in book["pushes"] if p["layer"] % 2 == odd] for odd in (0, 1)}
+        drive = json.loads(vd.DRIVE.read_text(encoding="utf-8"))["pushes"]
+        self.base = [
+            (
+                np.array([s["sent_mm"] for s in p["steps"]]),
+                np.array([s["base_mm"] for s in p["steps"]]),
+            )
+            for p in drive
+        ]
+        self.dark = {odd: dark_of(dark, odd) for odd in (0, 1)}
+
+    def draw(self, layer: int, rng: np.random.Generator) -> Shot:
+        side = self.sides[layer % 2]
+        view = side[int(rng.integers(len(side)))]
+        style = look(rng)
+        sent, base = self.base[int(rng.integers(len(self.base)))]
+        return Shot(
+            view["name"],
+            np.array(view["steps"][0]["cam"]),
+            np.array(view["steps"][0]["tool"]),
+            lens_matrix(view["lens"]),
+            style,
+            backdrop(style, SHAPE),
+            self.dark[layer % 2],
+            sent,
+            base,
+        )
+
+
 def write(o: argparse.Namespace) -> None:
     """기록의 시도마다 밀기 구간을 그려 쓴다. 그림은 걸음마다 그때의 블록 자세와 밀대 자리에서, 실물과 같은 카메라 자리로 그린다.
-    상태 숫자는 그 판에서 정책이 본 읽기(`reads`)다."""
-    book = json.loads(Path(o.views).read_text(encoding="utf-8"))
-    sides = {odd: [p for p in book["pushes"] if p["layer"] % 2 == odd] for odd in (0, 1)}
-    drive = json.loads(vd.DRIVE.read_text(encoding="utf-8"))["pushes"]
-    base = [
-        (np.array([s["sent_mm"] for s in p["steps"]]), np.array([s["base_mm"] for s in p["steps"]]))
-        for p in drive
-    ]
+    상태 숫자는 그 판에서 정책이 본 읽기(`reads`)다. `--relabel`을 주면 움직임을 그 값 망이 그 걸음에서 골랐을 손짓으로 바꿔 적는다:
+    VLA가 제 손으로 간 걸음에 교사의 답을 붙여 다시 가르치는 길이다 (Ross 2011, DAgger)."""
+    shots = Shots(Path(o.views), Path(o.dark))
+    teacher = sn.QPolicy(o.relabel) if o.relabel else None
     out = Path(o.out)
     rng = np.random.default_rng(o.seed)
-    r = READ.index
-    done = steps = skipped = 0
+    done = steps = skipped = changed = 0
     for part in sorted(q for q in Path(o.data).rglob("part-*.npz") if ".tmp" not in q.name):
         with np.load(part) as z:
             if "reads" not in z or z["reads"].shape[0] != z["rows"].shape[0]:
@@ -474,6 +540,8 @@ def write(o: argparse.Namespace) -> None:
         for i, m in enumerate(meta):
             if o.most and done >= o.most:
                 break
+            if o.who and m.get("who") != o.who:
+                continue
             a, b = int(first[i]), int(first[i + 1])
             push = [t for t in range(a, b) if rows[t, c("phase")] == 0.0]
             # 걸음 t에서 고른 손짓은 다음 줄에 적혀 있다
@@ -482,42 +550,28 @@ def write(o: argparse.Namespace) -> None:
                 push, acts = push[:-1], acts[:-1]
             if len(push) < 2:
                 continue
-            view = sides[m["layer"] % 2][int(rng.integers(len(sides[m["layer"] % 2])))]
-            cam, tool_R = np.array(view["steps"][0]["cam"]), np.array(view["steps"][0]["tool"])
-            K = lens_matrix(view["lens"])
-            style = look(rng)
-            back = backdrop(style, SHAPE)
-            shade = dark_of(Path(o.dark), m["layer"])
-            real_sent, real_base = base[int(rng.integers(len(base)))]
+            if teacher is not None:
+                told = []
+                for t in push:
+                    bits = int(rows[t, c("mask")])
+                    mask = np.array([bool(bits >> k & 1) for k in range(len(teacher.b[0][-1]))])
+                    x = sn.features(reads[a : t + 1], m["layer"], m["place"])
+                    told.append(teacher.pick(x, mask, rng))
+                changed += sum(
+                    PUSH_MM.get(x, 0.0) != PUSH_MM.get(y or 0, 0.0)
+                    for x, y in zip(told, acts, strict=True)
+                )
+                acts = told
+            shot = shots.draw(m["layer"], rng)
             pictures, states, moves = [], [], []
             for t, act in zip(push, acts, strict=True):
-                tip = mat(hands[t])
-                flex_m = float(rows[t, c("flex")]) * 1e-3
-                A = tool_frame(tip[:3, 3] + tip[:3, 0] * (TIP + flex_m), tip[:3, 0])
-                blocks = [mat(q) for q in poses[t] if np.abs(q[3:]).sum() > 0.5]
-                image = render(
-                    blocks,
-                    K,
-                    A @ cam,
-                    style,
-                    (A[:3, 3], A[:3, :3] @ tool_R),
-                    flex_m,
-                    shade,
-                    back=back,
-                )
-                pictures.append(cv2.resize(image, vd.SIZE, interpolation=cv2.INTER_AREA))
-                read = reads[t]
+                pictures.append(shot.picture(hands[t], float(rows[t, c("flex")]), poses[t]))
                 states.append(
-                    [
-                        *(
-                            None if np.isnan(read[r(k)]) else float(read[r(k)])
-                            for k in ("at", "flex", "block", "above", "beside")
-                        ),
-                        float(np.interp(read[r("sent")], real_sent, real_base)),
-                        None if np.isnan(read[r("below")]) else float(read[r("below")]),
+                    shot.state(
+                        dict(zip(sn.READ, (float(v) for v in reads[t]), strict=True)),
                         m["layer"],
                         m["place"],
-                    ]
+                    )
                 )
                 moves.append((PUSH_MM[act], 0) if act in PUSH_MM else (0, 1))
             name = f"{part.parent.name}-{m['seed']}-{m['attempt']}"
@@ -530,9 +584,11 @@ def write(o: argparse.Namespace) -> None:
                 {
                     "source": "sim",
                     "end": m["result"],
-                    "who": part.parent.name,
+                    "who": m.get("who", ""),
+                    "policy": part.parent.name,
+                    "labels": Path(o.relabel).parent.name if o.relabel else "",
                     "world": m["world"],
-                    "view": view["name"],
+                    "view": shot.name,
                     "stopped": {2: "grip", 3: "leave"}.get(acts[-1] or 0, "pushing"),
                     "block_mm": m["block_mm"],
                 },
@@ -542,8 +598,9 @@ def write(o: argparse.Namespace) -> None:
         if o.most and done >= o.most:
             break
     index = vd.write_index(out)
+    said = f", 교사가 답을 바꾼 걸음 {changed}" if teacher is not None else ""
     print(
-        f"밀기 {done}, 걸음 {steps} (읽기가 없어 건너뛴 조각 {skipped}) → {out} (모두 {index['steps']}걸음)"
+        f"밀기 {done}, 걸음 {steps}{said} (읽기가 없어 건너뛴 조각 {skipped}) → {out} (모두 {index['steps']}걸음)"
     )
 
 
@@ -569,6 +626,12 @@ def main() -> None:
     w.add_argument("--out", required=True)
     w.add_argument("--most", type=int, default=0, help="쓸 밀기 수 (0이면 모두)")
     w.add_argument("--seed", type=int, default=0)
+    w.add_argument(
+        "--who", default="", help="이 쪽이 고른 시도만 쓴다 (기록의 who: q, vla, habit, rule)"
+    )
+    w.add_argument(
+        "--relabel", default="", help="움직임을 이 값 망(q.npz)이 골랐을 손짓으로 바꿔 적는다"
+    )
     o = a.parse_args()
     {"views": views, "dark": dark, "check": check, "write": write}[o.cmd](o)
 

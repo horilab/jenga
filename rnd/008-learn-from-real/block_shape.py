@@ -22,6 +22,7 @@
 길이는 m, 무게는 kg이다. 블록 좌표는 x가 길이, y가 폭, z가 위이고, 원점은 겉 상자의 가운데다.
 """
 
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -52,8 +53,17 @@ WALL, TOP_SKIN, BOTTOM_SKIN, INFILL = 0.00084, 0.001, 0.0006, 0.15
 def _clip(planes: list[tuple[F, float]], inside: F) -> F:
     """n · x ≤ d 들의 교집합의 꼭짓점."""
     rows = np.array([[*n, -d] for n, d in planes], dtype=np.float64)
-    points = HalfspaceIntersection(rows, inside).intersections
-    return points[ConvexHull(points).vertices]
+    for again in range(5):
+        try:
+            points = HalfspaceIntersection(rows, inside).intersections
+            return points[ConvexHull(points).vertices]
+        except OSError:
+            # scipy의 qhull은 부를 때마다 임시 파일을 하나 연다. 프로세스 여럿이 한꺼번에 돌면 윈도에서 드물게 못 연다
+            # (12-24: 열두 프로세스로 120판을 돌리다 한 번, 그 한 번에 조각 하나가 통째로 날아갔다)
+            if again == 4:
+                raise
+            time.sleep(0.2 * (again + 1))
+    raise AssertionError
 
 
 def _body(thick: float) -> list[tuple[F, float]]:

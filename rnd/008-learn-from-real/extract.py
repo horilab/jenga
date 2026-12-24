@@ -29,6 +29,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
+from multiprocessing.connection import Client
 from pathlib import Path
 from typing import Any
 
@@ -792,20 +793,76 @@ class Learned:
         return self.policy.pick(x, at.mask(), rng)
 
 
+class Parts:
+    """단계마다 고르는 쪽을 달리한다: 적어 준 단계(push, look, pull)는 배운 값 망이, 나머지는 규칙이 고른다. 배운 정책이 어느 단계에서
+    규칙보다 낫고 못한지 가르고, 실물에는 나은 단계부터 올리려는 것이다."""
+
+    def __init__(self, path: str, phases: str) -> None:
+        self.learned, self.rule = Learned(path, 0.0, 0.0), Rule()
+        names = {"push": PUSHING, "look": LOOKING, "pull": PULLING}
+        self.mine = {names[p] for p in phases.split("+")}
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        return (self.learned if at.phase in self.mine else self.rule)(at, rng)
+
+
+class Seen:
+    """밀기는 손목 카메라 그림을 본 SmolVLA가 고르고(`vla_act.py`가 띄운 서버에 걸음마다 묻는다), 그 밖의 단계(옆에서 보기, 당기기)는
+    값 망이 고른다. SmolVLA가 내는 것은 (더 갈 양 mm, 그만의 몫)이다: 그만이면 블록이 물 만큼 나왔을 때 물기, 아니면 그만두기로 옮긴다."""
+
+    def __init__(self, address: str, rest: str) -> None:
+        self.conn = Client(address, family="AF_PIPE")
+        self.rest = Learned(rest, 0.0, 0.0)
+        self.at: Attempt | None = None
+        self.key = 0
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        if at.phase != PUSHING:
+            return self.rest(at, rng)
+        if at is not self.at:
+            # 밀기마다 열쇠 하나: 서버가 이 밀기의 카메라 자리와 겉모습을 한 번 뽑아 끝까지 쓴다
+            self.at, self.key = at, int(rng.integers(2**62))
+        self.conn.send(
+            {
+                "key": self.key,
+                "layer": at.layer,
+                "place": at.slot[1],
+                "hand": at.hands[-1],
+                "flex": at.value("flex"),
+                "poses": at.poses[-1],
+                "read": dict(zip(sn.READ, (float(v) for v in at.reads[-1]), strict=True)),
+            }
+        )
+        mm, stop = self.conn.recv()
+        m = at.mask()
+        if stop <= 0.5:
+            if mm >= 2.5 and m[PUSH4]:
+                return PUSH4
+            if m[PUSH1]:
+                return PUSH1
+        return GRIP if m[GRIP] else LEAVE
+
+
 _CHOOSERS: dict[str, Chooser] = {}
 
 
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
-    """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q:<npz>[:<아무거나 고르는 몫>[:<의심>]]."""
+    """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
+    vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
         if spec in ("rule", "always"):
             _CHOOSERS[spec] = Rule(careful=spec == "rule")
         else:
-            _, path, *rest = spec.split("|")
-            eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
-            _CHOOSERS[spec] = Learned(path, eps, doubt)
+            kind, path, *rest = spec.split("|")
+            if kind == "vla":
+                _CHOOSERS[spec] = Seen(path, rest[0])
+            elif kind == "parts":
+                _CHOOSERS[spec] = Parts(path, rest[0])
+            else:
+                eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
+                _CHOOSERS[spec] = Learned(path, eps, doubt)
     return _CHOOSERS[spec]
 
 
