@@ -13,15 +13,18 @@
 
     python wants.py <값 망 fit 폴더> <실물 기록 json> <트윈 견줄 판 폴더> --out <real-wants.json>
 
-실물 기록은 `real_judge.py tries`가 쓴 파일이다. 지금 그 꼴에 담기는 것은 밀기 걸음뿐이다: 실물 판 프로그램(갈래 007)이 걸음마다
-적는 것이 밀기뿐이라, 옆에서 보기, 당기기, 놓기의 실물 걸음은 0으로 센다. 목록은 둘로 가른다: 지금 프로그램으로 실물 판을 하면 얻는
-것(`from: run`)과, 적는 길부터 만들어야 하는 것(`from: code`).
+실물 기록은 `cycle.py`가 쓴 파일이다: 밀기 걸음은 판의 걸음 기록에서(`real_judge.tries_of`), 당기기 걸음과 놓기는 판의 글 기록에서
+되읽은 것이다(`real_notes.py`). 목록은 셋으로 가른다: 지금 프로그램으로 실물 판을 하면 얻는 것(`from: run`), 실물 판 프로그램에 그
+걸음이 없는 것(`from: code`: 옆에서 보기는 트윈에만 있다), 트윈에 그 일이 없어 실물 기록이 있어도 배우는 데 못 쓰는 것(`from: twin`).
+
+"청한 뒤 실물에서 들어온 것"은 목록을 낸 뒤에 장부에 새로 오른 판이 가져온 것만 센다: 세는 법을 고쳐서 늘어난 수는 들어온 것이 아니다.
 """
 
 import argparse
 import json
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -61,12 +64,13 @@ PUSH_ACTIONS = 4
 """밀기 단계의 손짓 (1 mm, 4 mm, 물기, 그만)"""
 FAR = 95.0
 """트윈 걸음끼리의 거리에서 이 자리(%)보다 멀면 트윈 밖으로 센다"""
-PHASELESS = ("옆에서 본 걸음", "당기기 걸음", "탑 위에 놓기")
-"""실물 판 프로그램이 걸음마다 적지 않아, 학습 꼴로 옮길 기록이 없는 일들"""
+PHASELESS = ("옆에서 본 걸음",)
+"""실물 판 프로그램에 없는 걸음: 트윈에서는 물기 전에 판을 돌려 옆에서 보지만 실물 프로그램은 그러지 않는다"""
+Rows = Sequence[dict[str, Any]]
 
 
-def kinds(tries: list[dict[str, Any]]) -> dict[str, int]:
-    """실물 기록의 종류마다 수."""
+def kinds(tries: Rows, pulls: Rows = (), places: Rows = ()) -> dict[str, int]:
+    """실물 기록의 종류마다 수. pulls와 places는 판의 글 기록에서 되읽은 당기기들과 놓기들이다 (`real_notes.read_notes`)."""
     ended = [t for t in tries if len(t["actions"]) == len(t["reads"])]
     return {
         "밀기 걸음": sum(len(t["actions"]) for t in tries),
@@ -75,7 +79,18 @@ def kinds(tries: list[dict[str, Any]]) -> dict[str, int]:
             t["result"] in ("out", "fell", "let-go") for t in ended
         ),
         "배운 정책이 둔 시도": sum(t["who"] == "real-q" for t in tries),
+        "당기기 걸음": sum(len(p["steps"]) for p in pulls),
+        "탑 위에 놓기": len(places),
         **dict.fromkeys(PHASELESS, 0),
+    }
+
+
+def twin_kinds(actions: NDArray[Any], results: list[str]) -> dict[str, int]:
+    """트윈의 견준 판에 그 일이 몇 번 있었는가: 0이면 배우는 환경에 그 일이 없다."""
+    return {
+        "밀기 걸음": int((actions < PUSH_ACTIONS).sum()),
+        "당기기 걸음": int((actions >= PUSH_ACTIONS).sum()),
+        "탑 위에 놓기": sum(r == "placed" for r in results),
     }
 
 
@@ -131,12 +146,16 @@ def wanted(
     layers: dict[int, float],
     real_layers: set[int],
     doubt: tuple[float, float],
+    twin_have: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """잰 것들에서 다음 실물 판에 얻을 것을 차례대로: 하나도 없는 종류, 정책이 손대는데 실물 기록이 없는 층, 트윈 밖의 실물, 망이 갈리는 곳."""
+    """잰 것들에서 다음 실물 판에 얻을 것을 차례대로: 하나도 없는 종류, 정책이 손대는데 실물 기록이 없는 층, 트윈 밖의 실물, 망이 갈리는 곳.
+
+    그 뒤에 실물 판으로는 못 얻는 것 둘: 실물 판 프로그램에 없는 걸음, 트윈에 없는 일 (twin_have에서 0인 것)."""
+    no_twin = [k for k, n in (twin_have or {}).items() if n == 0]
     wants: list[dict[str, Any]] = [
         {"what": k, "why": "실물 기록이 하나도 없다", "have": 0, "from": "run"}
         for k, n in have.items()
-        if n == 0 and k not in PHASELESS
+        if n == 0 and k not in PHASELESS and k not in no_twin
     ]
     missing = sorted(k for k in layers if k not in real_layers)
     share = sum(layers[k] for k in missing)
@@ -172,26 +191,59 @@ def wanted(
     wants += [
         {
             "what": k,
-            "why": "실물 판 프로그램이 이 걸음을 적지 않는다: 적는 길부터 만든다",
+            "why": "실물 판 프로그램에 이 걸음이 없다 (트윈에만 있다)",
             "have": 0,
             "from": "code",
         }
         for k in PHASELESS
         if have.get(k, 0) == 0
     ]
+    wants += [
+        {
+            "what": k,
+            "why": "트윈에 이 일이 없다: 배우는 환경에 넣기 전에는 실물 기록이 있어도 배우는 데 못 쓴다",
+            "have": have.get(k, 0),
+            "from": "twin",
+        }
+        for k in no_twin
+    ]
     return wants
 
 
-def gained(before: dict[str, Any] | None, have: dict[str, int], now: float) -> list[dict[str, Any]]:
-    """앞서 셈한 목록(같은 파일)이 있으면, 그 뒤로 실물에서 더 들어온 종류를 이어 적는다: 청한 것이 돌아왔는지의 기록이다."""
+def games_of(rows: tuple[Rows, Rows, Rows]) -> list[str]:
+    return sorted({r["game"] for part in rows for r in part})
+
+
+def gained(
+    before: dict[str, Any] | None, rows: tuple[Rows, Rows, Rows], now: float
+) -> list[dict[str, Any]]:
+    """앞서 셈한 목록(같은 파일) 뒤로 새로 오른 실물 판이 가져온 종류를 이어 적는다: 청한 것이 돌아왔는지의 기록이다.
+
+    rows는 (밀기 시도들, 당기기들, 놓기들)이고 줄마다 판 이름(game)이 있다. 앞 목록이 본 판(games)에 없는 판의 것만 센다: 같은
+    판을 세는 법이 달라져 늘어난 수는 들어온 것이 아니다. 앞 목록에 본 판이 안 적혀 있으면(옛 꼴) 이번을 바탕으로 삼는다."""
     if before is None:
         return []
     got = list(before.get("gained", []))
-    for k, n in have.items():
-        was = int(before.get("have", {}).get(k, 0))
-        if n > was:
+    if "games" not in before:
+        return got
+    known = set(before["games"])
+
+    def unseen(part: Rows) -> Rows:
+        return [r for r in part if r["game"] not in known]
+
+    fresh = (unseen(rows[0]), unseen(rows[1]), unseen(rows[2]))
+    total = kinds(*rows)
+    for k, n in kinds(*fresh).items():
+        if n > 0:
             got.append(
-                {"what": k, "was": was, "now": n, "at": now, "asked_with": before.get("fit", "")}
+                {
+                    "what": k,
+                    "was": total[k] - n,
+                    "now": total[k],
+                    "at": now,
+                    "asked_with": before.get("fit", ""),
+                    "games": games_of(fresh),
+                }
             )
     return got
 
@@ -202,8 +254,9 @@ def compute(
     """목록을 셈해 out_file에 쓰고 돌려준다. 그 파일이 이미 있으면 그 뒤로 실물에서 더 들어온 종류를 이어 적는다."""
     rng = np.random.default_rng(seed)
     reward = sn.Reward()
-    tries = json.loads(Path(real_file).read_text(encoding="utf-8"))["tries"]
-    have = kinds(tries)
+    book = json.loads(Path(real_file).read_text(encoding="utf-8"))
+    rows: tuple[Rows, Rows, Rows] = (book["tries"], book.get("pulls", []), book.get("places", []))
+    have = kinds(*rows)
     items, real_meta = ef.real_items(real_file, 1, reward)
     real = np.concatenate([i["x"] for i in items]).astype(np.float64)
     d = ef.dataset([twin_dir], 1, jobs, reward)
@@ -216,6 +269,7 @@ def compute(
     for m in d["meta"]:
         touched[int(m["layer"])] = touched.get(int(m["layer"]), 0.0) + 1.0 / len(d["meta"])
     real_layers = {int(m["layer"]) for m in real_meta}
+    twin_have = twin_kinds(d["a"], [str(m.get("result", "")) for m in d["meta"]])
     by_try, at = [], 0
     for item, m in zip(items, real_meta, strict=True):
         n = len(item["a"])
@@ -238,6 +292,8 @@ def compute(
         "real": str(real_file),
         "twin": Path(twin_dir).name,
         "have": have,
+        "twin_have": twin_have,
+        "games": games_of(rows),
         "real_layers": sorted(real_layers),
         "twin_layer_share": {str(k): round(v, 4) for k, v in sorted(touched.items())},
         "outside": {
@@ -252,8 +308,8 @@ def compute(
             "by_try": by_try,
         },
         "doubt": {"real_median": round(doubt[0], 4), "twin_median": round(doubt[1], 4)},
-        "wants": wanted(have, out, touched, real_layers, doubt),
-        "gained": gained(before, have, made),
+        "wants": wanted(have, out, touched, real_layers, doubt, twin_have),
+        "gained": gained(before, rows, made),
     }
     old.write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
     return note
@@ -271,14 +327,19 @@ def told(note: dict[str, Any]) -> str:
         f"  {t['layer']}층 ({t['result']}, {t['game'][:19]}): 걸음 {t['steps']}개 가운데 밖 {t['outside']}개"
         for t in o["by_try"]
     ]
-    for who, title in (("run", "다음 실물 판에서 얻을 것"), ("code", "적는 길부터 만들 것")):
-        lines.append(f"{title}:")
+    for who, title in (
+        ("run", "다음 실물 판에서 얻을 것"),
+        ("code", "실물 판 프로그램에 없는 것"),
+        ("twin", "트윈에 없는 것"),
+    ):
         mine = [w for w in note["wants"] if w["from"] == who]
+        if mine or who == "run":
+            lines.append(f"{title}:")
         lines += [f"  {i}. {w['what']}: {w['why']}" for i, w in enumerate(mine, start=1)]
     if note["gained"]:
         lines.append("청한 뒤 실물에서 들어온 것:")
         lines += [
-            f"  {g['what']}: {g['was']} → {g['now']} ({g['asked_with']}으로 청함)"
+            f"  {g['what']}: {g['was']} → {g['now']} ({g['asked_with']}으로 청함, 판 {len(g.get('games', []))}개)"
             for g in note["gained"]
         ]
     return "\n".join(lines)

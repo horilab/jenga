@@ -172,13 +172,15 @@ def asks_real() -> Found:
     fresh = note["fit"] == newest and (not tries.exists() or note["made"] >= tries.stat().st_mtime)
     run = [w["what"] for w in note["wants"] if w["from"] == "run"]
     code = [w["what"] for w in note["wants"] if w["from"] == "code"]
+    twin = [w["what"] for w in note["wants"] if w["from"] == "twin"]
     back = [f"{g['what']} {g['was']} → {g['now']}" for g in note.get("gained", [])]
     stale = "" if fresh else f" (지금 가장 새로 견준 값 망은 {newest}: 다시 셈해야 한다)"
     return (
         fresh and bool(back),
         f"{note['fit']}과 실물 밀기 걸음 {note['outside']['steps']}개로 셈함{stale}: 실물 판에서 얻을 것 {len(run)}가지"
-        f" (첫째: {run[0] if run else '없음'}), 적는 길부터 만들 것 {len(code)}가지 ({', '.join(code) or '없음'}),"
-        f" 청한 뒤 실물에서 들어온 것: {', '.join(back) or '없음'}",
+        f" (첫째: {run[0] if run else '없음'}), 실물 판 프로그램에 없는 것 {len(code)}가지 ({', '.join(code) or '없음'}),"
+        f" 트윈에 없는 것 {len(twin)}가지 ({', '.join(twin) or '없음'}),"
+        f" 청한 뒤 새 실물 판에서 들어온 것: {', '.join(back) or '없음'}",
     )
 
 

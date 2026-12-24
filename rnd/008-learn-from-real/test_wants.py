@@ -15,9 +15,10 @@ sys.path.insert(0, str(HERE))
 import wants  # noqa: E402
 
 
-def attempt(steps: int, result: str, who: str = "real-rule") -> dict[str, Any]:
+def attempt(steps: int, result: str, who: str = "real-rule", game: str = "g1") -> dict[str, Any]:
     """`real_judge.py tries`가 쓰는 꼴의 시도 하나. 끝이 "cut"이면 손짓이 읽기보다 하나 적다 (물기에서 자른 것)."""
     return {
+        "game": game,
         "who": who,
         "result": result,
         "reads": [[0.0] * 11] * steps,
@@ -32,7 +33,11 @@ def test_kinds_count_what_the_real_record_holds_and_what_it_never_held() -> None
     # 물기에서 자른 시도는 끝을 모른다: 물기 뒤의 끝을 아는 시도는 없다
     assert have["물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도"] == 0
     assert have["배운 정책이 둔 시도"] == 0
-    assert have["당기기 걸음"] == 0
+    assert have["당기기 걸음"] == 0 and have["탑 위에 놓기"] == 0 and have["옆에서 본 걸음"] == 0
+    # 판의 글 기록에서 되읽은 당기기와 놓기가 있으면 센다
+    pulls = [{"steps": [{}, {}, {}]}, {"steps": [{}]}]
+    with_notes = wants.kinds([attempt(20, "cut")], pulls, [{"end": "placed"}])
+    assert (with_notes["당기기 걸음"], with_notes["탑 위에 놓기"]) == (4, 1)
     more = wants.kinds([attempt(20, "out", who="real-q"), attempt(9, "fell")])
     assert more["물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도"] == 2
     assert more["배운 정책이 둔 시도"] == 1
@@ -57,26 +62,44 @@ def test_real_steps_the_twin_never_made_are_told_apart_and_the_cell_is_named() -
 def test_missing_kinds_come_first_and_unrecorded_steps_are_work_on_the_code() -> None:
     have = wants.kinds([attempt(20, "cut"), attempt(11, "left")])
     out = {"share": 0.25, "unlike": [(16, 0.4), (17, 0.05), (11, 0.05)]}
-    got = wants.wanted(have, out, {5: 0.2, 9: 0.8}, {9}, (0.05, 0.05))
+    twin_have = {"밀기 걸음": 9000, "당기기 걸음": 2000, "탑 위에 놓기": 0}
+    got = wants.wanted(have, out, {5: 0.2, 9: 0.8}, {9}, (0.05, 0.05), twin_have)
     run = [w["what"] for w in got if w["from"] == "run"]
     code = [w["what"] for w in got if w["from"] == "code"]
     assert run[0] == "물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도"
     assert "5층의 밀기" in run
     assert any("트윈에 없는" in w for w in run)
-    assert code == list(wants.PHASELESS)
+    # 당기기는 지금 프로그램으로 판을 하면 글 기록에 남는다: 실물 판에서 얻을 것이다
+    assert "당기기 걸음" in run
+    # 옆에서 보기는 실물 프로그램에 없는 걸음이고, 놓기는 트윈에 없는 일이다: 둘 다 실물 판으로는 못 얻는다
+    assert code == list(wants.PHASELESS) == ["옆에서 본 걸음"]
+    assert [w["what"] for w in got if w["from"] == "twin"] == ["탑 위에 놓기"]
+    assert "탑 위에 놓기" not in run
     # 값 망들이 실물 걸음에서 트윈에서만큼만 갈리면 그 줄은 없다
     assert not any("여러 번" in w for w in run)
 
 
 def test_what_came_back_from_the_real_run_is_kept() -> None:
-    before = {"fit": "v3", "have": {"밀기 걸음": 114, "당기기 걸음": 0}, "gained": []}
-    got = wants.gained(before, {"밀기 걸음": 150, "당기기 걸음": 0}, 1.0)
+    old = [attempt(20, "cut", game="g1"), attempt(11, "left", game="g1")]
+    before = {"fit": "v3", "games": ["g1"], "gained": []}
+    new = [attempt(8, "out", who="real-q", game="g2")]
+    pulls = [{"game": "g2", "steps": [{}, {}]}]
+    got = wants.gained(before, (old + new, pulls, []), 1.0)
     assert [(g["what"], g["was"], g["now"], g["asked_with"]) for g in got] == [
-        ("밀기 걸음", 114, 150, "v3")
+        ("밀기 걸음", 30, 38, "v3"),
+        ("물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도", 0, 1, "v3"),
+        ("배운 정책이 둔 시도", 0, 1, "v3"),
+        ("당기기 걸음", 0, 2, "v3"),
     ]
-    # 새 데이터 없이 다시 셈해도 앞서 돌아온 것은 남는다
+    assert got[0]["games"] == ["g2"]
+    # 새 판 없이 다시 셈하면 앞서 돌아온 것만 남는다
     again = wants.gained(
-        {"fit": "v4", "have": {"밀기 걸음": 150}, "gained": got}, {"밀기 걸음": 150}, 2.0
+        {"fit": "v4", "games": ["g1", "g2"], "gained": got}, (old + new, pulls, []), 2.0
     )
     assert again == got
-    assert wants.gained(None, {"밀기 걸음": 150}, 3.0) == []
+    # 같은 판을 세는 법이 달라져 수가 늘어난 것은 들어온 것이 아니다 (옛 판의 글 기록에서 놓기를 새로 읽었다)
+    recount = wants.gained(before, (old, [], [{"game": "g1", "end": "placed"}]), 3.0)
+    assert recount == []
+    # 본 판이 안 적힌 옛 목록은 바탕으로만 삼는다
+    assert wants.gained({"fit": "v3", "have": {"밀기 걸음": 5}}, (old + new, pulls, []), 4.0) == []
+    assert wants.gained(None, (old, [], []), 5.0) == []

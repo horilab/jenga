@@ -1,0 +1,80 @@
+"""실물 판의 글 기록에서 당기기 걸음과 놓기를 되읽는 것의 시험 (`real_notes.py`).
+
+글은 갈래 007의 판 프로그램이 쓰는 그대로다 (12-24 리허설 기록에서 옮긴 줄들). 그 글의 꼴이 바뀌면 이 시험이 깨져야 한다:
+못 읽는 줄이 조용히 늘면 실물 판의 당기기 기록이 학습에서 빠진다."""
+
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import real_notes as rn  # noqa: E402
+
+NOTES = [
+    '[ 183.1 s] 물기-09+0: 가까이서 잰 벗어남 {"side": 4.9, "up": -0.1, "ahead": -6.7, "layers": 3, "ends": 3, "seams": 7}'
+    " (노출 20 ms) → [-4.9, -6.7, -0.1] mm 옮긴다",
+    "[ 190.4 s] 9층 +0: 오므리며 블록이 -0.1 mm 떴다",
+    "[ 192.0 s] 9층 +0: 3 mm 당김 (이번 3.1): 위층 +0.6, 아래층 +0.8, 가장 많이 +1.2 mm, 뜬 양 -0.1",
+    "[ 193.8 s] 9층 +0: 7 mm 당김 (이번 4.1): 위층 +2.3, 아래층 -0.4, 가장 많이 +2.4 mm, 뜬 양 +0.6 → 끌려온다",
+    "[ 194.9 s] 9층 +0: 손을 0.8 mm 낮춘 데서 다시 당긴다 (1번째, 뜬 양 +0.6)",
+    "[ 196.9 s] 9층 +0: 3 mm 당김 (이번 3.0): 위층 +0.3, 아래층 -0.4, 가장 많이 +2.1 mm, 뜬 양 -0.1 → 한 블록만",
+    "[ 198.7 s] 9층 +0: 31 mm 당김 (이번 16.0): 위층 안 읽힘, 아래층 안 읽힘, 가장 많이 +0.0 mm, 뜬 양 -0.1",
+    "[ 201.7 s] 9층 +0: 뺐다",
+    '[ 209.1 s] 놓기-1: 가까이서 잰 벗어남 {"side": 2.6, "up": null, "ahead": -3.7, "layers": 1, "ends": 1, "seams": 2,'
+    ' "grade": 3} (노출 20 ms) → [3.7, -2.6, 0.0] mm 옮긴다',
+    "[ 209.1 s] [참] 놓기-1: 가까이서 잰 것이 참값과 [0.1, 0.6, -1.0] mm 다르다",
+    "[ 217.1 s] 놓기 14층 +0 (탑에서 길이로 +29.2, 옆으로 -0.0 mm, 여유 8.3 mm): 닿음 셈한 높이에서 +1.2 mm",
+    "[ 217.1 s] 9층 +0: 탑 위 (14, 0, 1)에 놓았다",
+    "[ 233.3 s] 7층 +0: 3 mm 당김 (이번 3.1): 위층 +2.9, 아래층 +0.1, 가장 많이 +3.0 mm, 뜬 양 +0.0 → 끌려온다",
+    "[ 240.0 s] 7층 +0: 끝에서 10 mm를 물어 못 뺐다 (['위층이 끌려온다'])",
+    "[ 240.1 s] 7층 +0: 위층이 끌려와 그 자리에 두었다: 다시 빼지 않는다",
+    "[ 300.0 s] 8층 -1: 3 mm 당김 (이번 2.9): 위층 +0.1, 아래층 +0.0, 가장 많이 +0.1 mm, 뜬 양 +0.0",
+    "[ 310.0 s] 8층 -1: 뺐다",
+    '[ 320.0 s] 놓기-2: 가까이서 잰 벗어남 {"side": null, "up": null, "ahead": null, "layers": 0, "ends": 0, "seams": 0,'
+    ' "grade": 0} (노출 20 ms) → 못 잼: 셈한 자리로 간다',
+    "[ 330.0 s] 8층 -1: 탑 위 (14, 1, -1)에 놓았다",
+    "[ 331.0 s] 6층 +1: 탑 위 (15, 0, 1)에 놓았다",
+    "[ 335.0 s] 8층 -1: 위에 놓았지만 떨어졌다",
+    "[ 340.0 s] 탑이 무너졌다: 판을 마친다",
+]
+
+
+def test_pull_steps_and_placing_are_read_back_from_the_notes() -> None:
+    got = rn.read_notes(NOTES)
+    assert got["unread"] == []
+    assert got["fell"]
+    first, second, third = got["pulls"]
+    assert (first["layer"], first["index"], first["end"], first["rise0"]) == (9, 0, "out", -0.1)
+    assert first["aim"]["move_mm"] == [-4.9, -6.7, -0.1]
+    assert [s["at"] for s in first["steps"]] == [3.0, 7.0, 3.0, 31.0]
+    assert [s["said"] for s in first["steps"]] == ["", "all", "one", ""]
+    assert (first["steps"][1]["upper"], first["steps"][1]["lower"], first["steps"][1]["rise"]) == (
+        2.3,
+        -0.4,
+        0.6,
+    )
+    # 안 읽힌 값은 없는 것으로 둔다 (0이 아니다)
+    assert first["steps"][3]["upper"] is None and first["steps"][3]["lower"] is None
+    # 손을 낮춰 다시 당긴 것은 몇째 걸음 뒤였는지와 같이 남는다
+    assert first["lowered"] == [{"t": 194.9, "low": 0.8, "after": 2, "rise": 0.6}]
+    # 위층이 끌려와 두고 온 것이 끝이다 (그 앞의 "못 뺐다"가 아니다)
+    assert (second["layer"], second["end"], len(second["steps"])) == (7, "left", 1)
+    assert (third["layer"], third["index"], third["end"]) == (8, -1, "out")
+
+    one, two, three = got["places"]
+    assert (one["end"], one["to"], one["touch"]["room_mm"], one["seen"]["move_mm"]) == (
+        "placed",
+        [14, 0, 1],
+        8.3,
+        [3.7, -2.6, 0.0],
+    )
+    # 못 재고 놓은 것도 놓기다: 잰 것이 없다는 것이 남는다
+    assert (two["to"], two["seen"]["move_mm"]) == ([14, 1, -1], None)
+    # 놓은 뒤에 떨어진 것을 봤다는 글은, 그 사이에 다른 블록을 놓았어도 그 블록의 놓기에 붙는다
+    assert (two["end"], three["end"], three["to"]) == ("dropped", "placed", [15, 0, 1])
+
+
+def test_a_line_about_pulling_that_no_pattern_reads_is_reported() -> None:
+    got = rn.read_notes(["[ 10.0 s] 9층 +0: 3 mm 당김 (위층이 이번에는 다른 꼴로 적혔다)"])
+    assert got["pulls"] == [] and len(got["unread"]) == 1
