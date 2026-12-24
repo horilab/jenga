@@ -790,9 +790,13 @@ class Notes:
         self.shift = np.zeros(3)
         self.grabs = Counter[tuple[int, int]]()
         self.target: Any = None
+        self.rows: list[dict[str, Any]] = []
 
     def note(self, text: str) -> None:
         pass
+
+    def pulled(self, row: dict[str, Any]) -> None:
+        self.rows.append(row)
 
     def ask(self, q: object) -> None:
         pass
@@ -813,10 +817,14 @@ def test_block_is_put_back_when_the_way_out_is_blocked_after_the_grip() -> None:
     g = Down(P, RULES, Reach.from_names([*PLACES, *GRABS]))
     g.state = g.leveled(g.state)
     arm = Arm(blocked=1)
-    play = pt.Play(g, Notes(arm), lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
+    tool = Notes(arm)
+    play = pt.Play(g, tool, lambda steps: run(steps, arm.answer))  # type: ignore[arg-type]
     play.new_turn()
     g.pending = (11, 0, 1)
     assert play.take_out("11층 +0")
+    # 길이 막혀 풀어 놓은 것이 당기기의 숫자 기록에 끝으로 남는다 (갈래 008이 그 당기기의 끝으로 읽는다)
+    ends = [(r["layer"], r["index"], r["end"]) for r in tool.rows if r["what"] == "end"]
+    assert ends == [(11, 0, "blocked")]
     stuck = next(i for i, q in enumerate(arm.log) if isinstance(q, GuardedLine))
     then = [q for q in arm.log[stuck + 1 :] if not isinstance(q, ReadState)]
     assert isinstance(then[0], Grip) and then[0].action == "release"

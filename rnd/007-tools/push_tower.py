@@ -23,7 +23,7 @@
   못 물었다고 볼 때, 표식이 안 보일 때, 밀기·물기·놓기마다 처음 가까이서 잰 때와 탑이 너무 벗어나 보이거나 안 읽히거나 반만 읽힐 때, 밀기를
   그칠 때, 빼다 지킴이에 설 때, 두 깊이로 다 못 물 때, 놓을 길이 다 막힐 때, 판을 끝내기 전.
 
-기록: 판 폴더의 tool/ (걸음 steps.jsonl, 표식 그림, 요약 summary.json, 그때 돈 코드). 물은 장은 카메라 모듈이 남긴다.
+기록: 판 폴더의 tool/ (밀기 걸음 steps.jsonl, 당기기 걸음 pulls.jsonl, 표식 그림, 요약 summary.json, 그때 돈 코드). 물은 장은 카메라 모듈이 남긴다.
 
     uv run horilab-launch build/wt/007-tools/rnd/007-tools/push-tower.toml   # 실물 (사용자 곁, 시작 말 뒤)
 
@@ -594,11 +594,20 @@ class ToolArm:
         self.summary: dict[str, Any] = {}
         self.t0 = time.monotonic()
         self.steps_file = (out / "steps.jsonl").open("a", encoding="utf-8")
+        self.pulls_file = (out / "pulls.jsonl").open("a", encoding="utf-8")
 
     def note(self, text: str) -> None:
         line = f"[{time.monotonic() - self.t0:6.1f} s] {text}"
         self.notes.append(line)
         print(line, flush=True)
+
+    def pulled(self, row: dict[str, Any]) -> None:
+        """당기기의 숫자 기록 한 줄을 바로 쓴다 (`tower_grip.Eyes.pulled`): 문 때, 걸음마다, 손을 낮출 때, 끝에 온다. 글 기록에 없는 낮춘
+        양과 문 폭이 여기에 있고, 갈래 008이 이 파일을 학습 기록으로 옮긴다."""
+        line = {k: round(float(v), 3) if isinstance(v, float) else v for k, v in row.items()}
+        line["t"] = round(time.monotonic() - self.t0, 2)
+        self.pulls_file.write(json.dumps(line, ensure_ascii=False, default=str) + "\n")
+        self.pulls_file.flush()
 
     def ask(self, q: Ask) -> Any:
         r = self.bot.answer(q)
@@ -1920,6 +1929,7 @@ class ToolArm:
             encoding="utf-8",
         )
         self.steps_file.close()
+        self.pulls_file.close()
 
 
 @dataclass
@@ -2680,6 +2690,8 @@ class Play:
                 raise
             except (Blocked, Refused, LookFailed, RuntimeError) as error:
                 tool.note(f"{name} 빼기 막힘: {error}")
+                where = {"layer": pending[0], "index": pending[1]}
+                tool.pulled({"what": "end", **where, "end": "blocked", "why": str(error)})
                 try:
                     held = tool.bot.held is not None
                     self.run(g.let_go(slot_name(*pending[:2]), attached=held))

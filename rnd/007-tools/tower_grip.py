@@ -23,8 +23,8 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Protocol
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Protocol
 
 import cv2
 import numpy as np
@@ -713,6 +713,11 @@ class Eyes(Protocol):
 
     def note(self, text: str) -> None: ...
 
+    def pulled(self, row: dict[str, Any]) -> None:
+        """당기기의 숫자 기록 한 줄 (`pull_out`이 문 때, 걸음마다, 낮출 때, 끝에 낸다): 판 폴더에 바로 쓴다. 글 기록에 없는 손을 낮춘
+        양과 문 폭이 여기에 있다 (갈래 008이 학습 기록으로 옮긴다)"""
+        ...
+
     def choose(self, what: str, words: dict[str, str], default: str) -> tuple[str, float]:
         """곁에 묻는다: (답, 같이 온 값 하나)"""
         ...
@@ -1126,6 +1131,26 @@ def pull_out(
     ring = {k: T.copy() for k, T in others.items() if 1 <= abs(k[0] - layer) <= 2}
     g = Grasp(eyes, key, T_block, near, half, Around(layer, ring, half, out))
     where = f"{layer}층 {index:+d}"
+    at, tries, enough = 0.0, 0, False
+
+    def tell(what: str, step: Step | None = None, **more: object) -> None:
+        """숫자 기록 한 줄: 지금까지 당긴 양, 뜬 양, 낮춘 양과, 장을 견줬으면 그 걸음에 일어난 일 (`Step`. 못 견줬으면 빈 채로)."""
+        seen = asdict(Step(0.0, None, None, 0.0, 0, 0.0)) if step is None else asdict(step)
+        if step is None:
+            seen = dict.fromkeys(seen)
+        eyes.pulled(
+            {
+                "what": what,
+                "layer": layer,
+                "index": index,
+                "at": at,
+                "tries": tries,
+                **seen,
+                "rise": g.rise,
+                "low": g.low,
+                **more,
+            }
+        )
 
     start = yield from ask(PathTo(to=Named(name=grab_start(layer, index, sign, eta))), Moved)
     tool_x = None if start.tcp is None else start.tcp.to_matrix()[:3, 0]
@@ -1139,6 +1164,7 @@ def pull_out(
     squared = yield from square_up(g, T, fingers, approach, speed)
     relation = np.linalg.inv(T_block) @ T
     if squared is None:
+        tell("end", end="left", gripped=False)
         yield from ask(
             Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
         )
@@ -1146,6 +1172,7 @@ def pull_out(
     T = squared
     got = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
     if not got.holding:
+        tell("end", end="missed", gripped=False)
         yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
         yield from ask(
             Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
@@ -1172,7 +1199,8 @@ def pull_out(
         eyes.note(
             f"{where}: 블록이 {math.degrees(math.acos(float(way @ out))):.0f}° 돌아 있어 그 길이 방향으로 당긴다"
         )
-    at, tries, enough = 0.0, 0, False
+    turned = math.degrees(math.acos(float(np.clip(way @ out, -1.0, 1.0))))
+    tell("grip", width_mm=got.width_mm, inside_mm=inside_mm, total_mm=total, turned_deg=turned)
 
     def go(to_mm: float) -> GuardedLine:
         return GuardedLine(
@@ -1193,9 +1221,12 @@ def pull_out(
     while at < total - 0.1:
         if g.rise > RISE_MM:
             lowered = g.lower(min(g.rise, 1.0) + LOW_MM)
+            settled = None
             if at == 0.0:  # 당기기 전에 먼저 내려놓는다
                 yield from ask(go(0.0), Guarded)
-                g.look(f"{layer:02d}{index:+d}-낮춤", lowered if tries == 0 else 0.0)
+                settled = g.look(f"{layer:02d}{index:+d}-낮춤", lowered if tries == 0 else 0.0)
+            if lowered > 0.0 or settled is not None:
+                tell("lower", settled, by=lowered, why="rise")
         to = next_stop(at, total, inside_mm)
         try:
             moved_to = yield from ask(go(to), Guarded)
@@ -1207,13 +1238,18 @@ def pull_out(
             continue
         state = yield from ask(ReadState(), RobotState)
         if moved_to.tripped or not state.holding:
+            reached = float((moved_to.tcp.to_matrix()[:3, 3] - T[:3, 3]) @ way) / MM
+            end = "stuck" if state.holding else "missed"
+            tell("end", end=end, tripped=moved_to.tripped, reached=reached, to=to)
             yield from let_go(moved_to.tcp, state.holding)
-            return Taken("stuck" if state.holding else "missed", relation)
+            return Taken(end, relation)
         at = to
         step = g.look(f"{layer:02d}{index:+d}-당김{at:02.0f}")
         if step is None:
+            tell("step", said="")
             continue
         what = g.following.add(step)
+        tell("step", step, said=what)
         told = "안 읽힘" if step.upper is None else f"{step.upper:+.1f}"
         eyes.note(
             f"{where}: {at:.0f} mm 당김 (이번 {step.run:.1f}): 위층 {told}, 아래층"
@@ -1229,9 +1265,10 @@ def pull_out(
                 at = 0.0
                 if (step := g.look(f"{layer:02d}{index:+d}-도로{tries}")) is not None:
                     g.following.add(step)
-            g.lower(max(DOWN_MM, min(g.rise, 1.5) + LOW_MM))
+                tell("back", step)
+            lowered = g.lower(max(DOWN_MM, min(g.rise, 1.5) + LOW_MM))
             yield from ask(go(at), Guarded)
-            g.look(f"{layer:02d}{index:+d}-낮춤{tries}")
+            tell("lower", g.look(f"{layer:02d}{index:+d}-낮춤{tries}"), by=lowered, why=what)
             eyes.note(
                 f"{where}: 손을 {g.low:.1f} mm 낮춘 데서 다시 당긴다 ({tries}번째, 뜬 양 {g.rise:+.1f})"
             )
@@ -1242,12 +1279,14 @@ def pull_out(
             asked = f"{where}: {tries}번 낮춰도 위층이 끌려온다 (이번에 {step.lead:+.1f} mm)"
             word, _ = eyes.choose(asked, words, "leave")
             if word == "leave":
+                tell("end", end="left")
                 state = yield from ask(ReadState(), RobotState)
                 assert state.tcp is not None
                 yield from let_go(state.tcp, state.holding)
                 return Taken("stuck", relation, left=True)
         enough = True  # 더 묻지도 도로 넣지도 않는다
 
+    tell("end", end="held")
     # 탑에서 나온 뒤에는 옆면이 먼 끝까지 보인다
     if (side := g.read(f"{layer:02d}{index:+d}-든채", opened=False, out=True)) is not None:
         relation = np.linalg.inv(in_hand(side, B, half))

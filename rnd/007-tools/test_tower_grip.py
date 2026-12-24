@@ -27,7 +27,7 @@ from arm_error import ArmError, Truth, rotation  # pyright: ignore[reportMissing
 from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose, run
-from horilab_robot import GuardedLine, Line
+from horilab_robot import Guarded, GuardedLine, Line
 from horilab_robot.fake import FakeRobot
 from jenga_skills import grab_start, slot_name
 from jenga_skills import pull_out as pull_blind
@@ -208,6 +208,7 @@ class Bench:
         )
         self.sight.bend = self.truth.bend
         self.asked: list[str] = []
+        self.rows: list[dict[str, Any]] = []
         self.answers: dict[str, tuple[str, float]] = {}
         self.pictures: dict[str, np.ndarray] = {}
         self.n = 0
@@ -246,6 +247,9 @@ class Bench:
 
     def note(self, text: str) -> None:
         self.said.append(text)
+
+    def pulled(self, row: dict[str, Any]) -> None:
+        self.rows.append(row)
 
     def choose(self, what: str, words: dict[str, str], default: str) -> tuple[str, float]:
         self.asked.append(what)
@@ -326,8 +330,8 @@ def test_pull_that_looks_first_leaves_the_tower_standing(way, high) -> None:
     assert not b.asked
 
 
-def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
-    """맞춘 뒤에도 팔이 당기며 떠오르면(12-23 실물 12층: 처음 5 mm에 1.4 mm) 장마다 잰 뜬 양으로 낮춘다."""
+def rising_bench() -> Bench:
+    """팔이 당기는 만큼 떠오르는 가짜 탑 (12-23 실물 12층: 처음 5 mm에 1.4 mm)."""
     b = Bench()
     error = b.truth.error
     start = b.table_start()
@@ -339,8 +343,115 @@ def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
         return np.array([0.0, 0.0, min(max(gone, 0.0) * 0.25, 2.5e-3) - level])
 
     object.__setattr__(error, "at", rising)
+    return b
+
+
+def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
+    """맞춘 뒤에도 팔이 당기며 떠오르면(12-23 실물 12층: 처음 5 mm에 1.4 mm) 장마다 잰 뜬 양으로 낮춘다."""
+    b = rising_bench()
     assert b.pull() == "held"
     assert not b.truth.falls and b.moved() < 4.0, b.said
+
+
+STEP_KEYS = {
+    "at",
+    "run",
+    "upper",
+    "lower",
+    "most",
+    "seen",
+    "raised",
+    "rise",
+    "low",
+    "said",
+    "tries",
+}
+
+
+def test_a_pull_leaves_its_steps_as_numbers() -> None:
+    """당기는 걸음을 글로만 남기면 손을 낮춘 양과 문 폭이 기록에 없다. 문 때, 걸음마다, 끝에 숫자 한 줄씩을 남긴다 (갈래 008이 학습
+    기록으로 옮긴다)."""
+    b = Bench()
+    assert b.pull() == "held"
+    kinds = [r["what"] for r in b.rows]
+    assert (
+        kinds[0] == "grip" and kinds[-1] == "end" and kinds.count("grip") == kinds.count("end") == 1
+    )
+    assert all((r["layer"], r["index"]) == (9, 0) for r in b.rows)
+    grip = b.rows[0]
+    assert grip["width_mm"] == pytest.approx(b.robot.width_mm) and grip["width_mm"] > 10.0
+    assert grip["inside_mm"] == pytest.approx(41.0) and grip["at"] == 0.0
+    steps = [r for r in b.rows if r["what"] == "step"]
+    told = [s for s in b.said if "mm 당김" in s]
+    assert len(steps) == len(told) >= 4  # 글로 남긴 걸음마다 숫자 한 줄
+    assert all(STEP_KEYS <= set(r) for r in steps)
+    assert [r["at"] for r in steps] == sorted(r["at"] for r in steps)
+    assert steps[0]["run"] == pytest.approx(3.0, abs=0.5) and steps[0]["upper"] is not None
+    assert b.rows[-1]["end"] == "held" and b.rows[-1]["at"] == pytest.approx(steps[-1]["at"])
+
+
+def test_lowering_the_hand_is_in_the_numbers() -> None:
+    """손을 낮춘 양은 글에는 다시 당길 때만 적힌다 (뜬 것을 보고 낮춘 것은 글에 없다). 숫자 기록에는 낮출 때마다, 그리고 그 뒤 걸음마다
+    남는다."""
+    b = rising_bench()
+    assert b.pull() == "held"
+    lowers = [r for r in b.rows if r["what"] == "lower"]
+    assert lowers and all(r["by"] >= 0.0 and r["why"] for r in lowers)
+    last = [r for r in b.rows if r["what"] == "step"][-1]
+    assert last["low"] > 0.0 and last["low"] == pytest.approx(sum(r["by"] for r in lowers))
+    noted = [float(s.split("손을 ")[1].split(" mm")[0]) for s in b.said if "낮춘 데서" in s]
+    assert (
+        last["low"] > max(noted, default=0.0) + 0.5
+    )  # 글에 적힌 것보다 더 낮췄다: 글만으로는 모른다
+
+
+def test_a_block_that_is_put_back_ends_in_the_numbers_as_left() -> None:
+    """위층이 끌려와 도로 넣고 낮춰 다시 당긴 것과 풀어 놓고 물러난 것이 숫자 기록에 남는다."""
+    b = Bench()
+    drag = b.truth.risen
+    b.truth.risen = lambda tcp: 1.5 if b.truth.rest is not None else drag(tcp)  # type: ignore[method-assign]
+    assert b.pull() == "stuck"
+    kinds = [r["what"] for r in b.rows]
+    assert kinds[0] == "grip" and kinds[-1] == "end" and b.rows[-1]["end"] == "left"
+    assert "back" in kinds and "lower" in kinds
+    said = [r["said"] for r in b.rows if r["what"] == "step"]
+    assert "all" in said
+    back = next(r for r in b.rows if r["what"] == "back")
+    assert back["at"] == 0.0 and back["run"] < 0.0  # 도로 넣었다
+
+
+def test_a_pull_without_pictures_still_leaves_its_steps() -> None:
+    """장이 안 와도 팔이 간 걸음과 끝은 남는다 (읽은 것은 빈 채로)."""
+    b = Bench(blind=True)
+    assert b.pull() == "held"
+    steps = [r for r in b.rows if r["what"] == "step"]
+    assert len(steps) >= 2 and all(r["run"] is None and r["upper"] is None for r in steps)
+    assert b.rows[0]["what"] == "grip" and b.rows[-1]["end"] == "held"
+
+
+def test_a_pull_stopped_by_the_guard_says_how_far_that_step_was_going(monkeypatch) -> None:
+    """당기다 지킴이에 서면 끝 줄에 그 걸음이 가려던 데(to)와 선 데(reached)가 남는다: 그 걸음이 시도의 마지막 손짓이라, 학습 기록이
+    그 폭을 알아야 한다."""
+    b = Bench()
+    answer, lines = b.robot.answer, list[GuardedLine]()
+
+    def trip(q: Any) -> Any:
+        got = answer(q)
+        if isinstance(q, GuardedLine) and isinstance(got, Guarded):
+            lines.append(q)
+            if len(lines) == 3:  # 셋째 당기는 걸음에서 선다
+                return got.model_copy(update={"tripped": True})
+        return got
+
+    monkeypatch.setattr(b.robot, "answer", trip)
+    assert b.pull() == "stuck"
+    steps = [r for r in b.rows if r["what"] == "step"]
+    end = b.rows[-1]
+    assert len(steps) == 2 and end["what"] == "end" and end["end"] == "stuck" and end["tripped"]
+    assert end["at"] == pytest.approx(steps[-1]["at"]) and end["to"] > end["at"] + 2.0
+    assert end["reached"] == pytest.approx(
+        end["to"], abs=0.5
+    )  # 가짜 팔은 끝까지 간 뒤에 섰다고 답한다
 
 
 @pytest.mark.parametrize("key, sign, eta", WAYS[:3])

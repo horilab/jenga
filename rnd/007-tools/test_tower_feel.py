@@ -578,3 +578,15 @@ def test_push_judge_is_the_rule_unless_a_learned_one_is_plugged_in(tmp_path: Pat
     arm.judge = lambda limits, layer, index: made.append((limits.goal_mm, layer, index)) or judge
     assert arm.judge(tf.PushLimits(goal_mm=30.0), 7, -1) is judge
     assert made == [(30.0, 7, -1)]
+
+
+def test_pull_numbers_are_written_line_by_line(tmp_path: Path) -> None:
+    """당기기의 숫자 기록(`tower_grip.Eyes.pulled`)은 줄마다 바로 판 폴더에 쓴다: 당기다 탑이 무너져 판이 끊겨도 그 앞 걸음은 남는다."""
+    arm = tool_arm(object(), tmp_path)
+    row = {"what": "step", "layer": 9, "index": 0, "at": 3.0, "run": 2.9512345, "upper": None}
+    arm.pulled({**row, "low": np.float64(0.5)})
+    arm.pulled({"what": "end", "layer": 9, "index": 0, "end": "held"})
+    text = (tmp_path / "pulls.jsonl").read_text(encoding="utf-8")
+    first, last = (json.loads(line) for line in text.splitlines())
+    assert first["run"] == 2.951 and first["upper"] is None and first["low"] == 0.5
+    assert last["end"] == "held" and last["t"] >= first["t"] >= 0.0
