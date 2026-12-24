@@ -1,0 +1,73 @@
+#!/bin/bash
+# 배우는 고리 한 바퀴 (갈래 008, 빼기 환경의 값 망).
+#
+#   모은 판 가져오기 → 값 망 다시 가르치기(끝나면 스스로 MLflow에 올린다) → 12-23 실물 밀기 여섯에 대 보기
+#   → 다른 PC들이 새 정책으로 모으게 바꾸기 → 처음 보는 탑 120개에서 견주기(MLflow에 덧붙임) → 표에 한 줄
+#
+#   bash loop.sh <바퀴 번호> [extract_fit.py fit에 더 넘길 것...]
+#   TAG=t70 GATHER=0 bash loop.sh 2 --tau 0.7     # 같은 바퀴의 다른 설정: 이름은 v2-t70, 다른 PC는 그대로 둔다
+#
+# 견줄 탑(씨앗 900000 ~ 900119)은 모으기에 쓰지 않는다. 다른 PC의 씨앗은 바퀴마다 다르다.
+set -u
+N=$1
+shift
+NAME=v$N${TAG:+-$TAG}
+ROOT=/d/Study/horilab/jenga
+W=$ROOT/build/wt/008-learn-from-real/rnd/008-learn-from-real
+B=$ROOT/build/008
+BW=D:/Study/horilab/jenga/build/008
+PY=$B/speed/.venv4/Scripts/python.exe # 물리 (MuJoCo)
+RP=$ROOT/.venv/Scripts/python.exe     # 학습과 기록
+CODE=build/wt/008-learn-from-real/rnd/008-learn-from-real/extract.py
+F='pq.html\|upgraded\|store now\|post-quantum'
+export PYTHONUTF8=1
+say() { echo "$(date +%H:%M:%S) [$NAME] $*"; }
+
+# 1. 가져오기 (꺼진 PC는 건너뛴다)
+for h in macbook laptop; do
+  bash $B/fetch.sh $h extract-a $B/extract-a/$h
+  for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
+done
+DATA=$(ls -d $B/extract-a/*/ $B/extract-q*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
+  ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
+done)
+say "기록 폴더 $(echo "$DATA" | wc -l)곳"
+
+# 2. 가르치기: 끝나면 extract_fit.py가 스스로 MLflow에 올린다. 못 올리면 여기서 실패로 끝난다
+mkdir -p $B/extract-fit
+if ! $RP -X utf8 $W/extract_fit.py fit $DATA --out $BW/extract-fit/$NAME --name $NAME-iql --how iql --rounds 60 \
+  --jobs 6 --threads 6 "$@" >$B/extract-fit/$NAME.log 2>&1; then
+  say "학습이 실패로 끝남"
+  tail -3 $B/extract-fit/$NAME.log
+  exit 1
+fi
+say "$(tail -2 $B/extract-fit/$NAME.log | grep -v View | tail -1)"
+
+# 3. 실물 밀기 여섯의 읽기에 대 보기 (같은 실행에 덧붙는다)
+$RP -X utf8 $W/extract_fit.py real $BW/extract-fit/$NAME/q.npz $BW/real_drive.json >$B/extract-fit/$NAME.real.txt 2>&1
+say "$(grep '실물과 같은 쪽' $B/extract-fit/$NAME.real.txt)"
+
+# 4. 다른 PC들이 이 정책으로 모으게 바꾼다 (거의 그대로 고르는 쪽과 더 헤매는 쪽)
+if [ "${GATHER:-1}" = 1 ]; then
+  Q=$B/extract-fit/$NAME/q.npz
+  if timeout 60 scp -q -o ConnectTimeout=5 $Q macbook:horilab-exp/008/q/$NAME.npz 2>&1 | grep -v "$F"; then :; fi
+  timeout 60 ssh -o ConnectTimeout=5 macbook "cd ~/horilab-exp/008 && test -f q/$NAME.npz && { for p in \$(pgrep -f 'extract.py run'); do pkill -P \$p; kill \$p; done; sleep 1; mkdir -p out/extract-q$N; nohup .venv/bin/python -X utf8 $CODE run --seeds 40000 --first $((1000000 + N * 100000)) --jobs 7 --chunk 21 --tries 5 --who 'q|q/$NAME.npz|0.05|0' --out out/extract-q$N > out/extract-q$N/run.log 2>&1 < /dev/null & echo started; }" 2>&1 | grep -v "$F" | sed 's/^/맥북: /'
+  CMD=$B/run-extract.cmd
+  printf '@echo off\r\ncd /d %%USERPROFILE%%\\horilab-exp\\008\r\nset PYTHONUTF8=1\r\nif not exist out\\extract-q%s mkdir out\\extract-q%s\r\n.venv\\Scripts\\python.exe -X utf8 %s run --seeds 40000 --first %s --jobs 12 --chunk 24 --tries 5 --who "q|q/%s.npz|0.1|-0.5" --out out\\extract-q%s >> out\\extract-q%s\\run.log 2>&1\r\n' \
+    $N $N "$(echo $CODE | tr / '\\')" $((1050000 + N * 100000)) $NAME $N $N >$CMD
+  if timeout 60 scp -q -o ConnectTimeout=5 $Q laptop:horilab-exp/008/q/$NAME.npz 2>&1 | grep -v "$F"; then :; fi
+  timeout 60 scp -q -o ConnectTimeout=5 $CMD laptop:horilab-exp/008/run-extract.cmd 2>&1 | grep -v "$F"
+  timeout 90 ssh -o ConnectTimeout=5 laptop "if exist horilab-exp\\008\\q\\$NAME.npz (powershell -NoProfile -ExecutionPolicy Bypass -File horilab-exp\\008\\stop-exp.ps1 & powershell -NoProfile -ExecutionPolicy Bypass -File horilab-exp\\008\\start-extract.ps1)" 2>&1 | grep -v "$F" | tr -d '\r' | sed 's/^/노트북: /'
+fi
+
+# 5. 처음 보는 탑 120개 × 다섯 번에서 견주기
+E=$B/extract-eval
+$PY -X utf8 $W/extract.py run --seeds 120 --first 900000 --jobs ${JOBS:-10} --chunk 40 --tries 5 \
+  --who "q|$BW/extract-fit/$NAME/q.npz" --out $BW/extract-eval/$NAME >$E/$NAME.log 2>&1
+$PY -X utf8 $W/extract.py show $BW/extract-eval/$NAME >$E/$NAME.show.txt 2>&1
+cp $E/$NAME.show.txt $E/$NAME/show.txt
+$RP -X utf8 $W/track.py eval $BW/extract-fit/$NAME $BW/extract-eval/$NAME 2>&1 | grep -v 'View \|^$'
+
+# 6. 표
+$RP -X utf8 $W/track.py table $BW/extract-fit $BW/extract-eval >$B/loop.md 2>/dev/null
+say "$(tail -1 $B/loop.md)"

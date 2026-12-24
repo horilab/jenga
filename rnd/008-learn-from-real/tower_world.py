@@ -14,6 +14,7 @@
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
+import block_shape as bs
 import mujoco
 import numpy as np
 from numpy.typing import NDArray
@@ -83,6 +84,29 @@ class Spread:
     """손으로 쌓은 탑에서 옆 블록과의 틈"""
     along_mm: float = 0.7
     yaw_deg: float = 0.3
+    yaw_all: bool = False
+    """옆 블록도 틀어 놓는다. False면 가운데 블록만 튼다 (12-24 아침까지의 탑)"""
+    touch: float = 0.0
+    """옆 블록이 틈 없이 맞닿아 놓이는 몫"""
+    grip_block: tuple[float, float] = (0.0, 0.0)
+    """블록마다 윗면의 마찰이 다른 정도(로그 표준편차)를 탑마다 여기서 고르게 뽑는다. 0이면 탑 전체가 마찰 하나다.
+    마찰이 하나면 위 탑이 업혀 갈 때 옆 블록은 제 무게만큼의 차로 늘 제자리에 남는다: 실물에는 없는 깨끗함이다"""
+    grip_point: float = 0.0
+    """받침점마다 마찰이 다른 정도 (로그 표준편차)"""
+    ends_mm: tuple[float, float] = (0.0, 0.0)
+    """실물 모양 블록의 양 끝 윗면이 가운데보다 높거나 낮은 정도(표준편차)를 탑마다 여기서 고르게 뽑는다. 0이면 윗면이 평평하다.
+    평평하면 위층 블록 셋이 모두 같은 두 블록(가장 두꺼운 둘)에 얹혀, 한 블록이 지는 몫이 0 아니면 거의 전부로 갈린다"""
+    thick_scale: float = 1.0
+    """블록마다 두께가 제 평균에서 벗어난 양에 곱하는 값 (얇게 뽑은 다섯의 0.2 mm는 그대로 둔다). 잰 셋의 흩어짐(0.05 mm)이
+    블록 사이의 차인지 한 블록 안에서 잰 자리의 차인지 모른다 (확인 필요). 블록 사이의 차가 크면 민 블록이 위 블록 셋을 다 지거나
+    하나도 안 지고, 한 블록 안의 차가 크면 끝마다 따로 갈린다"""
+    slope: bool = False
+    """끝 높이를 계단이 아니라 이어진 기울기로 넣는다 (`block_shape.sloped`): 블록이 쐐기이거나 가운데가 볼록·오목하다.
+    계단이면 민 블록의 높은 곳이 위 블록 밑으로 들어가는 때가 3.5 mm 한 곳뿐이다. 기울기면 밀려 나간 만큼 조금씩 높아진다"""
+    ends_bias_mm: tuple[float, float] = (0.0, 0.0)
+    """양 끝의 윗면이 가운데보다 높은 양 가운데 모든 블록에 같은 몫을 탑마다 여기서 고르게 뽑는다 (음수면 가운데가 볼록하다).
+    같은 프린터에서 같은 꼴로 뽑은 블록이라 한쪽으로 쏠린 모양이 있다면 블록마다가 아니라 다 같은 쪽이다. 블록 하나가 밀려
+    나가면 그 볼록한 곳이 이웃의 낮은 곳 옆으로 옮겨 간다. 잰 적 없다 (확인 필요)"""
 
 
 @dataclass
@@ -94,6 +118,14 @@ class Tower:
     friction: float
     spring: float
     extra: dict[str, float] = field(default_factory=dict)
+    grip: dict[Slot, F] = field(default_factory=dict)
+    """자리마다 받침점 열여덟의 마찰 곱. 비어 있으면 탑의 마찰 하나를 쓴다"""
+    thick: dict[Slot, float] = field(default_factory=dict)
+    """자리마다 블록의 두께 [m]. 있으면 그 블록은 받침점이 아니라 실물 모양(`block_shape`: 깎은 모서리, 윗면 홈)으로 닿는다"""
+    top: dict[Slot, float] = field(default_factory=dict)
+    """실물 모양 블록마다 윗면(홈 둘레의 조각 넷)의 마찰 곱. 있으면 그 면에 얹힌 것과의 마찰을 이 면이 정한다"""
+    ends: dict[Slot, tuple[float, float]] = field(default_factory=dict)
+    """실물 모양 블록마다 −x 끝과 +x 끝의 윗면이 가운데보다 높은 양 [m] (`block_shape.shaped`)"""
 
 
 def surface(rng: np.random.Generator, s: Spread, sigma: float) -> F:
@@ -114,22 +146,108 @@ def draw(rng: np.random.Generator, s: Spread = Spread(), layers: int = 13) -> To
         odd = layer % 2 == 1
         sides = {i: 0.0 for i in (-1, 0, 1)}
         for i in (-1, 1):
-            sides[i] = i * (WIDTH + rng.uniform(*s.gap_mm) * 1e-3)
+            gap = rng.uniform(*s.gap_mm) * 1e-3
+            if s.touch > 0.0 and rng.random() < s.touch:
+                gap = 0.0
+            sides[i] = i * (WIDTH + gap)
+        turns = {i: 0.0 for i in (-1, 0, 1)}
+        if s.yaw_all:
+            # 틀어진 모서리가 옆 블록을 파고들지 않게 그만큼 벌려 놓는다 (틈이 0이면 모서리가 맞닿는다)
+            turns = {i: float(np.radians(rng.normal(0.0, s.yaw_deg))) for i in (-1, 0, 1)}
+            for i in (-1, 1):
+                sides[i] += i * LENGTH / 2 * (abs(np.sin(turns[i])) + abs(np.sin(turns[0])))
         for i in (-1, 0, 1):
             along = rng.normal(0.0, s.along_mm) * 1e-3
-            turn = np.radians(rng.normal(0.0, s.yaw_deg)) if i == 0 else 0.0
+            turn = (
+                turns[i]
+                if s.yaw_all
+                else (np.radians(rng.normal(0.0, s.yaw_deg)) if i == 0 else 0.0)
+            )
             # 홀수 층: 자리 i는 +y 쪽으로, 짝수 층: 자리 i는 −x 쪽으로 (실물 탑의 이름과 같다)
             xy = (along, sides[i]) if odd else (-sides[i], along)
             poses[(layer, i)] = pose(xy[0], xy[1], z, turn if odd else np.pi / 2 + turn)
             heights[(layer, i)] = surface(rng, s, sigma)
         z += THICK + max(float(heights[(layer, i)].max()) for i in (-1, 0, 1)) + 2e-6
+    extra = {"sigma_mm": sigma}
+    grip: dict[Slot, F] = {}
+    if s.grip_block[1] > 0.0 or s.grip_point > 0.0:
+        spread = float(rng.uniform(*s.grip_block))
+        extra["grip_sigma"] = spread
+        for slot in poses:
+            grip[slot] = np.exp(
+                rng.normal(0.0, spread) + rng.normal(0.0, s.grip_point, len(POINTS))
+            )
     return Tower(
         poses,
         heights,
         float(rng.uniform(*s.friction)),
         float(rng.uniform(*s.spring)),
-        {"sigma_mm": sigma},
+        extra,
+        grip,
     )
+
+
+def draw_real(
+    rng: np.random.Generator, s: Spread = Spread(yaw_all=True), layers: int = 13
+) -> Tower:
+    """실물 블록 묶음(보통 34개, 얇은 것 다섯)을 섞어 손으로 쌓은 탑. 블록은 설계 모양 그대로이고 면은 평평하다.
+
+    쌓인 꼴(옆 틈, 길이 쪽 어긋남, 틀어짐)은 아직 실물 사진에서 뽑지 않아 `Spread`의 값을 쓴다 (확인 필요)."""
+    thick = bs.block_set(rng)
+    if s.thick_scale != 1.0:
+        centre = bs.THICK - bs.THIN_BY * (thick < bs.THICK - bs.THIN_BY / 2)
+        thick = centre + s.thick_scale * (thick - centre)
+    spots: dict[Slot, tuple[float, float, float]] = {}
+    sizes: dict[Slot, float] = {}
+    k = 0
+    for layer in range(1, layers + 1):
+        odd = layer % 2 == 1
+        turns = {i: float(np.radians(rng.normal(0.0, s.yaw_deg))) for i in (-1, 0, 1)}
+        sides = {i: 0.0 for i in (-1, 0, 1)}
+        for i in (-1, 1):
+            gap = 0.0 if rng.random() < s.touch else rng.uniform(*s.gap_mm) * 1e-3
+            sides[i] = i * (
+                WIDTH + gap + LENGTH / 2 * (abs(np.sin(turns[i])) + abs(np.sin(turns[0])))
+            )
+        for i in (-1, 0, 1):
+            sizes[(layer, i)] = float(thick[k % len(thick)])
+            k += 1
+            along = rng.normal(0.0, s.along_mm) * 1e-3
+            xy = (along, sides[i]) if odd else (-sides[i], along)
+            spots[(layer, i)] = (xy[0], xy[1], turns[i] if odd else np.pi / 2 + turns[i])
+    spring = float(rng.uniform(*s.spring))
+    # 면의 마찰과 끝 높이는 딸린 난수로 뽑는다: 같은 씨앗이면 이것들을 켜든 끄든 나머지(두께, 놓인 자리)가 같은 탑이다
+    grip_rng, ends_rng = (np.random.default_rng(int(v)) for v in rng.integers(0, 2**62, 2))
+    extra = {"sigma_mm": bs.THICK_SPREAD * 1e3}
+    top: dict[Slot, float] = {}
+    if s.grip_block[1] > 0.0:
+        spread = float(grip_rng.uniform(*s.grip_block))
+        extra["grip_sigma"] = spread
+        top = {slot: float(np.exp(grip_rng.normal(0.0, spread))) for slot in spots}
+    bias_rng = np.random.default_rng(int(rng.integers(0, 2**62)))
+    ends: dict[Slot, tuple[float, float]] = {}
+    if s.ends_mm[1] > 0.0 or s.ends_bias_mm != (0.0, 0.0):
+        wide = float(ends_rng.uniform(*s.ends_mm)) if s.ends_mm[1] > 0.0 else 0.0
+        bias = float(bias_rng.uniform(*s.ends_bias_mm)) if s.ends_bias_mm != (0.0, 0.0) else 0.0
+        extra["ends_sigma_mm"] = wide
+        extra["ends_bias_mm"] = bias
+        if s.slope:
+            extra["slope"] = 1.0
+        for slot in spots:
+            lo, hi = ends_rng.normal(0.0, wide * 1e-3, 2) + bias * 1e-3
+            ends[slot] = (float(lo), float(hi))
+    poses: dict[Slot, F] = {}
+    z = 0.0
+    for layer in range(1, layers + 1):
+        high = 0.0
+        for i in (-1, 0, 1):
+            x, y, yaw = spots[(layer, i)]
+            t = sizes[(layer, i)]
+            # 아래층의 가장 높은 곳보다 20 µm 위에 놓고 가라앉힌다
+            poses[(layer, i)] = pose(x, y, z + 20e-6 + t / 2, yaw)
+            high = max(high, t + max(0.0, *ends.get((layer, i), (0.0, 0.0))))
+        z += high + 20e-6
+    return Tower(poses, {}, bs.FRICTION, spring, extra, {}, sizes, top, ends)
 
 
 @dataclass(frozen=True)
@@ -142,6 +260,11 @@ class Tool:
     side_k: float = 3000.0
     mass: float = 0.006
     damping: float = 0.4
+    give_k: float | None = None
+    """팔이 서보 센서 뒤에서 미는 쪽으로 무른 정도 [N/m] (확인 필요, `arm_steps.PUSH_MM_PER_N`). 주면 밑동과 도구 사이에 팔 끝의
+    무게(`arm_mass`)가 용수철 셋(미는 쪽 give_k, 옆과 위 side_k)에 달리고, 도구는 그 앞에서 따로 휜다"""
+    arm_mass: float = 0.15
+    """그때 용수철에 달리는 팔 끝의 무게 [kg] (확인 필요: 손목과 그리퍼를 어림한 값)"""
 
 
 @dataclass(frozen=True)
@@ -158,8 +281,18 @@ class Hand:
     friction: float = 0.25
 
 
+@dataclass(frozen=True)
+class Table:
+    """탑을 얹고 도는 돌림판 (갈래 006). 판과 굳힌 블록이 한 몸으로 축 둘레를 돈다."""
+
+    axis: tuple[float, float]
+    """도는 축의 자리 (x, y) [m]"""
+    radius: float = 0.061
+    """판의 반지름 [m] (지름 122)"""
+
+
 class World:
-    """탑과 도구나 손 하나가 든 물리."""
+    """탑과 도구나 손 하나가 든 물리. 돌림판을 주면 탑이 그 위에 선다."""
 
     def __init__(
         self,
@@ -168,18 +301,23 @@ class World:
         frozen: Iterable[Slot] = (),
         tool: Tool | None = None,
         hand: Hand | None = None,
+        table: Table | None = None,
         contact_s: float = 0.002,
         step_s: float = 0.001,
         solimp: str = "0.98 0.99 0.0005",
     ) -> None:
-        self.tower, self.tool, self.hand = tower, tool, hand
+        self.tower, self.tool, self.hand, self.table = tower, tool, hand, table
         still = set(frozen)
         self.free = [s for s in tower.poses if s not in still]
         mu = tower.friction
+        real = bool(tower.thick)
         lines = [
             '<mujoco model="tower-world">',
-            f'  <option timestep="{step_s:.6g}" integrator="implicitfast" cone="elliptic" impratio="10"/>',
+            f'  <option timestep="{step_s:.6g}" integrator="implicitfast" cone="elliptic" impratio="10">',
+            f'    <flag multiccd="{"enable" if real else "disable"}"/>',
+            "  </option>",
             '  <size memory="64M"/>',
+            *self._assets(tower),
             "  <default>",
             f'    <geom condim="3" friction="{mu:.6g} 0.005 0.0001" solref="{contact_s:.6g} 1" solimp="{solimp}"/>',
             f'    <default class="outer"><geom type="box" size="{_f((LENGTH / 2, WIDTH / 2, (THICK - INSET) / 2))}"'
@@ -188,29 +326,69 @@ class World:
             ' conaffinity="0" mass="0" group="3"/></default>',
             f'    <default class="skin"><geom type="box" size="{_f((LENGTH / 2, WIDTH / 2, THICK / 2))}"'
             f' contype="{SKIN}" conaffinity="0" mass="0" group="4"/></default>',
+            f'    <default class="real"><geom type="mesh" contype="{OUTER | SKIN}" conaffinity="{OUTER | WORLD}"'
+            ' mass="0" rgba="0.92 0.92 0.88 1"/></default>',
             "  </default>",
             "  <worldbody>",
             '    <light pos="0.3 -0.3 0.8" dir="-0.3 0.3 -0.8"/>',
-            f'    <geom name="desk" type="plane" size="1 1 0.01" contype="{WORLD}" conaffinity="{OUTER}"'
-            ' friction="0.3 0.005 0.0001" rgba="0.4 0.3 0.25 1"/>',
+            f'    <geom name="desk" type="plane" size="1 1 0.01" pos="0 0 {-0.004 if table else 0:.6g}"'
+            f' contype="{WORLD}" conaffinity="{OUTER}" friction="0.3 0.005 0.0001" rgba="0.4 0.3 0.25 1"/>',
         ]
+        # 돌림판과 같이 도는 것: 판, 굳힌 블록들. 축 자리의 몸 하나에 넣고 맨 끝에 닫는다
+        turning: list[str] = []
+        home = np.eye(4)
+        if table is not None:
+            home[:2, 3] = -np.asarray(table.axis, dtype=np.float64)
+            turning = [
+                f'    <body name="table" pos="{table.axis[0]:.6g} {table.axis[1]:.6g} 0">',
+                '      <joint name="turn" type="hinge" axis="0 0 1" armature="10"/>',
+                '      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>',
+                f'      <geom name="plate" type="cylinder" size="{table.radius:.6g} 0.002" pos="0 0 -0.002"'
+                f' contype="{WORLD}" conaffinity="{OUTER}" friction="0.3 0.005 0.0001" rgba="0.1 0.1 0.1 1"/>',
+            ]
         inertia = (
             MASS / 12 * (WIDTH**2 + THICK**2),
             MASS / 12 * (LENGTH**2 + THICK**2),
             MASS / 12 * (LENGTH**2 + WIDTH**2),
         )
         for slot, T in tower.poses.items():
-            n, h = name(slot), tower.heights[slot]
+            n = name(slot)
+            if slot in tower.thick:
+                t = tower.thick[slot]
+                rub = mu * tower.top[slot] if slot in tower.top else None
+                mesh = n if slot in tower.ends else f"t{round(t * 1e6)}"
+                if slot in still:
+                    if table is None:
+                        lines += self._real(n, T, mesh, "    ", rub)
+                    else:
+                        turning += self._real(n, home @ T, mesh, "      ", rub)
+                    continue
+                own = bs.inertial(bs.THICK)  # 두께 차(0.2 mm 안)는 무게 나눔을 1 %도 바꾸지 않는다
+                lines += [
+                    f'    <body name="{n}" pos="{_f(T[:3, 3])}" quat="{_f(quat(T[:3, :3]))}">',
+                    f'      <freejoint name="{n}"/>',
+                    f'      <inertial pos="{_f(own.com)}" mass="{own.mass:.6g}" diaginertia="{_f(own.inertia)}"/>',
+                    *self._real(n, np.eye(4), mesh, "      ", rub),
+                    "    </body>",
+                ]
+                continue
+            h = tower.heights[slot]
+            rub = mu * tower.grip[slot] if slot in tower.grip else None
             if slot in still:
-                lines += self._geoms(n, T, h, "    ")
+                if table is None:
+                    lines += self._geoms(n, T, h, "    ", rub)
+                else:
+                    turning += self._geoms(n, home @ T, h, "      ", rub)
                 continue
             lines += [
                 f'    <body name="{n}" pos="{_f(T[:3, 3])}" quat="{_f(quat(T[:3, :3]))}">',
                 f'      <freejoint name="{n}"/>',
                 f'      <inertial pos="0 0 0" mass="{MASS:.6g}" diaginertia="{_f(inertia)}"/>',
-                *self._geoms(n, np.eye(4), h, "      "),
+                *self._geoms(n, np.eye(4), h, "      ", rub),
                 "    </body>",
             ]
+        if turning:
+            lines += [*turning, "    </body>"]
         tail: list[str] = []
         if tool is not None:
             lines += self._tool(tool, tower.spring, mu)
@@ -221,14 +399,55 @@ class World:
         self.model = mujoco.MjModel.from_xml_string("\n".join(lines))
         self.data = mujoco.MjData(self.model)
         self.ids = {s: self.model.body(name(s)).id for s in self.free}
-        self._base = 0.0
-        self._home: F = self.data.mocap_pos.copy()
+        # 밑동(팔이 보내는 자리)을 따라가는 미끄럼 관절 셋: 몸 틀의 x, y, z 차례
+        self._lead: list[int] = []
+        self._frame: F = np.eye(3)
+        self._home: F = np.zeros(3)
+        if tool is not None:
+            up = np.array([0.0, 0.0, 1.0])
+            self._frame = np.column_stack([tool.axis, np.cross(up, tool.axis), up])
+            self._home = tool.face - tool.axis * (tool.gap + TIP)
+            first = "flex" if tool.give_k is None else "give"
+            self._lead = [int(self.model.joint(n).id) for n in (first, "side", "lift")]
+        if hand is not None:
+            self._frame = np.array(hand.R, dtype=np.float64)
+            self._home = np.array(hand.at, dtype=np.float64)
+            self._lead = [int(self.model.joint(f"move/{a}").id) for a in "xyz"]
+        self.where: F = self._home.copy()
+        """밑동의 지금 자리"""
         mujoco.mj_forward(self.model, self.data)
 
     # ---- 만들기 ----
 
     @staticmethod
-    def _geoms(n: str, T: F, heights: F, pad: str) -> list[str]:
+    def _assets(tower: Tower) -> list[str]:
+        """실물 모양 블록의 조각들. 윗면이 평평한 블록은 두께(µm)마다 한 벌이고, 끝 높이가 다른 블록은 블록마다 한 벌이다."""
+        if not tower.thick:
+            return []
+        out = ["  <asset>"]
+        for um in sorted({round(t * 1e6) for s, t in tower.thick.items() if s not in tower.ends}):
+            for piece, v in bs.pieces(um * 1e-6).items():
+                out.append(f'    <mesh name="t{um}/{piece}" vertex="{_f(v)}"/>')
+        shape = bs.sloped if tower.extra.get("slope") else bs.shaped
+        for slot, ends in tower.ends.items():
+            for piece, v in shape(tower.thick[slot], ends).items():
+                out.append(f'    <mesh name="{name(slot)}/{piece}" vertex="{_f(v)}"/>')
+        return [*out, "  </asset>"]
+
+    @staticmethod
+    def _real(n: str, T: F, mesh: str, pad: str, rub: float | None = None) -> list[str]:
+        """mesh: 조각 이름의 앞머리. rub: 윗면 조각들의 마찰. 주면 그 조각에 닿는 것과의 마찰을 이 값이 정한다 (priority)."""
+        p, q = _f(T[:3, 3]), _f(quat(T[:3, :3]))
+        own = "" if rub is None else f' friction="{rub:.6g} 0.005 0.0001" priority="1"'
+        return [
+            f'{pad}<geom name="{n}/{piece}" class="real" mesh="{mesh}/{piece}" pos="{p}" quat="{q}"'
+            f"{'' if piece == 'base' else own}/>"
+            for piece in bs.PIECES
+        ]
+
+    @staticmethod
+    def _geoms(n: str, T: F, heights: F, pad: str, rub: F | None = None) -> list[str]:
+        """rub: 받침점마다의 마찰. 주면 받침점의 마찰이 닿은 면의 마찰을 정한다 (priority)."""
         R, p, q = T[:3, :3], T[:3, 3], _f(quat(T[:3, :3]))
         outer = R @ np.array([0.0, 0.0, -INSET / 2]) + p
         out = [
@@ -237,37 +456,59 @@ class World:
         ]
         for k, ((x, y), h) in enumerate(zip(POINTS, heights, strict=True)):
             at = R @ np.array([x, y, THICK / 2 - SUPPORT_R + h]) + p
-            out.append(f'{pad}<geom name="{n}/s{k}" class="support" pos="{_f(at)}"/>')
+            own = "" if rub is None else f' friction="{rub[k]:.6g} 0.005 0.0001" priority="1"'
+            out.append(f'{pad}<geom name="{n}/s{k}" class="support" pos="{_f(at)}"{own}/>')
         return out
 
     @staticmethod
     def _tool(tool: Tool, spring: float, mu: float) -> list[str]:
+        """도구는 세계에 바로 달린 몸이다. 밑동(팔이 보내는 자리)은 몸이 아니라 용수철의 쉬는 자리이고 `_set_base`가 옮긴다.
+
+        밑동을 mocap 몸으로 두고 도구를 그 자식으로 달면, 밑동이 가도 도구에는 빠르기가 생기지 않아 닿은 면과의 마찰이 0으로 풀린다
+        (12-24: 손가락이 블록을 11 N으로 물고도 끌지 못했다. 도구 끝과 끝면 사이의 옆 마찰도 같은 까닭으로 빠져 있었다)."""
         up = np.array([0.0, 0.0, 1.0])
         R = np.column_stack([tool.axis, np.cross(up, tool.axis), up])
         at = tool.face - tool.axis * (tool.gap + TIP)
         d = 2 * tool.damping * np.sqrt(spring * tool.mass)
-        ds = 2 * tool.damping * np.sqrt(tool.side_k * tool.mass)
-        return [
-            f'    <body name="base" mocap="true" pos="{_f(at)}" quat="{_f(quat(R))}">',
-            '      <body name="tip" gravcomp="1">',
-            f'        <joint name="flex" type="slide" axis="1 0 0" stiffness="{spring:.6g}" damping="{d:.6g}"'
-            f' limited="true" range="{-STOP:.6g} {STOP:.6g}"/>',
-            f'        <joint name="side" type="slide" axis="0 1 0" stiffness="{tool.side_k:.6g}" damping="{ds:.6g}"/>',
-            f'        <joint name="lift" type="slide" axis="0 0 1" stiffness="{tool.side_k:.6g}" damping="{ds:.6g}"/>',
-            f'        <inertial pos="0 0 0" mass="{tool.mass:.6g}" diaginertia="1e-6 1e-6 1e-6"/>',
-            f'        <geom name="tip" type="box" size="{_f((TIP, TIP, TIP))}" contype="0" conaffinity="{SKIN}"'
+        frame = f'pos="{_f(at)}" quat="{_f(quat(R))}" gravcomp="1"'
+        flex = (
+            f'      <joint name="flex" type="slide" axis="1 0 0" stiffness="{spring:.6g}" damping="{d:.6g}"'
+            f' limited="true" range="{-STOP:.6g} {STOP:.6g}"/>'
+        )
+        tip = [
+            f'      <inertial pos="0 0 0" mass="{tool.mass:.6g}" diaginertia="1e-6 1e-6 1e-6"/>',
+            f'      <geom name="tip" type="box" size="{_f((TIP, TIP, TIP))}" contype="0" conaffinity="{SKIN}"'
             f' friction="{mu:.6g} 0.005 0.0001" rgba="0.2 0.4 0.9 1"/>',
-            "      </body>",
-            "    </body>",
         ]
+
+        def slides(mass: float) -> list[str]:
+            ds = 2 * tool.damping * np.sqrt(tool.side_k * mass)
+            return [
+                f'      <joint name="{n}" type="slide" axis="{ax}" stiffness="{tool.side_k:.6g}" damping="{ds:.6g}"/>'
+                for n, ax in (("side", "0 1 0"), ("lift", "0 0 1"))
+            ]
+
+        if tool.give_k is not None:
+            dg = 2 * tool.damping * np.sqrt(tool.give_k * tool.arm_mass)
+            return [
+                f'    <body name="arm" {frame}>',
+                f'      <joint name="give" type="slide" axis="1 0 0" stiffness="{tool.give_k:.6g}" damping="{dg:.6g}"/>',
+                *slides(tool.arm_mass),
+                f'      <inertial pos="0 0 0" mass="{tool.arm_mass:.6g}" diaginertia="1e-5 1e-5 1e-5"/>',
+                '      <body name="tip" gravcomp="1">',
+                flex,
+                *tip,
+                "      </body>",
+                "    </body>",
+            ]
+        return [f'    <body name="tip" {frame}>', flex, *slides(tool.mass), *tip, "    </body>"]
 
     @staticmethod
     def _hand(hand: Hand) -> tuple[list[str], list[str]]:
         mass, finger = 0.35, 0.05
         inertia = 1.2e-3
         lines = [
-            f'    <body name="base" mocap="true" pos="{_f(hand.at)}" quat="{_f(quat(hand.R))}">',
-            '      <body name="palm" gravcomp="1">',
+            f'    <body name="palm" pos="{_f(hand.at)}" quat="{_f(quat(hand.R))}" gravcomp="1">',
         ]
         for a, ax, k in zip("xyz", ("1 0 0", "0 1 0", "0 0 1"), hand.k_move, strict=True):
             d = 2 * 0.7 * np.sqrt(k * (mass + 2 * finger))
@@ -297,7 +538,7 @@ class World:
                 f' contype="0" conaffinity="{SKIN}" friction="{hand.friction:.6g} 0.005 0.0001" rgba="0.1 0.1 0.12 1"/>',
                 "        </body>",
             ]
-        lines += ["      </body>", "    </body>"]
+        lines += ["    </body>"]
         kd = 2 * 0.7 * np.sqrt(hand.k_finger * finger)
         tail = ["  <actuator>"]
         for side in ("up", "down"):
@@ -313,6 +554,50 @@ class World:
         for _ in range(round(seconds / self.model.opt.timestep)):
             mujoco.mj_step(self.model, self.data)
 
+    def turn(self, deg: Iterable[float], dt: float) -> float:
+        """돌림판을 잰 각의 흐름대로 돌린다: deg는 dt초마다의 각(처음이 0) [도]. 돌린 각 [도]을 돌려준다.
+
+        판은 무거운 몸이라 얹힌 것이 밀어도 제 흐름대로 가고, 얹힌 블록은 닿은 면의 마찰로만 따라 돈다.
+        """
+        assert self.table is not None
+        m, d = self.model, self.data
+        j = m.joint("turn")
+        qa, da = int(j.qposadr[0]), int(j.dofadr[0])
+        rad = np.radians(np.asarray(list(deg), dtype=np.float64))
+        rate = np.gradient(rad, dt)
+        first = float(d.qpos[qa])
+        t = np.arange(round((len(rad) - 1) * dt / m.opt.timestep)) * m.opt.timestep
+        k = np.minimum((t / dt).astype(np.int64), len(rad) - 2)
+        u = t / dt - k
+        # 잰 점 사이는 3차로 잇는다 (각과 빠르기가 둘 다 이어진다)
+        angle = (
+            (2 * u**3 - 3 * u**2 + 1) * rad[k]
+            + (u**3 - 2 * u**2 + u) * dt * rate[k]
+            + (-2 * u**3 + 3 * u**2) * rad[k + 1]
+            + (u**3 - u**2) * dt * rate[k + 1]
+        )
+        speed = (
+            (6 * u**2 - 6 * u) * rad[k] / dt
+            + (3 * u**2 - 4 * u + 1) * rate[k]
+            + (-6 * u**2 + 6 * u) * rad[k + 1] / dt
+            + (3 * u**2 - 2 * u) * rate[k + 1]
+        )
+        for a, v in zip(angle, speed, strict=True):
+            d.qpos[qa], d.qvel[da] = first + a, v
+            mujoco.mj_step(m, d)
+        d.qpos[qa], d.qvel[da] = first + rad[-1], 0.0
+        return float(np.degrees(rad[-1]))
+
+    def hold(self, seconds: float) -> None:
+        """돌림판을 세워 둔 채 seconds만큼 기다린다."""
+        assert self.table is not None
+        j = self.model.joint("turn")
+        qa, da = int(j.qposadr[0]), int(j.dofadr[0])
+        still = float(self.data.qpos[qa])
+        for _ in range(round(seconds / self.model.opt.timestep)):
+            self.data.qpos[qa], self.data.qvel[da] = still, 0.0
+            mujoco.mj_step(self.model, self.data)
+
     def at(self, slot: Slot) -> F:
         """블록의 지금 자세 (4×4)."""
         b = self.ids[slot]
@@ -324,22 +609,47 @@ class World:
     def snapshot(self) -> dict[Slot, F]:
         return {s: self.at(s) for s in self.free}
 
+    def _set_base(self, to: F) -> None:
+        """밑동을 to에 둔다: 따라가는 관절의 용수철이 쉬는 자리를 옮긴다. 도구나 손은 그 용수철에 끌려 제 빠르기로 따라온다."""
+        u = self._frame.T @ (to - self._home)
+        for j, v in zip(self._lead, u, strict=True):
+            self.model.qpos_spring[self.model.jnt_qposadr[j]] = v
+        if self.tool is not None and self.tool.give_k is None:
+            # 휘는 관절의 멈춤턱도 밑동과 같이 간다
+            self.model.jnt_range[self._lead[0]] = (u[0] - STOP, u[0] + STOP)
+        self.where = np.array(to, dtype=np.float64)
+
     def move_base(self, to: F, speed: float) -> None:
         """도구나 손의 밑동을 지금 자리에서 to까지 speed로 곧게 보낸다."""
-        start = self.data.mocap_pos[0].copy()
+        start = self.where.copy()
         steps = max(1, round(float(np.linalg.norm(to - start)) / speed / self.model.opt.timestep))
         for k in range(1, steps + 1):
-            self.data.mocap_pos[0] = start + (to - start) * k / steps
+            self._set_base(start + (to - start) * k / steps)
             mujoco.mj_step(self.model, self.data)
+
+    def glide(self, to: F, seconds: float) -> None:
+        """도구나 손의 밑동을 지금 자리에서 to까지 seconds 동안 곧게 보낸다 (기록의 한 토막을 그대로 따라갈 때)."""
+        start = self.where.copy()
+        steps = max(1, round(seconds / self.model.opt.timestep))
+        for k in range(1, steps + 1):
+            self._set_base(start + (to - start) * k / steps)
+            mujoco.mj_step(self.model, self.data)
+
+    def bend(self, joint: str) -> float:
+        """밑동을 따라가는 관절(`side`, `lift`, `give`, `move/x` 들)이 밑동에서 벗어난 양 [m]."""
+        j = self.model.joint(joint)
+        return float(self.data.qpos[j.qposadr[0]] - self.model.qpos_spring[j.qposadr[0]])
 
     def push_to(self, depth: float, speed: float) -> None:
         """도구 밑동을 끝면에서 depth 깊이까지 (끝면 앞 gap에서 떠난다)."""
         assert self.tool is not None
-        self.move_base(self._home[0] + self.tool.axis * (self.tool.gap + depth), speed)
+        self.move_base(self._home + self.tool.axis * (self.tool.gap + depth), speed)
 
     @property
     def flex(self) -> float:
         """도구가 휜 양 [m] (밀면 +)."""
+        if self.tool is not None and self.tool.give_k is None:
+            return -self.bend("flex")
         return -float(self.data.joint("flex").qpos[0])
 
     def close_to(self, width: float, speed: float) -> None:
@@ -352,6 +662,20 @@ class World:
             self.data.ctrl[0] = (w - self.hand.opening) / 2
             self.data.ctrl[1] = -(w - self.hand.opening) / 2
             mujoco.mj_step(self.model, self.data)
+
+    def hand_hits(self, slack: float = 3e-4) -> list[Slot]:
+        """손이 지금 slack [m] 넘게 파고든 블록들. 손을 놓자마자 부르면 그 자리에 손이 들어갈 수 없다는 뜻이다.
+
+        얼려 둔 블록이나 책상이면 (0, 0)으로 적는다."""
+        own = {int(self.model.body(n).id) for n in ("palm", "up", "down")}
+        back = {b: s for s, b in self.ids.items()}
+        hit: set[Slot] = set()
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            a, b = int(self.model.geom_bodyid[c.geom1]), int(self.model.geom_bodyid[c.geom2])
+            if c.dist < -slack and (a in own) != (b in own):
+                hit.add(back.get(b if a in own else a, (0, 0)))
+        return sorted(hit)
 
     def load_on(self, slot: Slot) -> float:
         """바로 위층이 이 블록을 누르는 힘 [N]."""

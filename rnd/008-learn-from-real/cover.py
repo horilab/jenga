@@ -32,6 +32,21 @@ SPREADS: dict[str, tw.Spread] = {
     "flat-bumpy": replace(
         tw.Spread(), thickness_mm=(0.0, 0.04), bow_mm=0.05, twist_mm=0.05, rough_mm=0.02
     ),
+    # 판마다 다른 일이 일어나는 세상 (12-24 낮): 면마다 마찰이 다르고, 블록 셋이 다 틀어져 놓이고, 셋에 하나는 맞닿는다
+    "messy": replace(
+        tw.Spread(),
+        thickness_mm=(0.0, 0.12),
+        bow_mm=0.04,
+        twist_mm=0.04,
+        rough_mm=0.015,
+        yaw_all=True,
+        yaw_deg=0.4,
+        touch=0.3,
+        grip_block=(0.05, 0.4),
+        grip_point=0.1,
+    ),
+    # 실물 모양 블록의 탑 (`tower_world.draw_real`): 쌓인 꼴(틈, 어긋남, 틀어짐)만 여기서 온다. 실물 사진에서 뽑기 전이라 확인 필요
+    "real": replace(tw.Spread(), yaw_all=True),
 }
 
 

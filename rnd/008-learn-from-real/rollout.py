@@ -23,6 +23,7 @@ from typing import Any
 import cover
 import mujoco
 import numpy as np
+import replay as rp
 import tower_world as tw
 from numpy.typing import NDArray
 from tower_world import Slot
@@ -41,6 +42,48 @@ MOVING_MM_S = 10.0
 LAYERS = (5, 12)
 """미는 층: 4층 아래는 팔이 못 가고 맨 위층은 밀지 않는다"""
 MIX = ("base", "flat", "flat-bumpy")
+MESSY = "messy"
+"""이 흩기는 탑만이 아니라 판도 흩는다: 판 중의 탑(삐져나온 블록, 빈자리, 밀린 위층)을 비뚤게 미는 무른 팔로 민다"""
+REAL = "real"
+"""실물 블록 묶음을 설계 모양 그대로 쌓은 탑 (`tower_world.draw_real`)"""
+ARM_SIDE_K = 204.0
+"""팔의 옆 단단함 [N/m]: 손끝을 옆으로 1 N 밀면 4.9 mm 간다 (실물에서 잰 값)"""
+TILT_DEG = 1.0
+SIDE_K = (200.0, 3000.0)
+"""팔의 옆 단단함 [N/m]: 손끝을 옆으로 1 N 밀면 4.9 mm 가는 것(204)에서 지금까지 쓴 3000까지"""
+
+
+def disturb(
+    rng: np.random.Generator, t: tw.Tower, layer: int
+) -> tuple[dict[str, float], list[Slot]]:
+    """새로 쌓은 탑을 판 중의 탑으로 바꾼다. 미는 층은 그대로 둔다. 돌려주는 것은 적어 둘 값과 탑에서 치운 블록이다."""
+    note = {"out": 0.0, "gone": 0.0, "slid_mm": 0.0}
+    gone: list[Slot] = []
+    others = [m for m in range(1, 13) if m != layer]
+    for m in rng.choice(others, size=int(rng.integers(0, 4)), replace=False):
+        slot: Slot = (int(m), int(rng.choice((-1, 0, 1))))
+        if rng.random() < 0.5:
+            t.poses[slot] = tw.pose(0.6 + 0.1 * slot[1], 0.1 * slot[0], tw.THICK / 2, 0.0)
+            gone.append(slot)
+            note["gone"] += 1
+        else:
+            reach = float(rng.uniform(3.0, 40.0) * rng.choice((-1.0, 1.0)))
+            if slot[0] % 2:
+                rp.shift(t, [slot], x=reach)
+            else:
+                rp.shift(t, [slot], y=reach)
+            note["out"] += 1
+    if rng.random() < 0.4:
+        first = int(rng.integers(max(layer - 2, 2), 13))
+        angle, far = float(rng.uniform(0.0, 2 * np.pi)), float(rng.uniform(1.0, 5.0))
+        rp.shift(
+            t,
+            [s for s in rp.layers(t, first, 13) if s not in gone],
+            x=far * np.cos(angle),
+            y=far * np.sin(angle),
+        )
+        note["slid_mm"] = far
+    return note, gone
 
 
 def moving(w: tw.World, but: Slot) -> float:
@@ -72,24 +115,49 @@ def push_once(job: tuple[int, str]) -> dict[str, Any]:
     seed, mix = job
     rng = np.random.default_rng(seed)
     spread = mix if mix != "mix" else MIX[seed % len(MIX)]
-    t = tw.draw(rng, cover.SPREADS[spread])
+    messy = spread == MESSY
+    real = spread == REAL
+    t = tw.draw_real(rng, cover.SPREADS[spread]) if real else tw.draw(rng, cover.SPREADS[spread])
     layer = int(rng.integers(LAYERS[0], LAYERS[1] + 1))
     slot: Slot = (layer, int(rng.choice((-1, 0, 0, 1))))
     sign = float(rng.choice((-1.0, 1.0)))
     axis = sign * (np.array([1.0, 0.0, 0.0]) if layer % 2 else np.array([0.0, 1.0, 0.0]))
     gap_mm = float(np.clip(START_MM + rng.normal(0.0, 1.0), 0.5, 6.0))
     side_mm, up_mm = float(rng.normal(0.0, 0.7)), float(rng.normal(0.0, 0.7))
-    face = t.poses[slot][:3, 3] - axis * tw.LENGTH / 2
-    face = face + np.cross([0.0, 0.0, 1.0], axis) * side_mm * 1e-3
-    face[2] += up_mm * 1e-3
-    w = tw.World(
-        t,
-        frozen=[s for s in t.poses if s[0] <= layer - 3],
-        tool=tw.Tool(face=face, axis=axis, gap=gap_mm * 1e-3),
+    tilt_deg = float(np.clip(rng.normal(0.0, TILT_DEG), -3.0, 3.0)) if messy else 0.0
+    side_k = (
+        float(np.exp(rng.uniform(*np.log(SIDE_K))))
+        if messy
+        else (ARM_SIDE_K if real else tw.Tool.side_k)
     )
-    w.run(0.4)
+    note: dict[str, float] = {"out": 0.0, "gone": 0.0, "slid_mm": 0.0}
+    gone: list[Slot] = []
+    fresh = {s: T.copy() for s, T in t.poses.items()}
+    w: tw.World | None = None
+    for _ in range(5 if messy else 1):
+        if messy:
+            t.poses = {s: T.copy() for s, T in fresh.items()}
+            note, gone = disturb(rng, t, layer)
+        face = t.poses[slot][:3, 3] - axis * tw.LENGTH / 2
+        face = face + np.cross([0.0, 0.0, 1.0], axis) * side_mm * 1e-3
+        face[2] += up_mm * 1e-3
+        w = tw.World(
+            t,
+            frozen=[s for s in t.poses if s[0] <= layer - 3 or s in gone],
+            tool=tw.Tool(
+                face=face,
+                axis=tw.rotz(np.radians(tilt_deg)) @ axis,
+                gap=gap_mm * 1e-3,
+                side_k=side_k,
+            ),
+        )
+        w.run(0.6 if messy else 0.4)
+        # 판 중의 탑이 밀기도 전에 무너지면 다시 뽑는다
+        if not tw.fallen({s: t.poses[s] for s in w.free}, w.snapshot()):
+            break
+    assert w is not None
     start = w.snapshot()
-    weight = tw.MASS * tw.G * sum(1 for s in t.poses if s[0] > layer)
+    weight = tw.MASS * tw.G * sum(1 for s in t.poses if s[0] > layer and s not in gone)
     share = w.load_on(slot) / weight
     keep = mujoco.MjData(w.model)
 
@@ -114,8 +182,8 @@ def push_once(job: tuple[int, str]) -> dict[str, Any]:
         book[k] = poses(w)
         tip[k] = [
             w.flex * 1e3,
-            float(w.data.joint("side").qpos[0]) * 1e3,
-            float(w.data.joint("lift").qpos[0]) * 1e3,
+            w.bend("side") * 1e3,
+            w.bend("lift") * 1e3,
         ]
         down[k] = len(tw.fallen(start, w.snapshot(), slot))
         speed[k] = moving(w, slot)
@@ -149,6 +217,10 @@ def push_once(job: tuple[int, str]) -> dict[str, Any]:
             "spring": t.spring,
             "sigma_mm": t.extra["sigma_mm"],
             "end": end,
+            "tilt_deg": tilt_deg,
+            "side_k": side_k,
+            "grip_sigma": t.extra.get("grip_sigma", 0.0),
+            **note,
         },
     }
 

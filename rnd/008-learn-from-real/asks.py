@@ -1,0 +1,231 @@
+"""사용자가 말한 요구의 목록과, 요구마다 "됐는지"를 파일에서 보는 검사 (2026-12-24).
+
+글(문서, 메모리, 명세)에 적는 것으로는 지켜지지 않았다. 그래서 요구마다 검사를 하나 붙이고, 됨/안 됨은 이 프로그램이 모은 판·학습
+폴더·실행 id 같은 파일을 보고 정한다. 사람이나 Claude가 "됐다"고 적는 칸은 없다.
+
+    python asks.py            # 표를 찍고, build/008/asks.md와 안 된 것 목록 build/asks-open.txt를 쓴다
+
+안 된 것 목록은 차례마다 맨 앞에 뜬다 (`.claude/settings.local.json`의 UserPromptSubmit).
+새 요구는 `ASKS`에 한 줄(사용자 말 그대로)과 검사 하나로 넣는다. 프로그램으로 못 보는 요구는 `UNCHECKED`에 적어 둔다.
+"""
+
+import json
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+ROOT = next(p for p in HERE.parents if (p / "build" / "008").is_dir())
+B = ROOT / "build" / "008"
+MARK = "mlflow_run.txt"
+Found = tuple[bool, str]
+
+
+def metas(pattern: str) -> Iterator[dict[str, Any]]:
+    """모은 판 조각(part-*.npz)들의 시도마다 적힌 것. 견주는 판(extract-eval)은 모으기가 아니라 보지 않는다."""
+    for part in sorted(B.glob(pattern)):
+        if ".tmp" in part.name or "extract-eval" in part.as_posix():
+            continue
+        with np.load(part) as z:
+            yield from json.loads(str(z["meta"]))
+
+
+def summary(name: str) -> dict[str, Any] | None:
+    file = B / "extract-eval" / name / "summary.json"
+    return json.loads(file.read_text(encoding="utf-8")) if file.exists() else None
+
+
+def trainings() -> list[Path]:
+    """학습 결과가 든 폴더들: 값 망(fit.json + q.npz), SmolVLA(result.json + loss.jsonl), 밀기 교사(policy.npz + log.jsonl)."""
+    out = [f.parent for f in B.rglob("fit.json") if (f.parent / "q.npz").exists()]
+    out += [f.parent for f in B.rglob("loss.jsonl") if (f.parent / "result.json").exists()]
+    out += [f.parent for f in B.rglob("log.jsonl") if (f.parent / "policy.npz").exists()]
+    return sorted(set(out))
+
+
+def tracked() -> Found:
+    folders = trainings()
+    missing = [f for f in folders if not (f / MARK).exists()]
+    names = ", ".join(f.name for f in missing[:4])
+    return (
+        bool(folders) and not missing,
+        f"학습 폴더 {len(folders)}곳 가운데 MLflow 실행 id가 없는 곳 {len(missing)}"
+        + (f" ({names})" if missing else ""),
+    )
+
+
+def turntable() -> Found:
+    turned = sum(1 for m in metas("extract-*/**/part-*.npz") if m.get("quarters", 0) > 0)
+    fits = []
+    for file in B.glob("extract-fit/*/fit.json"):
+        note = json.loads(file.read_text(encoding="utf-8"))
+        if note.get("turned_tries", 0) > 0 and (file.parent / MARK).exists():
+            fits.append(f"{file.parent.name}({note['turned_tries']})")
+    return (
+        turned > 0 and bool(fits),
+        f"트윈에서 돌림판을 돌린 시도 {turned}개를 모음, 그 시도로 배운 값 망: {', '.join(fits) or '없음'}",
+    )
+
+
+def one_loop() -> Found:
+    mixed = []
+    for file in B.glob("vla-twin/hold-*/result.json"):
+        done = json.loads(file.read_text(encoding="utf-8"))
+        if done.get("learn_sim_steps", 0) > 0 and (file.parent / MARK).exists():
+            mixed.append(file.parent.name)
+    by_policy = 0
+    for file in B.glob("vla-twin/v*/*/meta.json"):
+        if json.loads(file.read_text(encoding="utf-8")).get("who") == "q":
+            by_policy += 1
+    return (
+        bool(mixed) and by_policy > 0,
+        f"값 망이 트윈에서 둔 밀기 {by_policy}개를 그림으로 써서 가르친 SmolVLA 학습 {len(mixed)}개"
+        + (f" ({', '.join(mixed[:3])})" if mixed else ""),
+    )
+
+
+def cycle() -> Found:
+    rounds = [f.parent.name for f in B.glob("extract-fit/*/fit.json") if summary(f.parent.name)]
+    file = B / "real-learned-runs.json"
+    real = len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
+    return (
+        len(rounds) >= 2 and real >= 1,
+        f"트윈 안에서 배우고 견준 바퀴 {len(rounds)} ({', '.join(sorted(rounds))}), 배운 정책이 실물에서 둔 판 {real}",
+    )
+
+
+def motion() -> Found:
+    runs = [f for f in B.glob("motion-*/**/" + MARK)]
+    return bool(runs), f"팔의 움직임을 배운 학습 {len(runs)}개"
+
+
+def stacking() -> Found:
+    n = sum(1 for _ in metas("stack-*/**/part-*.npz"))
+    return n > 0, f"쌓기를 배우는 환경에서 모은 시도 {n}개"
+
+
+def tools() -> Found:
+    n = sum(1 for m in metas("extract-*/**/part-*.npz") if "tool" in m)
+    return n > 0, f"도구를 골라 쓴 시도 {n}개"
+
+
+def vla_in_twin() -> Found:
+    steps = 0
+    for file in B.glob("vla-twin/v*/dataset.json"):
+        steps += int(json.loads(file.read_text(encoding="utf-8")).get("steps", 0))
+    acted = sum(1 for m in metas("extract-*/**/part-*.npz") if m.get("who") == "vla")
+    return (
+        steps > 0 and acted > 0,
+        f"트윈을 손목 카메라 그림으로 쓴 걸음 {steps}개, VLA가 트윈 안에서 직접 고른 시도 {acted}개",
+    )
+
+
+def better() -> Found:
+    fits = sorted(B.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for file in fits:
+        mine = summary(file.parent.name)
+        if not mine:
+            continue
+        rule = summary("rule-t" if "turns" in mine else "rule")
+        if not rule:
+            return False, f"{file.parent.name}을 견줄 규칙의 판이 같은 환경에 없다"
+        g, fell = mine["goal_games"], mine["fell_games"]
+        return (
+            g > rule["goal_games"] and fell <= rule["fell_games"],
+            f"트윈의 처음 보는 탑 {mine['games']}개: {file.parent.name}은 선 채 둘 넘게 뺀 판 {g}, 떨어져 끝난 판 {fell}"
+            f" / 규칙은 {rule['goal_games']}, {rule['fell_games']}",
+        )
+    return False, "견준 값 망이 없다"
+
+
+def real_goal() -> Found:
+    best = json.loads((HERE / "real_results.json").read_text(encoding="utf-8"))
+    top = max(best, key=lambda r: r["placed"])
+    return (
+        top["placed"] >= 2,
+        f"실물에서 가장 잘한 판: 탑 위에 놓은 블록 {top['placed']}개 ({top['date']}, {top['by']})",
+    )
+
+
+ASKS: list[tuple[str, str, Callable[[], Found]]] = [
+    (
+        "학습은 MLflow로 관리",
+        "뭔가 모델같은것도 마구잡이로 학습하는게 아니고 mlflow 환경같은데서 관리되고 있는거지? (12-24)",
+        tracked,
+    ),
+    ("돌림판", "이제는 돌림판도 있으니까 돌림판도 같이 넣어야 하는거 아냐? (12-24)", turntable),
+    (
+        "강화학습과 VLA가 한 고리",
+        "강화학습 … 과 vla 가 결합해서 스스로 배우고 학습하다가 … 점점 좋아지는 구조 (12-24)",
+        one_loop,
+    ),
+    (
+        "VLA와 카메라를 시뮬레이션 안에",
+        "vla 자체를 시뮬레이션 안에 넣는거지 … 그 카메라마저도 실물 카메라랑 비슷하게 시뮬레이션 안에 (12-24)",
+        vla_in_twin,
+    ),
+    (
+        "배우고 실물에서 해 보고 다시 배우는 순환",
+        "시뮬레이션 학습 → 실물 테스트 → 실패 데이터 수집 → 모델 개선 → 재학습 (12-24, 사용자가 붙인 평가)",
+        cycle,
+    ),
+    (
+        "배운 것이 규칙보다 나은지 성공률로",
+        "그 데이터를 시뮬레이션에 넣어 로봇이 스스로 배우게 하고, 성공률이 올랐는지로 잰다 (큰 방향 1)",
+        better,
+    ),
+    (
+        "로봇 움직임도 강화학습으로",
+        "로봇 덜덜덜 떨리는거 포함해서 로봇 움직임 그것도 … 강화학습이나 vla 로 잡아달라고 (12-24)",
+        motion,
+    ),
+    ("흩어진 블록으로 탑 쌓기", "흩어져 있는 블록에서 탑쌓기도 해야하잖아? (12-24)", stacking),
+    (
+        "거치대의 도구 골라 쓰기",
+        "도구1, 도구2, 도구3 등등등 vla 의 판단에 따라 … 이 도구를 써야 겠다 (12-24)",
+        tools,
+    ),
+    (
+        "실물 목표 시험 1",
+        "새 13층 탑에서 다섯 번 시도 안에 탑이 선 채 2개 이상을 탑 위에 놓기 (status의 목표 시험)",
+        real_goal,
+    ),
+]
+
+UNCHECKED = [
+    "실물 결과 숫자(6번 중 3번)에 시뮬레이션을 맞추지 않는다, 어떻게 끌려오는지를 셈으로 정해 넣지 않는다",
+    "보고는 정한 시각에, 하겠다고 하고 안 한 것을 맨 위에, 확인한 것만 쉬운 한국어로",
+    "실패마다 지엽적인 규칙을 더하지 않는다",
+]
+"""프로그램으로 못 보는 요구: 이 목록은 됨/안 됨을 내지 않는다"""
+
+
+def main() -> None:
+    rows, open_lines = [], []
+    for name, said, check in ASKS:
+        try:
+            ok, proof = check()
+        except Exception as e:
+            ok, proof = False, f"검사가 돌지 못함: {type(e).__name__}: {e}"
+        rows.append(f"| {name} | {'됨' if ok else '**안 됨**'} | {proof} | {said} |")
+        if not ok:
+            open_lines.append(f"- {name}: {proof}")
+    text = "\n".join(
+        [
+            "| 요구 | 됐나 | 프로그램이 파일에서 본 것 | 사용자 말 |",
+            "|---|---|---|---|",
+            *rows,
+            "",
+            "프로그램으로 못 보는 요구: " + " / ".join(UNCHECKED),
+        ]
+    )
+    print(text)
+    (B / "asks.md").write_text(text + "\n", encoding="utf-8")
+    (ROOT / "build" / "asks-open.txt").write_text("\n".join(open_lines) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

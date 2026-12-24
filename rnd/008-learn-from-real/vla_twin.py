@@ -1,0 +1,577 @@
+"""트윈의 판을 실물 손목 카메라 자리에서 그려 VLA 데이터로 쓴다 (갈래 008).
+
+VLA는 그림을 보고 움직임을 낸다. 트윈에서 배운 정책이 한 판을 그 그림으로 남기려면, 트윈 안의 카메라가 실물 카메라와 같은 자리에서
+같은 렌즈로 봐야 한다. 그 자리는 셈으로 정하지 않고 12-23 실물 판의 기록에서 뽑는다.
+
+- views: 실물 밀기 여섯의 걸음마다, 그때의 로봇 상태(링크 5 자세, 끝점)와 캘리브레이션 값(손-눈, 렌즈)으로 카메라가 밀대 끝에 견줘
+  어디에 있었는지를 뽑는다. 틀은 "밀대 틀"이다: 원점은 휘지 않은 밀대 끝, x는 밀대 축을 눕힌 쪽(수평), z는 위. 카메라는 팔에 붙어
+  밀대와 같이 가므로, 밀대가 블록에 비틀려 서도 이 틀에서는 그대로다. → `wrist_views.json`
+- check: 실물 걸음 하나를, 그때 로봇이 믿은 탑(장면 기록)과 이 카메라 자리로 그려 실물 사진 옆에 붙인다 (카메라 자리가 맞는지 본다).
+- dark: 실물 장들에서 늘 어두운 화소를 찾는다: 카메라와 같이 가는 까만 그리퍼다. 그림에 그대로 덮는다.
+- write: 빼기 환경 기록(`extract.py run`)의 밀기 구간을 걸음마다 그려 `vla_data.write_episode` 꼴로 쓴다.
+
+실물 사진에는 방이 찍혀 있다. 그림의 뒤 배경은 방을 흉내 내지 않고 판마다 다른 흐린 면으로 둔다 (실물과 트윈의 그림을 섞어 가르칠
+때 카메라 자리와 일의 꼴이 맞는 것이 겉모습보다 먼저다: Maddukuri 2025, sim-and-real co-training).
+
+    python vla_twin.py views --out <wrist_views.json>
+    python vla_twin.py dark --views <wrist_views.json> --out <폴더>
+    python vla_twin.py check --push run2-9 --step 10 --out <그림.png>
+    python vla_twin.py write <기록 폴더> --out <데이터셋 폴더> [--most 200]
+"""
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import vla_data as vd
+from numpy.typing import NDArray
+
+F = NDArray[np.float64]
+HERE = Path(__file__).parent
+VIEWS = HERE / "wrist_views.json"
+TIP_BELOW_TCP_M = 0.1145
+"""그리퍼 끝점에서 밀대 끝까지 (갈래 007 `push_tower.py`의 `TIP_BELOW_TCP_MM`)"""
+MODE = "1280x720@5+ir"
+SHAPE = (720, 1280)
+BLOCK = np.array([75.0, 25.0, 18.17]) * 1e-3
+TIP = 0.004
+"""밀대 끝 상자의 반 크기 (`tower_world.TIP`)"""
+
+
+# ---- 자세 ----
+
+
+def quat_matrix(q: Sequence[float]) -> F:
+    """(x, y, z, w) → 회전 행렬."""
+    x, y, z, w = q
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def pose_matrix(pose: dict[str, Any]) -> F:
+    """기록의 자세({xyz_mm, quat_xyzw}) → 4 × 4 [m]."""
+    T = np.eye(4)
+    T[:3, :3] = quat_matrix(pose["quat_xyzw"])
+    T[:3, 3] = np.asarray(pose["xyz_mm"], float) * 1e-3
+    return T
+
+
+def tool_frame(tip: F, way: F) -> F:
+    """밀대 틀: 원점은 밀대 끝, x는 밀대 축(way)을 눕힌 쪽, z는 위."""
+    x = np.array([way[0], way[1], 0.0])
+    x /= np.linalg.norm(x)
+    z = np.array([0.0, 0.0, 1.0])
+    T = np.eye(4)
+    T[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+    T[:3, 3] = tip
+    return T
+
+
+# ---- 실물 기록에서 카메라 자리 뽑기 ----
+
+
+def game_states(game: Path) -> tuple[F, list[dict[str, Any]], list[dict[str, Any]]]:
+    """판 기록의 로봇 상태: 시각 [ms], 그때의 컨트롤러 상태. 그리고 장면(탑 블록)들."""
+    from mcap.reader import make_reader
+
+    t, states, scenes = [], [], []
+    with open(game / "bus/bus.mcap", "rb") as f:
+        for _, ch, m in make_reader(f).iter_messages(
+            topics=["robot/horibot/state", "cell/scene/state"]
+        ):
+            d = json.loads(m.data)
+            if ch.topic == "cell/scene/state":
+                scenes.append({"t": d["t"], "objects": d["body"]["objects"]})
+                continue
+            c = d["body"].get("controller")
+            if c and c.get("links") and c.get("tcp"):
+                t.append(float(d["t"]))
+                states.append({"links": c["links"], "tcp": c["tcp"], "q_deg": c["q_deg"]})
+    return np.array(t), states, scenes
+
+
+def views(o: argparse.Namespace) -> None:
+    drive = json.loads(vd.DRIVE.read_text(encoding="utf-8"))["pushes"]
+    out: dict[str, Any] = {"mode": MODE, "pushes": []}
+    nth: dict[str, int] = {}
+    known: dict[str, Any] = {}
+    for p in drive:
+        game = vd.GAMES / p["game"]
+        if p["game"] not in known:
+            (file,) = (game / "calibration").glob("wrist-*.json")
+            values = json.loads(file.read_text(encoding="utf-8"))
+            values = values.get("values", values)
+            (lens,) = [
+                v["lens"] for v in values["lenses"] if v["mode"] == MODE and v["stream"] == "color"
+            ]
+            known[p["game"]] = (*game_states(game), vd.real_frames(game), values, lens)
+        t, states, scenes, frames, values, lens = known[p["game"]]
+        nth[p["game"]] = nth.get(p["game"], 0) + 1
+        name = f"{nth[p['game']]:02d}-{p['layer']:02d}{p['index']:+d}"
+        hand_eye = pose_matrix(values["hand_eye"])
+        link = int(values["mount"].rsplit("link", 1)[1])
+        rows = []
+        for s in p["steps"]:
+            shot = frames[f"tool/{name}/{s['k']:02d}"][-1]
+            at = float(shot["captured_ms"])
+            i = int(np.argmin(np.abs(t - at)))
+            st = states[i]
+            tcp = pose_matrix(st["tcp"])
+            tip = tcp[:3, 3] + tcp[:3, 2] * TIP_BELOW_TCP_M
+            cam = pose_matrix(st["links"][link - 1]) @ hand_eye
+            rows.append(
+                {
+                    "k": s["k"],
+                    "sent_mm": s["sent_mm"],
+                    "frame": shot["color"],
+                    "late_ms": float(t[i] - at),
+                    "tip": tip,
+                    "axis": tcp[:3, 2],
+                    "tcp": tcp,
+                    "cam": cam,
+                    "q_deg": st["q_deg"],
+                }
+            )
+        way = rows[-1]["tip"] - rows[0]["tip"]
+        steps = []
+        for r in rows:
+            P = tool_frame(r["tip"], r["axis"])
+            steps.append(
+                {
+                    "k": r["k"],
+                    "sent_mm": r["sent_mm"],
+                    "frame": r["frame"],
+                    "cam": (np.linalg.inv(P) @ r["cam"]).round(6).tolist(),
+                    "tool": (P[:3, :3].T @ r["tcp"][:3, :3]).round(6).tolist(),
+                    "cell": P.round(6).tolist(),
+                    "j6_deg": r["q_deg"][5],
+                }
+            )
+        scene = [s for s in scenes if s["t"] <= float(frames[f"tool/{name}/01"][-1]["captured_ms"])]
+        blocks = [
+            {"name": b["name"], "pose": pose_matrix(b["pose"]).round(6).tolist()}
+            for b in (scene[-1]["objects"] if scene else [])
+            if b["name"].startswith("jenga/탑/")
+        ]
+        tilt = np.degrees(
+            np.arccos(np.clip([r["axis"] @ (way / np.linalg.norm(way)) for r in rows], -1, 1))
+        )
+        late = max(abs(r["late_ms"]) for r in rows)
+        print(
+            f"{p['name']} ({p['layer']}층): 걸음 {len(rows)}, 상태와 장의 시각 차 최대 {late:.0f} ms,"
+            f" 밀대 축과 간 길의 각 {tilt.min():.1f} ~ {tilt.max():.1f}°, j6 {rows[0]['q_deg'][5]:.1f}°,"
+            f" 믿은 탑 블록 {len(blocks)}개"
+        )
+        out["pushes"].append(
+            {
+                "name": p["name"],
+                "game": p["game"],
+                "layer": p["layer"],
+                "index": p["index"],
+                "lens": {k: lens[k] for k in ("fx", "fy", "cx", "cy")},
+                "steps": steps,
+                "blocks": blocks,
+            }
+        )
+    Path(o.out).write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    print(f"→ {o.out}")
+
+
+# ---- 그리기 ----
+
+GROOVES_MM = (-7.5, -1.3, 4.2, 8.1)
+"""끝면의 까만 줄 네 개 (가운데에서 옆으로, 갈래 007이 12-23 실물 장에서 잰 자리)"""
+GROOVE_MM = (1.2, 7.6)
+"""까만 줄의 너비와 위아래 반 길이"""
+TOOL_PARTS_MM = (((8.0, 8.0, 45.0), 22.5), ((73.0, 8.0, 52.0), 71.0))
+"""밀대의 상자 둘: (크기, 끝에서 뒤로 가운데까지) (갈래 007 `tool_sight.tool_view`)"""
+
+
+def clip_near(poly: F, near: float) -> F:
+    """카메라 좌표의 다각형을 z >= near 쪽만 남긴다."""
+    out = []
+    for i in range(len(poly)):
+        a, b = poly[i], poly[(i + 1) % len(poly)]
+        if a[2] >= near:
+            out.append(a)
+        if (a[2] >= near) != (b[2] >= near):
+            out.append(a + (near - a[2]) / (b[2] - a[2]) * (b - a))
+    return np.array(out)
+
+
+class Canvas:
+    """깊이를 견줘 가며 면을 칠하는 그림판 (카메라는 z가 앞, x가 오른쪽, y가 아래)."""
+
+    def __init__(self, K: F, T_cam: F, back: NDArray[np.uint8]) -> None:
+        self.K, self.R, self.eye = K, T_cam[:3, :3], T_cam[:3, 3]
+        self.image = back.copy()
+        self.h, self.w = back.shape[:2]
+        self.depth = np.full((self.h, self.w), np.inf, np.float32)
+
+    def fill(self, corners: F, color: F, lift: float = 0.0) -> None:
+        """세계 좌표의 볼록 다각형 하나. lift만큼 카메라 쪽으로 당겨 깊이를 견준다 (면 위에 그리는 줄)."""
+        cam = (corners - self.eye) @ self.R
+        n = np.cross(cam[1] - cam[0], cam[2] - cam[0])
+        size = float(np.linalg.norm(n))
+        if size < 1e-12:
+            return
+        n /= size
+        d = float(n @ cam[0])
+        poly = clip_near(cam, 0.01)
+        if len(poly) < 3:
+            return
+        uv = poly @ self.K.T
+        uv = uv[:, :2] / uv[:, 2:]
+        x0, y0 = np.maximum(np.floor(uv.min(axis=0)).astype(int), 0)
+        x1 = min(int(np.ceil(uv[:, 0].max())) + 1, self.w)
+        y1 = min(int(np.ceil(uv[:, 1].max())) + 1, self.h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        at = np.rint((uv - (x0, y0)) * 16.0).astype(np.int32)
+        cv2.fillConvexPoly(mask, at, 255, cv2.LINE_8, 4)
+        rx = (np.arange(x0, x1) - self.K[0, 2]) / self.K[0, 0]
+        ry = (np.arange(y0, y1) - self.K[1, 2]) / self.K[1, 1]
+        along = n[0] * rx[None, :] + n[1] * ry[:, None] + n[2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = np.where(np.abs(along) > 1e-9, d / along, np.inf).astype(np.float32) - lift
+        seen = self.depth[y0:y1, x0:x1]
+        hit = (mask > 0) & (z > 0.0) & (z < seen)
+        seen[hit] = z[hit]
+        self.image[y0:y1, x0:x1][hit] = np.clip(color, 0, 255).astype(np.uint8)
+
+    def box(self, T: F, half: F, shade: Sequence[float], light: F, grooves: bool = False) -> None:
+        """상자 하나: 보이는 면마다 빛 쪽을 보는 만큼 밝게 칠한다. grooves면 긴 쪽 끝면에 까만 줄을 긋는다."""
+        for axis in range(3):
+            for s in (1.0, -1.0):
+                n = T[:3, axis] * s
+                c = T[:3, 3] + n * half[axis]
+                if float(n @ (c - self.eye)) >= 0.0:
+                    continue
+                a, b = (axis + 1) % 3, (axis + 2) % 3
+                ea, eb = T[:3, a] * half[a], T[:3, b] * half[b]
+                lit = 0.74 + 0.26 * max(float(n @ light), 0.0)
+                self.fill(
+                    np.array([c + ea + eb, c + ea - eb, c - ea - eb, c - ea + eb]),
+                    np.asarray(shade, float) * lit,
+                )
+                if grooves and axis == 0:
+                    wide, high = (v * 1e-3 for v in GROOVE_MM)
+                    for mm in GROOVES_MM:
+                        m = c + T[:3, 1] * s * mm * 1e-3
+                        u, v = T[:3, 1] * wide / 2, T[:3, 2] * high
+                        self.fill(
+                            np.array([m + u + v, m + u - v, m - u - v, m - u + v]),
+                            np.asarray(shade, float) * 0.22,
+                            lift=2e-4,
+                        )
+
+
+def look(rng: np.random.Generator) -> dict[str, Any]:
+    """판마다 뽑는 겉모습: 빛의 쪽과 세기, 블록과 뒤 배경의 밝기 (실물의 노출과 방이 날마다 다르다)."""
+    light = np.array([rng.normal(0, 0.35), rng.normal(0, 0.35), 1.0])
+    return {
+        "light": light / np.linalg.norm(light),
+        "gain": float(rng.uniform(0.82, 1.06)),
+        "block": np.array([238.0, 236.0, 230.0]) + rng.normal(0, 4.0, 3),
+        "back": float(rng.uniform(60.0, 170.0)) + rng.normal(0, 8.0, 3),
+        "seed": int(rng.integers(1 << 31)),
+    }
+
+
+def backdrop(style: dict[str, Any], shape: tuple[int, int]) -> NDArray[np.uint8]:
+    """뒤 배경: 방은 그리지 않는다. 밝기가 다른 네모 몇 개와 큰 얼룩이 있는 흐린 면이다 (판마다 다르게)."""
+    rng = np.random.default_rng(style["seed"])
+    h, w = shape
+    back = np.empty((h, w, 3), np.float32)
+    back[:] = style["back"]
+    for _ in range(int(rng.integers(3, 9))):
+        x0, y0 = int(rng.integers(0, w)), int(rng.integers(0, h))
+        x1, y1 = x0 + int(rng.integers(w // 12, w // 2)), y0 + int(rng.integers(h // 12, h // 2))
+        back[y0:y1, x0:x1] = float(rng.uniform(30.0, 215.0)) + rng.normal(0, 10.0, 3)
+    back = cv2.GaussianBlur(back, (0, 0), 6.0)
+    grey = cv2.resize(rng.normal(0.0, 1.0, (9, 16)), (w, h), interpolation=cv2.INTER_CUBIC)
+    return np.clip(back + 14.0 * grey[:, :, None], 0, 255).astype(np.uint8)
+
+
+def render(
+    blocks: Sequence[F],
+    K: F,
+    T_cam: F,
+    style: dict[str, Any],
+    tool: tuple[F, F] | None = None,
+    flex_m: float = 0.0,
+    dark: NDArray[np.bool_] | None = None,
+    shape: tuple[int, int] = SHAPE,
+    back: NDArray[np.uint8] | None = None,
+) -> NDArray[np.uint8]:
+    """블록들(자세 4 × 4)과 밀대(휘지 않은 끝의 자리, 방향 3 × 3: z가 미는 쪽)를 카메라 T_cam에서 본 RGB 그림. 밀대의 앞 막대는
+    휜 만큼(flex_m) 뒤로 물러나 있고, 틀은 팔에 붙어 그대로다. dark는 까만 그리퍼가 가리는 화소다."""
+    canvas = Canvas(K, T_cam, backdrop(style, shape) if back is None else back)
+    light, gain = style["light"], style["gain"]
+    for T in blocks:
+        canvas.box(T, BLOCK / 2, style["block"] * gain, light, grooves=True)
+    if tool is not None:
+        tip, R = tool
+        for (size, behind), back_m in zip(TOOL_PARTS_MM, (flex_m, 0.0), strict=True):
+            T = np.eye(4)
+            T[:3, :3] = R
+            T[:3, 3] = tip - R[:, 2] * (behind * 1e-3 + back_m)
+            canvas.box(T, np.asarray(size) / 2e3, np.array([242.0, 242.0, 240.0]) * gain, light)
+    out = canvas.image
+    if dark is not None:
+        rng = np.random.default_rng(style["seed"] + 1)
+        out[dark] = np.clip(rng.normal(14.0, 3.0, (int(dark.sum()), 3)), 0, 255).astype(np.uint8)
+    return out
+
+
+def edges(image: NDArray[np.uint8], blocks: Sequence[F], K: F, T_cam: F) -> NDArray[np.uint8]:
+    """사진 위에 블록의 모서리를 긋는다 (카메라 자리가 맞는지 눈으로 본다)."""
+    out = image.copy()
+    R, eye = T_cam[:3, :3], T_cam[:3, 3]
+    half = BLOCK / 2
+    signs = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
+    pairs = [(i, j) for i in range(8) for j in range(i + 1, 8) if np.sum(signs[i] != signs[j]) == 1]
+    for T in blocks:
+        cam = ((signs * half) @ T[:3, :3].T + T[:3, 3] - eye) @ R
+        if cam[:, 2].min() <= 0.02:
+            continue
+        uv = cam @ K.T
+        uv = uv[:, :2] / uv[:, 2:]
+        for i, j in pairs:
+            a, b = (tuple(int(v) for v in np.rint(uv[k] * 16)) for k in (i, j))
+            cv2.line(out, a, b, (255, 40, 40), 1, cv2.LINE_AA, 4)
+    return out
+
+
+def lens_matrix(lens: dict[str, float]) -> F:
+    return np.array([[lens["fx"], 0, lens["cx"]], [0, lens["fy"], lens["cy"]], [0, 0, 1.0]])
+
+
+def dark_of(folder: Path, layer: int) -> NDArray[np.bool_] | None:
+    """그 층을 밀 때 까만 그리퍼가 가리는 화소 (`dark`가 쓴 것). 없으면 None."""
+    file = folder / f"wrist_dark_{'odd' if layer % 2 else 'even'}.png"
+    if not file.exists():
+        return None
+    return np.asarray(cv2.imread(str(file), cv2.IMREAD_GRAYSCALE)) > 127
+
+
+def dark(o: argparse.Namespace) -> None:
+    """실물 장들에서 늘 어두운 화소를 찾는다. 팔이 홀수 층과 짝수 층을 손목을 뒤집어 밀어, 둘을 따로 낸다. 방의 어두운 곳이 섞이지 않게
+    왼쪽 가장자리에 붙은 가장 큰 덩어리만 남긴다."""
+    book = json.loads(Path(o.views).read_text(encoding="utf-8"))
+    for side, odd in (("even", 0), ("odd", 1)):
+        often: NDArray[np.float32] | None = None
+        n = 0
+        for p in book["pushes"]:
+            if p["layer"] % 2 != odd:
+                continue
+            for s in p["steps"]:
+                im = np.asarray(cv2.imread(str(vd.GAMES / p["game"] / "camera/wrist" / s["frame"])))
+                d = (im.max(axis=2) < 60).astype(np.float32)
+                often = d if often is None else often + d
+                n += 1
+        assert often is not None
+        mask = ((often / n) > 0.97).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+        best = max(range(1, count), key=lambda k: int(stats[k, cv2.CC_STAT_AREA]))
+        keep = (labels == best).astype(np.uint8) * 255
+        Path(o.out).mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(Path(o.out) / f"wrist_dark_{side}.png"), keep)
+        print(f"{side}: 장 {n}, 그리퍼가 가리는 화소 {float((keep > 0).mean()):.1%}")
+
+
+def check(o: argparse.Namespace) -> None:
+    """실물 걸음 하나: 실물 사진에 믿은 탑의 모서리를 긋고, 같은 자리에서 그린 그림을 옆에 붙인다."""
+    book = json.loads(Path(o.views).read_text(encoding="utf-8"))
+    (p,) = [q for q in book["pushes"] if q["name"] == o.push]
+    s = p["steps"][o.step]
+    K = lens_matrix(p["lens"])
+    P = np.array(s["cell"])
+    T_cam = P @ np.array(s["cam"])
+    blocks = [np.array(b["pose"]) for b in p["blocks"]]
+    photo = np.asarray(cv2.imread(str(vd.GAMES / p["game"] / "camera/wrist" / s["frame"])))
+    photo = np.asarray(cv2.cvtColor(photo, cv2.COLOR_BGR2RGB), np.uint8)
+    tool = (P[:3, 3], P[:3, :3] @ np.array(s["tool"]))
+    drawn = render(
+        blocks,
+        K,
+        T_cam,
+        look(np.random.default_rng(o.seed)),
+        tool,
+        dark=dark_of(Path(o.dark), p["layer"]),
+    )
+    both = np.concatenate([edges(photo, blocks, K, T_cam), drawn], axis=1)
+    both = cv2.resize(both, (both.shape[1] // 2, both.shape[0] // 2), interpolation=cv2.INTER_AREA)
+    cv2.imwrite(o.out, cv2.cvtColor(both, cv2.COLOR_RGB2BGR))
+    print(f"{o.push} 걸음 {s['k']} (보낸 깊이 {s['sent_mm']} mm) → {o.out}")
+
+
+# ---- 트윈 기록을 데이터셋으로 ----
+
+PUSH_MM = {0: 1.0, 1: 4.0}
+"""빼기 환경의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만(3)은 밀기를 끝낸다"""
+READ = (
+    "phase",
+    "sent",
+    "at",
+    "flex",
+    "block",
+    "above",
+    "beside",
+    "below",
+    "end_up",
+    "width",
+    "nudge",
+)
+
+
+def mat(pose: NDArray[Any]) -> F:
+    """(자리 3, 사원수 w x y z) → 4 × 4."""
+    w, x, y, z = (float(v) for v in pose[3:])
+    T = np.eye(4)
+    T[:3, :3] = quat_matrix((x, y, z, w))
+    T[:3, 3] = pose[:3]
+    return T
+
+
+def write(o: argparse.Namespace) -> None:
+    """기록의 시도마다 밀기 구간을 그려 쓴다. 그림은 걸음마다 그때의 블록 자세와 밀대 자리에서, 실물과 같은 카메라 자리로 그린다.
+    상태 숫자는 그 판에서 정책이 본 읽기(`reads`)다."""
+    book = json.loads(Path(o.views).read_text(encoding="utf-8"))
+    sides = {odd: [p for p in book["pushes"] if p["layer"] % 2 == odd] for odd in (0, 1)}
+    drive = json.loads(vd.DRIVE.read_text(encoding="utf-8"))["pushes"]
+    base = [
+        (np.array([s["sent_mm"] for s in p["steps"]]), np.array([s["base_mm"] for s in p["steps"]]))
+        for p in drive
+    ]
+    out = Path(o.out)
+    rng = np.random.default_rng(o.seed)
+    r = READ.index
+    done = steps = skipped = 0
+    for part in sorted(q for q in Path(o.data).rglob("part-*.npz") if ".tmp" not in q.name):
+        with np.load(part) as z:
+            if "reads" not in z or z["reads"].shape[0] != z["rows"].shape[0]:
+                skipped += 1
+                continue
+            rows, reads, poses, hands, first = (
+                z[k] for k in ("rows", "reads", "poses", "hands", "first")
+            )
+            meta = json.loads(str(z["meta"]))
+            cols = json.loads(str(z["cols"]))
+        c = cols.index
+        for i, m in enumerate(meta):
+            if o.most and done >= o.most:
+                break
+            a, b = int(first[i]), int(first[i + 1])
+            push = [t for t in range(a, b) if rows[t, c("phase")] == 0.0]
+            # 걸음 t에서 고른 손짓은 다음 줄에 적혀 있다
+            acts = [int(rows[t + 1, c("action")]) if t + 1 < b else None for t in push]
+            if acts and acts[-1] is None:
+                push, acts = push[:-1], acts[:-1]
+            if len(push) < 2:
+                continue
+            view = sides[m["layer"] % 2][int(rng.integers(len(sides[m["layer"] % 2])))]
+            cam, tool_R = np.array(view["steps"][0]["cam"]), np.array(view["steps"][0]["tool"])
+            K = lens_matrix(view["lens"])
+            style = look(rng)
+            back = backdrop(style, SHAPE)
+            shade = dark_of(Path(o.dark), m["layer"])
+            real_sent, real_base = base[int(rng.integers(len(base)))]
+            pictures, states, moves = [], [], []
+            for t, act in zip(push, acts, strict=True):
+                tip = mat(hands[t])
+                flex_m = float(rows[t, c("flex")]) * 1e-3
+                A = tool_frame(tip[:3, 3] + tip[:3, 0] * (TIP + flex_m), tip[:3, 0])
+                blocks = [mat(q) for q in poses[t] if np.abs(q[3:]).sum() > 0.5]
+                image = render(
+                    blocks,
+                    K,
+                    A @ cam,
+                    style,
+                    (A[:3, 3], A[:3, :3] @ tool_R),
+                    flex_m,
+                    shade,
+                    back=back,
+                )
+                pictures.append(cv2.resize(image, vd.SIZE, interpolation=cv2.INTER_AREA))
+                read = reads[t]
+                states.append(
+                    [
+                        *(
+                            None if np.isnan(read[r(k)]) else float(read[r(k)])
+                            for k in ("at", "flex", "block", "above", "beside")
+                        ),
+                        float(np.interp(read[r("sent")], real_sent, real_base)),
+                        None if np.isnan(read[r("below")]) else float(read[r("below")]),
+                        m["layer"],
+                        m["place"],
+                    ]
+                )
+                moves.append((PUSH_MM[act], 0) if act in PUSH_MM else (0, 1))
+            name = f"{part.parent.name}-{m['seed']}-{m['attempt']}"
+            vd.write_episode(
+                out / name,
+                {"wrist": pictures},
+                states,
+                moves,
+                vd.task_of(m["layer"], m["place"]),
+                {
+                    "source": "sim",
+                    "end": m["result"],
+                    "who": part.parent.name,
+                    "world": m["world"],
+                    "view": view["name"],
+                    "stopped": {2: "grip", 3: "leave"}.get(acts[-1] or 0, "pushing"),
+                    "block_mm": m["block_mm"],
+                },
+            )
+            done += 1
+            steps += len(push)
+        if o.most and done >= o.most:
+            break
+    index = vd.write_index(out)
+    print(
+        f"밀기 {done}, 걸음 {steps} (읽기가 없어 건너뛴 조각 {skipped}) → {out} (모두 {index['steps']}걸음)"
+    )
+
+
+def main() -> None:
+    a = argparse.ArgumentParser()
+    sub = a.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("views")
+    v.add_argument("--out", default=str(VIEWS))
+    d = sub.add_parser("dark")
+    d.add_argument("--views", default=str(VIEWS))
+    d.add_argument("--out", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("--views", default=str(VIEWS))
+    c.add_argument("--dark", default=str(HERE))
+    c.add_argument("--push", default="run2-9")
+    c.add_argument("--step", type=int, default=10)
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--out", required=True)
+    w = sub.add_parser("write")
+    w.add_argument("data")
+    w.add_argument("--views", default=str(VIEWS))
+    w.add_argument("--dark", default=str(HERE))
+    w.add_argument("--out", required=True)
+    w.add_argument("--most", type=int, default=0, help="쓸 밀기 수 (0이면 모두)")
+    w.add_argument("--seed", type=int, default=0)
+    o = a.parse_args()
+    {"views": views, "dark": dark, "check": check, "write": write}[o.cmd](o)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

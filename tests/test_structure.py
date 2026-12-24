@@ -348,3 +348,34 @@ def test_the_base_screen_parts_do_not_know_jenga() -> None:
     assert not found, (
         f"{WEB_BASE}/package.json: {sorted(found)}. 바탕 화면 조각은 젠가 화면을 모른다 (경계 6)"
     )
+
+
+# 갈래 폴더(rnd/)의 학습 코드는 끝날 때 스스로 실험 기록(NAS의 MLflow, 0008의 1)에 올린다. 따로 부르는 걸음으로 두면
+# 빠진다 (2026-12-24: 값 망과 SmolVLA 학습 여덟이 기록 없이 돌았다). 학습하는 파일은 기울기로 가중치를 고치는
+# 파일(`.backward()`)과 바탕의 학습 고리(`rl.train`)를 부르는 파일이다.
+TRAINING_CALLS = {"backward", "rl.train"}
+TRACKING_CALLS = {"log_training", "track.after_training"}
+
+
+def _calls(path: Path) -> set[str]:
+    """파일이 부르는 것들의 이름: `f()`는 f, `a.f()`는 f와 a.f."""
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            names.add(node.func.id)
+        elif isinstance(node.func, ast.Attribute):
+            names.add(node.func.attr)
+            if isinstance(node.func.value, ast.Name):
+                names.add(f"{node.func.value.id}.{node.func.attr}")
+    return names
+
+
+def test_branch_training_code_logs_to_the_experiment_tracker() -> None:
+    silent = [
+        path.relative_to(ROOT).as_posix()
+        for path in sorted((ROOT / "rnd").glob("*/*.py"))
+        if (calls := _calls(path)) & TRAINING_CALLS and not calls & TRACKING_CALLS
+    ]
+    assert not silent, f"학습하고도 실험 기록에 올리지 않는 갈래 코드: {silent}"

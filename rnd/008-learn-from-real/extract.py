@@ -1,0 +1,1108 @@
+"""블록 하나를 빼는 판을 물리에서 걸음마다 고르며 돈다 (갈래 008): 밀기 → 반대쪽 끝을 물기 → 당기기 → 놓기.
+
+`rollout.py`의 책은 밀기만 담고 "더 밀기 / 그만"만 고른다. 12-23 실물에서 탑이 무너진 것은 민 뒤에 물고 당길 때였다. 여기서는 한
+시도가 그 끝까지 가고, 걸음마다 아홉 손짓 가운데 하나를 고른다:
+
+    밀기 단계    1 mm 밀기, 4 mm 밀기, 물러 가기(블록이 `GRIP_FROM_MM` 넘게 나왔을 때), 그만두기
+    당기기 단계  3 mm 당기기(그대로 / 0.5 mm 낮추며 / 0.5 mm 높이며), 8 mm 당기기, 놓고 물러나기
+
+판 하나는 탑 하나에서 시도 `TRIES`번이다. 뺀 블록은 치우고, 그만두거나 놓은 블록은 삐져나온 채 남는다: 다음 시도는 그 탑에서 한다.
+다른 블록이 하나라도 떨어지면 판이 끝난다 (젠가에서 진 것이다). 뺀 블록을 탑 위에 놓는 것은 아직 없다 (확인 필요).
+
+팔의 틀림은 지어내지 않고 12-23 실물 기록에서 뽑은 것(`arm_traces.json`)을 다시 쓴다: 밀기는 걸음마다 보낸 자리와 간 자리의 차와
+옆·위로 흐른 양, 당기기는 손끝이 곧은 길에서 벗어난 양이다. 손 높이의 틀림, 무는 자리, 무는 폭은 재지 않은 값이라 넓게 흩는다
+(확인 필요).
+
+적는 것은 참값이다 (걸음마다 블록 39개의 자세와 도구·손의 자세까지: 손목 카메라 그림을 그릴 때 쓴다). 정책이 보는 읽기의 잡음은
+배우는 쪽에서 섞는다. 손짓을 고르는 쪽은 `Chooser`이고, 처음에는 폭을 넓게 흩은 버릇(`Habit`)들이 고른다.
+
+    python extract.py traces <길 파일> --out arm_traces.json      # 실물 기록에서 팔의 틀림을 뽑는다
+    python extract.py run --seeds 10 --jobs 10 --out <폴더>
+    python extract.py show <폴더>
+"""
+
+import argparse
+import ctypes
+import json
+import sys
+import time
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import numpy as np
+import relive as rl
+import senses as sn
+import tower_world as tw
+from numpy.typing import NDArray
+from tower_world import F, Slot
+
+HERE = Path(__file__).parent
+ORDER: list[Slot] = [(layer, i) for layer in range(1, 14) for i in (-1, 0, 1)]
+"""자세를 적는 차례 (39칸). 치운 블록의 칸은 0이다"""
+
+PUSH1, PUSH4, GRIP, LEAVE, PULL, PULL_DOWN, PULL_UP, PULL_FAR, RELEASE = range(9)
+ACTIONS = (
+    "1 mm 밀기",
+    "4 mm 밀기",
+    "물기",
+    "그만두기",
+    "당기기",
+    "낮추며 당기기",
+    "높이며 당기기",
+    "멀리 당기기",
+    "놓기",
+)
+PUSHING, PULLING, LOOKING = sn.PUSHING, sn.PULLING, sn.LOOKING
+
+TRIES = 3
+LAYERS = (5, 12)
+"""미는 층: 4층 아래는 팔이 못 가고 맨 위층은 밀지 않는다 (rollout.py와 같다)"""
+START_MM = sn.START_MM
+"""도구는 믿는 끝면의 이만큼 앞에서 떠난다 (갈래 007의 `CLOSE_MM`)"""
+SENT_MOST_MM = 43.0
+"""밀기로 보내는 가장 먼 자리: 믿는 끝면에서 40 mm 깊이"""
+GRIP_FROM_MM = 16.0
+"""블록이 이만큼 넘게 나와야 문다: 손가락(끝에서 9.5 mm에 폭 13 mm)이 탑 밖에 있을 자리"""
+PUSH_SPEED, PULL_SPEED = 0.003, 0.007
+"""밀기는 갈래 007의 걸음, 당기기는 12-23 실물 당기기 셋의 빠르기 (6.6 ~ 7.2 mm/s)"""
+PULL_MM, FAR_MM, NUDGE_MM = 3.0, 8.0, 0.5
+NUDGE_MOST_MM = 2.0
+"""당기며 낮추거나 높인 양의 합은 이 안에 둔다: 12-23 실물에서 손이 뜬 양이 0.3 ~ 2.6 mm였다"""
+FREE_MM = 70.0
+"""블록이 처음 자리에서 이만큼 나가면 다 나온 것이다 (길이 75 mm). 거기서 든 채 더 빼고 들어 올린다"""
+AWAY_MM = (20.0, 30.0)
+AWAY_SPEED = 0.02
+BITE_MM, PAST_MM, TOWARD_DEG, OPEN_MM = 9.5, 3.0, 10.0, 30.0
+"""손이 무는 자리 (chain.py와 같다: 12-23 실물 손끝 자세)"""
+CLOSE_SPEED = 0.0044
+"""손가락 사이가 좁아지는 빠르기 [m/s]: 실물은 30 mm에서 16 ~ 17 mm까지 3.0 ~ 3.5초"""
+WIDTH_MM = (16.0, 17.2)
+"""다 오므린 폭: 실물 셋은 16.03, 16.18, 17.14"""
+LOST_MM = 12.0
+"""손이 간 만큼 블록이 못 따라와 이만큼 벌어지면 놓친 것이다"""
+MOST_DECISIONS = 80
+SETTLE_LEAST_S, SETTLE_MOST_S, QUIET = 0.1, 0.6, 1e-3
+"""걸음 뒤에 서기를 기다리는 시간과, 섰다고 보는 빠르기 [m/s, rad/s]. 실물은 걸음 사이가 2 ~ 3초다"""
+MOVING_MM_S = 10.0
+REST_S = 0.5
+TURN_REST_S = 0.5
+"""돌림판이 선 뒤 기다리는 시간 [s]"""
+AXIS_OFF_MM = 2.0
+"""돌림판 축이 탑 가운데에서 벗어난 양의 흩어짐 [mm] (확인 필요: 재지 않았다. 탑은 판의 기준 벽 둘에 대고 쌓는다)"""
+CLEAN_MM = 5.0
+"""빼냈을 때 다른 블록이 이보다 덜 움직였으면 깨끗이 빼낸 것이다 (push_env.py와 같다)"""
+WORLD_MIX: tuple[tuple[str, float], ...] = (
+    ("ends-grip", 0.30),
+    ("slope", 0.25),
+    ("wedge", 0.20),
+    ("shape", 0.10),
+    ("grip", 0.05),
+    ("ends-grip-deep", 0.10),
+)
+"""탑 세계를 섞는 몫 (`relive.WORLDS`). 어느 것이 실물인지 모른다: 재지 않은 것을 하나로 정하지 않고 다 겪게 한다"""
+
+COLS = (
+    "phase",
+    "action",
+    "mask",
+    "sent",
+    "went",
+    "flex",
+    "tool_side",
+    "tool_lift",
+    "block",
+    "end_up",
+    "tilt",
+    "above",
+    "over",
+    "beside",
+    "below",
+    "most",
+    "moved5",
+    "down",
+    "width",
+    "hand_up",
+    "slip",
+    "nudge",
+    "speed",
+)
+"""걸음마다 적는 참값. sent는 보낸 양(밀기는 떠난 자리에서, 당기기는 문 자리에서) [mm], went는 밑동이 실제로 간 양, block은 블록이
+시도를 시작한 자리에서 미는 쪽으로 간 양, end_up은 나오는 끝이 들린 양, above는 위층들 가운데 가장 많이 간 층의 가운데 값, over는
+위 블록 전체의 가운데 값, beside는 같은 층에서 가장 많이 간 블록, below는 바로 아래층의 가운데 값, most는 다른 블록 가운데 가장 많이
+움직인 거리, moved5는 5 mm 넘게 움직인 블록 수, down은 떨어진 블록 수, slip은 문 뒤로 손이 간 양 − 블록이 간 양, nudge는 당기며
+낮추거나 높인 양의 합, speed는 걸음 뒤에 가장 빠른 다른 블록 [mm/s]"""
+
+
+# ---- 실물 팔의 틀림 ----
+
+
+@dataclass(frozen=True)
+class Traces:
+    """12-23 실물 기록에서 뽑은 팔의 틀림 [mm]. push는 밀기마다 걸음 차례의 (간 양 − 보낸 양, 옆, 위), pull은 당기기마다 당긴
+    거리 1 mm마다의 (옆, 위)다. 모두 그 토막의 처음에 견준 값이다."""
+
+    push: list[dict[str, list[float]]]
+    pull: list[dict[str, list[float]]]
+    turn: list[dict[str, Any]]
+    """12-23 밤 실물 돌림판(13층 탑을 얹음)이 90° 돌 때 서보가 읽은 각의 흐름 (`turn_traces.json`: dt_s마다 deg)"""
+
+    @staticmethod
+    def load(path: Path = HERE / "arm_traces.json") -> "Traces":
+        book = json.loads(path.read_text(encoding="utf-8"))
+        turn = json.loads(path.with_name("turn_traces.json").read_text(encoding="utf-8"))["turns"]
+        return Traces(book["push"], book["pull"], turn)
+
+
+class Arm:
+    """이 시도에서 팔이 보낸 자리에서 벗어나는 양. 실물 기록의 토막을 골라 크기를 흩고 옆·위는 방향도 뒤집어 쓴다."""
+
+    def __init__(self, rng: np.random.Generator, traces: Traces) -> None:
+        self._push: dict[str, tuple[F, int]] = {}
+        for key in ("err", "side", "up"):
+            src = np.asarray(traces.push[int(rng.integers(len(traces.push)))][key])
+            scale = float(rng.uniform(0.6, 1.4))
+            if key != "err":
+                scale *= float(rng.choice((-1.0, 1.0)))
+            self._push[key] = (src * scale, int(rng.integers(len(src))))
+        self._pull: dict[str, F] = {}
+        for key in ("side", "up"):
+            src = np.asarray(traces.pull[int(rng.integers(len(traces.pull)))][key])
+            scale = float(rng.uniform(0.3, 1.3))
+            if key == "side":
+                scale *= float(rng.choice((-1.0, 1.0)))
+            self._pull[key] = src * scale
+
+    def push(self, k: int) -> tuple[float, float, float]:
+        """밀기의 k째 걸음에서 (미는 쪽, 옆, 위)로 벗어난 양 [mm]. 토막이 끝나면 되짚어 간다."""
+        out = []
+        for key in ("err", "side", "up"):
+            src, first = self._push[key]
+            span = max(1, 2 * (len(src) - 1))
+
+            def at(i: int, src: F = src, span: int = span) -> float:
+                j = i % span
+                return float(src[j if j < len(src) else span - j])
+
+            out.append(at(first + k) - at(first))
+        return out[0], out[1], out[2]
+
+    def pull(self, mm: float) -> tuple[float, float]:
+        """문 자리에서 mm만큼 당겼을 때 (옆, 위)로 벗어난 양 [mm]. 토막을 넘으면 마지막 값에 머문다."""
+        side, up = self._pull["side"], self._pull["up"]
+        return (
+            float(np.interp(mm, np.arange(len(side)), side)),
+            float(np.interp(mm, np.arange(len(up)), up)),
+        )
+
+
+# ---- 시도 하나 ----
+
+
+def carry(t: tw.Tower, w: tw.World) -> None:
+    """물리의 블록 자세를 탑에 옮긴다: 다음 단계가 여기서 시작한다 (chain.py와 같다)."""
+    for s, T in w.snapshot().items():
+        t.poses[s] = T
+
+
+def take(t: tw.Tower, slot: Slot) -> None:
+    """빼낸 블록을 탑에서 치운다."""
+    for book in (t.poses, t.thick, t.top, t.ends):
+        book.pop(slot, None)
+
+
+def flat(v: F) -> F:
+    out = np.array([v[0], v[1], 0.0])
+    return out / float(np.linalg.norm(out))
+
+
+class Attempt:
+    """탑 t에서 slot 블록을 sign 쪽으로 밀어 빼는 시도 하나. `step`으로 손짓을 하나씩 한다."""
+
+    def __init__(
+        self,
+        t: tw.Tower,
+        slot: Slot,
+        sign: float,
+        rng: np.random.Generator,
+        world: str,
+        traces: Traces,
+        axis: tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        self.t, self.slot, self.rng, self.world = t, slot, rng, world
+        self.traces, self.table = traces, tw.Table(axis=axis)
+        """탑은 돌림판 위에 선다. 팔은 한쪽에서만 일하고, 민 뒤에 판을 돌려 블록이 나온 쪽을 팔 앞으로 가져온다"""
+        _, self.contact_s, below = rl.WORLDS[world]
+        self.layer = slot[0]
+        self.frozen = [s for s in t.poses if s[0] < self.layer - below]
+        self.arm = Arm(rng, traces)
+        self.up = np.array([0.0, 0.0, 1.0])
+        a = np.array([1.0, 0.0, 0.0]) if self.layer % 2 else np.array([0.0, 1.0, 0.0])
+        T = t.poses[slot]
+        self.u = sign * flat(T[:3, 0] * np.sign(T[:3, 0] @ a))
+        """미는 쪽 = 블록이 나오는 쪽 (블록의 길이 축)"""
+        # 재지 않은 값들 (확인 필요): 믿는 끝면의 틀림, 도구가 옆·위로 비낀 양, 틀어진 각
+        self.hidden: dict[str, float] = {
+            "gap_mm": float(np.clip(START_MM + rng.normal(0.0, 1.0), 0.5, 6.0)),
+            "off_side_mm": float(rng.normal(0.0, 1.0)),
+            "off_up_mm": float(rng.normal(0.0, 0.4)),
+            "twist_deg": float(rng.normal(0.0, 1.0) if rng.random() < 0.6 else rng.uniform(-8, 8)),
+            "high_mm": float(
+                rng.normal(0.0, 0.35) if rng.random() < 0.85 else rng.uniform(-1, 2.6)
+            ),
+            "width_mm": float(rng.uniform(*WIDTH_MM)),
+            "side": float(rng.choice((-1.0, 1.0))),
+            "bite_mm": float(BITE_MM + rng.normal(0.0, 1.0)),
+            "past_mm": float(PAST_MM + rng.normal(0.0, 1.0)),
+            "toward_deg": float(TOWARD_DEG + rng.normal(0.0, 2.0)),
+            "palm": float(np.exp(rng.uniform(0.0, np.log(3.75)))),
+        }
+        h = self.hidden
+        self.axis = tw.rotz(np.radians(h["twist_deg"])) @ self.u
+        left = np.cross(self.up, self.axis)
+        face = T[:3, 3] - self.u * tw.LENGTH / 2
+        face = face + (left * h["off_side_mm"] + self.up * h["off_up_mm"]) * 1e-3
+        self.w = tw.World(
+            t,
+            frozen=self.frozen,
+            tool=tw.Tool(
+                face=face,
+                axis=self.axis,
+                gap=h["gap_mm"] * 1e-3,
+                side_k=rl.ARMS["side"][1],
+                damping=rl.ARMS["side"][2],
+            ),
+            contact_s=self.contact_s,
+        )
+        self.home = self.w.where.copy()
+        before = {s: t.poses[s].copy() for s in self.w.free}
+        self.w.run(rl.SETTLE_S)
+        self.start = self.w.snapshot()
+        weight = tw.MASS * tw.G * max(1, sum(1 for s in t.poses if s[0] > self.layer))
+        self.share = self.w.load_on(slot) / weight
+        """위 탑의 무게 가운데 이 블록이 지는 몫 (참값: 정책은 모른다)"""
+        self.phase, self.k, self.sent, self.went = PUSHING, 0, 0.0, 0.0
+        self.pushes = 0
+        self.nudge, self.grip_at, self.out, self.grip_side = 0.0, np.zeros(3), self.u, np.zeros(3)
+        self.at_grip: dict[str, float] = {}
+        self.over_at_grip, self.clear, self.approach = 0.0, 0.0, np.zeros(3)
+        self.blocked: list[list[int]] = []
+        self.block_down, self.unstable = False, False
+        self.done, self.result = False, ""
+        self.rows: list[list[float]] = []
+        self.senses = sn.Senses(np.random.default_rng(int(rng.integers(2**62))))
+        self.reads: list[F] = []
+        """걸음마다 로봇이 읽은 숫자 (`senses.READ`): 참값에 실물만큼의 잡음을 섞은 것이다"""
+        self.poses: list[NDArray[np.float32]] = []
+        self.hands: list[NDArray[np.float32]] = []
+        self.speed = 0.0
+        self.quarters, self.turned = 0, 0.0
+        """돌림판을 90°씩 돌린 횟수와 돈 각의 합 [도]"""
+        self.turn_pick = [int(rng.integers(len(traces.turn))) for _ in range(2)]
+        self._note(-1)
+        if tw.fallen(before, self.start):
+            # 밀기도 전에 블록이 떨어졌다: 앞 시도가 남긴 탑이 서 있지 못한 것이다
+            self.unstable = True
+            self._finish("fell")
+
+    # ---- 고를 수 있는 손짓 ----
+
+    def mask(self) -> NDArray[np.bool_]:
+        m = np.zeros(len(ACTIONS), dtype=np.bool_)
+        if self.done:
+            return m
+        if self.phase == PUSHING:
+            m[PUSH1] = self.sent + 1.0 <= SENT_MOST_MM
+            m[PUSH4] = self.sent + 4.0 <= SENT_MOST_MM
+            m[GRIP] = self.value("block") >= GRIP_FROM_MM
+            m[LEAVE] = True
+        elif self.phase == LOOKING:
+            m[[GRIP, LEAVE]] = True
+        else:
+            m[[PULL, PULL_FAR, RELEASE]] = True
+            m[PULL_DOWN] = self.nudge - NUDGE_MM >= -NUDGE_MOST_MM
+            m[PULL_UP] = self.nudge + NUDGE_MM <= NUDGE_MOST_MM
+        return m
+
+    def value(self, col: str) -> float:
+        return self.rows[-1][COLS.index(col)]
+
+    # ---- 손짓 ----
+
+    def step(self, action: int) -> None:
+        assert not self.done and self.mask()[action], (action, self.phase)
+        self.k += 1
+        if action in (PUSH1, PUSH4):
+            self._push(1.0 if action == PUSH1 else 4.0)
+        elif action == GRIP:
+            # 밀다가 고르면 판을 90° 돌려 옆에서 보고, 본 뒤에 또 고르면 마저 돌려 문다
+            self._look() if self.phase == PUSHING else self._grip()
+        elif action == LEAVE:
+            self.w.run(REST_S)
+            self._finish("left")
+        elif action == RELEASE:
+            self._release()
+        else:
+            dz = {PULL: 0.0, PULL_FAR: 0.0, PULL_DOWN: -NUDGE_MM, PULL_UP: NUDGE_MM}[action]
+            self._pull(FAR_MM if action == PULL_FAR else PULL_MM, dz)
+        if not np.isfinite(self.w.data.qpos).all():
+            self.done, self.result = True, "broken"
+            return
+        self._note(action)
+        if self.done:
+            return
+        if self.value("down") > 0:
+            self._finish("fell")
+        elif self.phase in (PUSHING, LOOKING) and self._dropped():
+            self._finish("dropped")
+        elif self.phase == PULLING and self.value("slip") > LOST_MM:
+            self._finish("slipped")
+        elif self.phase == PULLING and self.value("block") >= FREE_MM:
+            self._away(action)
+        elif self.k >= MOST_DECISIONS:
+            if self.phase == PULLING:
+                self.w.close_to(self.clear, 0.01)
+                self.w.move_base(self.w.where - self.approach * 0.03, AWAY_SPEED)
+            self.w.run(REST_S)
+            self._finish("timeout")
+
+    def _settle(self) -> None:
+        """설 때까지 기다린다. 다 기다려도 빠른 블록이 있으면 넘어지는 중이라 1초 더 본다."""
+        m, d = self.w.model, self.w.data
+        least = round(SETTLE_LEAST_S / m.opt.timestep)
+        quiet = 0
+        for i in range(round(SETTLE_MOST_S / m.opt.timestep)):
+            mujoco.mj_step(m, d)
+            quiet = quiet + 1 if float(np.abs(d.qvel).max()) < QUIET else 0
+            if i >= least and quiet >= 50:
+                break
+        self.speed = self._moving()
+        if self.speed > MOVING_MM_S:
+            self.w.run(1.0)
+
+    def _moving(self) -> float:
+        """민 블록 말고 가장 빠른 블록의 빠르기 [mm/s] (rollout.py와 같다)."""
+        w, worst = self.w, 0.0
+        for s, body in w.ids.items():
+            if s == self.slot:
+                continue
+            adr = int(w.model.jnt_dofadr[w.model.body_jntadr[body]])
+            v = w.data.qvel[adr : adr + 6]
+            worst = max(worst, float(np.linalg.norm(v[:3]) + np.linalg.norm(v[3:]) * tw.LENGTH / 2))
+        return worst * 1e3
+
+    def _push(self, mm: float) -> None:
+        self.sent += mm
+        self.pushes += 1
+        err, side, up = self.arm.push(self.pushes)
+        self.went = self.sent + err
+        left = np.cross(self.up, self.axis)
+        to = self.home + (self.axis * self.went + left * side + self.up * up) * 1e-3
+        self.w.move_base(to, PUSH_SPEED)
+        self._settle()
+
+    def _dropped(self) -> bool:
+        """민 블록이 탑에서 빠져 떨어졌나."""
+        return bool(
+            tw.fallen({self.slot: self.start[self.slot]}, {self.slot: self.w.at(self.slot)})
+        )
+
+    def _turn(self) -> None:
+        """돌림판을 90° 돌린다: 실물에서 잰 각의 흐름대로, 도구와 손은 치운 채. 탑은 판의 마찰로만 따라 돈다.
+
+        팔은 제자리에 있고 탑이 돈다. 적는 틀은 탑과 같이 돌려, 블록 자세를 처음 틀(미는 쪽이 u)로 되돌려 둔다.
+        """
+        w = tw.World(self.t, frozen=self.frozen, table=self.table, contact_s=self.contact_s)
+        w.hold(0.1)
+        trace = self.traces.turn[self.turn_pick[self.quarters % len(self.turn_pick)]]
+        deg = w.turn(trace["deg"], float(trace["dt_s"]))
+        w.hold(TURN_REST_S)
+        a = np.radians(-deg)
+        back = np.eye(4)
+        back[:2, :2] = [[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]
+        centre = np.array([*self.table.axis, 0.0])
+        back[:3, 3] = centre - back[:3, :3] @ centre
+        for s, T in w.snapshot().items():
+            self.t.poses[s] = back @ T
+        self.quarters += 1
+        self.turned += abs(deg)
+        self.w = tw.World(self.t, frozen=self.frozen, contact_s=self.contact_s)
+
+    def _look(self) -> None:
+        """도구를 물리고 돌림판을 90° 돌려 옆에서 본다: 미는 쪽이 화면의 가로가 되어 블록과 위아래 층이 간 양이 잘 읽힌다."""
+        self.over_at_grip = self.value("over")
+        self.w.run(REST_S)
+        carry(self.t, self.w)
+        self._turn()
+        self.phase = LOOKING
+
+    def _grip(self) -> None:
+        """판을 90° 더 돌려 블록이 나온 쪽을 팔 앞으로 가져와 손으로 문다. 손이 들어갈 자리에 다른 블록이 있으면 물지 못하고 끝난다."""
+        h = self.hidden
+        carry(self.t, self.w)
+        self._turn()
+        T = self.t.poses[self.slot]
+        self.out = flat(T[:3, 0] * np.sign(T[:3, 0] @ self.u))
+        approach = tw.rotz(np.radians(h["side"] * (90.0 + h["toward_deg"]))) @ self.out
+        R = np.column_stack([self.up, np.cross(approach, self.up), approach])
+        at = (
+            T[:3, 3]
+            + self.out * (tw.LENGTH / 2 - h["bite_mm"] * 1e-3)
+            + approach * h["past_mm"] * 1e-3
+            + self.up * h["high_mm"] * 1e-3
+        )
+        # 손가락이 블록에 닿지 않을 만큼 벌려 놓는다: 손이 높으면 아래 손가락이 먼저 닿아 블록을 민다 (chain.py와 같다)
+        clear = self.t.thick.get(self.slot, tw.THICK) + (2 * abs(h["high_mm"]) + 1.5) * 1e-3
+        self.clear = min(clear, OPEN_MM * 1e-3)
+        self.w = tw.World(
+            self.t,
+            frozen=self.frozen,
+            hand=tw.Hand(
+                R=R,
+                at=at,
+                opening=self.clear,
+                k_move=(800.0 * h["palm"], 500.0 * h["palm"], 800.0 * h["palm"]),
+            ),
+            contact_s=self.contact_s,
+        )
+        self.phase = PULLING
+        self.grip_at, self.grip_side = at, np.cross(self.up, self.out)
+        self.sent, self.went, self.nudge = 0.0, 0.0, 0.0
+        self.approach = approach
+        hit = self.w.hand_hits()
+        if hit:
+            self.blocked = [list(s) for s in hit]
+            self._finish("no-room")
+            return
+        self.w.run(0.3)
+        before = self._ends()
+        self.w.close_to(h["width_mm"] * 1e-3, CLOSE_SPEED)
+        self._settle()
+        after = self._ends()
+        self.at_grip = {
+            "block": float((self.w.at(self.slot)[:3, 3] - self.start[self.slot][:3, 3]) @ self.u)
+            * 1e3,
+            "lift": (after - before) * 1e3,
+        }
+
+    def _ends(self) -> float:
+        """블록의 나오는 끝 가운데의 높이 [m]."""
+        T = self.w.at(self.slot)
+        return float((T[:3, 3] + T[:3, 0] * np.sign(T[:3, 0] @ self.u) * tw.LENGTH / 2)[2])
+
+    def _pull(self, mm: float, dz: float) -> None:
+        self.sent += mm
+        self.nudge += dz
+        side, up = self.arm.pull(self.sent)
+        self.went = self.sent
+        to = (
+            self.grip_at
+            + (self.out * self.sent + self.grip_side * side + self.up * (up + self.nudge)) * 1e-3
+        )
+        self.w.move_base(to, PULL_SPEED)
+        self._settle()
+
+    def _release(self) -> None:
+        self.w.close_to(self.clear, 0.01)
+        self.w.move_base(self.w.where - self.approach * 0.03, AWAY_SPEED)
+        self.w.run(REST_S)
+        self._finish("let-go")
+
+    def _away(self, action: int) -> None:
+        """다 나온 블록을 든 채 더 빼고 들어 올린다: 얹혀 나온 블록은 여기서 떨어진다."""
+        self.w.move_base(self.w.where + self.out * AWAY_MM[0] * 1e-3, AWAY_SPEED)
+        self.w.move_base(self.w.where + self.up * AWAY_MM[1] * 1e-3, AWAY_SPEED)
+        self.w.run(REST_S)
+        now = self.w.snapshot()
+        down = len(tw.fallen(self.start, now, self.slot))
+        held = float(np.linalg.norm(now[self.slot][:3, 3] - self.w.data.body("palm").xpos)) < 0.06
+        # 마지막 줄을 다 물러난 뒤의 것으로 바꿔 적는다
+        self.rows.pop()
+        self.reads.pop()
+        self.poses.pop()
+        self.hands.pop()
+        self._note(action)
+        self._finish("fell" if down else ("out" if held else "slipped"))
+
+    # ---- 적기 ----
+
+    def _note(self, action: int) -> None:
+        w, slot, u = self.w, self.slot, self.u
+        now = w.snapshot()
+        gone = {s: float((now[s][:3, 3] - self.start[s][:3, 3]) @ u) * 1e3 for s in w.free}
+        others = [s for s in w.free if s != slot]
+        shift = [float(np.linalg.norm(now[s][:3, 3] - self.start[s][:3, 3])) * 1e3 for s in others]
+
+        def middle(layer: int) -> float | None:
+            v = [gone[s] for s in others if s[0] == layer]
+            return float(np.median(v)) if v else None
+
+        ups = [m for m in (middle(n) for n in range(self.layer + 1, 14)) if m is not None]
+        over = [gone[s] for s in others if s[0] > self.layer]
+        beside = [gone[s] for s in others if s[0] == self.layer]
+        T, T0 = now[slot], self.start[slot]
+        lead = np.sign(T0[:3, 0] @ u)
+        end_up = float(
+            (T[:3, 3] + T[:3, 0] * lead * tw.LENGTH / 2)[2]
+            - (T0[:3, 3] + T0[:3, 0] * lead * tw.LENGTH / 2)[2]
+        )
+        row: dict[str, float] = {c: 0.0 for c in COLS}
+        row.update(
+            phase=float(self.phase),
+            action=float(action),
+            sent=self.sent,
+            went=self.went,
+            block=gone[slot],
+            end_up=end_up * 1e3,
+            tilt=float(np.degrees(np.arccos(np.clip(T[:3, 2] @ T0[:3, 2], -1.0, 1.0)))),
+            above=max(ups, default=0.0),
+            over=float(np.median(over)) if over else 0.0,
+            beside=max(beside, default=0.0),
+            below=middle(self.layer - 1) or 0.0,
+            most=max(shift, default=0.0),
+            moved5=float(sum(v > 5.0 for v in shift)),
+            down=float(len(tw.fallen(self.start, now, slot))),
+            nudge=self.nudge,
+            speed=self.speed,
+        )
+        if w.tool is not None:
+            row.update(
+                flex=w.flex * 1e3, tool_side=w.bend("side") * 1e3, tool_lift=w.bend("lift") * 1e3
+            )
+            body = "tip"
+        elif w.hand is None:
+            body = ""
+        else:
+            q = [float(w.data.joint(n).qpos[0]) for n in ("up", "down")]
+            hand_gone = float((w.data.body("palm").xpos - self.grip_at) @ self.out) * 1e3
+            row.update(
+                width=(w.hand.opening + q[0] - q[1]) * 1e3,
+                hand_up=w.bend("move/x") * 1e3,
+                slip=hand_gone - (gone[slot] - self.at_grip.get("block", gone[slot])),
+            )
+            body = "palm"
+        self.rows.append([row[c] for c in COLS])
+        self.rows[-1][COLS.index("mask")] = float(
+            sum(1 << i for i, ok in enumerate(self.mask()) if ok)
+        )
+        self.reads.append(self.senses.read(np.asarray(self.rows[-1]), COLS)[0])
+        pose = np.zeros((len(ORDER), 7), np.float32)
+        for i, s in enumerate(ORDER):
+            if s in now:
+                pose[i, :3], pose[i, 3:] = now[s][:3, 3], tw.quat(now[s][:3, :3])
+            elif s in self.t.poses:
+                pose[i, :3], pose[i, 3:] = (
+                    self.t.poses[s][:3, 3],
+                    tw.quat(self.t.poses[s][:3, :3]),
+                )
+        self.poses.append(pose)
+        if body:
+            b = w.data.body(body)
+            self.hands.append(np.concatenate([b.xpos, b.xquat]).astype(np.float32))
+        else:
+            self.hands.append(np.zeros(7, np.float32))
+
+    def _finish(self, result: str) -> None:
+        if self.done:
+            return
+        self.done, self.result = True, result
+        carry(self.t, self.w)
+        self.block_down = self._dropped()
+        if result == "out" or self.block_down:
+            take(self.t, self.slot)
+
+    def pack(self) -> dict[str, Any]:
+        rows = np.asarray(self.rows, dtype=np.float32)
+        col = COLS.index
+        rows[-1, col("mask")] = 0.0
+        return {
+            "rows": rows,
+            "reads": np.asarray(self.reads, dtype=np.float32),
+            "poses": np.stack(self.poses),
+            "hands": np.stack(self.hands),
+            "meta": {
+                "world": self.world,
+                "layer": self.layer,
+                "place": self.slot[1],
+                "u": [round(float(v), 5) for v in self.u],
+                "share": round(float(self.share), 4),
+                "result": self.result,
+                "decisions": len(self.rows) - 1,
+                "pushes": self.pushes,
+                "block_mm": round(float(rows[-1, col("block")]), 2),
+                "over_mm": round(float(rows[-1, col("over")]), 2),
+                "most_mm": round(float(rows[-1, col("most")]), 2),
+                "down": int(rows[-1, col("down")]),
+                "block_down": bool(self.block_down),
+                "blocked": self.blocked,
+                "unstable": self.unstable,
+                "grip": {k: round(v, 3) for k, v in self.at_grip.items()},
+                "hidden": {k: round(v, 3) for k, v in self.hidden.items()},
+                "friction": round(self.t.friction, 4),
+                "extra": {k: round(float(v), 4) for k, v in self.t.extra.items()},
+                "frozen": len(self.frozen),
+                "quarters": self.quarters,
+                "turned_deg": round(self.turned, 2),
+            },
+        }
+
+
+# ---- 손짓을 고르는 쪽 ----
+
+Chooser = Callable[[Attempt, np.random.Generator], int]
+
+
+@dataclass(frozen=True)
+class Habit:
+    """손짓을 고르는 버릇 하나. 연습 기록을 넓게 모으려고 시도마다 새로 뽑는다: 어느 버릇이 좋은지는 기록에서 배운다."""
+
+    depth_mm: float
+    """블록이 이만큼 나오면 물러 간다"""
+    far: float
+    """4 mm 걸음을 고르는 몫"""
+    flex_stop: float
+    """휨이 이만큼 넘으면 그만둔다 [mm] (99면 보지 않는다)"""
+    drag_stop: float
+    """밀 때 위 블록들이 이만큼 끌려오면 [mm]"""
+    drag_then: int
+    """그때 하는 일: 0 그대로 밀기, 1 그만두기, 2 바로 물기"""
+    pull_far: float
+    """8 mm 당기기를 고르는 몫"""
+    nudge: float
+    """까닭 없이 낮추거나 높이는 몫"""
+    react: float
+    """당길 때 위 블록이 따라오면 낮추는 몫 (나머지는 그대로 당긴다)"""
+    react_up: float
+    """그때 낮추지 않고 높이는 몫"""
+    follow_stop: float
+    """당길 때 위 블록들이 이만큼 따라오면 놓는다 [mm] (99면 놓지 않는다)"""
+    eps: float
+    """아무 손짓이나 고르는 몫"""
+    side_stop: float = 99.0
+    """돌려서 옆에서 봤을 때 위 블록들이 이만큼 끌려와 있으면 그만둔다 [mm] (99면 보지 않는다)"""
+    go_on: float = 1.0
+    """옆에서 본 뒤 마저 돌려 무는 몫 (나머지는 그만둔다)"""
+
+    @staticmethod
+    def draw(rng: np.random.Generator) -> "Habit":
+        return Habit(
+            depth_mm=float(rng.uniform(GRIP_FROM_MM, 40.0)),
+            far=float(rng.choice((0.0, 0.2, 0.5, 0.9))),
+            flex_stop=float(99.0 if rng.random() < 0.5 else rng.uniform(0.4, 2.5)),
+            drag_stop=float(rng.uniform(1.5, 12.0)),
+            drag_then=int(rng.choice((0, 1, 2))),
+            pull_far=float(rng.choice((0.0, 0.2, 0.6))),
+            nudge=float(rng.choice((0.0, 0.1, 0.3))),
+            react=float(rng.choice((0.0, 0.5, 1.0))),
+            react_up=float(rng.choice((0.0, 0.3))),
+            follow_stop=float(99.0 if rng.random() < 0.5 else rng.uniform(2.0, 15.0)),
+            eps=float(rng.choice((0.0, 0.05, 0.15))),
+            side_stop=float(99.0 if rng.random() < 0.5 else rng.uniform(1.0, 10.0)),
+            go_on=float(rng.choice((0.7, 0.9, 1.0))),
+        )
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        mask = at.mask()
+        if rng.random() < self.eps:
+            return int(rng.choice(np.flatnonzero(mask)))
+        if at.phase == LOOKING:
+            if at.value("over") > self.side_stop:
+                return LEAVE
+            return GRIP if rng.random() < self.go_on else LEAVE
+        if at.phase == PUSHING:
+            if at.value("flex") > self.flex_stop:
+                return LEAVE
+            if at.value("over") > self.drag_stop and self.drag_then:
+                return GRIP if self.drag_then == 2 and mask[GRIP] else LEAVE
+            if at.value("block") >= self.depth_mm and mask[GRIP]:
+                return GRIP
+            if not mask[PUSH1]:
+                return GRIP if mask[GRIP] else LEAVE
+            return PUSH4 if mask[PUSH4] and rng.random() < self.far else PUSH1
+        follow = at.value("over") - at.over_at_grip
+        if follow > self.follow_stop:
+            return RELEASE
+        want = PULL_FAR if rng.random() < self.pull_far else PULL
+        if follow > 1.0 and rng.random() < self.react:
+            want = PULL_UP if rng.random() < self.react_up else PULL_DOWN
+        elif rng.random() < self.nudge:
+            want = int(rng.choice((PULL_DOWN, PULL_UP)))
+        return want if mask[want] else PULL
+
+
+@dataclass(frozen=True)
+class Rule:
+    """읽기만 보고 고르는 정해진 규칙: 배운 것과 견줄 바탕이다. careful이 아니면 무슨 일이 있어도 끝까지 간다."""
+
+    careful: bool = True
+    depth_mm: float = 30.0
+    flex_stop: float = 0.8
+    """닿은 뒤 네 걸음의 휨 평균이 이만큼 넘으면 빡빡한 블록이라 그만둔다 [mm]"""
+    drag_stop: float = 4.0
+    """위층이나 옆 블록이 처음 본 것보다 이만큼 넘게 따라오면 그만둔다 (세 걸음의 가운데 값) [mm]"""
+    follow_stop: float = 5.0
+    """당길 때 위층이나 옆 블록이 문 뒤로 이만큼 넘게 따라오면 놓는다 [mm]"""
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        mask = at.mask()
+        a = np.asarray(at.reads)
+        r = sn.READ.index
+        push = a[a[:, r("phase")] == PUSHING]
+
+        def mid(part: NDArray[np.float64], col: str, first: bool = False) -> float:
+            v = part[:3, r(col)] if first else part[-3:, r(col)]
+            v = v[~np.isnan(v)]
+            return float(np.median(v)) if len(v) else 0.0
+
+        if at.phase == PUSHING:
+            if self.careful and len(push) > 4:
+                flex = push[-4:, r("flex")]
+                drag = max(
+                    mid(push, "above") - mid(push, "above", True),
+                    mid(push, "beside") - mid(push, "beside", True),
+                )
+                if float(flex.mean()) > self.flex_stop or drag > self.drag_stop:
+                    return LEAVE
+            if mask[GRIP] and (mid(push, "block") >= self.depth_mm or not mask[PUSH1]):
+                return GRIP
+            return PUSH1 if mask[PUSH1] else LEAVE
+        if at.phase == LOOKING:
+            # 옆에서 본 읽기는 치우침이 없어 그 값 그대로 같은 문턱에 댄다
+            seen = np.nan_to_num(a[-1], nan=0.0)
+            drag = max(float(seen[r("above")]), float(seen[r("beside")]))
+            return LEAVE if self.careful and drag > self.drag_stop else GRIP
+        pull = a[a[:, r("phase")] == PULLING]
+        follow = max(
+            mid(pull, "above") - mid(push, "above"), mid(pull, "beside") - mid(push, "beside")
+        )
+        return RELEASE if self.careful and follow > self.follow_stop else PULL
+
+
+class Learned:
+    """배운 값 망(`senses.QPolicy`)으로 고른다."""
+
+    def __init__(self, path: str, eps: float, doubt: float) -> None:
+        self.policy = sn.QPolicy(path, eps, doubt)
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        x = sn.features(np.asarray(at.reads), at.layer, at.slot[1])
+        return self.policy.pick(x, at.mask(), rng)
+
+
+_CHOOSERS: dict[str, Chooser] = {}
+
+
+def chooser(spec: str, rng: np.random.Generator) -> Chooser:
+    """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q:<npz>[:<아무거나 고르는 몫>[:<의심>]]."""
+    if spec == "habit":
+        return Habit.draw(rng)
+    if spec not in _CHOOSERS:
+        if spec in ("rule", "always"):
+            _CHOOSERS[spec] = Rule(careful=spec == "rule")
+        else:
+            _, path, *rest = spec.split("|")
+            eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
+            _CHOOSERS[spec] = Learned(path, eps, doubt)
+    return _CHOOSERS[spec]
+
+
+# ---- 판 하나 ----
+
+
+def candidates(t: tw.Tower) -> list[Slot]:
+    """밀어 볼 수 있는 자리: 제자리에 있고(3 mm 안), 빼도 그 층에 가운데 블록이나 양옆 블록이 남는 것."""
+    out: list[Slot] = []
+    for layer in range(LAYERS[0], LAYERS[1] + 1):
+        have = {i for i in (-1, 0, 1) if (layer, i) in t.poses}
+        for i in have:
+            rest = have - {i}
+            if not (0 in rest or rest == {-1, 1}):
+                continue
+            T = t.poses[(layer, i)]
+            along = T[0, 3] if layer % 2 else T[1, 3]
+            if abs(along) < 0.003:
+                out.append((layer, i))
+    return out
+
+
+def play(job: tuple[int, int, str]) -> dict[str, Any]:
+    """판 하나: 씨앗의 탑에서 시도 tries번. 다른 블록이 떨어지면 거기서 끝난다. who는 손짓을 고르는 쪽(`chooser`)이다."""
+    seed, tries, who = job
+    began = time.perf_counter()
+    rng = np.random.default_rng([seed, 8])
+    dice = np.random.default_rng([seed, 9])
+    """고르는 쪽의 난수: 탑과 팔의 난수와 갈라 두어, 같은 씨앗이면 누가 고르든 첫 시도의 탑과 블록과 틀림이 같다"""
+    names, shares = zip(*WORLD_MIX, strict=True)
+    world = str(rng.choice(names, p=np.asarray(shares) / sum(shares)))
+    t = tw.draw_real(np.random.default_rng(seed), rl.WORLDS[world][0])
+    traces = _TRACES[0] if _TRACES else Traces.load()
+    foot = np.mean([T[:2, 3] for s, T in t.poses.items() if s[0] == 1], axis=0)
+    off = np.random.default_rng([seed, 10]).normal(0.0, AXIS_OFF_MM * 1e-3, 2)
+    axis = (float(foot[0] + off[0]), float(foot[1] + off[1]))
+    attempts: list[dict[str, Any]] = []
+    for n in range(tries):
+        spots = candidates(t)
+        if not spots:
+            break
+        slot = spots[int(rng.integers(len(spots)))]
+        at = Attempt(t, slot, float(rng.choice((-1.0, 1.0))), rng, world, traces, axis)
+        choose = chooser(who, dice)
+        tic = time.perf_counter()
+        while not at.done:
+            at.step(choose(at, dice))
+        got = at.pack()
+        got["meta"].update(seed=seed, attempt=n, who=who.split("|")[0])
+        got["meta"]["habit"] = asdict(choose) if isinstance(choose, Habit) else {}
+        got["meta"]["cpu_s"] = round(time.perf_counter() - tic, 1)
+        attempts.append(got)
+        if at.result in ("fell", "broken"):
+            break
+    return {"seed": seed, "attempts": attempts, "cpu_s": round(time.perf_counter() - began, 1)}
+
+
+_TRACES: list[Traces] = []
+
+
+def _init() -> None:
+    if sys.platform == "win32":
+        # 낮은 우선순위: 다른 일(원격, 편집기)이 늘 먼저 CPU를 받는다
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)
+    _TRACES.append(Traces.load())
+
+
+def run(o: argparse.Namespace) -> None:
+    out = Path(o.out)
+    out.mkdir(parents=True, exist_ok=True)
+    seeds = list(range(o.first, o.first + o.seeds))
+    began = time.time()
+    with ProcessPoolExecutor(o.jobs, initializer=_init) as pool:
+        for a in range(0, len(seeds), o.chunk):
+            part = out / f"part-{seeds[a]:07d}.npz"
+            if part.exists():
+                continue
+            games = list(
+                pool.map(play, [(s, o.tries, o.who) for s in seeds[a : a + o.chunk]], chunksize=1)
+            )
+            tries = [at for g in games for at in g["attempts"]]
+            first = np.cumsum([0] + [len(at["rows"]) for at in tries])
+            tmp = part.with_suffix(".tmp.npz")
+            np.savez_compressed(
+                tmp,
+                rows=np.concatenate([at["rows"] for at in tries]),
+                reads=np.concatenate([at["reads"] for at in tries]),
+                poses=np.concatenate([at["poses"] for at in tries]),
+                hands=np.concatenate([at["hands"] for at in tries]),
+                first=first,
+                meta=json.dumps([at["meta"] for at in tries], ensure_ascii=False),
+                cols=json.dumps(COLS),
+            )
+            tmp.replace(part)
+            done = min(a + o.chunk, len(seeds))
+            print(
+                f"{done}/{len(seeds)} 판, 시도 {len(tries)}, 걸음 {first[-1]}, {time.time() - began:.0f} s",
+                flush=True,
+            )
+
+
+def load(folder: str | Path, poses: bool = False) -> dict[str, Any]:
+    """폴더와 그 아래 폴더의 조각을 이어 붙인다. 블록 자세는 커서 달라고 할 때만 읽는다."""
+    parts = sorted(p for p in Path(folder).rglob("part-*.npz") if ".tmp" not in p.name)
+    if not parts:
+        raise FileNotFoundError(f"{folder}에 조각이 없다")
+    keys = ("rows", "poses", "hands") if poses else ("rows",)
+    got: dict[str, list[Any]] = {k: [] for k in keys}
+    meta: list[dict[str, Any]] = []
+    sizes: list[int] = []
+    for p in parts:
+        with np.load(p) as z:
+            for k in keys:
+                got[k].append(z[k])
+            meta += json.loads(str(z["meta"]))
+            sizes += np.diff(z["first"]).tolist()
+    return {
+        **{k: np.concatenate(v) for k, v in got.items()},
+        "first": np.cumsum([0, *sizes]),
+        "meta": meta,
+    }
+
+
+RESULTS = {
+    "out": "빼냄",
+    "fell": "다른 블록이 떨어짐",
+    "left": "밀다가 그만둠",
+    "let-go": "당기다가 놓음",
+    "no-room": "손 자리 없음",
+    "slipped": "놓침",
+    "dropped": "밀려서 빠져 떨어짐",
+    "timeout": "걸음 수가 다 됨",
+    "broken": "물리가 터짐",
+}
+
+
+def show(o: argparse.Namespace) -> None:
+    book = load(o.folder)
+    meta = book["meta"]
+    games = sorted({m["seed"] for m in meta})
+    took = sum(m["cpu_s"] for m in meta)
+    steps = int(book["first"][-1]) - len(meta)
+    print(
+        f"판 {len(games)}, 시도 {len(meta)}, 결정 {steps} | 시도 하나에 {took / len(meta):.0f}초,"
+        f" 결정 하나에 {took / max(steps, 1):.2f}초"
+    )
+    clean = [m for m in meta if m["result"] == "out" and m["most_mm"] < CLEAN_MM]
+    print("| 끝 | 시도 | 몫 | 결정 수(가운데) | 블록이 나온 양(가운데) |\n|---|---|---|---|---|")
+    for key, label in RESULTS.items():
+        ms = [m for m in meta if m["result"] == key]
+        if not ms:
+            continue
+        extra = f" (그 가운데 깨끗이 {len(clean)})" if key == "out" else ""
+        print(
+            f"| {label}{extra} | {len(ms)} | {len(ms) / len(meta):.0%} |"
+            f" {np.median([m['decisions'] for m in ms]):.0f} |"
+            f" {np.median([m['block_mm'] for m in ms]):.1f} mm |"
+        )
+    per = {s: [m for m in meta if m["seed"] == s] for s in games}
+    outs = [sum(m["result"] == "out" for m in ms) for ms in per.values()]
+    lost = sum(any(m["result"] == "fell" for m in ms) for ms in per.values())
+    goal = sum(
+        sum(m["result"] == "out" for m in ms) >= 2 and not any(m["result"] == "fell" for m in ms)
+        for ms in per.values()
+    )
+    score = np.mean([sn.Reward().end(m["result"], m["over_mm"]) for m in meta])
+    print(
+        f"탑이 선 채 둘 넘게 빼낸 판 {goal}/{len(games)} ({goal / len(games):.0%}) | 시도마다 끝 점수 평균 {score:+.3f}"
+    )
+    # 같은 숫자를 파일로도 둔다 (실험 기록에 올릴 때 읽는다)
+    counts = {key: sum(m["result"] == key for m in meta) for key in RESULTS}
+    (Path(o.folder) / "summary.json").write_text(
+        json.dumps(
+            {
+                "games": len(games),
+                "attempts": len(meta),
+                "decisions": steps,
+                "goal_games": goal,
+                "fell_games": lost,
+                "outs": int(sum(outs)),
+                "clean_outs": len(clean),
+                "score": float(score),
+                "results": counts,
+                "outs_per_game": {str(n): outs.count(n) for n in sorted(set(outs))},
+                "tries": max(m["attempt"] for m in meta) + 1,
+                "seeds": [int(games[0]), int(games[-1])],
+                "turns": int(sum(m.get("quarters", 0) for m in meta)),
+                "looked": int(sum(1 for m in meta if m.get("quarters", 0) > 0)),
+            },
+            ensure_ascii=False,
+            indent=1,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"판마다 빼낸 수: {', '.join(f'{n}개 {outs.count(n)}판' for n in sorted(set(outs)))}"
+        f" | 블록이 떨어져 끝난 판 {lost}/{len(games)}"
+    )
+    if o.each:
+        for m in meta:
+            print(
+                f"  탑 {m['seed']} 시도 {m['attempt'] + 1} ({m['world']}, {m['layer']}층 {m['place']:+d}, 지는 몫"
+                f" {m['share']:.2f}): {RESULTS[m['result']]}, 결정 {m['decisions']}(밀기 {m['pushes']}),"
+                f" 블록 {m['block_mm']:.1f} mm, 다른 블록 가장 큰 움직임 {m['most_mm']:.1f} mm,"
+                f" 손 높이 틀림 {m['hidden']['high_mm']:+.2f} mm, {m['cpu_s']:.0f}초"
+            )
+
+
+# ---- 실물 기록에서 팔의 틀림 뽑기 ----
+
+
+def traces(o: argparse.Namespace) -> None:
+    import chain
+
+    push = []
+    reads = []
+    for name, real in rl.load(o.drive).items():
+        steps = real["steps"]
+        flex = np.array([s["flex_mm"] for s in steps])
+        hit = np.flatnonzero(flex > sn.TOUCH_MM)
+        first = int(hit[0]) if len(hit) else len(flex)
+        wide = np.concatenate([flex[:1], flex[:1], flex, flex[-1:], flex[-1:]])
+        level = np.median(np.stack([wide[i : i + len(flex)] for i in range(5)]), axis=0)
+        one: dict[str, Any] = {
+            "name": name,
+            "clean": real["verdict"] == "out",
+            "flex": np.round((flex - level)[first:], 3).tolist(),
+        }
+        for key in ("above", "beside", "below"):
+            v = np.array([np.nan if s[f"{key}_mm"] is None else s[f"{key}_mm"] for s in steps])
+            ok = ~np.isnan(v)
+            one[key] = np.round(np.interp(np.arange(len(v)), np.flatnonzero(ok), v[ok]), 2).tolist()
+        reads.append(one)
+        marks = rl.photos(real)
+        path = np.array(real["path_mm"])[marks]
+        sent = np.array([s["sent_mm"] for s in real["steps"]])
+        along = rl.along_mm(real, True)[marks]
+        push.append(
+            {
+                "name": name,
+                "err": np.round((along - along[0]) - (sent - sent[0]), 3).tolist(),
+                "side": np.round(path[:, 1] - path[0, 1], 3).tolist(),
+                "up": np.round(path[:, 2] - path[0, 2], 3).tolist(),
+            }
+        )
+    pull = []
+    for name, p in chain.pulls().items():
+        ts, xyz, ev = np.array(p["t"]), np.array(p["xyz"]), p["events"]
+        out = np.array(p["out"]) / float(np.linalg.norm(p["out"]))
+        a, b = (int(np.searchsorted(ts, ev[k])) for k in ("다 오므림", "당김 끝"))
+        rel = xyz[a : b + 1] - xyz[a]
+        along = np.maximum.accumulate(rel @ out)
+        grid = np.arange(0.0, np.floor(along[-1]) + 1.0)
+        pull.append(
+            {
+                "name": name,
+                "side": np.round(
+                    np.interp(grid, along, rel @ np.cross([0.0, 0.0, 1.0], out)), 3
+                ).tolist(),
+                "up": np.round(np.interp(grid, along, rel[:, 2]), 3).tolist(),
+            }
+        )
+        print(
+            f"{name}: 당긴 거리 {along[-1]:.1f} mm, 위로 {min(pull[-1]['up']):+.2f} ~ {max(pull[-1]['up']):+.2f},"
+            f" 옆으로 {min(pull[-1]['side']):+.2f} ~ {max(pull[-1]['side']):+.2f} mm"
+        )
+    Path(o.out).write_text(
+        json.dumps({"push": push, "pull": pull, "reads": reads}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(f"밀기 {len(push)}, 당기기 {len(pull)}, 읽기 {len(reads)} → {o.out}")
+
+
+def main() -> None:
+    a = argparse.ArgumentParser()
+    sub = a.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--seeds", type=int, default=10)
+    r.add_argument("--first", type=int, default=0)
+    r.add_argument("--jobs", type=int, default=10)
+    r.add_argument("--chunk", type=int, default=20)
+    r.add_argument("--tries", type=int, default=TRIES)
+    r.add_argument(
+        "--who",
+        default="habit",
+        help="손짓을 고르는 쪽: habit, rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]]",
+    )
+    r.add_argument("--out", required=True)
+    s = sub.add_parser("show")
+    s.add_argument("folder")
+    s.add_argument("--each", action="store_true", help="시도마다 한 줄씩")
+    t = sub.add_parser("traces")
+    t.add_argument("drive")
+    t.add_argument("--out", default=str(HERE / "arm_traces.json"))
+    o = a.parse_args()
+    {"run": run, "show": show, "traces": traces}[o.cmd](o)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
