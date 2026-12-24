@@ -859,7 +859,7 @@ _CHOOSERS: dict[str, Chooser] = {}
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`)."""
+    tap|<npz>[|again][|<수>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
@@ -892,12 +892,17 @@ class Taps:
 
     밀어 볼 수 있는 블록마다 닿은 뒤 `TAP_MM`걸음만 밀어 보고 물러난다. 그 자리의 읽기에서 값 망이 "더 밀어 갈 때"에 매긴 값이
     블록의 값이다: 가장 높은 블록부터 시도한다. 한 번 시도한 블록은 다시 고르지 않는다. again이면 시도마다 남은 블록을 다 다시 쳐 본다
-    (탑이 달라졌으니 값도 달라졌을 수 있다)."""
+    (탑이 달라졌으니 값도 달라졌을 수 있다). 수를 적으면(`tap|<값 망>|6`) 쳐 보고 아직 손대지 않은 블록을 그만큼까지만 둔다: 실물 판
+    프로그램이 도구 차례마다 후보 여섯까지만 쳐 보는 것(갈래 007의 --tap 6)과 같게 견준다. 그때 again은 쓰지 않는다."""
 
-    def __init__(self, spec: str) -> None:
+    def __init__(self, spec: str, seed: int = 0) -> None:
         _, path, *rest = spec.split("|")
         self.policy = sn.QPolicy(path)
         self.again = bool(rest) and rest[0] == "again"
+        self.most = next((int(r) for r in rest if r.isdigit()), 0)
+        """쳐 보고 아직 손대지 않은 블록을 이만큼까지만 둔다 (0이면 밀어 볼 수 있는 블록을 다 쳐 본다)"""
+        self.dice = np.random.default_rng([seed, 11])
+        """쳐 볼 블록을 뽑는 난수 (한도가 있을 때만 쓴다): 탑과 팔의 난수와 갈라 둔다"""
         self.seen: dict[Slot, tuple[float, float]] = {}
         """쳐 본 블록의 (값, 민 쪽)"""
         self.stop: dict[Slot, float] = {}
@@ -905,7 +910,12 @@ class Taps:
         self.done: set[Slot] = set()
 
     def todo(self, spots: list[Slot]) -> list[Slot]:
-        return [s for s in spots if s not in self.done and (self.again or s not in self.seen)]
+        if not self.most:
+            return [s for s in spots if s not in self.done and (self.again or s not in self.seen)]
+        have = sum(s in self.seen and s not in self.done for s in spots)
+        fresh = [s for s in spots if s not in self.done and s not in self.seen]
+        order = self.dice.permutation(len(fresh))[: max(self.most - have, 0)]
+        return [fresh[i] for i in sorted(order)]
 
     def worth(self, at: "Attempt") -> tuple[float, float]:
         """(더 밀어 갈 때의 값, 그만둘 때의 값): 망들이 손짓마다 매긴 값의 평균에서, 두 밀기 손짓 가운데 큰 것과 LEAVE."""
@@ -976,7 +986,7 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
     off = np.random.default_rng([seed, 10]).normal(0.0, AXIS_OFF_MM * 1e-3, 2)
     axis = (float(foot[0] + off[0]), float(foot[1] + off[1]))
     attempts: list[dict[str, Any]] = []
-    taps = Taps(who) if who.startswith("tap|") else None
+    taps = Taps(who, seed) if who.startswith("tap|") else None
     for n in range(tries):
         spots = candidates(t)
         if not spots:

@@ -342,10 +342,79 @@ def replay(o: argparse.Namespace) -> None:
     print(f"밀기 {len(found)}개 → {out}")
 
 
+def taps(o: argparse.Namespace) -> None:
+    """실물 밀기의 기록에 톡 판단을 대 본다: 그 밀기의 앞 걸음들만 보고 톡이 어디서 그쳤을지, 그 자리에서 값 망이 매긴 값이 그 블록의
+    실제 끝과 맞는지 (값이 높은 블록이 실제로 잘 나왔나). 기록의 걸음을 그대로 따라가므로, 걸음 폭이 톡(1 mm)과 달랐던 걸음 수를 같이 낸다."""
+    sys.path.insert(0, str(Path(o.program)))
+    import tower_feel as tf  # pyright: ignore[reportMissingImports]
+
+    policy = sn.QPolicy(o.policy)
+    found = []
+    for game in o.games:
+        rows = [
+            json.loads(s)
+            for s in (Path(game) / "tool/steps.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        first = [i for i, row in enumerate(rows) if row["k"] == 1] + [len(rows)]
+        for a, b in itertools.pairwise(first):
+            part = rows[a:b]
+            layer, index = part[0]["layer"], part[0]["index"]
+            judge = tap_judge(tf, policy, tf.PushLimits(goal_mm=38.0), layer, index)
+            at, end, other = -8.0, None, 0
+            for row in part:
+                step = judge.next_mm(at)
+                other += abs(step - (row["sent_mm"] - at)) > 1e-6
+                at = row["sent_mm"]
+                judge.sent = at
+                st = tf.PushStep(
+                    **{
+                        k: row[k] for k in ("at_mm", "flex_mm", "block_mm", "above_mm", "beside_mm")
+                    },
+                    base_mm=row["base_mm"],
+                    below_mm=row["below_mm"],
+                )
+                verdict = judge.add(st)
+                if verdict != "go":
+                    end = (row["k"], verdict)
+                    break
+            real = part[-1]
+            value = None if judge.value is None else round(judge.value, 3)
+            stop = None if judge.stop_value is None else round(judge.stop_value, 3)
+            print(
+                f"{Path(game).name[:16]} {layer}층 {index:+d}: 실물 밀기는 {real['k']}걸음째 {real['verdict']} | 톡이었다면 "
+                + (
+                    "기록 끝까지 그치지 않음"
+                    if end is None
+                    else f"{end[0]}걸음째 {end[1]}, 더 밀어 갈 값 {value}, 그만둘 값 {stop}"
+                )
+                + f" (폭이 달랐던 걸음 {other})"
+            )
+            found.append(
+                {
+                    "game": Path(game).name,
+                    "layer": layer,
+                    "index": index,
+                    "real": real["verdict"],
+                    "real_steps": real["k"],
+                    "tap": None if end is None else {"k": end[0], "verdict": end[1]},
+                    "value": value,
+                    "stop_value": stop,
+                    "other_width_steps": int(other),
+                }
+            )
+    out = Path(o.policy).with_name("real_taps.json")
+    out.write_text(json.dumps(found, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"밀기 {len(found)}개 → {out}")
+
+
 def main() -> None:
     a = argparse.ArgumentParser()
     sub = a.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("replay")
+    r.add_argument("program", help="갈래 007의 폴더 (tower_feel.py가 있는 곳)")
+    r.add_argument("policy")
+    r.add_argument("games", nargs="+")
+    r = sub.add_parser("taps")
     r.add_argument("program", help="갈래 007의 폴더 (tower_feel.py가 있는 곳)")
     r.add_argument("policy")
     r.add_argument("games", nargs="+")
@@ -365,7 +434,7 @@ def main() -> None:
         help="물기에서 자를 판 (이름에 든 글): 그 판의 당기기 프로그램이 지금 것과 다를 때",
     )
     o = a.parse_args()
-    {"replay": replay, "tries": tries}[o.cmd](o)
+    {"replay": replay, "taps": taps, "tries": tries}[o.cmd](o)
 
 
 if __name__ == "__main__":

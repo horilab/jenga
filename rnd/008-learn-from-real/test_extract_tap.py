@@ -25,10 +25,17 @@ def reads(flex: list[float], block: list[float] | None = None) -> NDArray[np.flo
     return a
 
 
-def bare(seen: dict[ex.Slot, tuple[float, float]], done: set[ex.Slot], again: bool) -> ex.Taps:
+def bare(
+    seen: dict[ex.Slot, tuple[float, float]],
+    done: set[ex.Slot],
+    again: bool,
+    most: int = 0,
+    seed: int = 0,
+) -> ex.Taps:
     """값 망 파일 없이, 쳐 본 것만 채운 것."""
     taps = ex.Taps.__new__(ex.Taps)
     taps.seen, taps.done, taps.again = dict(seen), set(done), again
+    taps.most, taps.dice = most, np.random.default_rng([seed, 11])
     return taps
 
 
@@ -69,3 +76,28 @@ def test_only_untapped_blocks_are_tapped_unless_asked_again() -> None:
     assert taps.todo(spots) == [(11, 1)]
     # 다시 쳐 보기: 손댄 블록만 빼고 모두
     assert bare({(9, 0): (0.4, 1.0)}, {(7, -1)}, True).todo(spots) == [(9, 0), (11, 1)]
+
+
+def test_with_a_cap_only_that_many_untried_blocks_are_kept_tapped() -> None:
+    """실물 판 프로그램은 도구 차례마다 후보 여섯까지만 쳐 본다 (갈래 007의 --tap 6). 트윈도 그만큼만 쳐 본 채로 견줄 수 있어야 한다
+    (`tap|<값 망>|6`): 쳐 보고 아직 손대지 않은 블록이 그 수가 되게, 모자란 만큼만 새로 친다."""
+    spots: list[ex.Slot] = [(k, 0) for k in range(5, 13)]
+    taps = bare({}, set(), False, most=3, seed=7)
+    first = taps.todo(spots)
+    assert len(first) == 3 and set(first) <= set(spots)
+    # 씨앗이 같으면 같은 블록을 친다
+    assert bare({}, set(), False, most=3, seed=7).todo(spots) == first
+    for slot in first:
+        taps.seen[slot] = (0.1, 1.0)
+    assert taps.todo(spots) == []
+    # 하나에 손댔으면 하나만 더 친다
+    taps.done.add(first[0])
+    more = taps.todo(spots)
+    assert len(more) == 1 and more[0] not in first
+    taps.seen[more[0]] = (0.3, 1.0)
+    # 쳐 본 블록이 밀어 볼 자리에서 빠졌으면 (앞의 밀기에 밀려났다) 그만큼 더 친다
+    left = [slot for slot in spots if slot != first[1]]
+    again = taps.todo(left)
+    assert len(again) == 1 and again[0] not in {*first, *more}
+    # 남은 블록이 모자라면 있는 만큼만
+    assert len(bare({}, set(), False, most=6).todo(spots[:2])) == 2
