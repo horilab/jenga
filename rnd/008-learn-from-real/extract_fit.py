@@ -83,7 +83,9 @@ def one(job: tuple[F, dict[str, Any], tuple[str, ...], int, int, sn.Reward]) -> 
     g = np.cumsum(r[::-1])[::-1]
     xs, nxt = [], []
     for d in range(draws):
-        reads = sn.Senses(np.random.default_rng([seed, d])).read(rows, cols)
+        reads = sn.Senses(
+            np.random.default_rng([seed, d]), eyes=meta.get("read_eyes", "twin")
+        ).read(rows, cols)
         f = np.stack(
             [sn.features(reads[: t + 1], meta["layer"], meta["place"]) for t in range(steps + 1)]
         )
@@ -160,10 +162,21 @@ def real_items(
 
 
 def dataset(
-    folders: list[str], draws: int, jobs: int, reward: sn.Reward, real: str = "", times: int = 0
+    folders: list[str],
+    draws: int,
+    jobs: int,
+    reward: sn.Reward,
+    real: str = "",
+    times: int = 0,
+    eyes: str = "twin",
 ) -> dict[str, Any]:
+    """eyes가 "real"이면 옆에서 보지 않고 바로 문 시도(실물 판 프로그램의 차례, 적어 둔 것의 `straight`)의 당기기 단계를 실물 판
+    프로그램의 눈으로 읽는다 (`senses.Senses`): 실물 당기기 걸음(`real_judge.pull_part`)과 같은 짜임의 칸이 된다. 옆에서 본
+    시도는 그대로 읽는다 (그 걸음은 트윈에만 있다)."""
     rows, meta, cols = read_parts(folders)
     keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
+    if eyes == "real":
+        meta = [{**m, "read_eyes": "real"} if m.get("straight") else m for m in meta]
     work = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
     with ProcessPoolExecutor(jobs) as pool:
         got = list(pool.map(one, work, chunksize=64))
@@ -197,7 +210,7 @@ def fit(o: argparse.Namespace) -> None:
         import hashlib
 
         digest = hashlib.sha256(digest.encode() + Path(o.real).read_bytes()).hexdigest()
-    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times)
+    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes)
     meta = d["meta"]
     n_try = len(meta)
     ends: dict[str, int] = {}
@@ -444,6 +457,8 @@ def fit(o: argparse.Namespace) -> None:
         "vla_tries": sum(1 for m in meta if m.get("who") == "vla"),
         "real_tries": sum(1 for m in meta if m.get("real")),
         "real_learned_tries": sum(1 for m in meta if m.get("who") == "real-q"),
+        "straight_tries": sum(1 for m in meta if m.get("straight")),
+        "real_eyes_tries": sum(1 for m in meta if m.get("read_eyes") == "real"),
         "data": o.data,
         "tries": n_try,
         "steps": len(d["a"]) // o.draws,
@@ -567,6 +582,12 @@ def main() -> None:
         "--fell", type=float, default=sn.Reward().fell, help="다른 블록을 떨어뜨린 끝의 점수"
     )
     f.add_argument("--real", default="", help="실물 밀기 기록 (real_judge.py tries가 쓴 파일)")
+    f.add_argument(
+        "--eyes",
+        default="twin",
+        choices=["twin", "real"],
+        help="real이면 바로 문 시도(straight)의 당기기 단계를 실물 판 프로그램의 눈으로 읽는다",
+    )
     f.add_argument(
         "--real-times", type=int, default=40, help="실물 시도 하나를 이만큼 되풀이해 넣는다 (무게)"
     )

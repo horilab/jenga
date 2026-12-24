@@ -181,6 +181,18 @@ def pull_outside(
     }
 
 
+def pull_twin(
+    straight: Sequence[str], d: dict[str, Any], jobs: int, reward: sn.Reward
+) -> tuple[dict[str, Any], str]:
+    """실물 당기기 걸음과 견줄 트윈의 걸음들과 그 이름. 옆에서 보지 않고 바로 문 판의 기록(straight의 폴더들, `straight.sh`)이 있으면
+    그것을 실물 판 프로그램의 눈으로 읽은 것이고("straight"), 없으면 견줄 탑의 판(d) 그대로다 ("looked": 옆에서 보고 문 판을 트윈의
+    눈으로 읽은 것이라 실물 판 프로그램의 차례도 눈도 아니다)."""
+    folders = [f for f in straight if ef.part_files([f])]
+    if not folders:
+        return d, "looked"
+    return ef.dataset(folders, 1, jobs, reward, eyes="real"), "straight"
+
+
 def spread(policy: sn.QPolicy, x: NDArray[Any]) -> F:
     """걸음마다, 망들이 밀기 단계의 손짓에 매긴 값이 서로 얼마나 다른가 (손짓마다의 표준편차의 평균)."""
     q = policy.values(np.asarray(x, dtype=np.float32))
@@ -296,9 +308,16 @@ def gained(
 
 
 def compute(
-    fit: str, real_file: str, twin_dir: str, out_file: str, jobs: int = 3, seed: int = 0
+    fit: str,
+    real_file: str,
+    twin_dir: str,
+    out_file: str,
+    jobs: int = 3,
+    seed: int = 0,
+    straight: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """목록을 셈해 out_file에 쓰고 돌려준다. 그 파일이 이미 있으면 그 뒤로 실물에서 더 들어온 종류를 이어 적는다."""
+    """목록을 셈해 out_file에 쓰고 돌려준다. 그 파일이 이미 있으면 그 뒤로 실물에서 더 들어온 종류를 이어 적는다.
+    straight는 옆에서 보지 않고 바로 문 트윈 판의 폴더들이다 (있으면 실물 당기기 걸음을 그것과 견준다, `pull_twin`)."""
     rng = np.random.default_rng(seed)
     reward = sn.Reward()
     book = json.loads(Path(real_file).read_text(encoding="utf-8"))
@@ -334,6 +353,10 @@ def compute(
             }
         )
         at += n
+    pulled, pulled_as = pull_twin(straight, d, jobs, reward)
+    apart = pull_outside(items, pulled, rng)
+    if apart is not None:
+        apart["twin"] = pulled_as
     old = Path(out_file)
     before = json.loads(old.read_text(encoding="utf-8")) if old.exists() else None
     made = time.time()
@@ -358,7 +381,7 @@ def compute(
             "twin_steps": len(twin),
             "by_try": by_try,
         },
-        "pull_outside": pull_outside(items, d, rng),
+        "pull_outside": apart,
         "doubt": {"real_median": round(doubt[0], 4), "twin_median": round(doubt[1], 4)},
         "wants": wanted(have, out, touched, real_layers, doubt, twin_have),
         "gained": gained(before, rows, made),
@@ -381,9 +404,14 @@ def told(note: dict[str, Any]) -> str:
     ]
     if (p := note.get("pull_outside")) is not None:
         names = ", ".join(f"{name} {part:.0%}" for name, part in p["unlike"])
+        beside = (
+            "바로 문 판을 실물 눈으로 읽은 것"
+            if p.get("twin") == "straight"
+            else "옆에서 보고 문 판: 실물 판 프로그램의 차례와 눈이 아니다"
+        )
         lines.append(
-            f"실물 당기기 걸음 {p['steps']}개 가운데 트윈 당기기 걸음들 밖 {p['share']:.0%}"
-            + (f" (가장 다른 칸: {names})" if p["share"] > 0.0 else "")
+            f"실물 당기기 걸음 {p['steps']}개 가운데 트윈 당기기 걸음 {p['twin_steps']}개({beside})의 밖"
+            f" {p['share']:.0%}" + (f" (가장 다른 칸: {names})" if p["share"] > 0.0 else "")
         )
     for who, title in (
         ("run", "다음 실물 판에서 얻을 것"),
@@ -411,8 +439,11 @@ def main() -> None:
     a.add_argument("--out", required=True)
     a.add_argument("--jobs", type=int, default=3)
     a.add_argument("--seed", type=int, default=0)
+    a.add_argument(
+        "--straight", nargs="*", default=[], help="옆에서 보지 않고 바로 문 트윈 판의 폴더들"
+    )
     o = a.parse_args()
-    print(told(compute(o.fit, o.real, o.twin, o.out, o.jobs, o.seed)))
+    print(told(compute(o.fit, o.real, o.twin, o.out, o.jobs, o.seed, o.straight)))
     print(f"→ {o.out}")
 
 

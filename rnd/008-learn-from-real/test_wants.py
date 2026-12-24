@@ -147,3 +147,31 @@ def test_real_pull_steps_are_compared_with_the_twin_pull_steps() -> None:
     assert 0.45 <= out["share"] <= 0.65
     assert out["unlike"][0][0] == "손을 낮춘 양" and out["unlike"][0][1] > 0.8
     assert wants.pull_outside([pushes], d, rng) is None  # 실물 당기기 걸음이 없다
+
+
+def test_real_pulls_are_laid_beside_straight_twin_pulls_read_through_real_eyes(
+    tmp_path: Path,
+) -> None:
+    """실물 판 프로그램은 옆에서 보지 않고 바로 물고, 당기는 동안 걸음마다 위아래 층이 따라온 양만 읽는다. 그렇게 돈 트윈의 판이
+    있으면 실물 당기기 걸음은 그 판을 실물 눈으로 읽은 것과 견준다. 없으면 견줄 탑의 판(옆에서 보고 문 것) 그대로다."""
+    import json
+
+    import extract as ex
+    from test_senses_eyes import tried
+
+    d = {"x": np.zeros((0, sn.SIZE)), "a": np.zeros(0, dtype=np.int64)}
+    got, kind = wants.pull_twin([str(tmp_path / "none")], d, 1, sn.Reward())
+    assert got is d and kind == "looked"
+    rows, meta = tried(straight=True)
+    np.savez(
+        tmp_path / "part-0000001.npz",
+        rows=rows.astype(np.float32),
+        first=np.array([0, len(rows)]),
+        cols=json.dumps(ex.COLS),
+        meta=json.dumps([meta]),
+    )
+    got, kind = wants.pull_twin([str(tmp_path / "none"), str(tmp_path)], d, 1, sn.Reward())
+    assert kind == "straight"
+    pulling = got["a"] >= wants.PUSH_ACTIONS
+    assert pulling.sum() == 4
+    assert (got["x"][pulling][:, 36] == 0.0).all()  # 옆 블록 칸: 실물 눈은 당기는 동안 재지 않는다

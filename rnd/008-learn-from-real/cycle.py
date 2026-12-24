@@ -199,6 +199,7 @@ def refresh(folder: Path, jobs: int) -> None:
             str(folder / "extract-eval" / fit),
             str(folder / "real-wants.json"),
             jobs,
+            straight=[str(folder / "extract-s0"), str(folder / "extract-sq")],
         )
         print(wants.told(note))
     if fit:

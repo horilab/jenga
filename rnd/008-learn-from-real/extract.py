@@ -306,7 +306,7 @@ class Attempt:
         self.block_down, self.unstable = False, False
         self.done, self.result = False, ""
         self.rows: list[list[float]] = []
-        self.senses = sn.Senses(np.random.default_rng(int(rng.integers(2**62))))
+        self.senses = sn.Senses(np.random.default_rng(int(rng.integers(2**62))), eyes=_EYES[0])
         self.reads: list[F] = []
         """걸음마다 로봇이 읽은 숫자 (`senses.READ`): 참값에 실물만큼의 잡음을 섞은 것이다"""
         self.poses: list[NDArray[np.float32]] = []
@@ -668,6 +668,7 @@ class Attempt:
                 "quarters": self.quarters,
                 "turned_deg": round(self.turned, 2),
                 "straight": not self.look_first,
+                "eyes": self.senses.eyes,
             },
         }
 
@@ -1045,10 +1046,13 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
 _TRACES: list[Traces] = []
 _LOOK = [True]
 """시도가 물기 전에 옆에서 보는가 (일꾼마다 `_init`이 정한다)"""
+_EYES = ["twin"]
+"""당기기 단계를 읽는 눈 (`senses.Senses`의 eyes. 일꾼마다 `_init`이 정한다)"""
 
 
-def _init(look: bool = True) -> None:
+def _init(look: bool = True, eyes: str = "twin") -> None:
     _LOOK[0] = look
+    _EYES[0] = eyes
     if sys.platform == "win32":
         # 낮은 우선순위: 다른 일(원격, 편집기)이 늘 먼저 CPU를 받는다
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)
@@ -1060,7 +1064,7 @@ def run(o: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     seeds = list(range(o.first, o.first + o.seeds))
     began = time.time()
-    with ProcessPoolExecutor(o.jobs, initializer=_init, initargs=(not o.straight,)) as pool:
+    with ProcessPoolExecutor(o.jobs, initializer=_init, initargs=(not o.straight, o.eyes)) as pool:
         for a in range(0, len(seeds), o.chunk):
             part = out / f"part-{seeds[a]:07d}.npz"
             if part.exists():
@@ -1300,6 +1304,12 @@ def main() -> None:
         "--straight",
         action="store_true",
         help="물기 전에 옆에서 보지 않는다 (실물 판 프로그램의 차례: 판을 돌려 바로 문다)",
+    )
+    r.add_argument(
+        "--eyes",
+        default="twin",
+        choices=["twin", "real"],
+        help="당기기 단계를 읽는 눈: real은 실물 판 프로그램처럼 걸음마다 위아래 층이 따라온 양만 읽는다 (senses.Senses)",
     )
     r.add_argument("--out", required=True)
     s = sub.add_parser("show")

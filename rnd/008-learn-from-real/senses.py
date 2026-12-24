@@ -86,6 +86,16 @@ class Noise:
     side: float = 0.3
     """돌림판을 90° 돌려 옆에서 본 읽기(블록·위층·옆 블록·아래층이 간 양)의 잡음: 미는 쪽이 화면의 가로가 되어 깊이가 아니라
     가로 자리로 읽는다 (확인 필요: 실물에서 재지 않았다. 옆 블록의 가로 읽기 0.15 ~ 0.2보다 조금 크게 두었다)"""
+    pull_step: float = 0.0
+    """실물 눈(`Senses`의 eyes="real")이 당긴 걸음 하나에서 위아래 층이 따라온 양을 읽는 잡음 (확인 필요: 실물에서 걸음마다
+    읽어 본 적이 없어 아직 넣지 않았다. 다음 실물 판의 `tool/pulls.jsonl`로 잰다)"""
+    pull_lost: float = 0.0
+    """그 눈으로 본 걸음의 장이 안 읽히는 몫 (확인 필요: 위와 같다)"""
+
+
+CLEAR_RUN_MM = 6.5
+"""실물 판 프로그램이 당기며 보는 눈의 한계 (갈래 007 `tower_grip.CLEAR_RUN_MM`과 같은 값): 끝면의 홈 무늬가 4 ~ 5.5 mm마다
+되풀이되어, 이보다 긴 걸음은 위아래 층이 얼마나 따라왔는지 가를 수 없다"""
 
 
 @cache
@@ -108,8 +118,21 @@ def _along(src: Sequence[float], first: int, steps: int) -> F:
 class Senses:
     """시도 하나 동안의 읽기. 시도마다 한 번 뽑는 치우침(카메라가 처음 본 자리의 틀림)과 걸음마다의 잡음을 섞는다."""
 
-    def __init__(self, rng: np.random.Generator, noise: Noise = Noise()) -> None:
+    def __init__(
+        self, rng: np.random.Generator, noise: Noise = Noise(), eyes: str = "twin"
+    ) -> None:
         self.rng, self.noise = rng, noise
+        self.eyes = eyes
+        """당기기 단계를 읽는 눈: "twin"은 밀기와 같이 값을 그대로 읽고, "real"은 실물 판 프로그램처럼 걸음마다 따라온 양만
+        읽는다 (`_as_real`)"""
+        self.own = rng.spawn(1)[0] if eyes == "real" else rng
+        """실물 눈의 잡음을 뽑는 난수: 따로 두어 다른 읽기의 난수 차례를 건드리지 않는다"""
+        self.tail: list[tuple[float, float, float]] = []
+        """밀기 걸음에서 읽은 (위층, 아래층, 옆 블록)의 끝 셋"""
+        self.level: dict[str, float] = {}
+        """당기는 동안 믿는 위층·아래층·옆 블록이 간 양: 밀기 끝에 읽은 값에서 시작해 걸음마다 따라온 양을 더해 간다"""
+        self.before = (0.0, 0.0, 0.0)
+        """앞 당기기 줄의 (보낸 양, 위층 참값, 아래층 참값)"""
         self.bias = {
             "block": float(rng.normal(0.0, noise.block_bias)),
             "above": float(rng.normal(0.0, noise.above_bias)),
@@ -182,7 +205,41 @@ class Senses:
         out[:, r("end_up")] = a[:, c("end_up")] + rng.normal(0.0, n.end_up, steps)
         out[:, r("width")] = np.where(pull, a[:, c("width")] + rng.normal(0.0, n.width, steps), 0.0)
         out[:, r("nudge")] = a[:, c("nudge")]
+        if self.eyes == "real":
+            self._as_real(a, cols, out)
         return out
+
+    def _as_real(self, a: F, cols: Sequence[str], out: F) -> None:
+        """당기기 줄들을 실물 판 프로그램의 눈으로 바꾼다 (갈래 007 `tower_grip.Around.step`이 읽는 것이고, 실물 걸음을 옮기는
+        `real_judge.pull_part`와 같은 짜임이다).
+
+        - 위층과 아래층: 밀기 끝에 읽은 값(끝 세 걸음의 가운데)에서 시작해, 걸음마다 앞 장과 견줘 따라온 양을 더해 간다. 걸음이
+          `CLEAR_RUN_MM`보다 길거나 그 장이 안 읽히면 그대로 둔다: 그 사이에 끌려온 것은 모른다.
+        - 블록이 간 양과 옆 블록은 당기는 동안 재지 않는다: 블록은 빈 칸, 옆 블록은 밀기 끝의 값 그대로다.
+        - 옆에서 본 걸음은 그대로 둔다 (실물 판 프로그램에는 그 걸음이 없다).
+        """
+        c, r, n = list(cols).index, READ.index, self.noise
+        for i in range(len(a)):
+            phase = a[i, c("phase")]
+            if phase == PUSHING:
+                read = (out[i, r("above")], out[i, r("below")], out[i, r("beside")])
+                self.tail = [*self.tail[-2:], read]
+                continue
+            if phase != PULLING:
+                continue
+            sent, above, below = (float(a[i, c(k)]) for k in ("sent", "above", "below"))
+            if not self.level:
+                seen = np.array(self.tail, dtype=np.float64).reshape(-1, 3)
+                self.level = {
+                    k: _mid(seen[:, j]) for j, k in enumerate(("above", "below", "beside"))
+                }
+            elif sent - self.before[0] <= CLEAR_RUN_MM and self.own.random() >= n.pull_lost:
+                self.level["above"] += above - self.before[1] + self.own.normal(0.0, n.pull_step)
+                self.level["below"] += below - self.before[2] + self.own.normal(0.0, n.pull_step)
+            self.before = (sent, above, below)
+            out[i, r("block")] = np.nan
+            for k in ("above", "below", "beside"):
+                out[i, r(k)] = self.level[k]
 
 
 def _slope(x: F, y: F) -> float:
