@@ -11,7 +11,9 @@
 #
 # - 다른 셈이 없을 때 돌린다: 이 PC는 CPU가 12/20 넘게 차면 가르치기 걸음이 서너 배 느려진다 (log 12-25).
 # - NO_FIT=1이면 3을 건너뛴다. FOLDER=<폴더>를 주면 장부와 옮긴 기록을 거기에 두고 3을 건너뛴다 (리허설 기록으로 돌려 볼 때).
-# - 새 값 망은 견줌에서 지금 쓰는 것(build/008/chosen-fit.txt)보다 나을 때 다음 판에 쓴다: 그 파일은 사람이 고친다.
+# - 새 값 망을 다음 판에 쓸지는 같은 탑끼리 짝지은 줄(pairs.py: "한쪽만 해낸 탑의 수 | 우연히 이만큼 갈릴 확률")로 정한다:
+#   새 망이 진 쪽인데 그 확률이 0.05 밑이면(트윈에서 뚜렷이 나쁘면) 지금 것을 그대로 쓰고, 아니면 실물 걸음이 든 새 망을 쓴다.
+#   트윈이 못 가르는 차는 다음 실물 판의 성공률이 가른다. 쓰기로 하면 build/008/chosen-fit.txt를 사람이 고친다.
 set -u
 RUN=${1:?판 폴더}
 shift
@@ -48,6 +50,8 @@ fi
 LAST=$(ls $B/extract-fit/v*/fit.json 2>/dev/null | sed -E 's#.*/v([0-9]+)[^/]*/fit\.json#\1#' | sort -n | tail -1)
 N=$((${LAST:-0} + 1))
 echo "$(date +%H:%M:%S) 3. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt), 기록은 $B/loop-v$N.log)"
-EYES=real GATHER=0 JOBS=${JOBS:-10} bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 >$B/loop-v$N.log 2>&1
+# 되풀이 25: 같은 기록에서 60과 견줘 나쁘지 않고(탑 120개: 29 / 36 / −0.373 대 32 / 40 / −0.426, 29 / 43 / −0.470) 가르치기가
+# 10분이다 (60은 31 ~ 40분. log 12-25 "값 망 고르기")
+EYES=real GATHER=0 JOBS=${JOBS:-10} bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 >$B/loop-v$N.log 2>&1
 grep -v "$F" $B/loop-v$N.log | grep "\[v$N\]" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
 echo "$(date +%H:%M:%S) 끝: 표는 $B/loop.md"

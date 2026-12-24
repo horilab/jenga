@@ -10,6 +10,7 @@
 #   EYES=real GATHER=0 bash loop.sh 5 ...         # 바로 문 시도의 당기기를 실물 판 프로그램의 눈으로 읽어 배우고(senses.Senses),
 #                                                 # 그 차례와 눈으로 도는 탑 48개에서도 견준다 (extract-eval/<이름>-sr,
 #                                                 # 실물 판과 같은 조합은 extract-eval/tap6-<이름>-push-sr)
+#   DROP='extract-q4' bash loop.sh 6 ...          # 이 정규식에 걸리는 기록 폴더는 빼고 가르친다
 #
 # 견줄 탑(씨앗 900000 ~ 900119)은 모으기에 쓰지 않는다. 다른 PC의 씨앗은 바퀴마다 다르다.
 set -u
@@ -38,9 +39,9 @@ for h in macbook laptop; do
   for k in $(seq 1 $((N - 1))); do bash $W/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
 DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ $B/extract-s0/*/ $B/extract-sq/*/ $B/extract-sr/*/ 2>/dev/null | while read -r d; do
-  ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
+  ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | grep -v -E "${DROP:-^$}" | sed 's#^/d/#D:/#'
 done)
-say "기록 폴더 $(echo "$DATA" | wc -l)곳"
+say "기록 폴더 $(echo "$DATA" | wc -l)곳${DROP:+ (빼 둔 것: $DROP)}"
 
 # 2. 가르치기: 끝나면 extract_fit.py가 스스로 MLflow에 올린다. 못 올리면 여기서 실패로 끝난다
 mkdir -p $B/extract-fit
@@ -84,6 +85,10 @@ if [ "${EYES:-}" = real ]; then
   say "실물 판과 같은 조합: $(line $E/$T.show.txt)"
   NOW=$(cat $B/chosen-fit.txt 2>/dev/null)
   if [ -n "$NOW" ] && [ -f $E/tap6-$NOW-push-sr.show.txt ]; then say "지금 쓰는 $NOW의 같은 줄: $(line $E/tap6-$NOW-push-sr.show.txt)"; fi
+  # 같은 탑끼리 짝지어: 한쪽만 해낸 탑의 수와, 두 값 망이 같은데도 우연히 그만큼 갈릴 확률 (pairs.py)
+  if [ -n "$NOW" ] && [ "$NOW" != "$NAME" ] && [ -d $E/tap6-$NOW-push-sr ]; then
+    $RP -X utf8 $W/pairs.py $BW/extract-eval/$T $BW/extract-eval/tap6-$NOW-push-sr 2>&1 | while IFS= read -r l; do say "$l"; done
+  fi
 fi
 
 # 5. 처음 보는 탑 120개 × 다섯 번에서 견주기
@@ -92,6 +97,11 @@ $PY -X utf8 $W/extract.py run --seeds 120 --first 900000 --jobs ${JOBS:-10} --ch
 $PY -X utf8 $W/extract.py show $BW/extract-eval/$NAME >$E/$NAME.show.txt 2>&1
 cp $E/$NAME.show.txt $E/$NAME/show.txt
 $RP -X utf8 $W/track.py eval $BW/extract-fit/$NAME $BW/extract-eval/$NAME 2>&1 | grep -v 'View \|^$'
+say "처음 보는 탑 120개: $(grep '둘 넘게' $E/$NAME.show.txt | tail -1) | $(grep -o '블록이 떨어져 끝난 판.*' $E/$NAME.show.txt | tail -1)"
+NOW=$(cat $B/chosen-fit.txt 2>/dev/null)
+if [ -n "$NOW" ] && [ "$NOW" != "$NAME" ] && [ -d $E/$NOW ]; then
+  $RP -X utf8 $W/pairs.py $BW/extract-eval/$NAME $BW/extract-eval/$NOW 2>&1 | while IFS= read -r l; do say "$l"; done
+fi
 
 # 5b. 실물 판 프로그램의 차례와 눈으로 (바로 물고, 당기기는 걸음마다 따라온 양만 읽는다) 같은 탑 첫 48개에서
 if [ "${EYES:-}" = real ]; then
