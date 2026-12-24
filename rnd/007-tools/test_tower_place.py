@@ -894,6 +894,101 @@ def test_block_that_touched_the_tower_is_lifted_before_the_next_place() -> None:
     assert g.hand is None and g.move.placed is not None and not arm.holding
 
 
+class Beside(Arm):
+    """막 뺀 블록이 같은 층의 나와 있는 블록 옆에 붙어 있는 로봇. 믿는 자리로는 둘이 겹쳐 있어, 쥔 블록이 닿는 것을 허락한 직선으로 뺀
+    쪽으로 clear_mm 넘게 물러나기 전에는 어떤 길도 시작하지 못한다."""
+
+    def __init__(self, g: tp.ToolGame, start: Any, out: Any, clear_mm: float) -> None:
+        super().__init__()
+        self.holding, self.held = True, g.hand
+        self.tcp = Pose.from_matrix(start)
+        self.start, self.out, self.clear_mm = start[:3, 3].copy(), out, clear_mm
+        self.free = False
+
+    def answer(self, q):
+        gone = float((self.tcp.to_matrix()[:3, 3] - self.start) @ self.out) / tp.MM
+        self.free = self.free or gone >= self.clear_mm - 1e-6
+        if isinstance(q, PathTo | Line) and not self.free:
+            if not (isinstance(q, Line) and any(c.part == "held" for c in q.allowed)):
+                self.log.append(q)
+                raise Blocked(q, "시작 자세가 막혔다: jenga/탑/09/-1 ↔ jenga/탑/09/0 (겹쳤다)")
+        if isinstance(q, Chain):
+            return Checked(passed=True, steps=[StepChecked(ok=True)] * len(q.steps))
+        return super().answer(q)
+
+
+def pulled_out_beside(out_mm: float, other: int = 0) -> tuple[tp.ToolGame, Any, Any]:
+    """9층 -1을 막 뺀 게임: 그 블록의 안쪽 끝이 탑에서 PULL_CLEAR_MM 나와 있고, 같은 층의 other 자리(0이 바로 옆인 가운데) 블록은
+    같은 쪽으로 out_mm 나와 있다. (게임, 도구 끝점 자세, 뺀 쪽)"""
+    g = holding_game()
+    key = (9, -1)
+    out = g.geom.axis(key[0])
+    slots = []
+    for block in g.state.slots:
+        assert block.slot is not None
+        if block.slot.key() == key:
+            continue
+        if block.slot.key() == (key[0], other):
+            T = tp.moved(block.pose.to_matrix(), out * out_mm * tp.MM)
+            block = block.model_copy(update={"pose": Pose.from_matrix(T), "protrusion_mm": out_mm})
+        slots.append(block)
+    g.state = g.state.model_copy(update={"slots": slots})
+    g.move.extracted = key
+    g.end_turn = lambda: iter(())  # type: ignore[method-assign, assignment]
+    start = tp.moved(g.geom.T_cell_slot(*key), out * (P.block.length + tp.PULL_CLEAR_MM * tp.MM))
+    return g, start, out
+
+
+def first_move(arm: Arm) -> Any:
+    return next(q for q in arm.log if not isinstance(q, ReadState))
+
+
+def test_block_pulled_out_beside_a_half_out_neighbour_backs_straight_out_before_it_is_carried() -> (
+    None
+):
+    """12-25 리허설 dk6a: 9층 가운데가 40 mm 나온 채 그 옆 블록을 빼자, 믿는 자리로는 쥔 블록이 나와 있는 블록과 겹쳐 놓을 길이 하나도
+    시작되지 않았고 판이 블록을 쥔 채 끝났다 (no_place)."""
+    g, start, out = pulled_out_beside(40.0)
+    arm = Beside(g, start, out, 40.0 - tp.PULL_CLEAR_MM)
+    run(g.place(), arm.answer)
+    assert g.hand is None and g.move.placed is not None and not arm.holding
+    first = first_move(arm)
+    assert isinstance(first, Line) and any(c.part == "held" for c in first.allowed)
+    gone = np.asarray(first.to.xyz_mm) - start[:3, 3] / tp.MM
+    # 쥔 블록의 안쪽 끝이 나와 있는 블록의 끝을 BESIDE_CLEAR_MM 지나도록, 뺀 줄을 따라 곧게
+    assert float(gone @ out) == pytest.approx(
+        40.0 + tp.BESIDE_CLEAR_MM - tp.PULL_CLEAR_MM, abs=0.01
+    )
+    assert float(np.linalg.norm(gone - out * (gone @ out))) < 0.01
+
+
+def test_block_pulled_out_with_no_neighbour_sticking_out_is_carried_from_where_it_is() -> None:
+    g, start, out = pulled_out_beside(0.0)
+    arm = Beside(g, start, out, 0.0)
+    run(g.place(), arm.answer)
+    assert g.hand is None and g.move.placed is not None
+    assert isinstance(first_move(arm), PathTo)
+
+
+def test_block_pulled_out_two_places_from_a_half_out_block_is_carried_from_where_it_is() -> None:
+    """한 자리 건너의 블록은 25 mm 떨어져 있다: 나와 있어도 쥔 블록과 겹칠 일이 없다."""
+    g, start, out = pulled_out_beside(40.0, other=1)
+    arm = Beside(g, start, out, 0.0)
+    run(g.place(), arm.answer)
+    assert g.hand is None and g.move.placed is not None
+    assert isinstance(first_move(arm), PathTo)
+
+
+def test_block_already_carried_off_its_row_is_not_backed_out_again() -> None:
+    """놓다가 막혀 다시 놓는 때: 블록은 이미 뺀 줄을 떠나 있다. 거기서 '뺀 쪽'으로 밀면 엉뚱한 데로 간다."""
+    g, start, out = pulled_out_beside(40.0)
+    up = tp.moved(start, np.array([0.0, 0.0, 1.0]) * 6 * P.block.thickness)
+    arm = Beside(g, up, out, 0.0)
+    run(g.place(), arm.answer)
+    assert g.hand is None and g.move.placed is not None
+    assert isinstance(first_move(arm), PathTo)
+
+
 class Walled(Sticky):
     """탑을 재러 내려설 길이 walls의 놓기 출발 자세 둘레에서는 막힌 로봇 (None이면 어디서나)."""
 

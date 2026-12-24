@@ -140,6 +140,8 @@ SURE_TRIES = 5
 """탑을 재러 설 수 있는 자리를 찾아 보는 수"""
 CLEAR_MM = 5.0
 """재고 나서 놓을 자리 위로 가는 동안 든 블록과 탑의 틈: 비스듬히 올라가다 먼저 놓은 블록을 스쳤다 (12-23 리허설 g2·g4·g5)"""
+BESIDE_CLEAR_MM = 5.0
+"""막 뺀 블록의 안쪽 끝이 같은 층의 나와 있는 블록의 끝을 이만큼 지난 뒤에 놓으러 가는 길을 찾는다 (`ToolGame.pull_clear`)"""
 
 # ---- 내려놓기 ----
 NEAR_MM, LOW_MM = 7.0, 5.0
@@ -681,6 +683,52 @@ class ToolGame(_Game):
             except Blocked as error:
                 self.say(f"드는 길이 막힘 ({up / MM:.0f} mm): {error}")
 
+    def pull_clear(self) -> Steps[None]:
+        """막 뺀 블록이 같은 층 바로 옆의 나와 있는 블록에 붙어 있으면, 뺀 쪽으로 곧게 더 물러나 그 블록의 끝을 지난다. 믿는 자리로는 둘이
+        겹쳐 있기 쉬워 거기서는 어떤 길도 시작하지 못한다 (12-25 리허설 dk6a: 9층 가운데가 40 mm 나온 채 옆 블록을 빼자 놓을 길이
+        다 막혀 판이 블록을 쥔 채 끝났다). 뺀 줄을 이미 떠난 블록(놓다가 막혀 다시 놓는 때)은 건드리지 않는다."""
+        key = self.move.extracted
+        if key is None or self.held is None:
+            return
+        state = yield from ask(ReadState(), RobotState)
+        if not state.holding or state.tcp is None:
+            return
+        tcp = state.tcp.to_matrix()
+        block = tcp @ np.linalg.inv(self.held)
+        b = self.p.block
+        axis = self.geom.axis(key[0])
+        off = block[:3, 3] - self.geom.slot_center(*key)
+        if (
+            abs(float(off @ Z)) > b.thickness / 2
+            or abs(float(off @ np.cross(Z, axis))) > b.width / 2
+        ):
+            return
+        out = axis * math.copysign(1.0, float(off @ axis))
+        inner = float(block[:3, 3] @ out) - b.length / 2
+        ends = [
+            float(other.pose.to_matrix()[:3, 3] @ out) + b.length / 2
+            for other in self.state.slots
+            if other.slot is not None
+            and other.slot.layer == key[0]
+            and abs(other.slot.index - key[1])
+            == 1  # 바로 옆 자리만: 한 자리 건너는 25 mm 떨어져 있다
+        ]
+        more = max(ends, default=inner) + BESIDE_CLEAR_MM * MM - inner
+        if more <= 0:
+            return
+        to = Pose.from_matrix(moved(tcp, out * more))
+        touching = [Contact(part="held", other=TOWER)]
+        margins = [Margin(other=TOWER, mm=0.5)]
+        try:
+            yield from ask(
+                Line(to=to, speed_mm_s=20.0, allowed=touching, margins=margins, exit_to=to), Moved
+            )
+            self.say(
+                f"같은 층에 나와 있는 블록을 지나도록 뺀 쪽으로 {more / MM:.0f} mm 더 물러났다"
+            )
+        except Blocked as error:
+            self.say(f"나와 있는 블록 옆에서 더 물러나는 길이 막힘 ({more / MM:.0f} mm): {error}")
+
     def take_up(self) -> Steps[None]:
         """앞 판이 본 탑으로 이어 간다 (`resume`): 둘러보지 않고 장면에 넣는다."""
         yield from ask(game_scene(self.state, self.p), Done)
@@ -847,6 +895,7 @@ class ToolGame(_Game):
         """든 블록을 탑 위에 놓는다. 여유가 넉넉하고 탑을 재러 설 수 있는 자리부터 보고, 없으면 재지 않고 PLACE_TRIES곳을 해 본다. 다 막히면
         놓지 않는다: 여유가 LEAST_MM보다 적은 자리에 놓아 본 것은 떨어졌다."""
         assert self.hand is not None and self.held is not None
+        yield from self.pull_clear()
         for sure in (SURE_TRIES, 0) if self.nearly else (0,):
             for spot, eta in islice(self.place_options(self.held, self.eta), sure or PLACE_TRIES):
                 if sure and self.room(spot) < SAFE_MM * MM:
