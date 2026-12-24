@@ -101,3 +101,24 @@ def test_with_a_cap_only_that_many_untried_blocks_are_kept_tapped() -> None:
     assert len(again) == 1 and again[0] not in {*first, *more}
     # 남은 블록이 모자라면 있는 만큼만
     assert len(bare({}, set(), False, most=6).todo(spots[:2])) == 2
+
+
+def test_a_tap_spec_can_leave_the_other_phases_to_the_rule(tmp_path: Path) -> None:
+    """실물 판 프로그램은 밀기만 값 망이 고르고 보기와 당기기는 규칙이 한다: 트윈에서도 그 조합으로 견줄 수 있어야 한다."""
+    path = tmp_path / "q.npz"
+    size = sn.SIZE
+    np.savez(
+        path,
+        nets=1,
+        layers=1,
+        w0_0=np.zeros((9, size)),
+        b0_0=np.zeros(9),
+        mean=np.zeros(size),
+        scale=np.ones(size),
+    )
+    rng = np.random.default_rng(0)
+    assert isinstance(ex.chooser(f"tap|{path}|6", rng), ex.Learned)
+    part = ex.chooser(f"tap|{path}|6|push", rng)
+    assert isinstance(part, ex.Parts) and part.mine == {ex.PUSHING}
+    taps = ex.Taps(f"tap|{path}|6|push")
+    assert taps.most == 6 and not taps.again

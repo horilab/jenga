@@ -859,7 +859,8 @@ _CHOOSERS: dict[str, Chooser] = {}
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`)."""
+    tap|<npz>[|again][|<수>][|<단계들>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`. 단계들을 적으면
+    그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
@@ -872,7 +873,8 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
             elif kind == "parts":
                 _CHOOSERS[spec] = Parts(path, rest[0])
             elif kind == "tap":
-                _CHOOSERS[spec] = Learned(path, 0.0, 0.0)
+                phases = next((r for r in rest if r != "again" and not r.isdigit()), "")
+                _CHOOSERS[spec] = Parts(path, phases) if phases else Learned(path, 0.0, 0.0)
             else:
                 eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
                 _CHOOSERS[spec] = Learned(path, eps, doubt)
