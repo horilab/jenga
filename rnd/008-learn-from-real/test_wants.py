@@ -12,6 +12,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import senses as sn  # noqa: E402
 import wants  # noqa: E402
 
 
@@ -122,3 +123,27 @@ def test_what_came_back_from_the_real_run_is_kept() -> None:
     # 본 판이 안 적힌 옛 목록은 바탕으로만 삼는다
     assert wants.gained({"fit": "v3", "have": {"밀기 걸음": 5}}, (old + new, pulls, []), 4.0) == []
     assert wants.gained(None, (old, [], []), 5.0) == []
+
+
+def test_real_pull_steps_are_compared_with_the_twin_pull_steps() -> None:
+    """실물 당기기 걸음이 트윈의 당기기 걸음 범위 안인지는 당기기 걸음끼리, 당기기 칸으로만 견준다: 트윈이 내지 않는 걸음(여기서는 손을
+    훨씬 많이 낮춘 것)이 몇이고 어느 칸이 다른지 낸다. 그런 걸음에서는 값 망의 당기기 판단을 믿을 수 없다."""
+    rng = np.random.default_rng(0)
+
+    def steps(n: int, pull: bool, low: float = 0.0) -> dict[str, Any]:
+        x = rng.normal(size=(n, sn.SIZE))
+        x[:, sn.SIZE - 1] += low  # 마지막 칸: 손을 낮춘 양
+        return {"x": x, "a": np.full(n, 4 if pull else 0)}
+
+    twin = [steps(400, True), steps(400, False)]
+    d = {
+        "x": np.concatenate([t["x"] for t in twin]),
+        "a": np.concatenate([t["a"] for t in twin]),
+        "group": np.repeat(np.arange(80), 10),
+    }
+    pushes = steps(30, False, low=12.0)  # 밀기 걸음은 견주지 않는다
+    out = wants.pull_outside([steps(20, True), steps(20, True, low=12.0), pushes], d, rng)
+    assert out is not None and (out["steps"], out["twin_steps"]) == (40, 400)
+    assert 0.45 <= out["share"] <= 0.65
+    assert out["unlike"][0][0] == "손을 낮춘 양" and out["unlike"][0][1] > 0.8
+    assert wants.pull_outside([pushes], d, rng) is None  # 실물 당기기 걸음이 없다

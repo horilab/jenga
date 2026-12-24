@@ -62,6 +62,25 @@ NAMES = (
 )
 PUSH_ACTIONS = 4
 """밀기 단계의 손짓 (1 mm, 4 mm, 물기, 그만)"""
+PULL = slice(sn.SIZE - 15, sn.SIZE)
+"""당기기 단계의 칸 (`senses.features`의 끝 열다섯)"""
+PULL_NAMES = (
+    "당긴 양",
+    "당긴 걸음 수",
+    "블록이 나온 양",
+    "물기 앞에 블록이 나와 있던 양",
+    "위층이 따라온 양 (세 걸음)",
+    "위층이 따라온 양 (지금)",
+    "위층의 기울기",
+    "옆 블록이 따라온 양",
+    "옆 블록의 기울기",
+    "아래층이 따라온 양",
+    "물 때 끝 높이가 달라진 양",
+    "당기며 끝 높이가 달라진 양",
+    "끝 높이의 기울기",
+    "문 폭",
+    "손을 낮춘 양",
+)
 FAR = 95.0
 """트윈 걸음끼리의 거리에서 이 자리(%)보다 멀면 트윈 밖으로 센다"""
 PHASELESS = ("옆에서 본 걸음",)
@@ -135,6 +154,30 @@ def outside(
         "real_median": float(np.median(found[:, 0])),
         "twin_median": float(np.median(among)),
         "unlike": [(int(k), float(part[k] / max(part.sum(), 1e-9))) for k in order],
+    }
+
+
+def pull_outside(
+    items: Sequence[dict[str, Any]], d: dict[str, Any], rng: np.random.Generator
+) -> dict[str, Any] | None:
+    """실물 당기기 걸음 가운데 트윈의 당기기 걸음들 밖에 있는 몫과 가장 다른 칸들. 당기기 걸음끼리, 당기기 칸으로만 견준다.
+    실물이나 트윈에 당기기 걸음이 없으면 None이다. 밖에 있는 걸음에서는 값 망의 당기기 판단을 믿을 수 없다 (트윈이 그런 걸음을 내지
+    않았다: 실물의 무엇이 트윈과 다른지를 가리키는 칸이 같이 나온다)."""
+    real = [i["x"][i["a"] >= PUSH_ACTIONS] for i in items]
+    real = np.concatenate(real).astype(np.float64) if real else np.zeros((0, sn.SIZE))
+    pulling = d["a"] >= PUSH_ACTIONS
+    twin, group = d["x"][pulling].astype(np.float64), d["group"][pulling]
+    if not len(real) or len(twin) < 2:
+        return None
+    out = outside(real[:, PULL], twin[:, PULL], group, rng)
+    return {
+        "share": round(out["share"], 4),
+        "steps": len(real),
+        "twin_steps": len(twin),
+        "limit": round(out["limit"], 4),
+        "real_median": round(out["real_median"], 4),
+        "twin_median": round(out["twin_median"], 4),
+        "unlike": [[PULL_NAMES[k], round(part, 4)] for k, part in out["unlike"]],
     }
 
 
@@ -315,6 +358,7 @@ def compute(
             "twin_steps": len(twin),
             "by_try": by_try,
         },
+        "pull_outside": pull_outside(items, d, rng),
         "doubt": {"real_median": round(doubt[0], 4), "twin_median": round(doubt[1], 4)},
         "wants": wanted(have, out, touched, real_layers, doubt, twin_have),
         "gained": gained(before, rows, made),
@@ -335,6 +379,12 @@ def told(note: dict[str, Any]) -> str:
         f"  {t['layer']}층 ({t['result']}, {t['game'][:19]}): 걸음 {t['steps']}개 가운데 밖 {t['outside']}개"
         for t in o["by_try"]
     ]
+    if (p := note.get("pull_outside")) is not None:
+        names = ", ".join(f"{name} {part:.0%}" for name, part in p["unlike"])
+        lines.append(
+            f"실물 당기기 걸음 {p['steps']}개 가운데 트윈 당기기 걸음들 밖 {p['share']:.0%}"
+            + (f" (가장 다른 칸: {names})" if p["share"] > 0.0 else "")
+        )
     for who, title in (
         ("run", "다음 실물 판에서 얻을 것"),
         ("code", "실물 판 프로그램에 없는 것"),

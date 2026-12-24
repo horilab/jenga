@@ -25,12 +25,13 @@ say() { echo "$(date +%H:%M:%S) [$NAME] $*"; }
 
 # 1. 가져오기 (꺼진 PC는 건너뛴다)
 # extract-a는 돌림판을 넣기 전의 연습 판, extract-t0은 돌림판이 든 환경의 연습 판, extract-q<k>는 k째 정책이 둔 판이다
+# extract-s0과 extract-sq는 옆에서 보지 않고 바로 무는 판이다 (실물 판 프로그램의 차례, straight.sh가 이 PC에서 모은다)
 for h in macbook laptop; do
   bash $B/fetch.sh $h extract-a $B/extract-a/$h
   bash $B/fetch.sh $h extract-t0 $B/extract-t0/$h
   for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
-DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
+DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ $B/extract-s0/*/ $B/extract-sq/*/ 2>/dev/null | while read -r d; do
   ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
 done)
 say "기록 폴더 $(echo "$DATA" | wc -l)곳"

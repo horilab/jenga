@@ -296,6 +296,8 @@ class Attempt:
         self.share = self.w.load_on(slot) / weight
         """위 탑의 무게 가운데 이 블록이 지는 몫 (참값: 정책은 모른다)"""
         self.phase, self.k, self.sent, self.went = PUSHING, 0, 0.0, 0.0
+        self.look_first = _LOOK[0]
+        """물기 전에 판을 90° 돌려 옆에서 보는가 (`run --straight`이면 거짓: 실물 판 프로그램처럼 보지 않고 바로 문다)"""
         self.pushes = 0
         self.nudge, self.grip_at, self.out, self.grip_side = 0.0, np.zeros(3), self.u, np.zeros(3)
         self.at_grip: dict[str, float] = {}
@@ -349,8 +351,7 @@ class Attempt:
         if action in (PUSH1, PUSH4):
             self._push(1.0 if action == PUSH1 else 4.0)
         elif action == GRIP:
-            # 밀다가 고르면 판을 90° 돌려 옆에서 보고, 본 뒤에 또 고르면 마저 돌려 문다
-            self._look() if self.phase == PUSHING else self._grip()
+            self._take()
         elif action == LEAVE:
             self.w.run(REST_S)
             self._finish("left")
@@ -441,6 +442,15 @@ class Attempt:
         self.quarters += 1
         self.turned += abs(deg)
         self.w = tw.World(self.t, frozen=self.frozen, contact_s=self.contact_s)
+
+    def _take(self) -> None:
+        """물기를 고른 자리: 밀다가 고르면 판을 90° 돌려 옆에서 보고, 본 뒤에 또 고르면 마저 돌려 문다. 옆에서 보지 않는 판
+        (`look_first`가 거짓)은 같은 양을 돌려 바로 문다: 옆에서 본 읽기가 없이 당기기로 간다."""
+        if self.phase == PUSHING:
+            self._look()
+            if self.look_first:
+                return
+        self._grip()
 
     def _look(self) -> None:
         """도구를 물리고 돌림판을 90° 돌려 옆에서 본다: 미는 쪽이 화면의 가로가 되어 블록과 위아래 층이 간 양이 잘 읽힌다."""
@@ -657,6 +667,7 @@ class Attempt:
                 "frozen": len(self.frozen),
                 "quarters": self.quarters,
                 "turned_deg": round(self.turned, 2),
+                "straight": not self.look_first,
             },
         }
 
@@ -1032,9 +1043,12 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
 
 
 _TRACES: list[Traces] = []
+_LOOK = [True]
+"""시도가 물기 전에 옆에서 보는가 (일꾼마다 `_init`이 정한다)"""
 
 
-def _init() -> None:
+def _init(look: bool = True) -> None:
+    _LOOK[0] = look
     if sys.platform == "win32":
         # 낮은 우선순위: 다른 일(원격, 편집기)이 늘 먼저 CPU를 받는다
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)
@@ -1046,7 +1060,7 @@ def run(o: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     seeds = list(range(o.first, o.first + o.seeds))
     began = time.time()
-    with ProcessPoolExecutor(o.jobs, initializer=_init) as pool:
+    with ProcessPoolExecutor(o.jobs, initializer=_init, initargs=(not o.straight,)) as pool:
         for a in range(0, len(seeds), o.chunk):
             part = out / f"part-{seeds[a]:07d}.npz"
             if part.exists():
@@ -1281,6 +1295,11 @@ def main() -> None:
         "--who",
         default="habit",
         help="손짓을 고르는 쪽: habit, rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]]",
+    )
+    r.add_argument(
+        "--straight",
+        action="store_true",
+        help="물기 전에 옆에서 보지 않는다 (실물 판 프로그램의 차례: 판을 돌려 바로 문다)",
     )
     r.add_argument("--out", required=True)
     s = sub.add_parser("show")

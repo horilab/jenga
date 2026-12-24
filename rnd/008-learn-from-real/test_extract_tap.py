@@ -122,3 +122,37 @@ def test_a_tap_spec_can_leave_the_other_phases_to_the_rule(tmp_path: Path) -> No
     assert isinstance(part, ex.Parts) and part.mine == {ex.PUSHING}
     taps = ex.Taps(f"tap|{path}|6|push")
     assert taps.most == 6 and not taps.again
+
+
+# ---- 옆에서 보지 않고 바로 물기 (실물 판 프로그램의 차례) ----
+
+
+def taking(look_first: bool) -> tuple[ex.Attempt, list[str]]:
+    """물기를 고르는 자리의 차례만 본다: 물리를 돌리지 않게 보는 일과 무는 일을 적어 두는 것으로 바꾼 시도."""
+    at = object.__new__(ex.Attempt)
+    at.phase, at.look_first = ex.PUSHING, look_first
+    did: list[str] = []
+
+    def look() -> None:
+        did.append("look")
+        at.phase = ex.LOOKING
+
+    def grip() -> None:
+        did.append("grip")
+        at.phase = ex.PULLING
+
+    at._look, at._grip = look, grip  # type: ignore[method-assign]
+    return at, did
+
+
+def test_grip_looks_from_the_side_first_unless_told_to_go_straight() -> None:
+    """트윈은 물기 전에 판을 90° 돌려 옆에서 본다. 실물 판 프로그램에는 그 걸음이 없다: `run --straight`은 판을 돌려 바로 문다
+    (값 망이 옆에서 본 읽기 없이 당기는 것도 배우게 하려는 것). 돌리는 양과 그 사이의 물리는 같다."""
+    at, did = taking(look_first=True)
+    at._take()
+    assert did == ["look"] and at.phase == ex.LOOKING
+    at._take()
+    assert did == ["look", "grip"] and at.phase == ex.PULLING
+    at, did = taking(look_first=False)
+    at._take()
+    assert did == ["look", "grip"] and at.phase == ex.PULLING
