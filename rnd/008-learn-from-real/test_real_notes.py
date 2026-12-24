@@ -3,6 +3,7 @@
 글은 갈래 007의 판 프로그램이 쓰는 그대로다 (12-24 리허설 기록에서 옮긴 줄들). 그 글의 꼴이 바뀌면 이 시험이 깨져야 한다:
 못 읽는 줄이 조용히 늘면 실물 판의 당기기 기록이 학습에서 빠진다."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -107,3 +108,44 @@ def test_the_block_being_pulled_when_the_tower_fell_is_named() -> None:
     # 곁에서 무너졌다고 표시한 판(판 폴더의 fell 파일): 글에 없어도 그때 당기던 블록이 무너뜨린 블록이다
     got = rn.read_notes(PULLING, marked=True)
     assert (got["fell"], got["fell_block"], got["fell_during"]) == (True, [9, 0], "pull")
+
+
+def test_pulls_come_from_the_numbers_when_the_run_wrote_them(tmp_path: Path) -> None:
+    """12-25부터의 판: 당기기는 판 프로그램이 쓴 숫자 기록에서 읽는다 (글에 없는 손을 낮춘 양과 문 폭이 있다). 탑이 무너졌는지는
+    글과 표시에서 안 것을 그대로 옮긴다."""
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / "summary.json").write_text(json.dumps({"notes": PULLING}), encoding="utf-8")
+    where = {"layer": 9, "index": 0, "tries": 0}
+    seen = {"run": 3.0, "upper": 0.4, "lower": 0.3, "most": 0.5, "seen": 4, "raised": 0.1}
+    rows = [
+        {"what": "grip", **where, "at": 0.0, "rise": 0.5, "low": 0.0, "width_mm": 16.4},
+        {"what": "step", **where, "at": 3.0, **seen, "rise": 0.6, "low": 0.0, "said": ""},
+        {"what": "lower", **where, "at": 3.0, "rise": 0.6, "low": 0.7, "by": 0.7, "why": "rise"},
+        {"what": "step", **where, "at": 7.0, **seen, "rise": 0.6, "low": 0.7, "said": "all"},
+    ]
+    lines = [json.dumps({**r, "t": 190.0 + k}) for k, r in enumerate(rows)]
+    (tool / "pulls.jsonl").write_text("\n".join(lines), encoding="utf-8")
+    assert rn.read_pulls(tmp_path / "없는 판") is None
+
+    got = rn.read_game(tmp_path)
+    (pull,) = got["pulls"]
+    assert (pull["layer"], pull["index"], pull["gripped"], pull["width_mm"]) == (9, 0, True, 16.4)
+    assert [s["low"] for s in pull["steps"]] == [0.0, 0.7]  # 글에는 없는 것: 뜬 것을 보고 낮춘 양
+    assert [m["what"] for m in pull["moves"]] == ["step", "lower", "step"]
+    assert pull["rise0"] == 0.5 and pull["steps"][1]["said"] == "all"
+    # 끝 줄이 없다: 끝을 모르는 당기기다
+    assert (pull["end"], got["open"]) == ("", [[9, 0]])
+
+    # 곁에서 당기다 무너졌다고 표시했으면 그 당기기의 끝이 무너짐이다
+    (tmp_path / "fell").write_text("pull", encoding="utf-8")
+    got = rn.read_game(tmp_path)
+    assert (got["pulls"][0]["end"], got["open"], got["fell_block"]) == ("fell", [], [9, 0])
+
+    # 끝 줄이 있으면 글에서 읽던 것과 같은 이름으로 옮긴다
+    (tmp_path / "fell").unlink()
+    end = {"what": "end", **where, "at": 7.0, "rise": 0.6, "low": 0.7, "end": "left", "t": 199.0}
+    with (tool / "pulls.jsonl").open("a", encoding="utf-8") as f:
+        f.write("\n" + json.dumps(end))
+    got = rn.read_game(tmp_path)
+    assert (got["pulls"][0]["end"], got["pulls"][0]["how"], got["open"]) == ("left", "left", [])

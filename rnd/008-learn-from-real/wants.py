@@ -74,7 +74,8 @@ def kinds(tries: Rows, pulls: Rows = (), places: Rows = ()) -> dict[str, int]:
     ended = [t for t in tries if len(t["actions"]) == len(t["reads"])]
     taps = sum(bool(t.get("tap")) for t in tries)
     return {
-        "밀기 걸음": sum(len(t["actions"]) for t in tries),
+        # 12-25부터 시도에는 당기기 단계의 손짓도 있다 (`real_judge.tries_of`): 밀기 걸음은 밀기 단계의 손짓만 센다
+        "밀기 걸음": sum(sum(a < PUSH_ACTIONS for a in t["actions"]) for t in tries),
         # 톡 쳐 본 것은 두 걸음 뒤에 그만두는 것이 정해져 있다: 그만둘 때를 고른 밀기가 아니다
         "그만둔 끝을 아는 밀기": sum(t["result"] == "left" and not t.get("tap") for t in ended),
         **({"톡 쳐 본 블록": taps} if taps else {}),
@@ -261,7 +262,11 @@ def compute(
     rows: tuple[Rows, Rows, Rows] = (book["tries"], book.get("pulls", []), book.get("places", []))
     have = kinds(*rows)
     items, real_meta = ef.real_items(real_file, 1, reward)
-    real = np.concatenate([i["x"] for i in items]).astype(np.float64)
+    # 트윈 밖인지는 밀기 걸음끼리 견준다: 시도에 붙은 당기기 걸음은 뺀다
+    pushed = [i["a"] < PUSH_ACTIONS for i in items]
+    real = np.concatenate([i["x"][k] for i, k in zip(items, pushed, strict=True)]).astype(
+        np.float64
+    )
     d = ef.dataset([twin_dir], 1, jobs, reward)
     pushing = d["a"] < PUSH_ACTIONS
     twin, group = d["x"][pushing].astype(np.float64), d["group"][pushing]
@@ -274,8 +279,8 @@ def compute(
     real_layers = {int(m["layer"]) for m in real_meta}
     twin_have = twin_kinds(d["a"], [str(m.get("result", "")) for m in d["meta"]])
     by_try, at = [], 0
-    for item, m in zip(items, real_meta, strict=True):
-        n = len(item["a"])
+    for k, m in zip(pushed, real_meta, strict=True):
+        n = int(k.sum())
         by_try.append(
             {
                 "game": m["game"],

@@ -208,3 +208,179 @@ def test_a_tap_becomes_a_short_try_that_was_left(tmp_path: Path) -> None:
     assert (tapped["who"], tapped["result"], tapped["tap"]) == ("real-tap", "left", True)
     assert tapped["actions"][-1] == rj.LEAVE and len(tapped["actions"]) == len(tapped["reads"]) == 4
     assert (pushed["who"], pushed["result"], pushed.get("tap", False)) == ("real-q", "out", False)
+
+
+# ---- 당기기 걸음 (12-25부터 판 프로그램이 숫자로 남긴다: tool/pulls.jsonl) ----
+
+
+def moved(what: str, at: float = 0.0, **more: Any) -> dict[str, Any]:
+    """판 프로그램이 당기는 동안 쓰는 숫자 기록 한 줄 (갈래 007 `tower_grip.pull_out`의 `tell`)."""
+    seen = dict.fromkeys(("run", "upper", "lower", "most", "seen", "raised"))
+    base = {"what": what, "layer": 12, "index": 0, "at": at, "tries": 0, "rise": 0.0, "low": 0.0}
+    return {**base, **seen, **more}
+
+
+def pulled(folder: Path, rows: list[dict[str, Any]]) -> Path:
+    text = "\n".join(json.dumps({**r, "t": 100.0 + k}) for k, r in enumerate(rows))
+    (folder / "tool/pulls.jsonl").write_text(text, encoding="utf-8")
+    return folder
+
+
+CAME_OUT = [
+    moved("grip", width_mm=16.2, inside_mm=55.0, rise=-0.2),
+    moved("step", 3.0, run=3.0, upper=0.4, lower=0.3, rise=-0.3, said=""),
+    moved("step", 7.0, run=4.1, upper=-0.3, lower=-0.3, rise=-0.3, said=""),
+    moved("step", 11.0, run=3.9, rise=-0.3, said=""),  # 위아래 층이 안 읽힌 걸음
+    moved("step", 31.0, run=15.7, rise=-0.4, said=""),
+    moved("step", 46.0, run=15.0, rise=-0.4, said=""),
+    moved("end", 46.0, end="held"),
+]
+"""깨끗이 빠진 당기기 (12-25 리허설 p6a의 7층과 같은 꼴): 3 ~ 4 mm씩 보며 가다, 반쯤 나오면 멀리씩 간다"""
+PUSHED = [{"layer": 12, "index": 0, "steps": LONG, "verdict": "out", "above": 1.5}]
+
+
+def pull_rows(t: dict[str, Any]) -> np.ndarray:
+    reads = np.array(t["reads"], dtype=np.float64)
+    return reads[reads[:, sn.READ.index("phase")] == sn.PULLING]
+
+
+def test_pull_steps_follow_the_pushes_in_the_same_try(tmp_path: Path) -> None:
+    """실물에서 걸음마다 보며 당긴 것이 그 블록의 시도에 당기기 단계로 붙는다: 다음 바퀴가 실물의 당기기에서도 배운다."""
+    result = {"extracted": ["12층 +0"], "placed": ["12층 +0"], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), CAME_OUT)
+    (t,), _ = rj.tries_of(folder)
+    n = len(LONG)
+    assert t["result"] == "out" and t["actions"][n - 1] == rj.GRIP
+    # 걸음 폭이 손짓이 된다. 마지막 걸음에 블록이 다 나왔다: 그 걸음이 끝이다 (그 뒤의 읽기는 고를 자리가 아니다)
+    assert t["actions"][n:] == [rj.PULL, rj.PULL, rj.PULL, rj.PULL_FAR, rj.PULL_FAR]
+    assert len(t["reads"]) == len(t["actions"]) == len(t["masks"]) == n + 5
+    r = sn.READ.index
+    rows = pull_rows(t)
+    assert rows[:, r("sent")].tolist() == [0.0, 3.0, 7.0, 11.0, 31.0]  # 문 자리에서 당긴 양
+    assert rows[:, r("width")].tolist() == [16.2] * 5 and rows[:, r("nudge")].tolist() == [0.0] * 5
+    assert rows[:, r("end_up")].tolist() == [-0.2, -0.3, -0.3, -0.3, -0.4]
+    # 위층·아래층은 밀기 끝의 값(끝 세 걸음의 가운데: 여기서는 0)에서 걸음마다 따라온 양을 더해 간다. 안 읽힌 걸음에서는 그대로 둔다
+    assert np.allclose(rows[:, r("above")], [0.0, 0.4, 0.1, 0.1, 0.1])
+    assert np.allclose(rows[:, r("below")], [0.0, 0.3, 0.0, 0.0, 0.0])
+    assert np.isnan(rows[:, r("block")]).all() and (rows[:, r("flex")] == 0.0).all()
+    for a, m in zip(t["actions"], t["masks"], strict=True):
+        assert (m >> a) & 1
+    assert all((m >> rj.RELEASE) & 1 and not (m >> rj.GRIP) & 1 for m in t["masks"][n:])
+    assert t["pull"] == {"steps": 5, "low_mm": 0.0, "back": 0, "grasps": 1, "end": "out"}
+    # 값 망의 칸으로: 빈 칸 없이, 당기기 단계라는 표시가 서고, 끝 점수는 마지막 당기기에 붙는다
+    book = tmp_path / "real_tries.json"
+    book.write_text(json.dumps({"tries": [t]}), encoding="utf-8")
+    reward = sn.Reward()
+    (item,), _ = ef.real_items(str(book), 1, reward)
+    assert item["x"].shape == (n + 5, sn.SIZE) and np.isfinite(item["x"]).all()
+    assert item["x"][:, 0].tolist() == [0.0] * n + [1.0] * 5
+    assert item["done"].tolist() == [False] * (n + 4) + [True]
+    assert np.isclose(item["r"][-1], reward.look + reward.end("out", t["over_mm"]))
+    assert ef.bits(item["mask"])[np.arange(n + 5), item["a"]].all()
+
+
+DRAGGED = [
+    moved("grip", width_mm=16.9, inside_mm=55.0, rise=0.1),
+    moved("step", 3.0, run=3.0, upper=0.5, lower=1.0, rise=0.3, said=""),
+    moved("step", 7.0, run=4.0, upper=2.9, lower=0.1, rise=0.7, said="all"),
+    moved("back", 0.0, tries=1, run=-7.0, upper=-2.5, lower=0.0, rise=0.7),
+    moved(
+        "lower", 0.0, tries=1, run=0.0, upper=0.0, lower=0.0, rise=0.5, low=0.9, by=0.9, why="all"
+    ),
+    moved("step", 3.0, tries=1, run=3.0, upper=1.8, lower=0.2, rise=0.5, low=0.9, said="all"),
+    moved("end", 3.0, tries=1, rise=0.5, low=0.9, end="left"),
+]
+"""위층이 끌려와 도로 넣고, 손을 낮춰 다시 당겨도 끌려와 풀어 놓은 당기기"""
+
+
+def test_lowering_and_letting_go_become_the_pull_gestures(tmp_path: Path) -> None:
+    result = {"extracted": [], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), DRAGGED)
+    (t,), _ = rj.tries_of(folder)
+    n = len(LONG)
+    # 도로 넣고 낮춰 다시 당긴 것은 "낮추며 당기기" 하나다 (트윈에 도로 넣는 손짓은 없다), 풀어 놓은 것은 놓기
+    assert t["actions"][n:] == [rj.PULL, rj.PULL, rj.PULL_DOWN, rj.RELEASE]
+    assert t["result"] == "let-go" and len(t["reads"]) == len(t["actions"]) == n + 4
+    r = sn.READ.index
+    rows = pull_rows(t)
+    assert rows[:, r("sent")].tolist() == [0.0, 3.0, 7.0, 3.0]
+    assert rows[:, r("nudge")].tolist() == [0.0, 0.0, 0.0, -0.9]
+    # 도로 넣으며 위층이 돌아간 만큼도 센다
+    assert np.allclose(rows[:, r("above")], [0.0, 0.5, 3.4, 2.7])
+    assert t["pull"] == {"steps": 3, "low_mm": 0.9, "back": 1, "grasps": 1, "end": "left"}
+    # 끌려간 양의 벌: 밀며 끌린 것에, 당기며 위층이 아래층보다 더 따라온 것을 더한다 (도로 넣으며 돌아간 만큼은 뺀다)
+    assert np.isclose(t["over_mm"], 1.5 + (0.5 - 1.0) + (2.9 - 0.1) - 2.5 + (1.8 - 0.2))
+
+
+def test_a_pull_that_toppled_the_tower_ends_at_its_last_step(tmp_path: Path) -> None:
+    """당기다 탑이 무너져 판이 끊기면 끝 줄이 없다: 적힌 마지막 걸음이 무너뜨린 손짓이다."""
+    result = {"extracted": [], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), DRAGGED[:3])
+    (t,), _ = rj.tries_of(folder, fell={(12, 0)})
+    n = len(LONG)
+    assert t["result"] == "fell" and t["actions"][n:] == [rj.PULL, rj.PULL]
+    assert len(t["reads"]) == len(t["actions"]) == n + 2
+    book = tmp_path / "real_tries.json"
+    book.write_text(json.dumps({"tries": [t]}), encoding="utf-8")
+    (item,), _ = ef.real_items(str(book), 1, sn.Reward())
+    assert item["done"][-1] and item["r"][-1] <= sn.Reward().fell
+
+
+def test_a_pull_cut_short_with_the_tower_standing_has_no_ending(tmp_path: Path) -> None:
+    """당기다 멈춘 판(탑은 서 있었다)은 끝을 모른다: 걸음은 넣되 끝 점수는 붙이지 않는다 (손짓이 읽기보다 하나 적다)."""
+    result = {"extracted": [], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), DRAGGED[:3])
+    (t,), _ = rj.tries_of(folder)
+    n = len(LONG)
+    assert t["result"] == "cut" and t["actions"][n:] == [rj.PULL, rj.PULL]
+    assert len(t["reads"]) == n + 3 and len(t["actions"]) == n + 2
+
+
+def test_a_pull_stopped_by_the_guard_ends_as_let_go(tmp_path: Path) -> None:
+    """당기다 지킴이에 서서 놓은 것: 그 걸음은 고른 손짓이고, 끝은 놓음이다."""
+    rows = [*DRAGGED[:2], moved("end", 3.0, end="stuck", tripped=True, to=7.0, reached=4.2)]
+    result = {"extracted": [], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), rows)
+    (t,), _ = rj.tries_of(folder)
+    n = len(LONG)
+    assert t["result"] == "let-go" and t["actions"][n:] == [rj.PULL, rj.PULL]
+    assert len(t["reads"]) == len(t["actions"]) == n + 2 and t["pull"]["end"] == "missed"
+
+
+def test_the_step_the_guard_stopped_keeps_its_width_and_its_lowering(tmp_path: Path) -> None:
+    """지킴이에 선 걸음도 고른 손짓이다: 멀리 가던 걸음이면 멀리 당기기, 그 앞에 손을 낮췄으면 낮추며 당기기다."""
+    result = {"extracted": [], "placed": [], "fell": []}
+    n = len(LONG)
+    far = [*CAME_OUT[:4], moved("end", 11.0, end="stuck", tripped=True, to=27.0, reached=15.0)]
+    (t,), _ = rj.tries_of(pulled(game(tmp_path / "far", PUSHED, result), far))
+    assert t["result"] == "let-go" and t["actions"][n:] == [rj.PULL, rj.PULL, rj.PULL, rj.PULL_FAR]
+    low = [
+        *DRAGGED[:2],
+        moved("lower", 3.0, rise=0.2, low=1.4, by=1.4, why="rise"),
+        moved("end", 3.0, low=1.4, end="missed", tripped=False, to=7.0, reached=7.0),
+    ]
+    (t,), _ = rj.tries_of(pulled(game(tmp_path / "low", PUSHED, result), low))
+    assert t["actions"][n:] == [rj.PULL, rj.PULL_DOWN]
+    # 낮추며 당기기를 고른 자리의 읽기는 낮추기 전이다
+    assert pull_rows(t)[:, sn.READ.index("nudge")].tolist() == [0.0, 0.0]
+    # 가려던 데가 안 적힌 끝 줄(12-25 01:40 전의 기록)은 보통 당기기로 둔다
+    old = [*CAME_OUT[:4], moved("end", 11.0, end="stuck", tripped=True, reached=15.0)]
+    (t,), _ = rj.tries_of(pulled(game(tmp_path / "old", PUSHED, result), old))
+    assert t["actions"][n:] == [rj.PULL, rj.PULL, rj.PULL, rj.PULL]
+
+
+def test_only_the_last_grasp_of_a_block_is_the_pull(tmp_path: Path) -> None:
+    """끝 가까이를 못 물어 더 안쪽을 다시 문 블록: 마지막으로 문 것이 그 시도의 당기기다."""
+    missed = moved("end", 0.0, end="missed", gripped=False)
+    result = {"extracted": ["12층 +0"], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), [missed, *CAME_OUT])
+    (t,), _ = rj.tries_of(folder)
+    assert t["result"] == "out" and t["pull"]["grasps"] == 2 and t["pull"]["steps"] == 5
+    assert len(pull_rows(t)) == 5
+
+
+def test_a_cut_run_keeps_only_its_pushes_even_with_pull_numbers(tmp_path: Path) -> None:
+    result = {"extracted": ["12층 +0"], "placed": [], "fell": []}
+    folder = pulled(game(tmp_path / "g", PUSHED, result), CAME_OUT)
+    (t,), _ = rj.tries_of(folder, cut=True)
+    assert t["result"] == "cut" and len(pull_rows(t)) == 0 and "pull" not in t

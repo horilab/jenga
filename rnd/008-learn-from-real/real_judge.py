@@ -34,10 +34,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import real_notes as rn
 import senses as sn
 
 PUSH1, PUSH4, GRIP, LEAVE = 0, 1, 2, 3
 """`extract.py`의 손짓 번호 (밀기 단계에서 고를 수 있는 넷)"""
+PULL, PULL_DOWN, PULL_UP, PULL_FAR, RELEASE = 4, 5, 6, 7, 8
+"""`extract.py`의 손짓 번호 (당기기 단계의 다섯)"""
+NUDGE_MM, NUDGE_MOST_MM = 0.5, 2.0
+"""`extract.py`의 같은 이름: 당기며 낮추거나 높이는 한 번의 양과 그 끝"""
+FAR_SPLIT_MM = 5.5
+"""실물 당기기 걸음을 손짓으로 옮기는 경계: 이보다 길면 멀리 당기기다 (트윈은 3 mm와 8 mm. 실물 프로그램은 3 ~ 5 mm씩 보며 가다가
+반쯤 나오면 8 ~ 16 mm씩 간다)"""
 ACTIONS = 9
 SENT_MOST_MM = 43.0
 GRIP_FROM_MM = 16.0
@@ -60,6 +68,81 @@ def mask_of(sent: float, block: float | None) -> int:
     return m
 
 
+def pull_mask(nudge: float) -> int:
+    """당기기 단계에서 고를 수 있는 손짓을 `extract.py`의 꼴(비트)로."""
+    m = 1 << PULL | 1 << PULL_FAR | 1 << RELEASE
+    if nudge - NUDGE_MM >= -NUDGE_MOST_MM:
+        m |= 1 << PULL_DOWN
+    if nudge + NUDGE_MM <= NUDGE_MOST_MM:
+        m |= 1 << PULL_UP
+    return m
+
+
+def pull_part(
+    grasp: dict[str, Any], pushed: list[list[float]]
+) -> tuple[list[list[float]], list[int], float]:
+    """블록을 한 번 물어 당긴 것(`real_notes.read_pulls`의 묶음 하나)을 당기기 단계의 읽기들과 손짓들로 (읽기들, 손짓들, 당기며
+    위층이 끌려온 합 [mm]). pushed는 그 블록을 민 걸음들의 읽기다.
+
+    - 읽기 한 줄은 손짓을 고르는 자리다: 문 뒤, 그리고 당긴 걸음마다 그 뒤. 보낸 양은 문 자리에서 당긴 양, 끝이 들린 양은 블록이
+      뜬 양, 손가락 폭은 문 폭, 낮춘 양은 손을 낮춘 합(음수)이다.
+    - 위층과 아래층이 간 양은 밀기 끝의 값(끝 세 걸음의 가운데: 값 망의 칸이 보는 것과 같다)에서 걸음마다 따라온 양을 더해 간다.
+      안 읽힌 걸음에서는 그대로 둔다. 블록이 간 양과 옆 블록은 당기는 동안 재지 않는다: 블록은 빈 칸(칸은 당긴 양으로 대신한다),
+      옆 블록은 밀기 끝의 값 그대로다 (확인 필요).
+    - 손짓: 걸음이 `FAR_SPLIT_MM`보다 길면 멀리 당기기, 그 걸음 앞에 손을 낮췄으면 낮추며 당기기다. 도로 넣고 낮춰 다시 당긴 것도
+      낮추며 당기기 하나로 옮긴다: 트윈에는 도로 넣는 손짓이 없다 (확인 필요). 손짓의 수는 당긴 걸음의 수다. 다만 지킴이에 서거나
+      블록을 놓친 걸음은 끝까지 가지 못해 걸음 줄이 없다: 끝 줄에 적힌 가려던 데(`to`)로 그 걸음의 손짓을 끝에 하나 더한다
+      (그 걸음이 시도를 끝낸 손짓이다). 놓기는 `tries_of`가 끝에 맞춰 붙인다.
+    - 끌려온 합은 걸음마다 위층이 아래층보다 더 따라온 길이를 더한 것이다 (판 프로그램의 `Step.lead`와 같다: 팔이 셈보다 덜 간
+      만큼은 위아래 층이 똑같이 따라온 것처럼 읽힌다). 끝 점수의 "위층이 끌려간 양"에 쓴다.
+    """
+    r = sn.READ.index
+    push = np.array(pushed, dtype=np.float64)
+    level = {col: sn._mid(push[-3:, r(col)]) for col in ("above", "below", "beside")}
+    width = grasp.get("width_mm")
+    drag = 0.0
+
+    def state(m: dict[str, Any]) -> list[float]:
+        row = [float("nan")] * len(sn.READ)
+        row[r("phase")] = float(sn.PULLING)
+        row[r("sent")] = row[r("at")] = float(m["at"])
+        row[r("flex")] = 0.0
+        row[r("above")], row[r("below")] = level["above"], level["below"]
+        row[r("beside")] = level["beside"]
+        row[r("end_up")] = float(m["rise"])
+        row[r("width")] = 16.6 if width is None else float(width)
+        row[r("nudge")] = 0.0 - float(m["low"])
+        return row
+
+    def gesture(run: float, lowered: bool) -> int:
+        return PULL_DOWN if lowered else PULL_FAR if run >= FAR_SPLIT_MM else PULL
+
+    first = {"at": 0.0, "rise": grasp.get("rise0") or 0.0, "low": 0.0}
+    reads, actions = [state(first)], list[int]()
+    lowered = False
+    for m in grasp["moves"]:
+        level["above"] += m["upper"] or 0.0
+        level["below"] += m["lower"] or 0.0
+        drag += 0.0 if m["upper"] is None else m["upper"] - (m["lower"] or 0.0)
+        if m["what"] == "lower":
+            lowered = lowered or m["by"] > 0.0
+        if m["what"] != "step":
+            continue
+        run = m["run"] if m["run"] is not None else m["at"] - reads[-1][r("sent")]
+        actions.append(gesture(run, lowered))
+        reads.append(state(m))
+        lowered = False
+    if grasp.get("how") in ("stuck", "missed"):  # 지킴이에 섰거나 놓친 걸음
+        to = grasp.get("to")
+        actions.append(gesture(0.0 if to is None else float(to) - reads[-1][r("sent")], lowered))
+    return reads, actions, drag
+
+
+def grasps_of(game: Path) -> list[dict[str, Any]]:
+    """그 판에서 블록을 문 것들 (숫자 기록이 없는 판은 빈 목록: 당기기는 옮기지 않는다)."""
+    return rn.read_pulls(game) or []
+
+
 def tries_of(
     game: Path, fell: Collection[tuple[int, int]] = (), cut: bool = False
 ) -> tuple[list[dict[str, Any]], list[str]]:
@@ -77,6 +160,10 @@ def tries_of(
       그만둔 것은 정책이 고른 것이 아니라 톡의 차례라서 따로 적는다 (`tap`).
     - 밀다가 탑이 무너진 밀기(fell에 있는데 물기나 그만두기로 끝나지 않았다)는 마지막 밀기 걸음이 끝이다 ("fell"): 마지막 줄은
       무너진 뒤에 읽은 것이라 버리고, 그 앞 걸음의 밀기가 무너뜨린 손짓이다.
+    - 당기기: 판 프로그램이 당기는 걸음을 숫자로 남긴 판(12-25부터, `tool/pulls.jsonl`)은 물기 뒤에 당기기 단계가 붙는다
+      (`pull_part`. 옆에서 보는 걸음은 실물 프로그램에 없어 물기에서 바로 당기기로 간다). 그 블록을 마지막으로 문 것만 쓴다.
+      끝을 맺는 손짓은 실물의 끝에 맞춘다: 다 빼낸 것과 당기다 탑이 무너진 것은 마지막 당긴 걸음이 끝이고, 풀어 놓은 것은 놓기,
+      지킴이에 서서 놓은 것은 그 걸음(당기기)이 끝이다. 당기다 판이 끊겼는데 탑은 서 있었으면 끝을 모른다 ("cut").
     """
     rows = [
         json.loads(s)
@@ -86,11 +173,22 @@ def tries_of(
     result = json.loads((game / "tool/summary.json").read_text(encoding="utf-8")).get("result", {})
     r = sn.READ.index
     first = [i for i, row in enumerate(rows) if row["k"] == 1] + [len(rows)]
+    grasps = [] if cut else grasps_of(game)
     tries: list[dict[str, Any]] = []
     skipped: list[str] = []
     for a, b in itertools.pairwise(first):
         part = rows[a:b]
         layer, index = int(part[0]["layer"]), int(part[0]["index"])
+        # 이 밀기 뒤에, 같은 블록을 다시 밀기 전에 문 것들
+        later = [x for x in rows[b:] if x["k"] == 1 and (x["layer"], x["index"]) == (layer, index)]
+        since, until = part[-1].get("t"), later[0].get("t") if later else None
+        mine = [
+            g
+            for g in grasps
+            if (g["layer"], g["index"]) == (layer, index)
+            and (since is None or g["t"] >= since)
+            and (until is None or g["t"] < until)
+        ]
         name = f"{layer}층 {index:+d}"
         verdict = part[-1]["verdict"]
         tap = verdict == "tapped"
@@ -132,6 +230,37 @@ def tries_of(
         else:
             end = "out" if name in result.get("extracted", []) else "let-go"
         above = part[-1].get("above_mm")
+        over = 0.0 if above is None else max(float(above), 0.0)
+        pull: dict[str, Any] | None = None
+        held = [g for g in mine if g["gripped"]]
+        if verdict == "out" and end != "cut" and held:
+            last = held[-1]
+            more, acts, drag = pull_part(last, reads)
+            how = last["end"]
+            if how == "left" or last["blocked"]:
+                acts.append(RELEASE)  # 그 자리에 풀어 놓았다
+            elif how == "missed":
+                pass  # 당기다 지킴이에 섰거나 놓쳤다: 그 걸음이 끝이다 (`pull_part`가 붙였다)
+            elif how == "" and end != "fell":
+                end = "cut"  # 당기다 판이 끊겼고 탑은 서 있었다: 끝을 모른다
+            elif acts:
+                more = more[:-1]  # 마지막 당긴 걸음이 끝이다 (다 빼냈다, 탑이 무너졌다)
+            else:
+                acts.append(PULL)  # 걸음이 하나도 안 남았다: 문 자리에서 당긴 것이 끝이다
+            taken = [*acts, *([] if end != "cut" else [PULL])][: len(more)]
+            reads += more
+            actions += acts
+            masks += [
+                pull_mask(row[r("nudge")]) | 1 << a for row, a in zip(more, taken, strict=True)
+            ]
+            over += max(drag, 0.0)
+            pull = {
+                "steps": len(last["steps"]),
+                "low_mm": max((m["low"] for m in last["moves"]), default=0.0),
+                "back": sum(m["what"] == "back" for m in last["moves"]),
+                "grasps": len(mine),
+                "end": how or ("fell" if end == "fell" else ""),
+            }
         learned = any(row.get("pick", -1) is not None and row.get("pick", -1) >= 0 for row in part)
         tries.append(
             {
@@ -142,11 +271,12 @@ def tries_of(
                 "tap": tap,
                 "verdict": verdict,
                 "result": end,
-                "over_mm": 0.0 if above is None else round(max(float(above), 0.0), 2),
+                "over_mm": round(over, 2),
                 "placed": name in result.get("placed", []),
                 "reads": reads,
                 "actions": actions,
                 "masks": masks,
+                **({} if pull is None else {"pull": pull}),
             }
         )
     return tries, skipped

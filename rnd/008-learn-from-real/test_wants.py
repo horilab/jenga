@@ -43,6 +43,14 @@ def test_kinds_count_what_the_real_record_holds_and_what_it_never_held() -> None
     assert more["배운 정책이 둔 시도"] == 1
 
 
+def test_pull_gestures_in_a_try_are_not_counted_as_push_steps() -> None:
+    """12-25부터 시도에 당기기 단계가 붙는다 (`real_judge.tries_of`): 그 손짓은 밀기 걸음이 아니다."""
+    pulled = {**attempt(9, "out"), "actions": [0, 1, 1, 2, 4, 4, 5, 7, 7]}
+    have = wants.kinds([pulled, attempt(11, "left")])
+    assert have["밀기 걸음"] == 4 + 11
+    assert have["물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도"] == 1
+
+
 def test_taps_are_real_push_steps_but_not_pushes_the_policy_gave_up() -> None:
     """톡 쳐 본 것은 실물 밀기 걸음이다. 그만둔 것은 톡의 차례라서, "그만둔 끝을 아는 밀기"에는 세지 않고 따로 센다."""
     tap = {**attempt(4, "left", who="real-tap"), "tap": True}

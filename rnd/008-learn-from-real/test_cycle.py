@@ -11,7 +11,7 @@ sys.path.insert(0, str(HERE))
 
 import cycle  # noqa: E402
 from test_real_notes import NOTES, PULLING  # noqa: E402
-from test_real_tries import LONG, game  # noqa: E402
+from test_real_tries import CAME_OUT, LONG, game, pulled  # noqa: E402
 
 
 def with_notes(folder: Path) -> Path:
@@ -68,6 +68,27 @@ def test_runs_pile_up_in_the_book_and_are_converted_together(tmp_path: Path) -> 
     book = cycle.add(out, second, cut=False, fell=[])
     assert len(book) == 2
     assert cycle.convert(out)["ends"] == {"cut": 1, "out": 1, "let-go": 1}
+
+
+def test_pull_steps_written_as_numbers_enter_the_tries(tmp_path: Path) -> None:
+    """12-25부터의 판: 당기는 걸음이 숫자로 남아, 옮긴 시도에 당기기 단계가 붙는다 (세기만 하던 것이 배우는 데 들어간다)."""
+    out = tmp_path / "008"
+    out.mkdir()
+    run = game(
+        tmp_path / "2026-12-25_07-30-00_real-push-tower",
+        [{"layer": 12, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": ["12층 +0"], "placed": ["12층 +0"], "fell": []},
+    )
+    cycle.add(out, pulled(run, CAME_OUT), cut=False, fell=[])
+    done = cycle.convert(out)
+    assert (done["tries"], done["ends"], done["pull_tries"], done["pull_steps"]) == (
+        1,
+        {"out": 1},
+        1,
+        5,
+    )
+    (t,) = json.loads((out / "real_tries.json").read_text(encoding="utf-8"))["tries"]
+    assert t["pull"]["steps"] == 5 and len(t["actions"]) == len(LONG) + 5
 
 
 def test_next_round_follows_the_trained_value_nets(tmp_path: Path) -> None:

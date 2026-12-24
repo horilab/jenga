@@ -7,6 +7,9 @@
 - 글의 꼴은 갈래 007의 `tower_grip.pull_out`, `push_tower.take_out`, `tower_place`가 쓰는 그대로다. 그 글이 바뀌면 여기가 못 읽는다:
   당기기나 놓기의 글인데 못 읽은 줄을 `unread`로 같이 내고, 시험이 리허설 기록의 글로 꼴을 지킨다.
 - 숫자는 글에 적힌 자리수(0.1 mm)까지다.
+- 12-25부터 판 프로그램은 당기는 동안의 숫자를 따로 쓴다 (`tool/pulls.jsonl`: 문 때, 걸음마다, 도로 넣을 때, 손을 낮출 때,
+  끝에 한 줄씩). 글에는 없는 것(걸음마다의 손을 낮춘 양, 문 폭)이 거기에 있다: 그 파일이 있으면 당기기는 거기서 읽고
+  (`read_pulls`), 놓기와 무너짐은 그대로 글에서 읽는다.
 - 탑이 무너진 판: 프로그램이 다시 보고 탑이 없는 것을 알았거나("탑이 무너졌다"는 글), 곁에서 표시했으면(판 폴더의 `fell` 파일:
   갈래 007 `evening.sh mark fell [push|pull|place]`), 그때 손대던 블록(`fell_block`)과 하던 일(`fell_during`)을 낸다. 하던 일은
   표시에 적힌 것이 먼저이고(사람이 본 때가 맞다), 없으면 무너졌다는 글 바로 앞의 일이다. 당기다 끊겼는데 무너졌는지 기록에 없는
@@ -233,6 +236,80 @@ def read_notes(
     }
 
 
+ENDS = {"held": "out", "left": "left", "stuck": "missed", "missed": "missed", "blocked": "missed"}
+"""숫자 기록의 끝 → 글에서 읽은 끝과 같은 이름. held는 다 빼서 손에 있다, left는 위층이 끌려와(또는 곁이 두라고 해) 풀어 놓았다,
+stuck은 지킴이에 서서 놓았다, missed는 못 물었거나 당기다 놓쳤다, blocked는 길이 막혀 풀어 놓았다"""
+COMPARED = ("run", "upper", "lower", "most", "seen", "raised")
+"""장 둘을 견줘 읽은 것 (갈래 007 `tower_grip.Step`): 못 견줬으면 비어 있다"""
+
+
+def read_pulls(game: Path) -> list[dict[str, Any]] | None:
+    """판 프로그램이 당기는 동안 쓴 숫자 기록(`tool/pulls.jsonl`)을 블록을 한 번 문 것마다 묶는다. 파일이 없으면 None이다
+    (12-25 전의 판: 글에서 읽는다).
+
+    묶음 하나는 글에서 읽은 당기기와 같은 칸(`steps`는 당긴 걸음들, `end`는 끝)에 더해, 물었는지(`gripped`), 문 폭(`width_mm`),
+    물 때 탑 안에 있던 길이(`inside_mm`), 걸음마다 그때까지 손을 낮춘 양(`low`)과 뜬 양(`rise`)이 있다. `moves`는 문 뒤의
+    줄들을 차례 그대로 둔 것이다: 당긴 걸음("step"), 도로 넣은 것("back"), 손을 낮춘 것("lower")."""
+    file = game / "tool/pulls.jsonl"
+    if not file.exists():
+        return None
+    pulls: list[dict[str, Any]] = []
+    now: dict[str, Any] | None = None
+    for line in file.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        key = (int(row["layer"]), int(row["index"]))
+        if now is None or (now["layer"], now["index"]) != key or row["what"] == "grip":
+            now = {
+                "layer": key[0],
+                "index": key[1],
+                "t": float(row.get("t", 0.0)),
+                "aim": None,
+                "gripped": row["what"] == "grip",
+                "rise0": row.get("rise") if row["what"] == "grip" else None,
+                "width_mm": row.get("width_mm"),
+                "inside_mm": row.get("inside_mm"),
+                "own_way_deg": row.get("turned_deg") or None,
+                "steps": [],
+                "lowered": [],
+                "moves": [],
+                "end": "",
+                "how": "",
+                "blocked": "",
+            }
+            pulls.append(now)
+        what = row["what"]
+        move = {
+            "what": what,
+            "t": float(row.get("t", 0.0)),
+            "at": float(row.get("at") or 0.0),
+            **{k: row.get(k) for k in COMPARED},
+            "rise": float(row.get("rise") or 0.0),
+            "low": float(row.get("low") or 0.0),
+        }
+        if what == "step":
+            move["said"] = row.get("said", "")
+            now["steps"].append(move)
+            now["moves"].append(move)
+        elif what == "back":
+            now["moves"].append(move)
+        elif what == "lower":
+            move["by"] = float(row.get("by") or 0.0)
+            move["why"] = row.get("why", "")
+            now["lowered"].append({**move, "after": len(now["steps"])})
+            now["moves"].append(move)
+        elif what == "end":
+            now["end"] = ENDS.get(row.get("end", ""), "")
+            now["how"] = row.get("end", "")
+            now["blocked"] = str(row.get("why", "")) if row.get("end") == "blocked" else ""
+            for k in ("reached", "to", "tripped"):
+                if k in row:
+                    now[k] = row[k]
+            now = None  # 같은 블록을 다시 물면 새 묶음이다
+    return pulls
+
+
 def pushes_of(game: Path) -> list[tuple[float, int, int]]:
     """걸음 기록의 밀기들: (마지막 걸음의 때, 층, 자리)."""
     file = game / "tool/steps.jsonl"
@@ -262,7 +339,18 @@ def read_game(game: Path) -> dict[str, Any]:
             "missing": True,
         }
     notes = json.loads(file.read_text(encoding="utf-8")).get("notes", [])
-    return {**read_notes([str(n) for n in notes], marked, pushes_of(game)), "missing": False}
+    got = {**read_notes([str(n) for n in notes], marked, pushes_of(game)), "missing": False}
+    numbers = read_pulls(game)
+    if numbers is not None:
+        # 숫자 기록이 있으면 당기기는 거기서: 끝이 무너짐인지는 글과 표시에서 안 것을 그대로 옮긴다
+        block = got["fell_block"]
+        if got["fell_during"] == "pull" and block is not None:
+            mine = [p for p in numbers if [p["layer"], p["index"]] == block]
+            if mine:
+                mine[-1]["end"] = "fell"
+        got["pulls"] = numbers
+        got["open"] = [[p["layer"], p["index"]] for p in numbers if p["end"] == ""]
+    return got
 
 
 def main() -> None:

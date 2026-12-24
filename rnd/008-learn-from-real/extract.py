@@ -1123,10 +1123,14 @@ def show(o: argparse.Namespace) -> None:
         f"판 {len(games)}, 시도 {len(meta)}, 결정 {steps} | 시도 하나에 {took / max(len(meta), 1):.0f}초,"
         f" 결정 하나에 {took / max(steps, 1):.2f}초"
     )
+    # 톡을 시작하기도 전에 블록이 떨어져 있던 것(unstable)은 앞 시도가 남긴 탑이 서 있지 못한 것이다: 톡이 떨어뜨린 것과 가른다
+    tap_fell = {m["seed"] for m in taps if m["result"] == "fell" and not m.get("unstable")}
+    tap_found = {m["seed"] for m in taps if m["result"] == "fell" and m.get("unstable")}
     if taps:
         print(
             f"톡 {len(taps)}번 (판마다 {len(taps) / len(games):.1f}번, 결정 {sum(m['decisions'] for m in taps)}),"
-            f" 톡에 다른 블록이 떨어진 판 {len({m['seed'] for m in taps if m['result'] == 'fell'})},"
+            f" 톡이 다른 블록을 떨어뜨린 판 {len(tap_fell)},"
+            f" 앞 시도 뒤에 탑이 서 있지 못한 것을 톡 앞에 안 판 {len(tap_found)},"
             f" 톡에 블록이 빠져 떨어진 것 {sum(m['result'] == 'dropped' for m in taps)}"
         )
     clean = [m for m in meta if m["result"] == "out" and m["most_mm"] < CLEAN_MM]
@@ -1177,7 +1181,8 @@ def show(o: argparse.Namespace) -> None:
                 "looked": int(sum(1 for m in meta if m.get("quarters", 0) > 0)),
                 "taps": len(taps),
                 "tap_decisions": int(sum(m["decisions"] for m in taps)),
-                "tap_fell_games": len({m["seed"] for m in taps if m["result"] == "fell"}),
+                "tap_fell_games": len(tap_fell),
+                "tap_found_fallen_games": len(tap_found),
             },
             ensure_ascii=False,
             indent=1,
