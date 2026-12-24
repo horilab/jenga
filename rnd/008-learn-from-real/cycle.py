@@ -10,13 +10,14 @@
   조용히 "놓았다"로 옮기면 무너진 판을 괜찮았던 판으로 배운다.
 - 다음에 얻을 것은 실물 판에 쓰는 값 망으로 셈한다: `build/008/chosen-fit.txt`에 적힌 이름 (없으면 가장 새로 견준 것).
 - `--folder`는 장부와 옮긴 기록을 둘 폴더다 (기본은 build/008). 리허설 기록으로 돌려 볼 때 다른 폴더를 준다.
-- 옮긴 기록은 `build/008/real_tries.json`(`extract_fit.py fit --real`과 `night.sh value`가 시도 `tries`를 읽는다. 판 프로그램이
+- 옮긴 기록은 `build/008/real_tries.json`(`extract_fit.py fit --real`이 시도 `tries`를 읽는다. 판 프로그램이
   당기는 걸음을 숫자로 남긴 판(12-25부터)은 시도에 당기기 단계가 붙는다. 판 기록에서 되읽은 당기기 `pulls`와 놓기 `places`도
   같이 쓴다: 놓기는 지금은 세는 데만 쓴다), 배운 값 망이 민 판의 목록은
   `build/008/real-learned-runs.json`(`asks.py`가 읽는다), 다음에 얻을 것은 `build/008/real-wants.json`(`wants.py`)이다.
 - 당기기 단계가 붙은 시도가 있으면, 고른 값 망이 그 걸음마다 골랐을 손짓을 실물이 한 손짓과 나란히 낸다 (`real_judge.pulls`.
   결과는 값 망 곁의 `real_pulls.json`): 실물에서 당기기를 값 망에 맡기기 전에 보는 기록 시험이다.
-- 값 망을 다시 가르치는 것은 여기서 띄우지 않는다: 끝에 그 명령을 알려 준다 (이 PC의 일꾼 수는 띄우는 쪽이 정한다).
+- 값 망을 다시 가르치는 것은 여기서 띄우지 않는다: 끝에 그 명령을 알려 준다. 판 뒤에는 `after.sh <판 폴더>` 한 줄이
+  이 명령과 요구 목록(`asks.py`), 다시 가르치고 견주기(`loop.sh`)를 차례로 한다.
 """
 
 import argparse
@@ -207,7 +208,9 @@ def refresh(folder: Path, jobs: int) -> None:
         pull_judgement(folder, fit)
     n = next_round(folder)
     print(
-        f"다음 바퀴: bash night.sh value {n} {n}   (실물 밀기가 든 기록으로 값 망을 다시 가르치고 견준다)"
+        f"다음: 이 기록을 넣어 값 망 v{n}을 다시 가르치고 견준다 (after.sh가 이어서 한다. 따로 띄울 때는"
+        f" EYES=real GATHER=0 bash loop.sh {n} --real {(folder / 'real_tries.json').as_posix()}"
+        " --procs 5 --threads 1)"
     )
 
 
