@@ -2,12 +2,14 @@
 # 배우는 고리 한 바퀴 (갈래 008, 빼기 환경의 값 망).
 #
 #   모은 판 가져오기 → 값 망 다시 가르치기(끝나면 스스로 MLflow에 올린다) → 12-23 실물 밀기 여섯에 대 보기
-#   → 다른 PC들이 새 정책으로 모으게 바꾸기 → 처음 보는 탑 120개에서 견주기(MLflow에 덧붙임) → 표에 한 줄
+#   → 다른 PC들이 새 정책으로 모으게 바꾸기 → (EYES=real이면) 실물 판과 같은 조합으로 탑 48개에서 견주기
+#   → 처음 보는 탑 120개에서 견주기(MLflow에 덧붙임) → 표에 한 줄
 #
 #   bash loop.sh <바퀴 번호> [extract_fit.py fit에 더 넘길 것...]
 #   TAG=t70 GATHER=0 bash loop.sh 2 --tau 0.7     # 같은 바퀴의 다른 설정: 이름은 v2-t70, 다른 PC는 그대로 둔다
 #   EYES=real GATHER=0 bash loop.sh 5 ...         # 바로 문 시도의 당기기를 실물 판 프로그램의 눈으로 읽어 배우고(senses.Senses),
-#                                                 # 그 차례와 눈으로 도는 탑 48개에서도 견준다 (extract-eval/<이름>-sr)
+#                                                 # 그 차례와 눈으로 도는 탑 48개에서도 견준다 (extract-eval/<이름>-sr,
+#                                                 # 실물 판과 같은 조합은 extract-eval/tap6-<이름>-push-sr)
 #
 # 견줄 탑(씨앗 900000 ~ 900119)은 모으기에 쓰지 않는다. 다른 PC의 씨앗은 바퀴마다 다르다.
 set -u
@@ -30,10 +32,10 @@ say() { echo "$(date +%H:%M:%S) [$NAME] $*"; }
 # extract-s0과 extract-sq는 옆에서 보지 않고 바로 무는 판이다 (실물 판 프로그램의 차례, straight.sh가 이 PC에서 모은다)
 # extract-sr은 바로 물고 당기기를 실물 판 프로그램의 눈으로 읽으며 둔 판이다 (노트북, build/008/run-straight.cmd)
 for h in macbook laptop; do
-  bash $B/fetch.sh $h extract-a $B/extract-a/$h
-  bash $B/fetch.sh $h extract-t0 $B/extract-t0/$h
-  bash $B/fetch.sh $h extract-sr $B/extract-sr/$h
-  for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
+  bash $W/fetch.sh $h extract-a $B/extract-a/$h
+  bash $W/fetch.sh $h extract-t0 $B/extract-t0/$h
+  bash $W/fetch.sh $h extract-sr $B/extract-sr/$h
+  for k in $(seq 1 $((N - 1))); do bash $W/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
 DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ $B/extract-s0/*/ $B/extract-sq/*/ $B/extract-sr/*/ 2>/dev/null | while read -r d; do
   ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
@@ -67,8 +69,24 @@ if [ "${GATHER:-1}" = 1 ]; then
   timeout 90 ssh -o ConnectTimeout=5 laptop "if exist horilab-exp\\008\\q\\$NAME.npz (powershell -NoProfile -ExecutionPolicy Bypass -File horilab-exp\\008\\stop-exp.ps1 & powershell -NoProfile -ExecutionPolicy Bypass -File horilab-exp\\008\\start-extract.ps1)" 2>&1 | grep -v "$F" | tr -d '\r' | sed 's/^/노트북: /'
 fi
 
-# 5. 처음 보는 탑 120개 × 다섯 번에서 견주기
 E=$B/extract-eval
+# 4b. 실물 판 프로그램과 같은 조합으로 같은 탑 첫 48개에서: 톡 여섯으로 고르고, 밀기만 이 값 망이 하고, 당기기와 놓기는 환경의
+#     규칙이 한다 (바로 물고, 당기기는 걸음마다 따라온 양만 읽는다). 다음 실물 판에 이 값 망을 쓸지는 이 줄로 정하므로 먼저 돌린다
+if [ "${EYES:-}" = real ]; then
+  T=tap6-$NAME-push-sr
+  $PY -X utf8 $W/extract.py run --seeds 48 --first 900000 --jobs ${JOBS:-10} --chunk 24 --tries 5 --straight --eyes real \
+    --who "tap|$BW/extract-fit/$NAME/q.npz|6|push" --out $BW/extract-eval/$T >$E/$T.log 2>&1
+  $PY -X utf8 $W/extract.py show $BW/extract-eval/$T >$E/$T.show.txt 2>&1
+  cp $E/$T.show.txt $E/$T/show.txt
+  $RP -X utf8 $W/track.py baseline $T $BW/extract-eval/$T --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push" \
+    --param straight=1 --param eyes=real 2>&1 | grep -v 'View \|^$'
+  line() { echo "$(grep '둘을 빼낼 때까지' $1 | tail -1) | $(grep -o '탑이 선 채 둘 넘게 빼낸 판 [0-9/]*' $1 | tail -1) | $(grep -o '블록이 떨어져 끝난 판.*' $1 | tail -1)"; }
+  say "실물 판과 같은 조합: $(line $E/$T.show.txt)"
+  NOW=$(cat $B/chosen-fit.txt 2>/dev/null)
+  if [ -n "$NOW" ] && [ -f $E/tap6-$NOW-push-sr.show.txt ]; then say "지금 쓰는 $NOW의 같은 줄: $(line $E/tap6-$NOW-push-sr.show.txt)"; fi
+fi
+
+# 5. 처음 보는 탑 120개 × 다섯 번에서 견주기
 $PY -X utf8 $W/extract.py run --seeds 120 --first 900000 --jobs ${JOBS:-10} --chunk 40 --tries 5 \
   --who "q|$BW/extract-fit/$NAME/q.npz" --out $BW/extract-eval/$NAME >$E/$NAME.log 2>&1
 $PY -X utf8 $W/extract.py show $BW/extract-eval/$NAME >$E/$NAME.show.txt 2>&1
