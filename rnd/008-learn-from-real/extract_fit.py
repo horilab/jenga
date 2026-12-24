@@ -19,6 +19,7 @@
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -196,12 +197,272 @@ def bits(mask: NDArray[np.int64]) -> NDArray[np.bool_]:
     return ((mask[:, None] >> np.arange(ACTIONS)[None, :]) & 1).astype(np.bool_)
 
 
+STEP_PARTS = ("x", "nx", "a", "r", "g", "done", "known", "test_idx")
+_HELD: dict[str, Any] = {}
+
+
+def put_steps(folder: Path, data: dict[str, Any], picks: list[NDArray[np.int64]]) -> None:
+    """배울 걸음들과 망마다 뽑은 걸음 번호를 폴더에 적는다: 망을 가르치는 프로세스들이 여기서 읽는다.
+
+    x와 nx는 이미 편 칸(평균을 빼고 흩어짐으로 나눠 자른 것)이다."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in STEP_PARTS:
+        np.save(folder / f"{name}.npy", data[name])
+    for k, idx in enumerate(picks):
+        np.save(folder / f"pick{k}.npy", idx)
+
+
+def held_steps(folder: str, dev: Any) -> dict[str, Any]:
+    """폴더의 걸음들을 이 프로세스에 한 번만 올린다."""
+    import torch
+
+    key = (folder, str(dev))
+    if _HELD.get("key") != key:
+        kinds = {"a": torch.int64, "known": torch.bool, "test_idx": torch.int64}
+        _HELD.clear()
+        _HELD["key"] = key
+        for name in STEP_PARTS:
+            _HELD[name] = torch.as_tensor(
+                np.load(Path(folder) / f"{name}.npy"),
+                dtype=kinds.get(name, torch.float32),
+                device=dev,
+            )
+    return _HELD
+
+
+def body(width: int, outs: int, dev: Any) -> Any:
+    from torch import nn
+
+    return nn.Sequential(
+        nn.Linear(sn.SIZE, width),
+        nn.ReLU(),
+        nn.Linear(width, width),
+        nn.ReLU(),
+        nn.Linear(width, outs),
+    ).to(dev)
+
+
+def quick() -> None:
+    """이 프로세스의 셈에서 비정규 수(float32로 1.2e-38보다 작은 수)를 0으로 내린다.
+
+    기록 전체로 가르치면 걸음이 쌓일수록 그런 수의 셈이 늘어 걸음 하나가 7 ms에서 15 ms 넘게 느려졌다 (12-25에 잼, 묶음 512: 0으로
+    내리면 6 ms 안팎으로 고르다). 값에는 1e-38 아래의 차만 생긴다."""
+    import torch
+
+    torch.set_flush_denormal(True)
+
+
+def layers_of(q: Any) -> list[tuple[F, F]]:
+    from torch import nn
+
+    return [
+        (
+            m.weight.detach().cpu().numpy().astype(np.float64),
+            m.bias.detach().cpu().numpy().astype(np.float64),
+        )
+        for m in q
+        if isinstance(m, nn.Linear)
+    ]
+
+
+def learn_one(job: dict[str, Any]) -> dict[str, Any]:
+    """망 하나를 가르친다: 끝 점수에 맞추고(mc), iql이면 이어서 다음 걸음의 값으로 맞춘다.
+
+    망끼리는 서로를 보지 않는다 (iql의 과녁은 제 V다). 그래서 프로세스마다 하나씩 나눠 돌릴 수 있고(`learn`), 한 줄로 돌린 것과
+    결과가 같다: 망마다 제 난수(seed * 100 + k)로 처음 값과 걸음 차례를 뽑는다."""
+    import copy
+
+    import torch
+    from torch import nn
+
+    o, k, began = job["o"], job["k"], job["began"]
+    low, high = job["low"], job["high"]
+    torch.set_num_threads(o.threads)
+    quick()
+    dev = torch.device("cuda" if o.cuda and torch.cuda.is_available() else "cpu")
+    d = held_steps(job["folder"], dev)
+    x, nx, a, r, g = d["x"], d["nx"], d["a"], d["r"], d["g"]
+    done, known, test_idx = d["done"], d["known"], d["test_idx"]
+    idx = torch.as_tensor(
+        np.load(Path(job["folder"]) / f"pick{k}.npy"), dtype=torch.int64, device=dev
+    )
+    huber = nn.SmoothL1Loss()
+    log: list[dict[str, Any]] = []
+    torch.manual_seed(o.seed * 100 + k)
+    q = body(o.width, ACTIONS, dev)
+    # 끝 점수에 맞추는 이 단계는 끝을 아는 걸음만 쓴다 (물기에서 자른 실물 걸음은 뒤 단계에서 다음 걸음의 값을 이어 받는다)
+    ended = idx[known[idx]]
+    opt = torch.optim.Adam(q.parameters(), lr=o.lr, weight_decay=o.decay)
+    best: tuple[float, int, Any] = (np.inf, 0, None)
+    for epoch in range(o.epochs):
+        perm = ended[torch.randperm(len(ended), device=dev)]
+        total = 0.0
+        for i in range(0, len(perm), o.batch):
+            b = perm[i : i + o.batch]
+            loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], g[b])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            total += float(loss.detach()) * len(b)
+        with torch.no_grad():
+            held = float(huber(q(x[test_idx]).gather(1, a[test_idx, None])[:, 0], g[test_idx]))
+        log.append({"net": k, "epoch": epoch + 1, "train": total / len(perm), "held_mc": held})
+        # 떼어 둔 탑의 실제 점수에 가장 잘 맞은 때의 망을 쓴다 (외우기 전)
+        if held < best[0]:
+            best = (held, epoch + 1, {n: v.clone() for n, v in q.state_dict().items()})
+        if epoch + 1 - best[1] >= o.patience:
+            break
+    if best[2] is not None:
+        q.load_state_dict(best[2])
+    print(
+        f"망 {k + 1}/{o.nets}: 배운 걸음 {len(idx)}, 쓴 때 {best[1]}번째,"
+        f" 떼어 둔 탑의 실제 점수와의 차 {best[0]:.4f} (손짓 평균만 내면 {job['floor']:.4f}),"
+        f" {time.time() - began:.0f}초",
+        flush=True,
+    )
+
+    rounds: list[tuple[float, float]] = []
+    if o.how == "iql":
+
+        def lean(u: Any) -> Any:
+            # 위쪽 기댓값: 값이 Q보다 낮을 때(u > 0)를 tau, 높을 때를 1 - tau로 센다
+            return (torch.where(u > 0, o.tau, 1.0 - o.tau) * u * u).mean()
+
+        v = body(o.width, 1, dev)
+        qs = copy.deepcopy(q)  # 천천히 따라가는 Q: V의 과녁
+        ov = torch.optim.Adam(v.parameters(), lr=o.lr, weight_decay=o.decay)
+        oq = torch.optim.Adam(q.parameters(), lr=o.lr * 0.3, weight_decay=o.decay)
+        for rnd in range(-3, o.rounds):
+            total = 0.0
+            perm = idx[torch.randperm(len(idx), device=dev)]
+            for i in range(0, len(perm), o.batch):
+                b = perm[i : i + o.batch]
+                with torch.no_grad():
+                    had = qs(x[b]).gather(1, a[b, None])[:, 0]
+                loss_v = lean(had - v(x[b])[:, 0])
+                ov.zero_grad()
+                loss_v.backward()
+                ov.step()
+                if rnd < 0:
+                    continue  # 처음 몇 바퀴는 V만 지금 Q에 맞춘다
+                with torch.no_grad():
+                    # 값은 기록에서 본 점수의 범위를 벗어날 수 없다
+                    goal = r[b] + (1.0 - done[b]) * v(nx[b])[:, 0].clamp(low, high)
+                loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], goal)
+                oq.zero_grad()
+                loss.backward()
+                oq.step()
+                total += float(loss.detach()) * len(b) / len(perm)
+                with torch.no_grad():
+                    for ps, pq in zip(qs.parameters(), q.parameters(), strict=True):
+                        ps.lerp_(pq, 0.02)
+            if rnd >= 0:
+                with torch.no_grad():
+                    worth = float(v(x[test_idx])[:, 0].mean())
+                rounds.append((total, worth))
+                if rnd % 10 == 9 or rnd == o.rounds - 1:
+                    print(
+                        f"망 {k + 1}/{o.nets} 되풀이 {rnd + 1}/{o.rounds}: 맞춤 {total:.4f},"
+                        f" 떼어 둔 탑의 걸음 값 평균 {worth:+.3f}, {time.time() - began:.0f}초",
+                        flush=True,
+                    )
+    return {"k": k, "log": log, "rounds": rounds, "layers": layers_of(q)}
+
+
+def learn(
+    o: argparse.Namespace, folder: Path, low: float, high: float, began: float, floor: float = 0.0
+) -> list[dict[str, Any]]:
+    """망들을 가르친다 (`put_steps`가 적은 폴더에서). `o.procs`가 1보다 크면 프로세스마다 하나씩 나눠 돌린다."""
+    jobs = [
+        {
+            "o": o,
+            "k": k,
+            "folder": str(folder),
+            "low": low,
+            "high": high,
+            "began": began,
+            "floor": floor,
+        }
+        for k in range(o.nets)
+    ]
+    if o.procs <= 1:
+        got = [learn_one(j) for j in jobs]
+        _HELD.clear()
+        return got
+    with ProcessPoolExecutor(min(o.procs, o.nets)) as pool:
+        return list(pool.map(learn_one, jobs))
+
+
+def fqi(
+    o: argparse.Namespace,
+    folder: Path,
+    layers: list[list[tuple[F, F]]],
+    picks: list[NDArray[np.int64]],
+    nmask: NDArray[np.bool_],
+    low: float,
+    high: float,
+    began: float,
+) -> tuple[list[list[tuple[F, F]]], list[dict[str, Any]]]:
+    """적합 Q 반복: 과녁 = 점수 + 다음 걸음에서 고를 수 있는 손짓의 가장 큰 값. 그 값은 망들의 평균에서 흩어짐을 뺀 것이다
+    (기록에 드문 손짓은 망마다 값이 달라 깎인다). 망들이 서로를 보므로 한 프로세스에서 한 바퀴씩 같이 돌린다."""
+    import torch
+    from torch import nn
+
+    torch.set_num_threads(o.threads)
+    quick()
+    dev = torch.device("cuda" if o.cuda and torch.cuda.is_available() else "cpu")
+    d = held_steps(str(folder), dev)
+    x, nx, a, r = d["x"], d["nx"], d["a"], d["r"]
+    done, test_idx = d["done"], d["test_idx"]
+    mask = torch.as_tensor(nmask, dtype=torch.bool, device=dev)
+    huber = nn.SmoothL1Loss()
+    nets = []
+    for given in layers:
+        q = body(o.width, ACTIONS, dev)
+        for m, (w, b) in zip([m for m in q if isinstance(m, nn.Linear)], given, strict=True):
+            m.weight.data = torch.as_tensor(w, dtype=torch.float32, device=dev)
+            m.bias.data = torch.as_tensor(b, dtype=torch.float32, device=dev)
+        nets.append(q)
+    picks_of = [torch.as_tensor(p, dtype=torch.int64, device=dev) for p in picks]
+    log: list[dict[str, Any]] = []
+    opts = [torch.optim.Adam(q.parameters(), lr=o.lr * 0.3, weight_decay=o.decay) for q in nets]
+    for rnd in range(o.rounds):
+        with torch.no_grad():
+            nq = torch.stack([q(nx) for q in nets])
+            sure = nq.mean(dim=0) - o.doubt * nq.std(dim=0)
+            best_next = sure.masked_fill(~mask, -1e9).max(dim=1).values.clamp(low, high)
+            target = r + (1.0 - done) * best_next
+        total = 0.0
+        for q, opt, idx in zip(nets, opts, picks_of, strict=True):
+            perm = idx[torch.randperm(len(idx), device=dev)]
+            for i in range(0, len(perm), o.batch):
+                b = perm[i : i + o.batch]
+                loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], target[b])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                total += float(loss.detach()) * len(b) / len(perm) / len(nets)
+        with torch.no_grad():
+            seen = torch.stack([q(x[test_idx]) for q in nets]).mean(dim=0)
+            td = float(huber(seen.gather(1, a[test_idx, None])[:, 0], target[test_idx]))
+        log.append(
+            {"round": rnd + 1, "train": total, "held_td": td, "target": float(target.mean())}
+        )
+        if rnd % 5 == 4 or rnd == o.rounds - 1:
+            print(
+                f"되풀이 {rnd + 1}/{o.rounds}: 맞춤 {total:.4f}, 떼어 둔 탑의 과녁과의 차 {td:.4f},"
+                f" 과녁 평균 {float(target.mean()):+.3f}, {time.time() - began:.0f}초",
+                flush=True,
+            )
+    _HELD.clear()
+    return [layers_of(q) for q in nets], log
+
+
 def fit(o: argparse.Namespace) -> None:
     import torch
     from torch import nn
 
     began = time.time()
-    torch.set_num_threads(o.threads)
     # 떨어뜨린 끝의 점수만 바꿔 배울 수 있다: 더 빼기와 덜 떨어뜨리기 사이에서 어디에 설지를 정하는 손잡이다.
     # 견줄 때의 점수(extract.py show)는 늘 같은 잣대(-5)다
     reward = sn.Reward(fell=o.fell)
@@ -241,36 +502,13 @@ def fit(o: argparse.Namespace) -> None:
     test = hold[d["group"]]
     mean = d["x"][~test].mean(axis=0)
     scale = np.maximum(d["x"][~test].std(axis=0), 1e-3)
-    dev = torch.device("cuda" if o.cuda and torch.cuda.is_available() else "cpu")
-
-    def t(v: Any, kind: Any = torch.float32) -> Any:
-        return torch.as_tensor(v, dtype=kind, device=dev)
-
-    # 평균에서 수십 배 벗어난 칸(튄 읽기)은 자른다: 다음 걸음의 값을 과녁에 쓰는 방식에서는 그런 칸이 값을 터뜨린다
-    x = t(np.clip((d["x"] - mean) / scale, -sn.CLIP, sn.CLIP))
-    nx = t(np.clip((d["nx"] - mean) / scale, -sn.CLIP, sn.CLIP))
     low, high = float(d["g"].min()), float(d["g"].max())
-    a, r, g = t(d["a"], torch.int64), t(d["r"]), t(d["g"])
-    done, nmask = t(d["done"]), t(bits(d["nmask"]), torch.bool)
-    known = t(d["known"], torch.bool)
     group = d["group"]
-
-    def net() -> Any:
-        return nn.Sequential(
-            nn.Linear(sn.SIZE, o.width),
-            nn.ReLU(),
-            nn.Linear(o.width, o.width),
-            nn.ReLU(),
-            nn.Linear(o.width, ACTIONS),
-        ).to(dev)
-
-    nets = [net() for _ in range(o.nets)]
     train_idx = np.flatnonzero(~test)
-    test_idx = t(np.flatnonzero(test), torch.int64)
-    huber = nn.SmoothL1Loss()
-    log: list[dict[str, Any]] = []
+    test_rows = np.flatnonzero(test)
     # 견줄 바닥: 손짓마다 배운 쪽의 평균 점수만 내는 것 (칸을 안 본다)
-    ends_known = t(train_idx[d["known"][train_idx]], torch.int64)
+    a, g = torch.as_tensor(d["a"], dtype=torch.int64), torch.as_tensor(d["g"], dtype=torch.float32)
+    ends_known = torch.as_tensor(train_idx[d["known"][train_idx]], dtype=torch.int64)
     flat = torch.stack(
         [
             g[ends_known][a[ends_known] == k].mean()
@@ -279,140 +517,52 @@ def fit(o: argparse.Namespace) -> None:
             for k in range(ACTIONS)
         ]
     )
-    floor = float(huber(flat[a[test_idx]], g[test_idx]))
-    picks_of: list[Any] = []
-    for k, q in enumerate(nets):
-        torch.manual_seed(o.seed * 100 + k)
-        # 망마다 시도를 다시 뽑아(있는 것에서 되풀이를 허락하고) 서로 다르게 배우게 한다
+    floor = float(nn.SmoothL1Loss()(flat[a[test_rows]], g[test_rows]))
+    # 망마다 시도를 다시 뽑아(있는 것에서 되풀이를 허락하고) 서로 다르게 배우게 한다
+    drawn: list[NDArray[np.int64]] = []
+    for _ in range(o.nets):
         weight = (
             rng.poisson(1.0, n_try)[group[train_idx]] if o.nets > 1 else np.ones(len(train_idx))
         )
-        idx = t(np.repeat(train_idx, weight.astype(np.int64)), torch.int64)
-        picks_of.append(idx)
-        # 끝 점수에 맞추는 이 단계는 끝을 아는 걸음만 쓴다 (물기에서 자른 실물 걸음은 뒤 단계에서 다음 걸음의 값을 이어 받는다)
-        ended = idx[known[idx]]
-        opt = torch.optim.Adam(q.parameters(), lr=o.lr, weight_decay=o.decay)
-        best: tuple[float, int, Any] = (np.inf, 0, None)
-        for epoch in range(o.epochs):
-            perm = ended[torch.randperm(len(ended), device=dev)]
-            total = 0.0
-            for i in range(0, len(perm), o.batch):
-                b = perm[i : i + o.batch]
-                loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], g[b])
-                opt.zero_grad()
-                loss.backward()
-                opt.step()
-                total += float(loss.detach()) * len(b)
-            with torch.no_grad():
-                held = float(huber(q(x[test_idx]).gather(1, a[test_idx, None])[:, 0], g[test_idx]))
-            log.append({"net": k, "epoch": epoch + 1, "train": total / len(perm), "held_mc": held})
-            # 떼어 둔 탑의 실제 점수에 가장 잘 맞은 때의 망을 쓴다 (외우기 전)
-            if held < best[0]:
-                best = (held, epoch + 1, {n: v.clone() for n, v in q.state_dict().items()})
-            if epoch + 1 - best[1] >= o.patience:
-                break
-        if best[2] is not None:
-            q.load_state_dict(best[2])
-        print(
-            f"망 {k + 1}/{o.nets}: 배운 걸음 {len(idx)}, 쓴 때 {best[1]}번째,"
-            f" 떼어 둔 탑의 실제 점수와의 차 {best[0]:.4f} (손짓 평균만 내면 {floor:.4f}),"
-            f" {time.time() - began:.0f}초",
-            flush=True,
-        )
-
-    if o.how == "iql":
-
-        def value_net() -> Any:
-            return nn.Sequential(
-                nn.Linear(sn.SIZE, o.width),
-                nn.ReLU(),
-                nn.Linear(o.width, o.width),
-                nn.ReLU(),
-                nn.Linear(o.width, 1),
-            ).to(dev)
-
-        def lean(u: Any) -> Any:
-            # 위쪽 기댓값: 값이 Q보다 낮을 때(u > 0)를 tau, 높을 때를 1 - tau로 센다
-            return (torch.where(u > 0, o.tau, 1.0 - o.tau) * u * u).mean()
-
-        import copy
-
-        values = [value_net() for _ in nets]
-        slow = [copy.deepcopy(q) for q in nets]  # 천천히 따라가는 Q: V의 과녁
-        opts_v = [torch.optim.Adam(v.parameters(), lr=o.lr, weight_decay=o.decay) for v in values]
-        opts_q = [
-            torch.optim.Adam(q.parameters(), lr=o.lr * 0.3, weight_decay=o.decay) for q in nets
-        ]
-        for rnd in range(-3, o.rounds):
-            total = 0.0
-            for q, qs, v, oq, ov, idx in zip(
-                nets, slow, values, opts_q, opts_v, picks_of, strict=True
-            ):
-                perm = idx[torch.randperm(len(idx), device=dev)]
-                for i in range(0, len(perm), o.batch):
-                    b = perm[i : i + o.batch]
-                    with torch.no_grad():
-                        had = qs(x[b]).gather(1, a[b, None])[:, 0]
-                    loss_v = lean(had - v(x[b])[:, 0])
-                    ov.zero_grad()
-                    loss_v.backward()
-                    ov.step()
-                    if rnd < 0:
-                        continue  # 처음 몇 바퀴는 V만 지금 Q에 맞춘다
-                    with torch.no_grad():
-                        # 값은 기록에서 본 점수의 범위를 벗어날 수 없다
-                        goal = r[b] + (1.0 - done[b]) * v(nx[b])[:, 0].clamp(low, high)
-                    loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], goal)
-                    oq.zero_grad()
-                    loss.backward()
-                    oq.step()
-                    total += float(loss.detach()) * len(b) / len(perm) / len(nets)
-                    with torch.no_grad():
-                        for ps, pq in zip(qs.parameters(), q.parameters(), strict=True):
-                            ps.lerp_(pq, 0.02)
-            if rnd >= 0:
-                with torch.no_grad():
-                    worth = float(torch.stack([v(x[test_idx])[:, 0] for v in values]).mean())
+        drawn.append(np.repeat(train_idx, weight.astype(np.int64)))
+    # 평균에서 수십 배 벗어난 칸(튄 읽기)은 자른다: 다음 걸음의 값을 과녁에 쓰는 방식에서는 그런 칸이 값을 터뜨린다
+    steps_at = Path(o.out) / "fit-steps"
+    put_steps(
+        steps_at,
+        {
+            "x": np.clip((d["x"] - mean) / scale, -sn.CLIP, sn.CLIP).astype(np.float32),
+            "nx": np.clip((d["nx"] - mean) / scale, -sn.CLIP, sn.CLIP).astype(np.float32),
+            "a": d["a"],
+            "r": d["r"],
+            "g": d["g"],
+            "done": d["done"],
+            "known": d["known"],
+            "test_idx": test_rows,
+        },
+        drawn,
+    )
+    try:
+        taught = learn(o, steps_at, low, high, began, floor)
+        layers = [n["layers"] for n in taught]
+        log: list[dict[str, Any]] = [row for n in taught for row in n["log"]]
+        if o.how == "iql":
+            for rnd in range(o.rounds):
+                total = float(np.mean([n["rounds"][rnd][0] for n in taught]))
+                worth = float(np.mean([n["rounds"][rnd][1] for n in taught]))
                 log.append({"round": rnd + 1, "train": total, "held_value": worth})
                 if rnd % 10 == 9 or rnd == o.rounds - 1:
                     print(
-                        f"되풀이 {rnd + 1}/{o.rounds}: 맞춤 {total:.4f}, 떼어 둔 탑의 걸음 값 평균 {worth:+.3f},"
-                        f" {time.time() - began:.0f}초",
-                        flush=True,
+                        f"되풀이 {rnd + 1}/{o.rounds}: 맞춤 {total:.4f},"
+                        f" 떼어 둔 탑의 걸음 값 평균 {worth:+.3f}"
                     )
-
-    if o.how == "fqi":
-        # 적합 Q 반복: 과녁 = 점수 + 다음 걸음에서 고를 수 있는 손짓의 가장 큰 값. 그 값은 망들의 평균에서 흩어짐을 뺀 것이다
-        # (기록에 드문 손짓은 망마다 값이 달라 깎인다). 망들을 한 바퀴씩 같이 돌린다.
-        opts = [torch.optim.Adam(q.parameters(), lr=o.lr * 0.3, weight_decay=o.decay) for q in nets]
-        for rnd in range(o.rounds):
-            with torch.no_grad():
-                nq = torch.stack([q(nx) for q in nets])
-                sure = nq.mean(dim=0) - o.doubt * nq.std(dim=0)
-                best_next = sure.masked_fill(~nmask, -1e9).max(dim=1).values.clamp(low, high)
-                target = r + (1.0 - done) * best_next
-            total = 0.0
-            for q, opt, idx in zip(nets, opts, picks_of, strict=True):
-                perm = idx[torch.randperm(len(idx), device=dev)]
-                for i in range(0, len(perm), o.batch):
-                    b = perm[i : i + o.batch]
-                    loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], target[b])
-                    opt.zero_grad()
-                    loss.backward()
-                    opt.step()
-                    total += float(loss.detach()) * len(b) / len(perm) / len(nets)
-            with torch.no_grad():
-                seen = torch.stack([q(x[test_idx]) for q in nets]).mean(dim=0)
-                td = float(huber(seen.gather(1, a[test_idx, None])[:, 0], target[test_idx]))
-            log.append(
-                {"round": rnd + 1, "train": total, "held_td": td, "target": float(target.mean())}
+            print(
+                f"망 {o.nets}개를 프로세스 {max(1, min(o.procs, o.nets))}개로 가르침, {time.time() - began:.0f}초"
             )
-            if rnd % 5 == 4 or rnd == o.rounds - 1:
-                print(
-                    f"되풀이 {rnd + 1}/{o.rounds}: 맞춤 {total:.4f}, 떼어 둔 탑의 과녁과의 차 {td:.4f},"
-                    f" 과녁 평균 {float(target.mean()):+.3f}, {time.time() - began:.0f}초",
-                    flush=True,
-                )
+        if o.how == "fqi":
+            layers, more = fqi(o, steps_at, layers, drawn, bits(d["nmask"]), low, high, began)
+            log += more
+    finally:
+        shutil.rmtree(steps_at, ignore_errors=True)
 
     out = Path(o.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -423,11 +573,10 @@ def fit(o: argparse.Namespace) -> None:
         "scale": scale,
         "clip": sn.CLIP,
     }
-    for k, q in enumerate(nets):
-        lin = [m for m in q if isinstance(m, nn.Linear)]
-        for i, m in enumerate(lin):
-            save[f"w{k}_{i}"] = m.weight.detach().cpu().numpy().astype(np.float64)
-            save[f"b{k}_{i}"] = m.bias.detach().cpu().numpy().astype(np.float64)
+    for k, given in enumerate(layers):
+        for i, (w, b) in enumerate(given):
+            save[f"w{k}_{i}"] = w
+            save[f"b{k}_{i}"] = b
     np.savez(out / "q.npz", **save)
 
     # 떼어 둔 시도의 첫 걸음에서: 망이 내다본 값과 고른 손짓, 기록에서 실제로 고른 손짓
@@ -575,7 +724,12 @@ def main() -> None:
     f.add_argument("--batch", type=int, default=512)
     f.add_argument("--lr", type=float, default=1e-3)
     f.add_argument("--jobs", type=int, default=8)
-    f.add_argument("--threads", type=int, default=4, help="학습에 쓰는 CPU 스레드 수")
+    f.add_argument(
+        "--threads", type=int, default=4, help="학습에 쓰는 CPU 스레드 수 (프로세스마다)"
+    )
+    f.add_argument(
+        "--procs", type=int, default=1, help="망을 이만큼의 프로세스로 나눠 가르친다 (결과는 같다)"
+    )
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--cuda", action="store_true")
     f.add_argument(

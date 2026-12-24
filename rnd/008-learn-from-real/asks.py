@@ -236,21 +236,27 @@ def real_count(name: str) -> int:
 
 
 def stacking() -> Found:
-    """둘이 다 있어야 됨이다: 트윈의 쌓기 환경에서 모은 시도, 실물에서 쌓아 본 판. 트윈에서 모으고 배운 것만으로는 절반이다."""
-    n = sum(1 for _ in metas("stack-*/**/part-*.npz"))
-    fits = sorted(f.parent.name for f in B.glob("stack-fit/*/fit.json"))
+    """둘이 다 있어야 됨이다: 트윈의 쌓기 환경에서 모아 배운 시도, 실물에서 쌓아 본 판. 트윈에서 모으고 배운 것만으로는 절반이다.
+
+    시도는 값 망이 실제로 배운 것만 센다 (`fit.json`의 tries): 견준 판과 버린 판의 조각까지 세면 부푼다."""
+    learned = {
+        f.parent.name: int(json.loads(f.read_text(encoding="utf-8")).get("tries", 0))
+        for f in sorted(B.glob("stack-fit/*/fit.json"))
+    }
+    most = max(learned, key=lambda k: learned[k], default="")
     real = real_count("stack")
     return (
-        n > 0 and real > 0,
-        f"쌓기를 배우는 환경(트윈)에서 모은 시도 {n}개, 그 기록으로 배운 값 망: {', '.join(fits) or '없음'},"
-        f" 실물에서 쌓아 본 판 {real}",
+        bool(learned) and real > 0,
+        f"쌓기를 배우는 환경(트윈)의 기록으로 배운 값 망: {', '.join(learned) or '없음'}"
+        + (f" (가장 많이 배운 것: {most}, 시도 {learned[most]}개)" if most else "")
+        + f", 실물에서 쌓아 본 판 {real}",
     )
 
 
 def tools() -> Found:
     """둘이 다 있어야 됨이다: 트윈에서 도구를 골라 쓴 시도, 실물에서 도구를 골라 쓴 판 (실물 도구는 프린터가 돌아온 뒤에 뽑는다)."""
     n = sum(1 for m in metas("extract-*/**/part-*.npz") if "tool" in m)
-    fits = sorted(f.parent.name for f in B.glob("tools-fit/*/fit.json"))
+    fits = sorted(f.parent.name for f in B.glob("extract-tools-fit/*/fit.json"))
     real = real_count("tools")
     return (
         n > 0 and real > 0,

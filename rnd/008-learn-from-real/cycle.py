@@ -199,7 +199,8 @@ def refresh(folder: Path, jobs: int) -> None:
             str(folder / "extract-eval" / fit),
             str(folder / "real-wants.json"),
             jobs,
-            straight=[str(folder / "extract-s0"), str(folder / "extract-sq")],
+            # 바로 문 판: 이 PC의 버릇·값 망(`straight.sh`)과 노트북이 실물 눈으로 읽으며 둔 것(`loop.sh`가 가져온다)
+            straight=[str(folder / k) for k in ("extract-s0", "extract-sq", "extract-sr")],
         )
         print(wants.told(note))
     if fit:
