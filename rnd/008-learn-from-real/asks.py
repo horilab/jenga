@@ -159,6 +159,29 @@ def motion() -> Found:
     )
 
 
+def asks_real() -> Found:
+    """둘이 다 있어야 됨이다: (1) 가장 새로 견준 값 망과 지금의 실물 기록으로 셈한 "다음 실물 판에서 얻을 것" 목록 (`wants.py`)
+    (2) 그 목록을 낸 뒤 실물에서 더 들어온 종류가 있다 (청한 데이터가 돌아왔다). 목록만 있는 것은 청하는 쪽 절반이다."""
+    file = B / "real-wants.json"
+    if not file.exists():
+        return False, "셈한 목록이 없다 (wants.py)"
+    note = json.loads(file.read_text(encoding="utf-8"))
+    fits = sorted(B.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    newest = next((f.parent.name for f in fits if summary(f.parent.name)), "")
+    tries = B / "real_tries.json"
+    fresh = note["fit"] == newest and (not tries.exists() or note["made"] >= tries.stat().st_mtime)
+    run = [w["what"] for w in note["wants"] if w["from"] == "run"]
+    code = [w["what"] for w in note["wants"] if w["from"] == "code"]
+    back = [f"{g['what']} {g['was']} → {g['now']}" for g in note.get("gained", [])]
+    stale = "" if fresh else f" (지금 가장 새로 견준 값 망은 {newest}: 다시 셈해야 한다)"
+    return (
+        fresh and bool(back),
+        f"{note['fit']}과 실물 밀기 걸음 {note['outside']['steps']}개로 셈함{stale}: 실물 판에서 얻을 것 {len(run)}가지"
+        f" (첫째: {run[0] if run else '없음'}), 적는 길부터 만들 것 {len(code)}가지 ({', '.join(code) or '없음'}),"
+        f" 청한 뒤 실물에서 들어온 것: {', '.join(back) or '없음'}",
+    )
+
+
 def stacking() -> Found:
     n = sum(1 for _ in metas("stack-*/**/part-*.npz"))
     return n > 0, f"쌓기를 배우는 환경에서 모은 시도 {n}개"
@@ -228,6 +251,11 @@ ASKS: list[tuple[str, str, Callable[[], Found]]] = [
         "배우고 실물에서 해 보고 다시 배우는 순환",
         "시뮬레이션 학습 → 실물 테스트 → 실패 데이터 수집 → 모델 개선 → 재학습 (12-24, 사용자가 붙인 평가)",
         cycle,
+    ),
+    (
+        "필요한 실물 데이터만 골라 청하기",
+        "아 이건 진짜 실물데이터가 필요한데 싶으면 그것만 나한테 … 실물데이터좀 모아보자 이러고 실물데이터 모이면 다시 돌면서 (12-24)",
+        asks_real,
     ),
     (
         "배운 것이 규칙보다 나은지 성공률로",
