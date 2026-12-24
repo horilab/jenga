@@ -557,6 +557,11 @@ class ToolArm:
         """미는 쪽(축) → 앞에서 배운 옮길 양 (옆, 위, 앞) [m]. 같은 자세로 서면 비슷하게 틀리므로 다음 블록은 여기서 시작한다 (`learned`)"""
         self.one_side = False
         """탑이 돌림판에 있다: 어느 면이든 같은 팔 자세로 민다"""
+        self.judge: Callable[[tf.PushLimits, int, int], tf.Judge] = lambda limits, layer, index: (
+            tf.Judge(limits)
+        )
+        """밀기 하나의 판단을 만든다 (한계, 층, 자리). 끼우지 않으면 규칙(`tower_feel.Judge`)이고, --learned면 배운 값 망이다
+        (`learned_judges`)"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
         self.tool_off: F = np.zeros(3)
@@ -1559,7 +1564,7 @@ class ToolArm:
         assert a.goal_mm is not None and a.room_mm is not None
         clear = a.face_noise_mm is not None and a.face_noise_mm <= NOISY_MM
         count = STEP_FRAMES if clear else STEP_FRAMES_NOISY
-        judge = tf.Judge(tf.PushLimits(goal_mm=a.goal_mm))
+        judge = self.judge(tf.PushLimits(goal_mm=a.goal_mm), a.layer, a.index)
         touched = False
         adv: tf.Advances | None = None
         at = -STAND_MM
@@ -1614,7 +1619,8 @@ class ToolArm:
             if judge.touch_mm is not None and not touched:
                 touched = True
                 self.touch(game, a)
-            self.record(a, st, verdict, why, g, adv, at)
+            picks = getattr(judge, "picks", None)
+            self.record(a, st, verdict, why, g, adv, at, picks[-1] if picks else None)
             if flex is not None:
                 a.max_flex_mm = round(max(a.max_flex_mm or 0.0, flex), 3)
             if g.tripped and verdict == "go":
@@ -1832,6 +1838,7 @@ class ToolArm:
         g: Guarded,
         adv: tf.Advances,
         sent_mm: float,
+        pick: int | None = None,
     ) -> None:
         row = {
             "layer": a.layer,
@@ -1841,6 +1848,7 @@ class ToolArm:
             "sent_mm": sent_mm,
             **{k: None if v is None else round(v, 3) for k, v in asdict(st).items()},
             "verdict": verdict,
+            **({} if pick is None else {"pick": pick}),
             "why": why,
             "tripped": g.tripped,
             "load": g.load_change_percent,
@@ -2959,6 +2967,17 @@ def parse_slots(text: str) -> dict[tuple[int, int], float]:
     return out
 
 
+def learned_judges(code: Path, policy: Path) -> Callable[[tf.PushLimits, int, int], tf.Judge]:
+    """밀기의 이어 밀지·그만둘지·물지와 걸음 폭을 배운 값 망이 고르게 하는 판단을 만드는 것 (갈래 008의 `real_judge.py`: code는 그
+    폴더, policy는 값 망 파일). 탑이 통째로 밀림·닿지 않음·안 보임·끝까지 밀림은 규칙 그대로다."""
+    sys.path.insert(0, str(code))
+    import real_judge  # pyright: ignore[reportMissingImports]
+    import senses  # pyright: ignore[reportMissingImports]
+
+    net = senses.QPolicy(str(policy))
+    return lambda limits, layer, index: real_judge.learned_judge(tf, net, limits, layer, index)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--params", type=Path, default=Path("params"))
@@ -3018,6 +3037,14 @@ def main() -> int:
         metavar=("X", "Y"),
         default=None,
         help="돌림판의 축이 여기쯤 있다고 보고 재기 시작한다 [mm] (없으면 마지막으로 잰 자리)",
+    )
+    ap.add_argument(
+        "--learned",
+        type=Path,
+        nargs=2,
+        metavar=("CODE", "POLICY"),
+        default=None,
+        help="밀기의 판단을 배운 값 망이 한다: 갈래 008의 폴더와 값 망 파일 (없으면 규칙 tower_feel.Judge)",
     )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument(
@@ -3227,6 +3254,12 @@ def main() -> int:
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
             tool.one_side = drive is not None
+            if args.learned is not None:
+                code, policy = args.learned
+                tool.judge = learned_judges(code, policy)
+                for path in (code / "real_judge.py", code / "senses.py", policy):
+                    shutil.copy2(path, out / "code" / path.name)
+                tool.note(f"밀기의 판단: 배운 값 망 {policy}")
             desk = tool.desk
             desk.wait_s, desk.pause = args.ask_s, run_dir / PAUSE_FILE
             desk.script.extend(args.answers.replace("_", " ").split(",") if args.answers else [])

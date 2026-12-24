@@ -566,3 +566,15 @@ def test_settle_waits_until_the_joints_stop(tmp_path: Path) -> None:
     assert robot.at == len(creep) - 1
     moving = Posed(np.eye(4), [[0.0, 0.2 * k, 0.0, 0.0, 0.0, 0.0] for k in range(10_000)])
     assert not tool_arm(moving, tmp_path).settle(window_s=0.05, limit_s=0.2, poll_s=0.005)
+
+
+def test_push_judge_is_the_rule_unless_a_learned_one_is_plugged_in(tmp_path: Path) -> None:
+    """밀기의 판단은 바꿔 끼울 수 있다 (갈래 008의 배운 값 망). 끼우지 않으면 지금까지의 규칙 그대로다."""
+    arm = tool_arm(object(), tmp_path)
+    judge = arm.judge(tf.PushLimits(goal_mm=38.0), 10, 0)
+    assert type(judge) is tf.Judge
+    assert judge.limits.goal_mm == 38.0
+    made = []
+    arm.judge = lambda limits, layer, index: made.append((limits.goal_mm, layer, index)) or judge
+    assert arm.judge(tf.PushLimits(goal_mm=30.0), 7, -1) is judge
+    assert made == [(30.0, 7, -1)]
