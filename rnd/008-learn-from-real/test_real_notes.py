@@ -78,3 +78,32 @@ def test_pull_steps_and_placing_are_read_back_from_the_notes() -> None:
 def test_a_line_about_pulling_that_no_pattern_reads_is_reported() -> None:
     got = rn.read_notes(["[ 10.0 s] 9층 +0: 3 mm 당김 (위층이 이번에는 다른 꼴로 적혔다)"])
     assert got["pulls"] == [] and len(got["unread"]) == 1
+
+
+PULLING = [
+    "[ 190.4 s] 9층 +0: 오므리며 블록이 -0.1 mm 떴다",
+    "[ 192.0 s] 9층 +0: 3 mm 당김 (이번 3.1): 위층 +0.6, 아래층 +0.8, 가장 많이 +1.2 mm, 뜬 양 -0.1",
+    "[ 193.8 s] 9층 +0: 7 mm 당김 (이번 4.1): 위층 +2.3, 아래층 -0.4, 가장 많이 +2.4 mm, 뜬 양 +0.6 → 끌려온다",
+]
+"""당기다가 끊긴 판: 끝("뺐다", "두었다")이 글에 없다"""
+
+
+def test_the_block_being_pulled_when_the_tower_fell_is_named() -> None:
+    # 프로그램이 다시 보고 탑이 없는 것을 알았다: 그때 당기던 블록이 무너뜨린 블록이다
+    got = rn.read_notes([*PULLING, "[ 260.0 s] 탑이 무너졌다: 판을 마친다"])
+    assert (got["fell"], got["fell_block"], got["fell_during"]) == (True, [9, 0], "pull")
+    assert got["pulls"][-1]["end"] == "fell"
+    assert got["open"] == []
+
+    # 다 빼낸 뒤 탑 위에 놓다가 무너졌다: 빼기의 끝은 "뺐다" 그대로이고, 무너뜨린 것은 놓기다
+    got = rn.read_notes([*NOTES[:11], "[ 219.0 s] 탑이 무너졌다: 판을 마친다"])
+    assert (got["fell"], got["fell_block"], got["fell_during"]) == (True, [9, 0], "place")
+    assert got["pulls"][0]["end"] == "out"
+
+    # 무너졌다는 글이 없이 당기다 끊겼다: 끝을 모르는 당기기로 남는다 (빼냈다고도 무너졌다고도 치지 않는다)
+    got = rn.read_notes(PULLING)
+    assert (got["fell"], got["fell_block"], got["open"]) == (False, None, [[9, 0]])
+
+    # 곁에서 무너졌다고 표시한 판(판 폴더의 fell 파일): 글에 없어도 그때 당기던 블록이 무너뜨린 블록이다
+    got = rn.read_notes(PULLING, marked=True)
+    assert (got["fell"], got["fell_block"], got["fell_during"]) == (True, [9, 0], "pull")

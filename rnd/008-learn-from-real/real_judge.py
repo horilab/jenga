@@ -71,6 +71,8 @@ def tries_of(
     - cut이면 물기에서 자른다 ("cut"): 물기 뒤의 끝은 그때의 당기기 프로그램이 낸 것이라, 그 프로그램이 바뀐 뒤에는 밀기 걸음만 쓴다
       (손짓이 읽기보다 하나 적다: 마지막 읽기는 다음 걸음의 값을 이어 받는 자리다).
     - 규칙이 위험이나 눈 때문에 끝낸 밀기(탑이 통째로 밀림, 안 닿음, 안 보임)는 고른 것이 아니라서 뺀다.
+    - 밀다가 탑이 무너진 밀기(fell에 있는데 물기나 그만두기로 끝나지 않았다)는 마지막 밀기 걸음이 끝이다 ("fell"): 마지막 줄은
+      무너진 뒤에 읽은 것이라 버리고, 그 앞 걸음의 밀기가 무너뜨린 손짓이다.
     """
     rows = [
         json.loads(s)
@@ -87,7 +89,8 @@ def tries_of(
         layer, index = int(part[0]["layer"]), int(part[0]["index"])
         name = f"{layer}층 {index:+d}"
         verdict = part[-1]["verdict"]
-        if verdict not in ("out", "dragged"):
+        toppled = verdict not in ("out", "dragged") and (layer, index) in fell and len(part) > 1
+        if verdict not in ("out", "dragged") and not toppled:
             skipped.append(f"{game.name} {name}: {verdict}")
             continue
         reads, actions, masks = [], [], []
@@ -106,7 +109,10 @@ def tries_of(
                 act = GRIP if verdict == "out" else LEAVE
             actions.append(act)
             masks.append(mask_of(float(row["sent_mm"]), row.get("block_mm")) | 1 << act)
-        if verdict == "dragged":
+        if toppled:
+            end = "fell"
+            reads, actions, masks = reads[:-1], actions[:-1], masks[:-1]
+        elif verdict == "dragged":
             end = "left"
         elif cut:
             end = "cut"

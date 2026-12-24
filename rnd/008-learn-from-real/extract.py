@@ -9,6 +9,10 @@
 판 하나는 탑 하나에서 시도 `TRIES`번이다. 뺀 블록은 치우고, 그만두거나 놓은 블록은 삐져나온 채 남는다: 다음 시도는 그 탑에서 한다.
 다른 블록이 하나라도 떨어지면 판이 끝난다 (젠가에서 진 것이다). 뺀 블록을 탑 위에 놓는 것은 아직 없다 (확인 필요).
 
+손댈 블록은 밀어 볼 수 있는 자리 가운데 아무것이나 뽑는다. `--who "tap|<값 망>"`이면 톡 쳐 보고 고른다 (사용자가 두는 법: 톡 치고
+이웃을 본다): 블록마다 닿은 뒤 `TAP_MM`걸음만 밀어 보고 물러나고, 값 망이 그 자리에서 더 밀어 갈 값을 가장 높게 매긴 블록부터 시도한다.
+톡은 시도로 세지 않는다 (확인 필요: 목표 시험의 "다섯 번 시도"에 톡을 넣을지는 사용자가 정한다).
+
 팔의 틀림은 지어내지 않고 12-23 실물 기록에서 뽑은 것(`arm_traces.json`)을 다시 쓴다: 밀기는 걸음마다 보낸 자리와 간 자리의 차와
 옆·위로 흐른 양, 당기기는 손끝이 곧은 길에서 벗어난 양이다. 손 높이의 틀림, 무는 자리, 무는 폭은 재지 않은 값이라 넓게 흩는다
 (확인 필요).
@@ -86,6 +90,12 @@ WIDTH_MM = (16.0, 17.2)
 LOST_MM = 12.0
 """손이 간 만큼 블록이 못 따라와 이만큼 벌어지면 놓친 것이다"""
 MOST_DECISIONS = 80
+TAP_MM = 2
+"""톡: 닿은 뒤 1 mm씩 이만큼 더 밀어 보고 물러난다. 블록이 제자리(3 mm 안)에 남아야 뒤에 그 블록을 고를 수 있다"""
+TAP_MOST = 9
+"""톡 한 번의 가장 많은 걸음: 믿는 끝면의 틀림(틈 0.5 ~ 6 mm)을 지나 닿고 두 걸음"""
+TAPPED_IN_M = 0.008
+"""톡 쳐 본 블록은 제자리에서 이만큼 밀려 있어도 고를 수 있다 (헐거운 블록은 톡에 2 ~ 4 mm 간다)"""
 SETTLE_LEAST_S, SETTLE_MOST_S, QUIET = 0.1, 0.6, 1e-3
 """걸음 뒤에 서기를 기다리는 시간과, 섰다고 보는 빠르기 [m/s, rad/s]. 실물은 걸음 사이가 2 ~ 3초다"""
 MOVING_MM_S = 10.0
@@ -848,7 +858,8 @@ _CHOOSERS: dict[str, Chooser] = {}
 
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
-    vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>."""
+    vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
+    tap|<npz>[|again] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
@@ -860,17 +871,88 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
                 _CHOOSERS[spec] = Seen(path, rest[0])
             elif kind == "parts":
                 _CHOOSERS[spec] = Parts(path, rest[0])
+            elif kind == "tap":
+                _CHOOSERS[spec] = Learned(path, 0.0, 0.0)
             else:
                 eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
                 _CHOOSERS[spec] = Learned(path, eps, doubt)
     return _CHOOSERS[spec]
 
 
+# ---- 톡 쳐 보고 고르기 ----
+
+
+def tapped(reads: Any) -> bool:
+    """톡이 끝났나: 닿은 뒤 `TAP_MM`걸음을 더 갔거나(닿았는지는 정책이 보는 것과 같이 휨 읽기로 가른다, `senses.TOUCH_MM`),
+    휨 없이도 블록이 `TAP_MM` mm 넘게 간 것이 보였다 (헐거운 블록은 밀려도 도구가 휘지 않는다: 휨만 기다리면 끝없이 밀어 넣는다)."""
+    a = np.asarray(reads, dtype=np.float64)
+    push = a[a[:, sn.READ.index("phase")] == PUSHING]
+    hit = np.flatnonzero(np.nan_to_num(push[:, sn.READ.index("flex")], nan=0.0) > sn.TOUCH_MM)
+    if len(hit) and len(push) - 1 - int(hit[0]) >= TAP_MM:
+        return True
+    return bool(np.nan_to_num(push[-1, sn.READ.index("block")], nan=0.0) >= TAP_MM)
+
+
+class Taps:
+    """톡 쳐 보고 손댈 블록을 고른다 (판 하나 동안의 기억).
+
+    밀어 볼 수 있는 블록마다 닿은 뒤 `TAP_MM`걸음만 밀어 보고 물러난다. 그 자리의 읽기에서 값 망이 "더 밀어 갈 때"에 매긴 값이
+    블록의 값이다: 가장 높은 블록부터 시도한다. 한 번 시도한 블록은 다시 고르지 않는다. again이면 시도마다 남은 블록을 다 다시 쳐 본다
+    (탑이 달라졌으니 값도 달라졌을 수 있다)."""
+
+    def __init__(self, spec: str) -> None:
+        _, path, *rest = spec.split("|")
+        self.policy = sn.QPolicy(path)
+        self.again = bool(rest) and rest[0] == "again"
+        self.seen: dict[Slot, tuple[float, float]] = {}
+        """쳐 본 블록의 (값, 민 쪽)"""
+        self.stop: dict[Slot, float] = {}
+        """쳐 본 자리에서 값 망이 "그만두기"에 매긴 값 (값이 이보다 낮은 블록은 값 망 스스로도 밀지 않을 블록이다)"""
+        self.done: set[Slot] = set()
+
+    def todo(self, spots: list[Slot]) -> list[Slot]:
+        return [s for s in spots if s not in self.done and (self.again or s not in self.seen)]
+
+    def worth(self, at: "Attempt") -> tuple[float, float]:
+        """(더 밀어 갈 때의 값, 그만둘 때의 값): 망들이 손짓마다 매긴 값의 평균에서, 두 밀기 손짓 가운데 큰 것과 LEAVE."""
+        q = self.policy.values(sn.features(np.asarray(at.reads), at.layer, at.slot[1])).mean(axis=0)
+        return float(max(q[PUSH1], q[PUSH4])), float(q[LEAVE])
+
+    def tap(
+        self,
+        t: tw.Tower,
+        slot: Slot,
+        rng: np.random.Generator,
+        world: str,
+        traces: Traces,
+        axis: tuple[float, float],
+    ) -> "Attempt":
+        """블록 하나를 톡 쳐 본다. 값을 적고, 물러난 시도를 돌려준다 (떨어뜨렸으면 그 끝 그대로)."""
+        sign = float(rng.choice((-1.0, 1.0)))
+        at = Attempt(t, slot, sign, rng, world, traces, axis)
+        while not at.done and not tapped(at.reads) and at.k < TAP_MOST and at.mask()[PUSH1]:
+            at.step(PUSH1)
+        if not at.done:
+            value, self.stop[slot] = self.worth(at)
+            self.seen[slot] = (value, sign)
+            at.step(LEAVE)
+        return at
+
+    def best(self, spots: list[Slot]) -> tuple[Slot, float] | None:
+        """쳐 본 블록 가운데 아직 밀어 볼 수 있고 시도하지 않은 것에서 값이 가장 높은 것과 민 쪽."""
+        left = [s for s in spots if s in self.seen and s not in self.done]
+        if not left:
+            return None
+        slot = max(left, key=lambda s: self.seen[s][0])
+        self.done.add(slot)
+        return slot, self.seen[slot][1]
+
+
 # ---- 판 하나 ----
 
 
-def candidates(t: tw.Tower) -> list[Slot]:
-    """밀어 볼 수 있는 자리: 제자리에 있고(3 mm 안), 빼도 그 층에 가운데 블록이나 양옆 블록이 남는 것."""
+def candidates(t: tw.Tower, within: float = 0.003) -> list[Slot]:
+    """밀어 볼 수 있는 자리: 제자리에 있고(within 안), 빼도 그 층에 가운데 블록이나 양옆 블록이 남는 것."""
     out: list[Slot] = []
     for layer in range(LAYERS[0], LAYERS[1] + 1):
         have = {i for i in (-1, 0, 1) if (layer, i) in t.poses}
@@ -880,7 +962,7 @@ def candidates(t: tw.Tower) -> list[Slot]:
                 continue
             T = t.poses[(layer, i)]
             along = T[0, 3] if layer % 2 else T[1, 3]
-            if abs(along) < 0.003:
+            if abs(along) < within:
                 out.append((layer, i))
     return out
 
@@ -900,12 +982,35 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
     off = np.random.default_rng([seed, 10]).normal(0.0, AXIS_OFF_MM * 1e-3, 2)
     axis = (float(foot[0] + off[0]), float(foot[1] + off[1]))
     attempts: list[dict[str, Any]] = []
+    taps = Taps(who) if who.startswith("tap|") else None
     for n in range(tries):
         spots = candidates(t)
         if not spots:
             break
-        slot = spots[int(rng.integers(len(spots)))]
-        at = Attempt(t, slot, float(rng.choice((-1.0, 1.0))), rng, world, traces, axis)
+        if taps is None:
+            slot = spots[int(rng.integers(len(spots)))]
+            sign = float(rng.choice((-1.0, 1.0)))
+        else:
+            lost = False
+            for spot in taps.todo(spots):
+                if spot not in candidates(t):
+                    continue  # 앞의 톡에 밀려 제자리를 벗어났다
+                tic = time.perf_counter()
+                probe = taps.tap(t, spot, rng, world, traces, axis)
+                got = probe.pack()
+                got["meta"].update(seed=seed, attempt=n, who="tap", tap=True, habit={})
+                got["meta"]["value"] = round(taps.seen[spot][0], 4) if spot in taps.seen else None
+                got["meta"]["stop_value"] = round(taps.stop[spot], 4) if spot in taps.stop else None
+                got["meta"]["cpu_s"] = round(time.perf_counter() - tic, 1)
+                attempts.append(got)
+                if probe.result in ("fell", "broken"):
+                    lost = True
+                    break
+            pick = None if lost else taps.best(candidates(t, TAPPED_IN_M))
+            if pick is None:
+                break
+            slot, sign = pick
+        at = Attempt(t, slot, sign, rng, world, traces, axis)
         choose = chooser(who, dice)
         tic = time.perf_counter()
         while not at.done:
@@ -1001,14 +1106,23 @@ RESULTS = {
 
 def show(o: argparse.Namespace) -> None:
     book = load(o.folder)
-    meta = book["meta"]
-    games = sorted({m["seed"] for m in meta})
-    took = sum(m["cpu_s"] for m in meta)
-    steps = int(book["first"][-1]) - len(meta)
+    every = book["meta"]
+    games = sorted({m["seed"] for m in every})
+    took = sum(m["cpu_s"] for m in every)
+    steps = int(book["first"][-1]) - len(every)
+    # 톡(쳐 보고 물러난 것)은 시도로 세지 않는다: 아래의 표와 점수는 시도만 본다. 톡에 블록이 떨어진 판은 진 판으로 센다
+    taps = [m for m in every if m.get("tap")]
+    meta = [m for m in every if not m.get("tap")]
     print(
-        f"판 {len(games)}, 시도 {len(meta)}, 결정 {steps} | 시도 하나에 {took / len(meta):.0f}초,"
+        f"판 {len(games)}, 시도 {len(meta)}, 결정 {steps} | 시도 하나에 {took / max(len(meta), 1):.0f}초,"
         f" 결정 하나에 {took / max(steps, 1):.2f}초"
     )
+    if taps:
+        print(
+            f"톡 {len(taps)}번 (판마다 {len(taps) / len(games):.1f}번, 결정 {sum(m['decisions'] for m in taps)}),"
+            f" 톡에 다른 블록이 떨어진 판 {len({m['seed'] for m in taps if m['result'] == 'fell'})},"
+            f" 톡에 블록이 빠져 떨어진 것 {sum(m['result'] == 'dropped' for m in taps)}"
+        )
     clean = [m for m in meta if m["result"] == "out" and m["most_mm"] < CLEAN_MM]
     print("| 끝 | 시도 | 몫 | 결정 수(가운데) | 블록이 나온 양(가운데) |\n|---|---|---|---|---|")
     for key, label in RESULTS.items():
@@ -1022,16 +1136,19 @@ def show(o: argparse.Namespace) -> None:
             f" {np.median([m['block_mm'] for m in ms]):.1f} mm |"
         )
     per = {s: [m for m in meta if m["seed"] == s] for s in games}
+    down = {m["seed"] for m in every if m["result"] == "fell"}
     outs = [sum(m["result"] == "out" for m in ms) for ms in per.values()]
-    lost = sum(any(m["result"] == "fell" for m in ms) for ms in per.values())
+    lost = len(down)
     goal = sum(
-        sum(m["result"] == "out" for m in ms) >= 2 and not any(m["result"] == "fell" for m in ms)
-        for ms in per.values()
+        sum(m["result"] == "out" for m in ms) >= 2 and s not in down for s, ms in per.items()
     )
+    # 판은 블록이 떨어지면 끝나므로, 둘 넘게 빼낸 판은 모두 "둘을 빼낼 때까지 떨어뜨리지 않은 판"이다 (그 뒤 시도에 떨어뜨린 판도 든다)
+    reach = sum(n >= 2 for n in outs)
     score = np.mean([sn.Reward().end(m["result"], m["over_mm"]) for m in meta])
     print(
         f"탑이 선 채 둘 넘게 빼낸 판 {goal}/{len(games)} ({goal / len(games):.0%}) | 시도마다 끝 점수 평균 {score:+.3f}"
     )
+    print(f"둘을 빼낼 때까지 떨어뜨리지 않은 판 {reach}/{len(games)} ({reach / len(games):.0%})")
     # 같은 숫자를 파일로도 둔다 (실험 기록에 올릴 때 읽는다)
     counts = {key: sum(m["result"] == key for m in meta) for key in RESULTS}
     (Path(o.folder) / "summary.json").write_text(
@@ -1041,16 +1158,20 @@ def show(o: argparse.Namespace) -> None:
                 "attempts": len(meta),
                 "decisions": steps,
                 "goal_games": goal,
+                "reach2_games": reach,
                 "fell_games": lost,
                 "outs": int(sum(outs)),
                 "clean_outs": len(clean),
                 "score": float(score),
                 "results": counts,
                 "outs_per_game": {str(n): outs.count(n) for n in sorted(set(outs))},
-                "tries": max(m["attempt"] for m in meta) + 1,
+                "tries": max((m["attempt"] for m in meta), default=-1) + 1,
                 "seeds": [int(games[0]), int(games[-1])],
                 "turns": int(sum(m.get("quarters", 0) for m in meta)),
                 "looked": int(sum(1 for m in meta if m.get("quarters", 0) > 0)),
+                "taps": len(taps),
+                "tap_decisions": int(sum(m["decisions"] for m in taps)),
+                "tap_fell_games": len({m["seed"] for m in taps if m["result"] == "fell"}),
             },
             ensure_ascii=False,
             indent=1,

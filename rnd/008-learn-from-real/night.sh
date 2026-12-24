@@ -53,8 +53,11 @@ vla)
     stop
     if [ ! -f $B/vla-twin/d$k/dataset.json ]; then
       say "바퀴 $k: 그 걸음에 $TEACH의 답을 붙인다"
-      $RP -X utf8 $W/vla_twin.py write $BW/extract-vla$k --out $BW/vla-twin/d$k --who vla --relabel $Q >$B/vla-twin/d$k.log 2>&1
+      $RP -X utf8 $W/vla_twin.py write $BW/extract-vla$k --views $BW/wrist_views.json --dark $BW/vla-twin \
+        --out $BW/vla-twin/d$k --who vla --relabel $Q >$B/vla-twin/d$k.log 2>&1
       say "$(tail -1 $B/vla-twin/d$k.log)"
+      # 답을 못 붙였으면 멈춘다: 그대로 넘어가면 앞 바퀴와 같은 재료로 다시 배운다 (12-24 밤에 두 바퀴가 그렇게 돌았다)
+      [ -f $B/vla-twin/d$k/dataset.json ] || { say "d$k를 못 만들어 멈춘다"; exit 1; }
     fi
     stop
     if [ ! -f $B/vla-twin/hold-run2-10-$NEXT/expert.safetensors ]; then

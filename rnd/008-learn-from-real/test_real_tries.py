@@ -170,3 +170,24 @@ def test_real_tries_enter_the_dataset_as_weighted_copies(tmp_path: Path) -> None
     assert np.allclose(one["x"][1], sn.features(reads[:2], 8, 1), equal_nan=True)
     assert np.allclose(one["nx"][0], one["x"][1], equal_nan=True)
     assert ef.bits(one["mask"])[np.arange(9), one["a"]].all()
+
+
+def test_a_push_that_toppled_the_tower_ends_at_the_last_push(tmp_path: Path) -> None:
+    """밀다가 탑이 무너진 밀기: 규칙이 눈 때문에 끝낸 밀기(blind)라도 버리지 않고, 마지막 밀기 걸음이 "fell"로 끝나는 시도가 된다."""
+    folder = game(
+        tmp_path / "2026-12-25_07-00-00_real-push-tower",
+        [{"layer": 6, "index": 1, "steps": LONG, "verdict": "blind", "picks": [1] * len(LONG)}],
+        {"extracted": [], "placed": [], "fell": []},
+    )
+    assert rj.tries_of(folder)[0] == []  # 무너졌다는 것을 모르면 앞과 같이 뺀다
+    (t,), skipped = rj.tries_of(folder, fell={(6, 1)})
+    assert (t["result"], skipped) == ("fell", [])
+    # 마지막 줄(무너진 뒤에 읽은 것)은 버리고, 그 앞 걸음의 밀기가 끝이다: 손짓과 읽기의 수가 같다
+    assert len(t["reads"]) == len(t["actions"]) == len(LONG) - 1
+    assert t["actions"][-1] == rj.PUSH4
+    file = tmp_path / "tries.json"
+    file.write_text(json.dumps({"tries": [t]}), encoding="utf-8")
+    items, meta = ef.real_items(str(file), 2, sn.Reward())
+    # 끝 점수(떨어뜨림)가 마지막 밀기 걸음에 붙는다
+    assert items[0]["done"][len(LONG) - 2] and items[0]["r"][len(LONG) - 2] <= sn.Reward().fell
+    assert meta[0]["result"] == "fell"

@@ -30,7 +30,7 @@ for h in macbook laptop; do
   bash $B/fetch.sh $h extract-t0 $B/extract-t0/$h
   for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
-DATA=$(ls -d $B/extract-a/*/ $B/extract-t*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
+DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ 2>/dev/null | while read -r d; do
   ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
 done)
 say "기록 폴더 $(echo "$DATA" | wc -l)곳"

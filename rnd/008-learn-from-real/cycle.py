@@ -1,11 +1,15 @@
 """실물 판 하나가 끝난 뒤의 일을 한 번에 한다 (갈래 008): 배우고 → 실물에서 해 보고 → 다시 배우는 순환의 돌아오는 쪽.
 
-    python cycle.py add <판 폴더> [--cut] [--fell 층/자리 ...]    # 실물 판을 장부에 올린다 (같은 판을 다시 올리면 고쳐 적는다)
-    python cycle.py after <판 폴더> [--fell 층/자리 ...]           # 올리고 → 학습 기록으로 옮기고 → 다음에 얻을 것을 다시 셈한다
-    python cycle.py again                                          # 장부 그대로 다시 옮기고 셈한다 (값 망이 새로 생겼을 때)
+    python cycle.py add <판 폴더> [--cut] [--fell 층/자리 ...] [--stood]   # 실물 판을 장부에 올린다 (다시 올리면 고쳐 적는다)
+    python cycle.py after <판 폴더> [--fell 층/자리 ...] [--stood]          # 올리고 → 학습 기록으로 옮기고 → 다음에 얻을 것을 다시 셈
+    python cycle.py again                                                   # 장부 그대로 다시 옮기고 셈한다 (값 망이 새로 생겼을 때)
 
-- 장부는 `build/008/real-runs.json`이다: 판 폴더, 물기에서 자를지(cut: 그때의 당기기 프로그램이 뒤에 바뀐 판), 당기다 무너진
-  블록(fell: 판 기록에 없어 사람이 적는다).
+- 장부는 `build/008/real-runs.json`이다: 판 폴더, 물기에서 자를지(cut: 그때의 당기기 프로그램이 뒤에 바뀐 판), 밀거나 당기다
+  탑을 무너뜨린 블록(fell). 무너뜨린 블록은 판 기록에서 읽는다 (`real_notes.py`: 프로그램이 다시 보고 안 것, 곁에서 표시한 것).
+  --fell은 기록에 없을 때만 적는다. 당기다 끊겼는데 무너졌는지 기록에 없는 판은 올리지 않고 묻는다 (--fell이나 --stood):
+  조용히 "놓았다"로 옮기면 무너진 판을 괜찮았던 판으로 배운다.
+- 다음에 얻을 것은 실물 판에 쓰는 값 망으로 셈한다: `build/008/chosen-fit.txt`에 적힌 이름 (없으면 가장 새로 견준 것).
+- `--folder`는 장부와 옮긴 기록을 둘 폴더다 (기본은 build/008). 리허설 기록으로 돌려 볼 때 다른 폴더를 준다.
 - 옮긴 기록은 `build/008/real_tries.json`(`extract_fit.py fit --real`과 `night.sh value`가 밀기 시도 `tries`를 읽는다. 판의 글
   기록에서 되읽은 당기기 `pulls`와 놓기 `places`도 같이 쓴다: 지금은 세는 데만 쓴다), 배운 값 망이 민 판의 목록은
   `build/008/real-learned-runs.json`(`asks.py`가 읽는다), 다음에 얻을 것은 `build/008/real-wants.json`(`wants.py`)이다.
@@ -31,13 +35,29 @@ def read_book(folder: Path) -> list[dict[str, Any]]:
     return json.loads(file.read_text(encoding="utf-8")) if file.exists() else []
 
 
-def add(folder: Path, game: Path, cut: bool, fell: list[str]) -> list[dict[str, Any]]:
-    """판을 장부에 올린다. 같은 이름의 판이 있으면 그 줄을 고친다. fell은 "층/자리" 글들이다."""
+def add(
+    folder: Path, game: Path, cut: bool, fell: list[str], stood: bool = False
+) -> list[dict[str, Any]]:
+    """판을 장부에 올린다. 같은 이름의 판이 있으면 그 줄을 고친다. fell은 "층/자리" 글들이다 (판 기록에서 읽힌 것에 더한다).
+    stood는 당기다 끊긴 판에서 탑이 서 있었다는 사람의 말이다."""
     if not (game / "tool/steps.jsonl").exists():
         raise SystemExit(f"{game}: 걸음 기록(tool/steps.jsonl)이 없다")
     marks = [[int(v) for v in f.split("/")] for f in fell]
+    notes = rn.read_game(game)
+    if notes["fell_block"] is not None and notes["fell_during"] in ("push", "pull"):
+        if notes["fell_block"] not in marks:
+            marks.append(notes["fell_block"])
+    unknown = [k for k in notes["open"] if k not in marks]
+    if unknown and not (cut or stood):
+        names = ", ".join(f"{k}층 {i:+d}" for k, i in unknown)
+        raise SystemExit(
+            f"{game.name}: {names} 당기기의 끝이 기록에 없다. 탑이 무너졌으면 --fell {unknown[0][0]}/{unknown[0][1]},"
+            " 서 있는 채로 멈춘 것이면 --stood를 붙여 다시 올린다"
+        )
     book = [r for r in read_book(folder) if Path(r["game"]).name != game.name]
-    book.append({"game": game.as_posix(), "cut": cut, "fell": marks})
+    book.append(
+        {"game": game.as_posix(), "cut": cut, "fell": marks, "fell_during": notes["fell_during"]}
+    )
     book.sort(key=lambda r: Path(r["game"]).name)
     (folder / BOOK).write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
     return book
@@ -98,7 +118,11 @@ def convert(folder: Path) -> dict[str, Any]:
 
 
 def newest_fit(folder: Path) -> str:
-    """가장 새로 배운 값 망 가운데 견준 판이 있는 것의 이름 (없으면 빈 글)."""
+    """실물 판에 쓰려고 고른 값 망의 이름 (`chosen-fit.txt`). 적어 둔 것이 없으면 가장 새로 배운 값 망 가운데 견준 판이 있는 것
+    (없으면 빈 글)."""
+    chosen = folder / "chosen-fit.txt"
+    if chosen.exists() and (name := chosen.read_text(encoding="utf-8").strip()):
+        return name
     fits = sorted(
         folder.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True
     )
@@ -165,14 +189,26 @@ def main() -> None:
                 action="store_true",
                 help="물기에서 자른다 (그 판의 당기기 프로그램이 뒤에 바뀌었다)",
             )
-            p.add_argument("--fell", nargs="*", default=[], help="당기다 탑이 무너진 블록: 층/자리")
+            p.add_argument(
+                "--fell", nargs="*", default=[], help="탑을 무너뜨린 블록: 층/자리 (기록에 없을 때)"
+            )
+            p.add_argument("--stood", action="store_true", help="당기다 끊긴 판: 탑은 서 있었다")
         if name != "add":
             p.add_argument("--jobs", type=int, default=3)
+        p.add_argument("--folder", default=str(asks.B), help="장부와 옮긴 기록을 둘 폴더")
     o = a.parse_args()
-    folder = asks.B
+    folder = Path(o.folder)
     if o.what in ("add", "after"):
-        book = add(folder, Path(o.game).resolve(), o.cut, o.fell)
-        print(f"장부에 판 {len(book)}개 ({folder / BOOK})")
+        book = add(folder, Path(o.game).resolve(), o.cut, o.fell, o.stood)
+        fell = book[[Path(r["game"]).name for r in book].index(Path(o.game).resolve().name)]
+        print(
+            f"장부에 판 {len(book)}개 ({folder / BOOK})"
+            + (
+                f", 이 판에서 탑을 무너뜨린 블록 {fell['fell']} ({fell['fell_during'] or '사람이 적음'})"
+                if fell["fell"]
+                else ""
+            )
+        )
     if o.what in ("after", "again"):
         refresh(folder, o.jobs)
 

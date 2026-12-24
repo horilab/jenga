@@ -7,6 +7,10 @@
 - 글의 꼴은 갈래 007의 `tower_grip.pull_out`, `push_tower.take_out`, `tower_place`가 쓰는 그대로다. 그 글이 바뀌면 여기가 못 읽는다:
   당기기나 놓기의 글인데 못 읽은 줄을 `unread`로 같이 내고, 시험이 리허설 기록의 글로 꼴을 지킨다.
 - 숫자는 글에 적힌 자리수(0.1 mm)까지다.
+- 탑이 무너진 판: 프로그램이 다시 보고 탑이 없는 것을 알았거나("탑이 무너졌다"는 글), 곁에서 표시했으면(판 폴더의 `fell` 파일:
+  갈래 007 `evening.sh mark fell [push|pull|place]`), 그때 손대던 블록(`fell_block`)과 하던 일(`fell_during`)을 낸다. 하던 일은
+  표시에 적힌 것이 먼저이고(사람이 본 때가 맞다), 없으면 무너졌다는 글 바로 앞의 일이다. 당기다 끊겼는데 무너졌는지 기록에 없는
+  당기기는 `open`으로 낸다: 끝을 짐작하지 않는다.
 
     python real_notes.py <판 폴더...>      # 판마다 읽은 것을 찍는다
 """
@@ -14,6 +18,7 @@
 import json
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -66,8 +71,16 @@ def number(text: str) -> float | None:
     return None if text == "안 읽힘" else float(text)
 
 
-def read_notes(notes: list[str]) -> dict[str, Any]:
-    """글 기록의 줄들 → 당기기들(`pulls`), 놓기들(`places`), 탑이 무너졌다는 글이 있었는지(`fell`), 못 읽은 줄들(`unread`).
+def read_notes(
+    notes: list[str],
+    marked: bool | str = False,
+    pushes: Sequence[tuple[float, int, int]] = (),
+) -> dict[str, Any]:
+    """글 기록의 줄들 → 당기기들(`pulls`), 놓기들(`places`), 탑이 무너졌는지(`fell`)와 그때 손대던 블록(`fell_block`)과 하던
+    일(`fell_during`: "push", "pull", "place", 모르면 ""), 끝이 글에 없는 당기기(`open`), 못 읽은 줄들(`unread`).
+
+    marked는 곁에서 무너졌다고 표시한 것이다 (참이거나, 그때 하던 일의 이름). pushes는 걸음 기록에서 읽은 밀기들이다 (끝난 때,
+    층, 자리): 밀다가 무너진 것을 가르는 데 쓴다.
 
     당기기 하나는 블록을 한 번 물어 당긴 것이다: 걸음마다 (당긴 양, 이번에 간 양, 위층·아래층이 따라온 양, 뜬 양, 프로그램의 판정)과,
     손을 낮춰 다시 당긴 때, 끝("out" 뺐다, "left" 위층이 끌려와 두었다, "missed" 못 뺐다, "" 글에 없다)."""
@@ -78,7 +91,10 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
     aims: dict[tuple[int, int], dict[str, Any]] = {}
     seen: dict[str, Any] | None = None
     touch: dict[str, Any] | None = None
-    fell = False
+    fell_t: float | None = None
+    doing: list[tuple[float, str, tuple[int, int]]] = [(t, "push", (k, i)) for t, k, i in pushes]
+    """한 일들: (시작한 때, 일, 블록). 무너졌을 때 무엇을 하고 있었는지 여기서 찾는다"""
+    last_out: tuple[int, int] | None = None
 
     def pull_of(m: re.Match[str], t: float) -> dict[str, Any]:
         key = (int(m["layer"]), int(m["index"]))
@@ -96,6 +112,7 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
                 "blocked": "",
             }
             pulls.append(open_pull[key])
+            doing.append((t, "pull", key))
         return open_pull[key]
 
     for line in notes:
@@ -104,8 +121,8 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
         text = line[tm.end() :] if tm else line
         if text.startswith("[참]"):
             continue  # 리허설에서만 나오는 참값과의 차: 실물에는 없다
-        if FELL.search(text):
-            fell = True
+        if FELL.search(text) and fell_t is None:
+            fell_t = t
         if m := GRIP.search(text):
             pull_of(m, t)["rise0"] = float(m["rise"])
         elif m := STEP.search(text):
@@ -141,6 +158,7 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
             key = (int(m["layer"]), int(m["index"]))
             pull_of(m, t)["end"] = "out"
             open_pull.pop(key, None)
+            last_out = key
         elif m := SEEN.search(text):
             near = {
                 "t": t,
@@ -150,6 +168,8 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
             }
             if m["what"] == "놓기":
                 seen = near
+                if last_out is not None:
+                    doing.append((t, "place", last_out))
             else:
                 aims[(int(m["tag"][:-2]), int(m["tag"][-2:]))] = near
         elif m := BLOCKED.search(text):
@@ -190,16 +210,58 @@ def read_notes(notes: list[str]) -> dict[str, Any]:
             seen = touch = None
         elif any(word in text for word in ABOUT) and "정해 주세요" not in text:
             unread.append(line)
-    return {"pulls": pulls, "places": places, "fell": fell, "unread": unread}
+    fell = fell_t is not None or bool(marked)
+    block: tuple[int, int] | None = None
+    during = ""
+    if fell:
+        # 표시에 하던 일이 적혀 있으면 그 일 가운데 마지막 것, 아니면 무너졌다는 글 앞의 마지막 일
+        kind = marked if isinstance(marked, str) else ""
+        before = [d for d in doing if (fell_t is None or d[0] <= fell_t) and kind in ("", d[1])]
+        if before:
+            _, during, block = max(before, key=lambda d: d[0])
+        if during == "pull":
+            next(p for p in reversed(pulls) if (p["layer"], p["index"]) == block)["end"] = "fell"
+    return {
+        "pulls": pulls,
+        "places": places,
+        "fell": fell,
+        "fell_block": None if block is None else list(block),
+        "fell_during": during,
+        "open": [[p["layer"], p["index"]] for p in pulls if p["end"] == ""],
+        "unread": unread,
+    }
+
+
+def pushes_of(game: Path) -> list[tuple[float, int, int]]:
+    """걸음 기록의 밀기들: (마지막 걸음의 때, 층, 자리)."""
+    file = game / "tool/steps.jsonl"
+    if not file.exists():
+        return []
+    rows = [json.loads(s) for s in file.read_text(encoding="utf-8").splitlines() if s.strip()]
+    last = [b for a, b in zip(rows, [*rows[1:], {"k": 1}], strict=True) if b["k"] == 1 for b in [a]]
+    return [(float(r.get("t", 0.0)), int(r["layer"]), int(r["index"])) for r in last]
 
 
 def read_game(game: Path) -> dict[str, Any]:
     """판 폴더 하나의 글 기록을 읽는다. 요약 파일이 없으면(판이 끝까지 가지 못했다) 빈 것을 낸다."""
     file = game / "tool/summary.json"
+    mark = game / "fell"
+    marked: bool | str = (
+        mark.read_text(encoding="utf-8").strip() or True if mark.exists() else False
+    )
     if not file.exists():
-        return {"pulls": [], "places": [], "fell": False, "unread": [], "missing": True}
+        return {
+            "pulls": [],
+            "places": [],
+            "fell": bool(marked),
+            "fell_block": None,
+            "fell_during": "",
+            "open": [],
+            "unread": [],
+            "missing": True,
+        }
     notes = json.loads(file.read_text(encoding="utf-8")).get("notes", [])
-    return {**read_notes([str(n) for n in notes]), "missing": False}
+    return {**read_notes([str(n) for n in notes], marked, pushes_of(game)), "missing": False}
 
 
 def main() -> None:
@@ -208,7 +270,13 @@ def main() -> None:
         steps = sum(len(p["steps"]) for p in got["pulls"])
         print(
             f"{Path(folder).name}: 당기기 {len(got['pulls'])}번 (걸음 {steps}개), 놓기 {len(got['places'])}번,"
-            f" 못 읽은 줄 {len(got['unread'])}개{', 탑이 무너졌다는 글 있음' if got['fell'] else ''}"
+            f" 못 읽은 줄 {len(got['unread'])}개"
+            + (
+                f", 탑이 무너짐 ({got['fell_during'] or '하던 일 모름'}, {got['fell_block']})"
+                if got["fell"]
+                else ""
+            )
+            + (f", 끝을 모르는 당기기 {got['open']}" if got["open"] else "")
         )
         for p in got["pulls"]:
             said = [s["said"] for s in p["steps"] if s["said"]]

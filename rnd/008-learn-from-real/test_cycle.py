@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import cycle  # noqa: E402
-from test_real_notes import NOTES  # noqa: E402
+from test_real_notes import NOTES, PULLING  # noqa: E402
 from test_real_tries import LONG, game  # noqa: E402
 
 
@@ -80,3 +80,75 @@ def test_next_round_follows_the_trained_value_nets(tmp_path: Path) -> None:
     (tmp_path / "extract-eval" / "v2").mkdir(parents=True)
     (tmp_path / "extract-eval" / "v2" / "summary.json").write_text("{}", encoding="utf-8")
     assert cycle.newest_fit(tmp_path) == "v2"
+
+
+def with_lines(folder: Path, notes: list[str]) -> Path:
+    file = folder / "tool/summary.json"
+    file.write_text(
+        json.dumps({**json.loads(file.read_text(encoding="utf-8")), "notes": notes}),
+        encoding="utf-8",
+    )
+    return folder
+
+
+def test_a_fall_while_pulling_is_read_from_the_run_itself(tmp_path: Path) -> None:
+    """당기다 탑이 무너진 판: 사람이 적어 주지 않아도 그 블록의 물기가 "fell"로 옮겨진다 (12-23 두 판은 이것이 기록에 없어 사람이
+    적어야 했다)."""
+    out = tmp_path / "008"
+    out.mkdir()
+    run = game(
+        tmp_path / "2026-12-25_07-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": [], "placed": [], "fell": []},
+    )
+    with_lines(run, [*PULLING, "[ 260.0 s] 탑이 무너졌다: 판을 마친다"])
+    book = cycle.add(out, run, cut=False, fell=[])
+    assert book[-1]["fell"] == [[9, 0]]
+    assert cycle.convert(out)["ends"] == {"fell": 1}
+
+    # 곁에서 표시한 판도 같다 (evening.sh mark fell)
+    marked = game(
+        tmp_path / "2026-12-25_08-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": [], "placed": [], "fell": []},
+    )
+    with_lines(marked, PULLING)
+    (marked / "fell").write_text("", encoding="utf-8")
+    assert cycle.add(out, marked, cut=False, fell=[])[-1]["fell"] == [[9, 0]]
+
+
+def test_a_pull_without_an_end_is_not_guessed(tmp_path: Path) -> None:
+    """당기다 끊겼는데 무너졌는지 기록에 없으면 올리지 않고 묻는다: 조용히 "놓았다"(let-go)로 옮기면 무너진 판을 괜찮았던 판으로 배운다."""
+    import pytest
+
+    out = tmp_path / "008"
+    out.mkdir()
+    run = game(
+        tmp_path / "2026-12-25_09-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": [], "placed": [], "fell": []},
+    )
+    with_lines(run, PULLING)
+    with pytest.raises(SystemExit, match="9층 \\+0"):
+        cycle.add(out, run, cut=False, fell=[])
+    assert cycle.read_book(out) == []
+    # 무너지지 않았다고 적어 주면 (그냥 멈춘 판) 올라가고, 그 물기는 "let-go"다
+    cycle.add(out, run, cut=False, fell=[], stood=True)
+    assert cycle.convert(out)["ends"] == {"let-go": 1}
+    # 무너졌다고 적어 줘도 올라간다
+    assert cycle.add(out, run, cut=False, fell=["9/0"])[-1]["fell"] == [[9, 0]]
+
+
+def test_the_chosen_value_net_is_the_one_asked_about(tmp_path: Path) -> None:
+    """다음에 얻을 것은 실물 판에 쓰는 값 망으로 셈한다: 가장 새 것이 아니라 고른 것 (chosen-fit.txt)."""
+    for name in ("v4", "v4-f20"):
+        (tmp_path / "extract-fit" / name).mkdir(parents=True)
+        (tmp_path / "extract-fit" / name / "fit.json").write_text("{}", encoding="utf-8")
+        (tmp_path / "extract-eval" / name).mkdir(parents=True)
+        (tmp_path / "extract-eval" / name / "summary.json").write_text("{}", encoding="utf-8")
+    import os
+
+    os.utime(tmp_path / "extract-fit" / "v4" / "fit.json", (1, 1))
+    assert cycle.newest_fit(tmp_path) == "v4-f20"
+    (tmp_path / "chosen-fit.txt").write_text("v4\n", encoding="utf-8")
+    assert cycle.newest_fit(tmp_path) == "v4"
