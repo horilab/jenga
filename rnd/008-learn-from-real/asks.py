@@ -161,9 +161,9 @@ def cycle() -> Found:
 
 
 def motion() -> Found:
-    """셋이 다 있어야 됨이다: (1) 실물 관절 기록으로 배운 팔의 응답 모형 (2) 그 안에서 강화학습으로 배운 정책이, 빼 둔 판에서 지금의
-    팔(기록의 보정을 다시 보낸 것)보다 벗어남·서 있을 때 움직임·떨림 다섯 가지가 모두 나쁘지 않다 (3) 그 정책을 실물 팔에서 돌린 기록.
-    모형 안의 숫자만으로는 됨이 아니다."""
+    """실물 팔에서 잰 것만 됨이다: 팔이 스스로 값을 해 보고 고른 판(`arm_trials.py real`)의 마지막 견주기에서, 찾은 값이 지금 값보다
+    잡음 넘게 나았다. 모형 안에서 강화학습으로 배운 100 Hz 정책은 실물 팔에 보낼 길(컨트롤러의 기능)이 아직 없어 숫자로만 적는다:
+    모형 안의 숫자도, 실물에서 해 보기만 한 것도 됨이 아니다."""
     models, policies, good = 0, 0, []
     for file in B.glob("motion-*/**/motion.json"):
         if not (file.parent / MARK).exists():
@@ -189,12 +189,19 @@ def motion() -> Found:
         if len(less) == 5 and all(less):
             good.append(file.parent.name)
     file = B / "real-motion-runs.json"
-    real = len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
+    real, won = 0, 0
+    for row in json.loads(file.read_text(encoding="utf-8")) if file.exists() else []:
+        real += 1
+        result = Path(row["session"]) / "result.json"
+        check = json.loads(result.read_text(encoding="utf-8"))["check"] if result.exists() else None
+        ways = [(check or {}).get(k) or {} for k in ("one", "policy")]
+        won += any(w.get("beyond_noise") and w.get("mean", 0.0) > 0 for w in ways)
     return (
-        models > 0 and bool(good) and real >= 1,
-        f"실물 관절 기록으로 배운 팔 응답 모형 {models}개, 그 안에서 강화학습으로 배운 정책 {policies}개"
-        f" (모형 안에서 지금의 팔보다 벗어남·움직임·떨림이 모두 나쁘지 않은 것: {', '.join(good) or '없음'}),"
-        f" 그 정책을 실물 팔에서 돌린 판 {real}",
+        won >= 1,
+        f"실물 팔이 스스로 값을 해 보고 고른 판 {real} (마지막 견주기에서 지금 값보다 잡음 넘게 나아진 판 {won}),"
+        f" 실물 관절 기록으로 배운 팔 응답 모형 {models}개, 그 안에서 강화학습으로 배운 100 Hz 정책 {policies}개"
+        f" (모형 안에서 지금의 팔보다 벗어남·움직임·떨림이 모두 나쁘지 않은 것: {', '.join(good) or '없음'}."
+        " 실물 팔에 보낼 길은 아직 없다)",
     )
 
 
@@ -222,14 +229,34 @@ def asks_real() -> Found:
     )
 
 
+def real_count(name: str) -> int:
+    """그 일을 실물에서 해 본 판의 수 (판 뒤에 적는 `build/008/<name>-real-runs.json`의 줄 수. 없으면 0)."""
+    file = B / f"{name}-real-runs.json"
+    return len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
+
+
 def stacking() -> Found:
+    """둘이 다 있어야 됨이다: 트윈의 쌓기 환경에서 모은 시도, 실물에서 쌓아 본 판. 트윈에서 모으고 배운 것만으로는 절반이다."""
     n = sum(1 for _ in metas("stack-*/**/part-*.npz"))
-    return n > 0, f"쌓기를 배우는 환경에서 모은 시도 {n}개"
+    fits = sorted(f.parent.name for f in B.glob("stack-fit/*/fit.json"))
+    real = real_count("stack")
+    return (
+        n > 0 and real > 0,
+        f"쌓기를 배우는 환경(트윈)에서 모은 시도 {n}개, 그 기록으로 배운 값 망: {', '.join(fits) or '없음'},"
+        f" 실물에서 쌓아 본 판 {real}",
+    )
 
 
 def tools() -> Found:
+    """둘이 다 있어야 됨이다: 트윈에서 도구를 골라 쓴 시도, 실물에서 도구를 골라 쓴 판 (실물 도구는 프린터가 돌아온 뒤에 뽑는다)."""
     n = sum(1 for m in metas("extract-*/**/part-*.npz") if "tool" in m)
-    return n > 0, f"도구를 골라 쓴 시도 {n}개"
+    fits = sorted(f.parent.name for f in B.glob("tools-fit/*/fit.json"))
+    real = real_count("tools")
+    return (
+        n > 0 and real > 0,
+        f"트윈에서 도구를 골라 쓴 시도 {n}개, 그 기록으로 배운 값 망: {', '.join(fits) or '없음'},"
+        f" 실물에서 도구를 골라 쓴 판 {real}",
+    )
 
 
 def vla_in_twin() -> Found:
