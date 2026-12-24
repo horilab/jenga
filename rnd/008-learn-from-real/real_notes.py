@@ -216,10 +216,11 @@ def read_notes(
     if fell:
         # 표시에 하던 일이 적혀 있으면 그 일 가운데 마지막 것, 아니면 무너졌다는 글 앞의 마지막 일
         kind = marked if isinstance(marked, str) else ""
+        during = kind  # 곁에서 본 것이 먼저다: 글에 그 일이 남지 않았어도 하던 일은 안다 (어느 블록인지는 모른다)
         before = [d for d in doing if (fell_t is None or d[0] <= fell_t) and kind in ("", d[1])]
         if before:
             _, during, block = max(before, key=lambda d: d[0])
-        if during == "pull":
+        if during == "pull" and block is not None:
             next(p for p in reversed(pulls) if (p["layer"], p["index"]) == block)["end"] = "fell"
     return {
         "pulls": pulls,

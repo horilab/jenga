@@ -90,7 +90,7 @@ WIDTH_MM = (16.0, 17.2)
 LOST_MM = 12.0
 """손이 간 만큼 블록이 못 따라와 이만큼 벌어지면 놓친 것이다"""
 MOST_DECISIONS = 80
-TAP_MM = 2
+TAP_MM = sn.TAP_MM
 """톡: 닿은 뒤 1 mm씩 이만큼 더 밀어 보고 물러난다. 블록이 제자리(3 mm 안)에 남아야 뒤에 그 블록을 고를 수 있다"""
 TAP_MOST = 9
 """톡 한 번의 가장 많은 걸음: 믿는 끝면의 틀림(틈 0.5 ~ 6 mm)을 지나 닿고 두 걸음"""
@@ -883,14 +883,8 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
 
 
 def tapped(reads: Any) -> bool:
-    """톡이 끝났나: 닿은 뒤 `TAP_MM`걸음을 더 갔거나(닿았는지는 정책이 보는 것과 같이 휨 읽기로 가른다, `senses.TOUCH_MM`),
-    휨 없이도 블록이 `TAP_MM` mm 넘게 간 것이 보였다 (헐거운 블록은 밀려도 도구가 휘지 않는다: 휨만 기다리면 끝없이 밀어 넣는다)."""
-    a = np.asarray(reads, dtype=np.float64)
-    push = a[a[:, sn.READ.index("phase")] == PUSHING]
-    hit = np.flatnonzero(np.nan_to_num(push[:, sn.READ.index("flex")], nan=0.0) > sn.TOUCH_MM)
-    if len(hit) and len(push) - 1 - int(hit[0]) >= TAP_MM:
-        return True
-    return bool(np.nan_to_num(push[-1, sn.READ.index("block")], nan=0.0) >= TAP_MM)
+    """톡이 끝났나: `senses.tapped` (실물 판 프로그램도 같은 것으로 가른다)."""
+    return sn.tapped(reads)
 
 
 class Taps:

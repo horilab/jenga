@@ -72,9 +72,12 @@ Rows = Sequence[dict[str, Any]]
 def kinds(tries: Rows, pulls: Rows = (), places: Rows = ()) -> dict[str, int]:
     """실물 기록의 종류마다 수. pulls와 places는 판의 글 기록에서 되읽은 당기기들과 놓기들이다 (`real_notes.read_notes`)."""
     ended = [t for t in tries if len(t["actions"]) == len(t["reads"])]
+    taps = sum(bool(t.get("tap")) for t in tries)
     return {
         "밀기 걸음": sum(len(t["actions"]) for t in tries),
-        "그만둔 끝을 아는 밀기": sum(t["result"] == "left" for t in ended),
+        # 톡 쳐 본 것은 두 걸음 뒤에 그만두는 것이 정해져 있다: 그만둘 때를 고른 밀기가 아니다
+        "그만둔 끝을 아는 밀기": sum(t["result"] == "left" and not t.get("tap") for t in ended),
+        **({"톡 쳐 본 블록": taps} if taps else {}),
         "물기 뒤의 끝(빼냄, 무너짐, 놓음)을 아는 시도": sum(
             t["result"] in ("out", "fell", "let-go") for t in ended
         ),

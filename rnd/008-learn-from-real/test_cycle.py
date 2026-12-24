@@ -152,3 +152,57 @@ def test_the_chosen_value_net_is_the_one_asked_about(tmp_path: Path) -> None:
     assert cycle.newest_fit(tmp_path) == "v4-f20"
     (tmp_path / "chosen-fit.txt").write_text("v4\n", encoding="utf-8")
     assert cycle.newest_fit(tmp_path) == "v4"
+
+
+def test_the_book_keeps_what_each_real_run_reached(tmp_path: Path) -> None:
+    """판마다 실물에서 목표에 다가간 결과가 남는다 (큰 방향 1): 탑 위에 놓은 블록 수, 시도와 톡의 수, 탑이 선 채 끝났는지, 누가
+    밀었는지. `asks.py`의 실물 목표 시험 검사가 이것을 읽는다: 손으로 고쳐 적지 않는다."""
+    out = tmp_path / "008"
+    out.mkdir()
+    won = game(
+        tmp_path / "2026-12-25_08-00-00_real-push-tower",
+        [
+            {"layer": 6, "index": 0, "steps": LONG[:4], "verdict": "tapped"},
+            {"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)},
+            {"layer": 7, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)},
+        ],
+        {
+            "tries": 2,
+            "taps": 1,
+            "extracted": ["9층 +0", "7층 +0"],
+            "placed": ["9층 +0", "7층 +0", "5층 +1"],
+            "given": ["5층 +1"],
+            "fell": [],
+        },
+    )
+    row = cycle.add(out, won, cut=False, fell=[])[-1]
+    # 사람이 밀어 둔 블록(given)은 로봇이 놓은 수에 세지 않는다
+    assert (row["placed"], row["tries"], row["taps"], row["stood"], row["by"]) == (
+        2,
+        2,
+        1,
+        True,
+        "q",
+    )
+    lost = game(
+        tmp_path / "2026-12-25_09-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out"}],
+        {"tries": 1, "extracted": [], "placed": [], "fell": []},
+    )
+    row = cycle.add(out, lost, cut=False, fell=["9/0"])[-1]
+    assert (row["placed"], row["tries"], row["taps"], row["stood"], row["by"]) == (
+        0,
+        1,
+        0,
+        False,
+        "rule",
+    )
+    # 놓다가 탑이 무너졌으면 (곁의 표시) 그 블록은 놓은 수에 세지 않는다: 목표 시험은 탑이 선 채 놓은 블록이다
+    toppled = game(
+        tmp_path / "2026-12-25_10-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out"}],
+        {"tries": 2, "extracted": ["9층 +0", "7층 +0"], "placed": ["9층 +0", "7층 +0"], "fell": []},
+    )
+    (toppled / "fell").write_text("place", encoding="utf-8")
+    row = cycle.add(out, toppled, cut=False, fell=[])[-1]
+    assert (row["placed"], row["stood"], row["fell_during"]) == (1, False, "place")

@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -39,6 +40,20 @@ READ = (
 flex는 도구의 휨, block·above·beside·below는 카메라가 본 블록·위층·옆 블록·아래층이 간 양, end_up은 나오는 끝이 들린 양,
 width는 손가락 폭, nudge는 당기며 낮추거나 높인 양의 합이다. 안 읽힌 것은 nan이다"""
 TOUCH_MM = 0.15
+TAP_MM = 2
+"""톡 쳐 보기: 닿은 뒤 이만큼(걸음, mm) 더 밀어 보고 물러난다"""
+
+
+def tapped(reads: Any) -> bool:
+    """톡이 끝났나 (트윈의 `extract.py`와 실물 판 프로그램의 `real_judge.tap_judge`가 같이 쓴다): 닿은 뒤 `TAP_MM`걸음을 더
+    갔거나(닿았는지는 정책이 보는 것과 같이 휨 읽기로 가른다, `TOUCH_MM`), 휨 없이도 블록이 `TAP_MM` mm 넘게 간 것이 보였다
+    (헐거운 블록은 밀려도 도구가 휘지 않는다: 휨만 기다리면 끝없이 밀어 넣는다)."""
+    a = np.asarray(reads, dtype=np.float64)
+    push = a[a[:, READ.index("phase")] == PUSHING]
+    hit = np.flatnonzero(np.nan_to_num(push[:, READ.index("flex")], nan=0.0) > TOUCH_MM)
+    if len(hit) and len(push) - 1 - int(hit[0]) >= TAP_MM:
+        return True
+    return bool(np.nan_to_num(push[-1, READ.index("block")], nan=0.0) >= TAP_MM)
 
 
 @dataclass(frozen=True)

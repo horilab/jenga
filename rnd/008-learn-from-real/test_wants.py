@@ -43,6 +43,17 @@ def test_kinds_count_what_the_real_record_holds_and_what_it_never_held() -> None
     assert more["배운 정책이 둔 시도"] == 1
 
 
+def test_taps_are_real_push_steps_but_not_pushes_the_policy_gave_up() -> None:
+    """톡 쳐 본 것은 실물 밀기 걸음이다. 그만둔 것은 톡의 차례라서, "그만둔 끝을 아는 밀기"에는 세지 않고 따로 센다."""
+    tap = {**attempt(4, "left", who="real-tap"), "tap": True}
+    have = wants.kinds([attempt(11, "left"), tap, tap])
+    assert have["밀기 걸음"] == 11 + 4 + 4
+    assert have["그만둔 끝을 아는 밀기"] == 1
+    assert have["톡 쳐 본 블록"] == 2
+    # 톡이 없던 기록에는 그 줄이 없다: "하나도 없는 종류"로 청하지 않는다 (톡은 켜고 끄는 것이다)
+    assert "톡 쳐 본 블록" not in wants.kinds([attempt(11, "left")])
+
+
 def test_real_steps_the_twin_never_made_are_told_apart_and_the_cell_is_named() -> None:
     rng = np.random.default_rng(0)
     twin = rng.normal(size=(800, 4))

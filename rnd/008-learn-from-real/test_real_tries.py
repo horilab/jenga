@@ -191,3 +191,20 @@ def test_a_push_that_toppled_the_tower_ends_at_the_last_push(tmp_path: Path) -> 
     # 끝 점수(떨어뜨림)가 마지막 밀기 걸음에 붙는다
     assert items[0]["done"][len(LONG) - 2] and items[0]["r"][len(LONG) - 2] <= sn.Reward().fell
     assert meta[0]["result"] == "fell"
+
+
+def test_a_tap_becomes_a_short_try_that_was_left(tmp_path: Path) -> None:
+    """톡 쳐 본 걸음도 실물 밀기다: 닿은 자리의 읽기와 걸음이 학습 기록에 들어간다. 그만둔 것은 정책이 고른 것이 아니라서 따로 적는다."""
+    folder = game(
+        tmp_path / "2026-12-25_07-00-00_real-push-tower",
+        [
+            {"layer": 6, "index": 1, "steps": LONG[:4], "verdict": "tapped"},
+            {"layer": 6, "index": 1, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)},
+        ],
+        {"extracted": ["6층 +1"], "placed": ["6층 +1"], "fell": []},
+    )
+    (tapped, pushed), skipped = rj.tries_of(folder)
+    assert skipped == []
+    assert (tapped["who"], tapped["result"], tapped["tap"]) == ("real-tap", "left", True)
+    assert tapped["actions"][-1] == rj.LEAVE and len(tapped["actions"]) == len(tapped["reads"]) == 4
+    assert (pushed["who"], pushed["result"], pushed.get("tap", False)) == ("real-q", "out", False)

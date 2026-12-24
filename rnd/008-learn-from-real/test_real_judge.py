@@ -85,3 +85,56 @@ def test_safety_verdicts_of_the_rule_are_kept_and_the_policy_is_not_asked() -> N
     assert j.add(slid) == "slid"  # 탑이 통째로 밀린다: 규칙 그대로
     assert len(policy.seen) == 1
     assert j.picks == [rj.PUSH1, -1]
+
+
+class Valued:
+    """손짓마다 정해 둔 값을 내는 가짜 값 망 (망 둘, 손짓 아홉)."""
+
+    def __init__(self, push1: float, push4: float, leave: float) -> None:
+        self.q = np.zeros((2, rj.ACTIONS))
+        self.q[:, rj.PUSH1], self.q[:, rj.PUSH4], self.q[:, rj.LEAVE] = push1, push4, leave
+        self.seen: list[Any] = []
+
+    def values(self, features: Any) -> Any:
+        self.seen.append(np.asarray(features).copy())
+        return self.q
+
+
+def tap(policy: Any) -> Any:
+    return rj.tap_judge(tf, policy, tf.PushLimits(goal_mm=38.0), 10, 0)
+
+
+def test_a_tap_stops_two_steps_after_touching_and_keeps_the_value() -> None:
+    """톡 쳐 보기: 닿은 뒤 두 걸음만 1 mm씩 밀고 그친다. 그 자리에서 값 망이 "더 밀 때"와 "그만둘 때"에 매긴 값이 남는다."""
+    policy = Valued(0.2, 0.6, -0.1)
+    j = tap(policy)
+    assert j.next_mm(-8.0) == pytest.approx(5.0)  # 끝면 앞 3 mm까지: 판 프로그램 그대로
+    assert j.add(tf.PushStep(at_mm=-3.0, flex_mm=0.0, block_mm=0.0)) == "go"
+    assert j.next_mm(-3.0) == tf.STEP_MM
+    assert j.add(tf.PushStep(at_mm=-2.0, flex_mm=0.02, block_mm=0.0)) == "go"
+    assert j.add(tf.PushStep(at_mm=-1.0, flex_mm=0.3, block_mm=0.1)) == "go"  # 닿았다
+    assert j.add(tf.PushStep(at_mm=0.0, flex_mm=0.5, block_mm=0.4)) == "go"
+    assert j.value is None
+    assert j.next_mm(0.0) == tf.STEP_MM  # 톡은 늘 1 mm 걸음이다
+    assert j.add(tf.PushStep(at_mm=1.0, flex_mm=0.6, block_mm=1.2)) == "tapped"
+    assert (j.value, j.stop_value) == (0.6, -0.1)
+    assert j.sure  # 곁에 묻지 않는다
+    assert len(policy.seen) == 1  # 값은 그친 자리에서 한 번만 묻는다
+    assert j.picks == [rj.PUSH1] * 4 + [rj.LEAVE]
+
+
+def test_a_loose_block_ends_the_tap_when_it_is_seen_to_move() -> None:
+    """헐거운 블록은 도구가 휘지 않는다: 휨만 기다리면 끝없이 밀어 넣는다. 블록이 2 mm 간 것이 보이면 톡이 끝난다."""
+    j = tap(Valued(0.9, 0.1, -0.2))
+    j.next_mm(-8.0)
+    assert j.add(tf.PushStep(at_mm=-3.0, flex_mm=0.0, block_mm=0.0)) == "go"
+    assert j.add(tf.PushStep(at_mm=-2.0, flex_mm=0.05, block_mm=0.9)) == "go"
+    assert j.add(tf.PushStep(at_mm=-1.0, flex_mm=0.05, block_mm=2.1)) == "tapped"
+    assert j.value == 0.9
+
+
+def test_safety_verdicts_end_a_tap_without_a_value() -> None:
+    j = tap(Valued(0.2, 0.6, -0.1))
+    j.next_mm(-8.0)
+    assert j.add(tf.PushStep(at_mm=-3.0, flex_mm=0.3, block_mm=0.5, base_mm=9.0)) == "slid"
+    assert j.value is None

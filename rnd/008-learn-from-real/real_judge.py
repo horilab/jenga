@@ -9,6 +9,8 @@
   다시 밀지도 빼지도 않는다)이고 곁에 묻지 않는다.
 - 위험과 눈의 판정은 규칙 그대로 먼저다: 탑이 통째로 밀림(slid), 닿지 않음(missed), 안 보임(blind), 끝까지 밀림(out).
 - torch를 쓰지 않는다: 판이 도는 길에는 numpy와 모델 파일뿐이다.
+- 톡 쳐 보기(`tap_judge`, 판 프로그램의 `--tap`): 블록을 밀기 전에 닿은 뒤 두 걸음만 밀어 보고 물러나, 그 자리의 읽기에서 값
+  망이 "더 밀어 갈 때"에 매긴 값을 낸다. 판 프로그램이 그 값이 높은 블록부터 민다 (트윈의 `extract.py --who "tap|…"`과 같은 일).
 
 판 프로그램에는 끼우는 자리만 있다 (`push_tower.py --learned <이 폴더> <q.npz>`. 주지 않으면 규칙 그대로다). 실물 판에 쓰는 것은
 실물에서 로봇이 하는 일이 달라지므로 사용자와 정한 뒤다. 기록 시험:
@@ -71,6 +73,8 @@ def tries_of(
     - cut이면 물기에서 자른다 ("cut"): 물기 뒤의 끝은 그때의 당기기 프로그램이 낸 것이라, 그 프로그램이 바뀐 뒤에는 밀기 걸음만 쓴다
       (손짓이 읽기보다 하나 적다: 마지막 읽기는 다음 걸음의 값을 이어 받는 자리다).
     - 규칙이 위험이나 눈 때문에 끝낸 밀기(탑이 통째로 밀림, 안 닿음, 안 보임)는 고른 것이 아니라서 뺀다.
+    - 톡 쳐 본 것("tapped"로 끝난 밀기)은 짧은 시도로 옮긴다: 밀기 걸음들 뒤에 그만두기, 끝은 "left", 누가는 "real-tap"이다.
+      그만둔 것은 정책이 고른 것이 아니라 톡의 차례라서 따로 적는다 (`tap`).
     - 밀다가 탑이 무너진 밀기(fell에 있는데 물기나 그만두기로 끝나지 않았다)는 마지막 밀기 걸음이 끝이다 ("fell"): 마지막 줄은
       무너진 뒤에 읽은 것이라 버리고, 그 앞 걸음의 밀기가 무너뜨린 손짓이다.
     """
@@ -89,8 +93,11 @@ def tries_of(
         layer, index = int(part[0]["layer"]), int(part[0]["index"])
         name = f"{layer}층 {index:+d}"
         verdict = part[-1]["verdict"]
-        toppled = verdict not in ("out", "dragged") and (layer, index) in fell and len(part) > 1
-        if verdict not in ("out", "dragged") and not toppled:
+        tap = verdict == "tapped"
+        toppled = (
+            verdict not in ("out", "dragged", "tapped") and (layer, index) in fell and len(part) > 1
+        )
+        if verdict not in ("out", "dragged", "tapped") and not toppled:
             skipped.append(f"{game.name} {name}: {verdict}")
             continue
         reads, actions, masks = [], [], []
@@ -112,7 +119,7 @@ def tries_of(
         if toppled:
             end = "fell"
             reads, actions, masks = reads[:-1], actions[:-1], masks[:-1]
-        elif verdict == "dragged":
+        elif verdict in ("dragged", "tapped"):
             end = "left"
         elif cut:
             end = "cut"
@@ -131,7 +138,8 @@ def tries_of(
                 "game": game.name,
                 "layer": layer,
                 "index": index,
-                "who": "real-q" if learned else "real-rule",
+                "who": "real-tap" if tap else "real-q" if learned else "real-rule",
+                "tap": tap,
                 "verdict": verdict,
                 "result": end,
                 "over_mm": 0.0 if above is None else round(max(float(above), 0.0), 2),
@@ -169,6 +177,63 @@ def tries(o: argparse.Namespace) -> None:
     )
 
 
+def row_of(sent: float, st: Any) -> list[float]:
+    """판 프로그램의 걸음 하나(`tower_feel.PushStep`)를 값 망이 보는 읽기 한 줄로 (`senses.READ`)."""
+    r = sn.READ.index
+    row = [float("nan")] * len(sn.READ)
+    row[r("phase")] = float(sn.PUSHING)
+    row[r("sent")] = sent
+    for name, value in (
+        ("at", st.at_mm),
+        ("flex", st.flex_mm),
+        ("block", st.block_mm),
+        ("above", st.above_mm),
+        ("beside", st.beside_mm),
+        ("below", st.below_mm),
+    ):
+        row[r(name)] = float("nan") if value is None else float(value)
+    return row
+
+
+def tap_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) -> Any:
+    """톡 쳐 보기의 판단: 닿은 뒤 두 걸음만 1 mm씩 밀고 "tapped"로 그친다 (`senses.tapped`). 그친 자리의 읽기에서 값 망이 "더 밀어
+    갈 때"(두 밀기 손짓 가운데 큰 값)와 "그만둘 때"에 매긴 값을 `value`와 `stop_value`에 둔다. 위험과 눈의 판정(`SAFETY`)은
+    규칙 그대로 먼저이고, 그때는 값이 없다."""
+
+    class TapJudge(tf.Judge):
+        def __init__(self) -> None:
+            super().__init__(limits)
+            self.reads: list[list[float]] = []
+            self.sent = float("nan")
+            self.picks: list[int] = []
+            self.value: float | None = None
+            self.stop_value: float | None = None
+
+        def next_mm(self, at_mm: float) -> float:
+            # 첫 걸음(끝면 앞 3 mm까지 다가가기)은 판 프로그램 그대로, 그 뒤는 1 mm씩
+            step = super().next_mm(at_mm) if not self.steps else tf.STEP_MM
+            self.sent = at_mm + step
+            return float(step)
+
+        def add(self, st: Any) -> str:
+            rule = super().add(st)
+            self.reads.append(row_of(self.sent, st))
+            if rule in SAFETY:
+                self.picks.append(-1)
+                self.sure = True  # 톡은 여기서 접는다: 곁에 더 밀지 묻지 않는다
+                return str(rule)
+            if not sn.tapped(self.reads):
+                self.picks.append(PUSH1)
+                return "go"
+            q = policy.values(sn.features(np.array(self.reads), layer, index)).mean(axis=0)
+            self.value, self.stop_value = float(max(q[PUSH1], q[PUSH4])), float(q[LEAVE])
+            self.picks.append(LEAVE)
+            self.sure = True
+            return "tapped"
+
+    return TapJudge()
+
+
 def learned_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) -> Any:
     """`tower_feel`(갈래 007의 모듈)의 `Judge`를 이어, 판정을 배운 값 망에서 내는 것을 만든다."""
 
@@ -189,20 +254,7 @@ def learned_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: i
 
         def add(self, st: Any) -> str:
             rule = super().add(st)
-            r = sn.READ.index
-            row = [float("nan")] * len(sn.READ)
-            row[r("phase")] = float(sn.PUSHING)
-            row[r("sent")] = self.sent
-            for name, value in (
-                ("at", st.at_mm),
-                ("flex", st.flex_mm),
-                ("block", st.block_mm),
-                ("above", st.above_mm),
-                ("beside", st.beside_mm),
-                ("below", st.below_mm),
-            ):
-                row[r(name)] = float("nan") if value is None else float(value)
-            self.reads.append(row)
+            self.reads.append(row_of(self.sent, st))
             if rule in SAFETY:
                 self.picks.append(-1)
                 return str(rule)

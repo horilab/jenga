@@ -33,6 +33,45 @@ def metas(pattern: str) -> Iterator[dict[str, Any]]:
             yield from json.loads(str(z["meta"]))
 
 
+def chosen_fit(folder: Path) -> str:
+    """실물 판에 쓰려고 고른 값 망의 이름 (`chosen-fit.txt`). 적어 둔 것이 없으면 가장 새로 배운 값 망 가운데 견준 판이 있는 것
+    (없으면 빈 글)."""
+    chosen = folder / "chosen-fit.txt"
+    if chosen.exists() and (name := chosen.read_text(encoding="utf-8").strip()):
+        return name
+    fits = sorted(
+        folder.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True
+    )
+    return next(
+        (
+            f.parent.name
+            for f in fits
+            if (folder / "extract-eval" / f.parent.name / "summary.json").exists()
+        ),
+        "",
+    )
+
+
+def real_runs(folder: Path, old: Path) -> list[dict[str, Any]]:
+    """실물 판마다 목표에 다가간 만큼: 손으로 적어 둔 옛 판들(old, `real_results.json`)과 판 뒤 명령이 장부에 적은 판들
+    (`cycle.reached`). 놓은 블록 수는 탑이 선 채 놓은 것만이다."""
+    rows = [{"by": "rule", **r} for r in json.loads(old.read_text(encoding="utf-8"))]
+    book = folder / "real-runs.json"
+    for r in json.loads(book.read_text(encoding="utf-8")) if book.exists() else []:
+        if "placed" in r:
+            rows.append(
+                {
+                    "date": Path(r["game"]).name[:19],
+                    "placed": r["placed"],
+                    "by": r["by"],
+                }
+            )
+    return rows
+
+
+BY = {"q": "배운 값 망", "rule": "규칙 프로그램"}
+
+
 def summary(name: str) -> dict[str, Any] | None:
     file = B / "extract-eval" / name / "summary.json"
     return json.loads(file.read_text(encoding="utf-8")) if file.exists() else None
@@ -160,21 +199,20 @@ def motion() -> Found:
 
 
 def asks_real() -> Found:
-    """둘이 다 있어야 됨이다: (1) 가장 새로 견준 값 망과 지금의 실물 기록으로 셈한 "다음 실물 판에서 얻을 것" 목록 (`wants.py`)
+    """둘이 다 있어야 됨이다: (1) 실물 판에 쓰려고 고른 값 망과 지금의 실물 기록으로 셈한 "다음 실물 판에서 얻을 것" 목록 (`wants.py`)
     (2) 그 목록을 낸 뒤 실물에서 더 들어온 종류가 있다 (청한 데이터가 돌아왔다). 목록만 있는 것은 청하는 쪽 절반이다."""
     file = B / "real-wants.json"
     if not file.exists():
         return False, "셈한 목록이 없다 (wants.py)"
     note = json.loads(file.read_text(encoding="utf-8"))
-    fits = sorted(B.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True)
-    newest = next((f.parent.name for f in fits if summary(f.parent.name)), "")
+    newest = chosen_fit(B)
     tries = B / "real_tries.json"
     fresh = note["fit"] == newest and (not tries.exists() or note["made"] >= tries.stat().st_mtime)
     run = [w["what"] for w in note["wants"] if w["from"] == "run"]
     code = [w["what"] for w in note["wants"] if w["from"] == "code"]
     twin = [w["what"] for w in note["wants"] if w["from"] == "twin"]
     back = [f"{g['what']} {g['was']} → {g['now']}" for g in note.get("gained", [])]
-    stale = "" if fresh else f" (지금 가장 새로 견준 값 망은 {newest}: 다시 셈해야 한다)"
+    stale = "" if fresh else f" (지금 고른 값 망은 {newest}: 다시 셈해야 한다)"
     return (
         fresh and bool(back),
         f"{note['fit']}과 실물 밀기 걸음 {note['outside']['steps']}개로 셈함{stale}: 실물 판에서 얻을 것 {len(run)}가지"
@@ -206,29 +244,38 @@ def vla_in_twin() -> Found:
 
 
 def better() -> Found:
-    fits = sorted(B.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True)
-    for file in fits:
-        mine = summary(file.parent.name)
-        if not mine:
-            continue
-        rule = summary("rule-t" if "turns" in mine else "rule")
-        if not rule:
-            return False, f"{file.parent.name}을 견줄 규칙의 판이 같은 환경에 없다"
-        g, fell = mine["goal_games"], mine["fell_games"]
-        return (
-            g > rule["goal_games"] and fell <= rule["fell_games"],
-            f"트윈의 처음 보는 탑 {mine['games']}개: {file.parent.name}은 선 채 둘 넘게 뺀 판 {g}, 떨어져 끝난 판 {fell}"
-            f" / 규칙은 {rule['goal_games']}, {rule['fell_games']}",
-        )
-    return False, "견준 값 망이 없다"
+    """둘이 다 있어야 됨이다: (1) 트윈의 처음 보는 탑에서 고른 값 망이 규칙보다 더 빼고 더 떨어뜨리지 않는다 (2) 실물에서 배운 값
+    망이 둔 판이 규칙 프로그램의 가장 잘한 판보다 더 놓았다. 잣대는 실물 성공률이다 (큰 방향 1): 트윈만으로는 절반이다."""
+    name = chosen_fit(B)
+    mine = summary(name) if name else None
+    if not mine:
+        return False, "견준 값 망이 없다"
+    rule = summary("rule-t" if "turns" in mine else "rule")
+    if not rule:
+        return False, f"{name}을 견줄 규칙의 판이 같은 환경에 없다"
+    g, fell = mine["goal_games"], mine["fell_games"]
+    runs = real_runs(B, HERE / "real_results.json")
+    ours = [r["placed"] for r in runs if r["by"] == "q"]
+    theirs = [r["placed"] for r in runs if r["by"] != "q"]
+    said = f"가장 잘한 판이 탑 위에 놓은 블록 {max(ours)}개" if ours else "아직 없다"
+    return (
+        g > rule["goal_games"]
+        and fell <= rule["fell_games"]
+        and bool(ours)
+        and max(ours) > max(theirs, default=0),
+        f"트윈의 처음 보는 탑 {mine['games']}개: {name}은 선 채 둘 넘게 뺀 판 {g}, 떨어져 끝난 판 {fell}"
+        f" / 규칙은 {rule['goal_games']}, {rule['fell_games']} | 실물: 배운 값 망이 둔 판 {len(ours)}개 ({said}),"
+        f" 규칙 프로그램의 가장 잘한 판 {max(theirs, default=0)}개",
+    )
 
 
 def real_goal() -> Found:
-    best = json.loads((HERE / "real_results.json").read_text(encoding="utf-8"))
-    top = max(best, key=lambda r: r["placed"])
+    runs = real_runs(B, HERE / "real_results.json")
+    top = max(runs, key=lambda r: r["placed"])
     return (
         top["placed"] >= 2,
-        f"실물에서 가장 잘한 판: 탑 위에 놓은 블록 {top['placed']}개 ({top['date']}, {top['by']})",
+        f"실물 판 {len(runs)}개 가운데 가장 잘한 판: 탑이 선 채 탑 위에 놓은 블록 {top['placed']}개"
+        f" ({top['date']}, {BY.get(top['by'], top['by'])})",
     )
 
 

@@ -35,6 +35,29 @@ def read_book(folder: Path) -> list[dict[str, Any]]:
     return json.loads(file.read_text(encoding="utf-8")) if file.exists() else []
 
 
+def reached(game: Path, fell: bool, during: str) -> dict[str, Any]:
+    """그 판이 실물에서 목표에 다가간 만큼 (판의 요약과 걸음 기록에서 읽는다): 로봇이 밀어서 탑이 선 채 탑 위에 놓은 블록 수(사람이 밀어
+    둔 블록은 빼고, 놓다가 탑이 무너졌으면 그 블록도 뺀다), 시도와 톡의 수, 탑이 선 채 끝났는지, 밀기의 판단을 누가 했는지 ("q": 배운
+    값 망, "rule": 규칙)."""
+    result = json.loads((game / "tool/summary.json").read_text(encoding="utf-8")).get("result", {})
+    rows = [
+        json.loads(s)
+        for s in (game / "tool/steps.jsonl").read_text(encoding="utf-8").splitlines()
+        if s.strip()
+    ]
+    learned = any(row.get("pick") is not None and row["pick"] >= 0 for row in rows)
+    given = result.get("given", [])
+    return {
+        "placed": max(
+            sum(name not in given for name in result.get("placed", [])) - (during == "place"), 0
+        ),
+        "tries": int(result.get("tries", 0)),
+        "taps": int(result.get("taps", 0)),
+        "stood": not fell,
+        "by": "q" if learned else "rule",
+    }
+
+
 def add(
     folder: Path, game: Path, cut: bool, fell: list[str], stood: bool = False
 ) -> list[dict[str, Any]]:
@@ -56,7 +79,13 @@ def add(
         )
     book = [r for r in read_book(folder) if Path(r["game"]).name != game.name]
     book.append(
-        {"game": game.as_posix(), "cut": cut, "fell": marks, "fell_during": notes["fell_during"]}
+        {
+            "game": game.as_posix(),
+            "cut": cut,
+            "fell": marks,
+            "fell_during": notes["fell_during"],
+            **reached(game, bool(marks) or bool(notes["fell"]), notes["fell_during"]),
+        }
     )
     book.sort(key=lambda r: Path(r["game"]).name)
     (folder / BOOK).write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -118,22 +147,8 @@ def convert(folder: Path) -> dict[str, Any]:
 
 
 def newest_fit(folder: Path) -> str:
-    """실물 판에 쓰려고 고른 값 망의 이름 (`chosen-fit.txt`). 적어 둔 것이 없으면 가장 새로 배운 값 망 가운데 견준 판이 있는 것
-    (없으면 빈 글)."""
-    chosen = folder / "chosen-fit.txt"
-    if chosen.exists() and (name := chosen.read_text(encoding="utf-8").strip()):
-        return name
-    fits = sorted(
-        folder.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True
-    )
-    return next(
-        (
-            f.parent.name
-            for f in fits
-            if (folder / "extract-eval" / f.parent.name / "summary.json").exists()
-        ),
-        "",
-    )
+    """실물 판에 쓰려고 고른 값 망의 이름 (`asks.chosen_fit`)."""
+    return asks.chosen_fit(folder)
 
 
 def next_round(folder: Path) -> int:
