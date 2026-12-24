@@ -6,6 +6,8 @@
 #
 #   bash loop.sh <바퀴 번호> [extract_fit.py fit에 더 넘길 것...]
 #   TAG=t70 GATHER=0 bash loop.sh 2 --tau 0.7     # 같은 바퀴의 다른 설정: 이름은 v2-t70, 다른 PC는 그대로 둔다
+#   EYES=real GATHER=0 bash loop.sh 5 ...         # 바로 문 시도의 당기기를 실물 판 프로그램의 눈으로 읽어 배우고(senses.Senses),
+#                                                 # 그 차례와 눈으로 도는 탑 48개에서도 견준다 (extract-eval/<이름>-sr)
 #
 # 견줄 탑(씨앗 900000 ~ 900119)은 모으기에 쓰지 않는다. 다른 PC의 씨앗은 바퀴마다 다르다.
 set -u
@@ -26,12 +28,14 @@ say() { echo "$(date +%H:%M:%S) [$NAME] $*"; }
 # 1. 가져오기 (꺼진 PC는 건너뛴다)
 # extract-a는 돌림판을 넣기 전의 연습 판, extract-t0은 돌림판이 든 환경의 연습 판, extract-q<k>는 k째 정책이 둔 판이다
 # extract-s0과 extract-sq는 옆에서 보지 않고 바로 무는 판이다 (실물 판 프로그램의 차례, straight.sh가 이 PC에서 모은다)
+# extract-sr은 바로 물고 당기기를 실물 판 프로그램의 눈으로 읽으며 둔 판이다 (노트북, build/008/run-straight.cmd)
 for h in macbook laptop; do
   bash $B/fetch.sh $h extract-a $B/extract-a/$h
   bash $B/fetch.sh $h extract-t0 $B/extract-t0/$h
+  bash $B/fetch.sh $h extract-sr $B/extract-sr/$h
   for k in $(seq 1 $((N - 1))); do bash $B/fetch.sh $h extract-q$k $B/extract-q$k/$h; done
 done
-DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ $B/extract-s0/*/ $B/extract-sq/*/ 2>/dev/null | while read -r d; do
+DATA=$(ls -d $B/extract-a/*/ $B/extract-t[0-9]*/*/ $B/extract-q*/*/ $B/extract-vla*/*/ $B/extract-demo/*/ $B/extract-s0/*/ $B/extract-sq/*/ $B/extract-sr/*/ 2>/dev/null | while read -r d; do
   ls "$d" | grep -q '^part-.*npz$' && echo "${d%/}" | sed 's#^/d/#D:/#'
 done)
 say "기록 폴더 $(echo "$DATA" | wc -l)곳"
@@ -39,7 +43,7 @@ say "기록 폴더 $(echo "$DATA" | wc -l)곳"
 # 2. 가르치기: 끝나면 extract_fit.py가 스스로 MLflow에 올린다. 못 올리면 여기서 실패로 끝난다
 mkdir -p $B/extract-fit
 if ! $RP -X utf8 $W/extract_fit.py fit $DATA --out $BW/extract-fit/$NAME --name $NAME-iql --how iql --rounds 60 \
-  --jobs 6 --threads 6 "$@" >$B/extract-fit/$NAME.log 2>&1; then
+  --jobs 6 --threads 6 ${EYES:+--eyes $EYES} "$@" >$B/extract-fit/$NAME.log 2>&1; then
   say "학습이 실패로 끝남"
   tail -3 $B/extract-fit/$NAME.log
   exit 1
@@ -70,6 +74,17 @@ $PY -X utf8 $W/extract.py run --seeds 120 --first 900000 --jobs ${JOBS:-10} --ch
 $PY -X utf8 $W/extract.py show $BW/extract-eval/$NAME >$E/$NAME.show.txt 2>&1
 cp $E/$NAME.show.txt $E/$NAME/show.txt
 $RP -X utf8 $W/track.py eval $BW/extract-fit/$NAME $BW/extract-eval/$NAME 2>&1 | grep -v 'View \|^$'
+
+# 5b. 실물 판 프로그램의 차례와 눈으로 (바로 물고, 당기기는 걸음마다 따라온 양만 읽는다) 같은 탑 첫 48개에서
+if [ "${EYES:-}" = real ]; then
+  $PY -X utf8 $W/extract.py run --seeds 48 --first 900000 --jobs ${JOBS:-10} --chunk 24 --tries 5 --straight --eyes real \
+    --who "q|$BW/extract-fit/$NAME/q.npz" --out $BW/extract-eval/$NAME-sr >$E/$NAME-sr.log 2>&1
+  $PY -X utf8 $W/extract.py show $BW/extract-eval/$NAME-sr >$E/$NAME-sr.show.txt 2>&1
+  cp $E/$NAME-sr.show.txt $E/$NAME-sr/show.txt
+  $RP -X utf8 $W/track.py baseline $NAME-sr $BW/extract-eval/$NAME-sr --param fit=$NAME --param straight=1 --param eyes=real 2>&1 |
+    grep -v 'View \|^$'
+  say "실물 차례와 눈: $(grep '둘 넘게' $E/$NAME-sr.show.txt | tail -1)"
+fi
 
 # 6. 표
 $RP -X utf8 $W/track.py table $BW/extract-fit $BW/extract-eval >$B/loop.md 2>/dev/null
