@@ -5,6 +5,8 @@
 #   watch <이름> [로그]                답하거나 사람을 부르거나 알릴 줄만 낸다 (Monitor로 연다)
 #   state                              컨트롤러 상태와 게임패드를 본다 (움직이지 않는다)
 #   mark <go|fresh|pause|last|solo|stop>  가장 새 실물 판 폴더에 표시 파일을 만든다
+#   mark fell [push|pull|place]        탑이 무너졌다: 그때 하던 일(모르면 비워 둔다)을 판 폴더의 fell 파일에 적고 판을 멈춘다.
+#                                      갈래 008의 real_notes.py가 읽어, 그때 손대던 블록의 시도를 "무너뜨림"으로 배운다
 #   say <NN> <답> [값 …]               그 판의 물음 NN에 답한다
 # 리허설에 답할 때는 RUN=sim-<이름>을 앞에 붙인다.
 set -u
@@ -43,8 +45,13 @@ state)
     ssh -o ConnectTimeout=8 hori1 'ls /dev/input/js* 2>/dev/null || echo "게임패드 꺼짐"'
     ;;
 mark)
-    case "${2:-}" in go | fresh | pause | last | solo | stop) ;; *) echo "go, fresh, pause, last, solo, stop 가운데 하나" >&2; exit 1 ;; esac
+    case "${2:-}" in go | fresh | pause | last | solo | stop | fell) ;; *) echo "go, fresh, pause, last, solo, stop, fell 가운데 하나" >&2; exit 1 ;; esac
     run="$(newest)" || exit 1
+    if [ "$2" = fell ]; then
+        case "${3:-}" in "" | push | pull | place) ;; *) echo "push, pull, place 가운데 하나 (모르면 비워 둔다)" >&2; exit 1 ;; esac
+        printf '%s' "${3:-}" > "$run/fell" && : > "$run/stop" && echo "$run/fell (${3:-하던 일 모름}), $run/stop"
+        exit 0
+    fi
     : > "$run/$2" && echo "$run/$2"
     ;;
 say)
@@ -57,7 +64,7 @@ say)
     echo "$run/tool/ask/$n.txt: $*"
     ;;
 *)
-    sed -n '2,9p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
+    sed -n '2,11p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
     exit 1
     ;;
 esac
