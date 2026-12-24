@@ -14,6 +14,8 @@
   당기는 걸음을 숫자로 남긴 판(12-25부터)은 시도에 당기기 단계가 붙는다. 판 기록에서 되읽은 당기기 `pulls`와 놓기 `places`도
   같이 쓴다: 놓기는 지금은 세는 데만 쓴다), 배운 값 망이 민 판의 목록은
   `build/008/real-learned-runs.json`(`asks.py`가 읽는다), 다음에 얻을 것은 `build/008/real-wants.json`(`wants.py`)이다.
+- 당기기 단계가 붙은 시도가 있으면, 고른 값 망이 그 걸음마다 골랐을 손짓을 실물이 한 손짓과 나란히 낸다 (`real_judge.pulls`.
+  결과는 값 망 곁의 `real_pulls.json`): 실물에서 당기기를 값 망에 맡기기 전에 보는 기록 시험이다.
 - 값 망을 다시 가르치는 것은 여기서 띄우지 않는다: 끝에 그 명령을 알려 준다 (이 PC의 일꾼 수는 띄우는 쪽이 정한다).
 """
 
@@ -162,6 +164,17 @@ def next_round(folder: Path) -> int:
     return max(done, default=0) + 1
 
 
+def pull_judgement(folder: Path, fit: str) -> None:
+    """실물 당기기 걸음마다 그 값 망이 골랐을 손짓을 나란히 낸다 (`real_judge.pulls`. 결과는 값 망 곁의 `real_pulls.json`).
+    당기기 단계가 붙은 시도가 없거나 값 망 파일이 없으면 아무것도 하지 않는다."""
+    policy, tries = folder / "extract-fit" / fit / "q.npz", folder / "real_tries.json"
+    if not policy.exists() or not tries.exists():
+        return
+    if not any("pull" in t for t in json.loads(tries.read_text(encoding="utf-8"))["tries"]):
+        return
+    rj.pulls(argparse.Namespace(policy=str(policy), tries=str(tries), steps=False))
+
+
 def refresh(folder: Path, jobs: int) -> None:
     done = convert(folder)
     print(
@@ -188,6 +201,8 @@ def refresh(folder: Path, jobs: int) -> None:
             jobs,
         )
         print(wants.told(note))
+    if fit:
+        pull_judgement(folder, fit)
     n = next_round(folder)
     print(
         f"다음 바퀴: bash night.sh value {n} {n}   (실물 밀기가 든 기록으로 값 망을 다시 가르치고 견준다)"

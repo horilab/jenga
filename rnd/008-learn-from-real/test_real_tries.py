@@ -384,3 +384,52 @@ def test_a_cut_run_keeps_only_its_pushes_even_with_pull_numbers(tmp_path: Path) 
     folder = pulled(game(tmp_path / "g", PUSHED, result), CAME_OUT)
     (t,), _ = rj.tries_of(folder, cut=True)
     assert t["result"] == "cut" and len(pull_rows(t)) == 0 and "pull" not in t
+
+
+# ---- 기록 시험: 실물 당기기에 값 망의 당기기 판단을 대 본다 ----
+
+
+class Wary:
+    """위층이 물 때보다 2 mm 넘게 따라와 있으면 놓으라고 하는 가짜 값 망 (나머지는 그냥 당기기가 가장 높다)."""
+
+    ABOVE_NOW = 34
+    """`senses.features`의 당기기 칸 가운데 "지금 위층이 밀기 끝보다 더 간 양 / 5"의 자리"""
+
+    def values(self, x: np.ndarray) -> np.ndarray:
+        q = np.zeros((1, rj.ACTIONS))
+        q[0, rj.PULL_FAR], q[0, rj.PULL_DOWN], q[0, rj.PULL_UP] = -0.1, -0.2, -0.3
+        q[0, rj.RELEASE] = float(x[self.ABOVE_NOW]) * 5.0 - 2.0
+        return q
+
+
+def test_the_pull_judgement_is_laid_beside_the_real_pull(tmp_path: Path) -> None:
+    """실물이 당긴 자리마다, 값 망이 그 자리까지의 읽기에서 골랐을 손짓을 나란히 낸다 (실물에서 당기기를 값 망에 맡기기 전에 본다)."""
+    out = {"extracted": ["12층 +0"], "placed": [], "fell": []}
+    none = {"extracted": [], "placed": [], "fell": []}
+    (clean,), _ = rj.tries_of(pulled(game(tmp_path / "a", PUSHED, out), CAME_OUT))
+    (drag,), _ = rj.tries_of(pulled(game(tmp_path / "b", PUSHED, none), DRAGGED))
+    seen = rj.pull_views(Wary(), clean)
+    assert [v["at_mm"] for v in seen] == [0.0, 3.0, 7.0, 11.0, 31.0]
+    assert [v["did"] for v in seen] == [rj.PULL] * 3 + [rj.PULL_FAR] * 2
+    assert all(v["best"] == rj.PULL for v in seen)
+    # 고를 수 있는 손짓(트윈의 것)마다 값이 있다
+    every = {rj.PULL, rj.PULL_DOWN, rj.PULL_UP, rj.PULL_FAR, rj.RELEASE}
+    assert set(seen[0]["values"]) == every
+    told = rj.pull_told(clean, seen)
+    assert told["release_at_mm"] is None and told["same"] == 3 and told["steps"] == 5
+    seen = rj.pull_views(Wary(), drag)
+    assert [v["best"] for v in seen] == [rj.PULL, rj.PULL, rj.RELEASE, rj.RELEASE]
+    assert [v["did"] for v in seen] == [rj.PULL, rj.PULL, rj.PULL_DOWN, rj.RELEASE]
+    told = rj.pull_told(drag, seen)
+    # 값 망은 7 mm 당긴 자리에서 놓으라고 했다: 실물은 거기서 손짓 하나(도로 넣고 낮춰 다시 당기기)를 더 하고 놓았다
+    assert told["release_at_mm"] == 7.0 and told["real_after"] == 1 and told["same"] == 3
+    assert told["result"] == "let-go" and told["end"] == "left"
+
+
+def test_a_cut_pull_has_one_more_place_than_gestures(tmp_path: Path) -> None:
+    """끝을 모르는 당기기(판이 끊김)의 마지막 자리에는 실물이 한 손짓이 없다."""
+    none = {"extracted": [], "placed": [], "fell": []}
+    (t,), _ = rj.tries_of(pulled(game(tmp_path / "g", PUSHED, none), DRAGGED[:3]))
+    seen = rj.pull_views(Wary(), t)
+    assert [v["did"] for v in seen] == [rj.PULL, rj.PULL, None]
+    assert rj.pull_told(t, seen)["steps"] == 2

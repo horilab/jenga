@@ -6,6 +6,9 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
@@ -89,6 +92,42 @@ def test_pull_steps_written_as_numbers_enter_the_tries(tmp_path: Path) -> None:
     )
     (t,) = json.loads((out / "real_tries.json").read_text(encoding="utf-8"))["tries"]
     assert t["pull"]["steps"] == 5 and len(t["actions"]) == len(LONG) + 5
+
+
+def test_the_pull_judgement_is_laid_beside_the_real_pulls_after_a_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """판 뒤 명령은 실물 당기기 걸음이 들어오면, 고른 값 망이 그 자리마다 골랐을 손짓도 같이 낸다 (당기기를 값 망에 맡기기 전의 기록 시험)."""
+    out = tmp_path / "008"
+    fit = out / "extract-fit" / "v9"
+    fit.mkdir(parents=True)
+    run = game(
+        tmp_path / "2026-12-25_07-30-00_real-push-tower",
+        [{"layer": 12, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": ["12층 +0"], "placed": ["12층 +0"], "fell": []},
+    )
+    cycle.add(out, pulled(run, CAME_OUT), cut=False, fell=[])
+    cycle.convert(out)
+    # 늘 "당기기"를 가장 높게 보는 작은 값 망
+    bias = np.zeros(9)
+    bias[4] = 1.0
+    np.savez(
+        fit / "q.npz",
+        nets=1,
+        layers=1,
+        w0_0=np.zeros((9, 44)),
+        b0_0=bias,
+        mean=np.zeros(44),
+        scale=np.ones(44),
+    )
+    cycle.pull_judgement(out, "v9")
+    (told,) = json.loads((fit / "real_pulls.json").read_text(encoding="utf-8"))
+    assert told["result"] == "out" and told["steps"] == 5 and told["release_at_mm"] is None
+    assert told["same"] == 3  # 실물의 멀리 당기기 둘은 이 값 망의 손짓과 다르다
+    assert "당기기 단계가 붙은 시도 1개" in capsys.readouterr().out
+    # 값 망 파일이 없으면 조용히 넘어간다
+    cycle.pull_judgement(out, "v10")
+    assert capsys.readouterr().out == ""
 
 
 def test_next_round_follows_the_trained_value_nets(tmp_path: Path) -> None:

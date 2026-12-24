@@ -23,6 +23,11 @@
 
 실물 걸음 기록(`tool/steps.jsonl`)을 판 프로그램이 부르는 차례 그대로 넣어, 걸음마다 배운 값 망이 무엇을 고르는지 본다. 기록보다 먼저
 그만두거나 물면 거기서 끝이고, 기록이 끝날 때까지 밀기를 고르면 "기록 끝까지 밀기"다 (그 뒤는 기록에 없다).
+
+실물 당기기의 걸음(12-25부터 판 프로그램이 숫자로 남긴다)에 값 망의 당기기 판단을 대 보기 (당기기를 값 망에 맡기기 전의 기록 시험.
+판 뒤 명령 `cycle.py after`가 같이 돌린다):
+
+    python real_judge.py pulls <q.npz> <real_tries.json> [--steps]
 """
 
 import argparse
@@ -537,6 +542,98 @@ def taps(o: argparse.Namespace) -> None:
     print(f"밀기 {len(found)}개 → {out}")
 
 
+GESTURES = {
+    PULL: "당기기",
+    PULL_DOWN: "낮추며 당기기",
+    PULL_UP: "올리며 당기기",
+    PULL_FAR: "멀리 당기기",
+    RELEASE: "놓기",
+}
+
+
+def pull_views(policy: Any, t: dict[str, Any]) -> list[dict[str, Any]]:
+    """당기기 단계가 붙은 시도 하나에서, 손짓을 고르는 자리마다 값 망이 그 자리까지의 읽기에 매긴 값.
+
+    자리마다 당긴 양(`at_mm`), 실물이 한 손짓(`did`. 끝을 모르는 당기기의 마지막 자리는 None), 값 망이 골랐을 손짓(`best`), 고를 수
+    있는 손짓마다의 값(`values`)이다. 고를 수 있는 손짓은 트윈의 것이다 (`pull_mask`): 실물이 한 손짓을 더하지 않는다."""
+    r = sn.READ.index
+    reads = np.array(t["reads"], dtype=np.float64)
+    seen: list[dict[str, Any]] = []
+    for i in np.flatnonzero(reads[:, r("phase")] == sn.PULLING):
+        q = policy.values(sn.features(reads[: i + 1], t["layer"], t["index"])).mean(axis=0)
+        mask = pull_mask(float(reads[i, r("nudge")]))
+        values = {a: round(float(q[a]), 3) for a in range(ACTIONS) if mask >> a & 1}
+        seen.append(
+            {
+                "at_mm": float(reads[i, r("sent")]),
+                "did": t["actions"][i] if i < len(t["actions"]) else None,
+                "best": max(values, key=lambda a: values[a]),
+                "values": values,
+            }
+        )
+    return seen
+
+
+def pull_told(t: dict[str, Any], seen: list[dict[str, Any]]) -> dict[str, Any]:
+    """한 시도의 당기기를 한 줄로: 실물의 끝, 손짓 수, 값 망과 같은 손짓 수, 값 망이 처음 놓으라고 한 자리와 실물이 그 뒤에 더 한 손짓 수."""
+    did = [v for v in seen if v["did"] is not None]
+    stop = next((k for k, v in enumerate(seen) if v["best"] == RELEASE), None)
+    return {
+        "game": t["game"],
+        "layer": t["layer"],
+        "index": t["index"],
+        "result": t["result"],
+        "end": t["pull"]["end"],
+        "steps": len(did),
+        "same": sum(v["did"] == v["best"] for v in did),
+        "release_at_mm": None if stop is None else seen[stop]["at_mm"],
+        "real_after": None if stop is None else sum(v["did"] != RELEASE for v in did[stop:]),
+    }
+
+
+def pulls(o: argparse.Namespace) -> None:
+    """실물 당기기의 기록에 값 망의 당기기 판단을 대 본다 (기록 시험: 실물에서 당기기를 값 망에 맡기기 전에 본다).
+
+    보는 것은 둘이다. 깨끗이 빠진 당기기에서 값 망이 중간에 놓으라고 하지 않았는가, 풀어 놓거나 탑이 무너진 당기기에서 값 망이 그 전에
+    놓으라고 했는가. 실물의 당기기는 규칙 프로그램이 한 것이라, 값 망이 달리 골랐을 때 어떻게 됐을지는 이 기록으로 알 수 없다."""
+    policy = sn.QPolicy(o.policy)
+    book = json.loads(Path(o.tries).read_text(encoding="utf-8"))["tries"]
+    found = []
+    for t in book:
+        if "pull" not in t:
+            continue
+        seen = pull_views(policy, t)
+        told = pull_told(t, seen)
+        found.append({**told, "views": seen})
+        stop = told["release_at_mm"]
+        print(
+            f"{t['game'][:16]} {t['layer']}층 {t['index']:+d}: 실물 끝 {t['result']}"
+            f" ({told['end'] or '끝 줄 없음'}), 손짓 {told['steps']} 가운데 값 망과 같은 것 {told['same']} | 값 망이 놓으라고 한 첫 자리: "
+            + (
+                "없음"
+                if stop is None
+                else f"{stop:.0f} mm 당긴 데 (실물은 그 뒤 손짓 {told['real_after']}개를 더 했다)"
+            )
+        )
+        if o.steps:
+            for v in seen:
+                values = ", ".join(f"{GESTURES[a]} {q:+.3f}" for a, q in v["values"].items())
+                did = "" if v["did"] is None else GESTURES.get(v["did"], str(v["did"]))
+                print(
+                    f"    {v['at_mm']:5.1f} mm: 실물 {did or '(끝을 모름)'} | 값 망 {GESTURES[v['best']]} | {values}"
+                )
+    clean = [f for f in found if f["result"] == "out"]
+    bad = [f for f in found if f["result"] in ("fell", "let-go")]
+    print(
+        f"당기기 단계가 붙은 시도 {len(found)}개 | 깨끗이 빠진 {len(clean)}개 가운데 값 망이 중간에 놓으라고 한 것"
+        f" {sum(f['release_at_mm'] is not None for f in clean)} | 풀어 놓거나 무너진 {len(bad)}개 가운데 값 망이 실물보다 먼저 놓으라고"
+        f" 한 것 {sum(bool(f['real_after']) for f in bad)}"
+    )
+    out = Path(o.policy).with_name("real_pulls.json")
+    out.write_text(json.dumps(found, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"→ {out}")
+
+
 def main() -> None:
     a = argparse.ArgumentParser()
     sub = a.add_subparsers(dest="cmd", required=True)
@@ -563,8 +660,12 @@ def main() -> None:
         default=[],
         help="물기에서 자를 판 (이름에 든 글): 그 판의 당기기 프로그램이 지금 것과 다를 때",
     )
+    p = sub.add_parser("pulls")
+    p.add_argument("policy")
+    p.add_argument("tries", help="`tries`가 쓴 파일 (판 뒤 명령의 real_tries.json)")
+    p.add_argument("--steps", action="store_true", help="자리마다의 값도 찍는다")
     o = a.parse_args()
-    {"replay": replay, "taps": taps, "tries": tries}[o.cmd](o)
+    {"replay": replay, "taps": taps, "tries": tries, "pulls": pulls}[o.cmd](o)
 
 
 if __name__ == "__main__":
