@@ -780,3 +780,77 @@ def test_dry_run_leaves_out_poses_the_servo_cannot_reach() -> None:
 
     assert dry(158.0) == ""
     assert "j3" in dry(159.6)
+
+
+class Tapping(Bench):
+    """톡 쳐 보고 고르는 판: 블록마다 톡의 값을 준다 (None이면 값을 못 얻은 톡: 닿지 않았거나 길이 막혔다)."""
+
+    def __init__(
+        self,
+        ends: dict[tuple[int, int], list[tuple[str, float]]],
+        values: dict[tuple[int, int], float | str | None],
+        taps: int = 6,
+    ) -> None:
+        super().__init__(ends)
+        self.values = values
+        self.taps = taps
+        self.tool.push = self.push_or_tap
+
+    def push_or_tap(
+        self, g: Any, layer: int, index: int, sign: int, tap: bool = False
+    ) -> pt.Attempt:
+        if not tap:
+            return self.push(g, layer, index, sign)
+        self.log.append(f"톡 {layer}")
+        value = self.values[(layer, index)]
+        verdict = value if isinstance(value, str) else "tapped" if value is not None else "missed"
+        a = pt.Attempt(layer, index, sign, verdict)
+        a.steps, a.tap = 4, True
+        a.value = value if isinstance(value, float) else None
+        self.tool.attempts.append(a)
+        return a
+
+
+def test_blocks_are_tapped_first_and_the_one_worth_most_is_pushed_first() -> None:
+    """사용자가 두는 법: 톡 쳐 보고 고른다. 후보를 하나씩 조금만 밀어 보고, 배운 값이 가장 높은 블록부터 민다. 톡은 시도로 세지 않는다."""
+    out = [("out", 38.0)]
+    play = Tapping(
+        {(12, 0): out, (11, 0): out, (10, 0): out}, {(12, 0): -0.4, (11, 0): 0.7, (10, 0): 0.1}
+    )
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "톡 12", "톡 11", "톡 10", "밀기 11", "돌려줌", "빼기 11"]
+    assert play.result.tries == 1
+    # 다음 도구 차례에는 쳐 본 블록을 다시 치지 않고, 남은 것 가운데 값이 높은 것부터 민다
+    play.log.clear()
+    play.checked.clear()
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "밀기 10", "돌려줌", "빼기 10"]
+    assert play.result.taps == 3
+
+
+def test_a_tap_that_got_no_value_goes_last_and_a_carried_block_is_left_alone() -> None:
+    out = [("out", 38.0)]
+    play = Tapping(
+        {(12, 0): out, (11, 0): out, (10, 0): [("tight", 1.0)], (9, 0): out},
+        {(12, 0): None, (11, 0): "dragged", (10, 0): 0.3, (9, 0): -0.2},
+    )
+    assert play.tool_turn(tries=5)
+    # 11층은 톡에 위층이 끌려왔다: 밀지 않는다. 10층(값이 가장 높다)이 안 나오면 다음 값, 값을 못 얻은 12층은 맨 뒤다
+    assert play.log == [
+        "받음 1",
+        "톡 12",
+        "톡 11",
+        "톡 10",
+        "톡 9",
+        "밀기 10",
+        "밀기 9",
+        "돌려줌",
+        "빼기 9",
+    ]
+    assert (11, 0) in play.carried
+
+
+def test_without_the_tap_option_nothing_is_tapped() -> None:
+    play = Tapping({(12, 0): [("out", 38.0)]}, {(12, 0): 0.5}, taps=0)
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "밀기 12", "돌려줌", "빼기 12"]

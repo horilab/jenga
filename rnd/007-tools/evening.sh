@@ -1,7 +1,9 @@
 #!/bin/bash
 # 실물 판을 도는 저녁에 Claude가 쓰는 명령. 뿌리 폴더의 가상환경과 판 폴더를 쓴다.
-#   launch <이름> [desk]               실물 묶음을 띄운다 (로그 build/evening/<이름>.log). "준비됐다" 뒤에도 go가 생기기 전에는 움직이지 않는다.
-#                                      탑은 돌림판 위에 있다고 본다. desk면 책상 위의 탑이다
+#   launch <이름> [table|desk] [인자 …]  실물 묶음을 띄운다 (로그 build/evening/<이름>.log). "준비됐다" 뒤에도 go가 생기기 전에는 움직이지 않는다.
+#                                      탑은 돌림판 위에 있다고 본다 (table). desk면 책상 위의 탑이다. 그 뒤의 낱말은 판 프로그램(push_tower.py)의
+#                                      명령 끝에 붙인다: 배운 값 망과 톡은 `table --learned <008 폴더> <q.npz> --tap 6` (경로는 D:/… 꼴)
+#   stack <이름> [table|desk] [인자 …]   띄우지 않고 그 묶음 파일만 만들어 판 프로그램의 줄을 보인다
 #   watch <이름> [로그]                답하거나 사람을 부르거나 알릴 줄만 낸다 (Monitor로 연다)
 #   state                              컨트롤러 상태와 게임패드를 본다 (움직이지 않는다)
 #   mark <go|fresh|pause|last|solo|stop>  가장 새 실물 판 폴더에 표시 파일을 만든다
@@ -20,21 +22,36 @@ newest() {
     echo "$run"
 }
 
+# 판 묶음 파일의 자리를 낸다. 책상 위의 탑이면 --table을 빼고, 더할 낱말이 있으면 판 프로그램의 명령 끝에 붙여 build/evening/<이름>.toml로 쓴다
+stack_of() {
+    local stack=build/wt/007-tools/rnd/007-tools/push-tower.toml name="$1" where="${2:-table}" more="" drop="" word
+    case "$where" in table | desk) ;; *) echo "table이나 desk (더할 낱말은 그 뒤에 적는다)" >&2; return 1 ;; esac
+    for word in "${@:3}"; do more="$more, \"$word\""; done
+    if [ "$where" = table ] && [ -z "$more" ]; then
+        echo "$stack"
+        return 0
+    fi
+    mkdir -p build/evening
+    [ "$where" = desk ] && drop='s/"--table", //;'
+    sed "${drop}s|\"--with-person\"\\]|\"--with-person\"$more]|" "$stack" > "build/evening/$name.toml" || return 1
+    if [ -n "$more" ] && ! grep -qF -- "\"--with-person\"$more]" "build/evening/$name.toml"; then
+        echo "더할 낱말을 넣지 못했다: $stack의 판 프로그램 줄이 바뀌었다" >&2
+        return 1
+    fi
+    echo "build/evening/$name.toml"
+}
+
 case "${1:-}" in
 launch)
     mkdir -p build/evening
     export PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONUNBUFFERED=1
-    stack=build/wt/007-tools/rnd/007-tools/push-tower.toml
-    case "${3:-table}" in
-    table) ;;
-    desk)
-        sed 's/"--table", //' "$stack" > "build/evening/$2.toml"
-        stack="build/evening/$2.toml"
-        ;;
-    *) echo "table이나 desk" >&2; exit 1 ;;
-    esac
+    stack="$(stack_of "${2:?이름}" "${@:3}")" || exit 1
     uv run --no-sync horilab-launch "$stack" > "build/evening/$2.log" 2>&1
     echo "launcher exit $?" >> "build/evening/$2.log"
+    ;;
+stack)
+    stack="$(stack_of "${2:?이름}" "${@:3}")" || exit 1
+    echo "$stack" && grep -n 'push_tower.py' "$stack"
     ;;
 watch)
     # 끝에 cut이나 head를 붙이지 않는다: 줄을 쥐고 있어 물음이 제때 오지 않는다 (12-23 총연습 D1은 물음 넷을 다 놓쳤다)
@@ -64,7 +81,7 @@ say)
     echo "$run/tool/ask/$n.txt: $*"
     ;;
 *)
-    sed -n '2,11p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
+    sed -n '2,13p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
     exit 1
     ;;
 esac

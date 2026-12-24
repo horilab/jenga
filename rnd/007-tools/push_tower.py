@@ -490,6 +490,12 @@ class Attempt:
     face_noise_mm: float | None = None
     """앞 장의 앞 반과 뒤 반이 면마다 다른 양 (가운데 값)"""
     seconds: float = 0.0
+    tap: bool = False
+    """톡 쳐 본 것이다: 닿은 뒤 두 걸음만 밀고 물러났다 (`Play.tap_some`). 시도로 세지 않는다"""
+    value: float | None = None
+    """톡이 그친 자리에서 배운 값 망이 "더 밀어 갈 때"에 매긴 값 (판정이 "tapped"일 때만 있다)"""
+    stop_value: float | None = None
+    """같은 자리에서 "그만둘 때"에 매긴 값"""
 
 
 class ToolArm:
@@ -562,6 +568,8 @@ class ToolArm:
         )
         """밀기 하나의 판단을 만든다 (한계, 층, 자리). 끼우지 않으면 규칙(`tower_feel.Judge`)이고, --learned면 배운 값 망이다
         (`learned_judges`)"""
+        self.tap_judge: Callable[[tf.PushLimits, int, int], tf.Judge] | None = None
+        """톡 쳐 보기 하나의 판단을 만든다 (--tap, `learned_judges`의 tap): 닿은 뒤 두 걸음에서 그치고 배운 값을 남긴다"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
         self.tool_off: F = np.zeros(3)
@@ -1412,10 +1420,11 @@ class ToolArm:
         why = "; ".join(sorted({r.why for r in readings if r.why}))
         return (float(np.median(means)) if means else None), why
 
-    def push(self, g: _Game, layer: int, index: int, sign: int) -> Attempt:
-        """블록 하나를 민다. 끝나면 끝면에서 `far_mm` 앞으로 물러나 있고, 본 만큼 믿는 탑과 장면을 고쳤다."""
+    def push(self, g: _Game, layer: int, index: int, sign: int, *, tap: bool = False) -> Attempt:
+        """블록 하나를 민다. 끝나면 끝면에서 `far_mm` 앞으로 물러나 있고, 본 만큼 믿는 탑과 장면을 고쳤다. tap이면 톡만 쳐 본다: 서는
+        자리와 맞추기는 밀 때와 같고, 닿은 뒤 두 걸음에서 그친다 (`tap_judge`)."""
         t0 = time.monotonic()
-        a = Attempt(layer, index, sign, "no_pose")
+        a = Attempt(layer, index, sign, "no_pose", tap=tap)
         self.attempts.append(a)
         key = (layer, index)
         T = g.believed(key)
@@ -1564,7 +1573,11 @@ class ToolArm:
         assert a.goal_mm is not None and a.room_mm is not None
         clear = a.face_noise_mm is not None and a.face_noise_mm <= NOISY_MM
         count = STEP_FRAMES if clear else STEP_FRAMES_NOISY
-        judge = self.judge(tf.PushLimits(goal_mm=a.goal_mm), a.layer, a.index)
+        make = self.judge
+        if a.tap:
+            assert self.tap_judge is not None, "톡의 판단이 없다 (--tap은 --learned와 같이 쓴다)"
+            make = self.tap_judge
+        judge = make(tf.PushLimits(goal_mm=a.goal_mm), a.layer, a.index)
         touched = False
         adv: tf.Advances | None = None
         at = -STAND_MM
@@ -1641,6 +1654,11 @@ class ToolArm:
         if shots is not None:
             self.keep(f"{tag}-end", shots, f"{a.layer}/{a.index:+d} end: {verdict}")
         a.verdict = verdict
+        if a.tap:
+            a.value, a.stop_value = (
+                getattr(judge, "value", None),
+                getattr(judge, "stop_value", None),
+            )
         a.touch_mm = None if judge.touch_mm is None else round(judge.touch_mm, 2)
         if judge.steps:
             last = judge.steps[-1]
@@ -1908,6 +1926,8 @@ class ToolArm:
 class Result:
     tries: int = 0
     """밀어 본 블록 수 (목표 시험 1의 시도)"""
+    taps: int = 0
+    """톡 쳐 본 블록 수: 시도로 세지 않는다 (`Play.tap_some`)"""
     pushed: list[str] = field(default_factory=list)
     extracted: list[str] = field(default_factory=list)
     placed: list[str] = field(default_factory=list)
@@ -1979,6 +1999,10 @@ class Play:
         """빼면 탑이 넘어갈 수 있어 건드리지 않는 블록"""
         self.first: FirstLook | None = None
         """탑이 돌림판에 있으면: 처음 보기 앞에서 판의 축을 잰다"""
+        self.taps = 0
+        """도구 차례마다 밀기 전에 톡 쳐 볼 후보의 수 (--tap, 0이면 치지 않는다)"""
+        self.tapped: dict[tuple[int, int], float | None] = {}
+        """톡 쳐 본 블록과, 배운 값 망이 그 자리에서 "더 밀어 갈 때"에 매긴 값 (값을 못 얻었으면 None): 다시 치지 않는다"""
 
     def cut_off(self) -> None:
         """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
@@ -2408,6 +2432,8 @@ class Play:
             self.return_tool()
             self.dropped += 1
             return self.dropped < TAKES
+        if self.taps:
+            todo = self.tap_some(todo)
         pushed = self.push_some(todo, tries, need)
         self.return_tool()
         if not pushed:
@@ -2423,6 +2449,50 @@ class Play:
         if self.one(name, lambda: self.take_out(name), key) is not True:
             self.fails[key] += 1
         return True
+
+    def tap(self, layer: int, index: int, sign: int) -> Attempt:
+        return self.tool.push(self.g, layer, index, sign, tap=True)
+
+    def tap_some(self, todo: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+        """사용자가 두는 법 (톡 쳐 보고 고른다): 밀기 전에 후보를 `taps`개까지 하나씩, 닿은 뒤 두 걸음만 밀어 보고 물러난다
+        (`ToolArm.push`의 tap). 배운 값 망이 그 자리에서 "더 밀어 갈 때"에 매긴 값이 높은 블록부터 밀게 차례를 바꿔 낸다: 쳐 보지 않은
+        블록은 그 뒤에 있던 차례대로, 값을 못 얻은 블록(닿지 않았다, 서지 못했다)은 맨 뒤다. 톡에 위층이나 탑이 끌려온 블록은 접는다.
+        톡은 시도로 세지 않고, 한 번 쳐 본 블록은 다시 치지 않는다. 도구는 쥔 채다."""
+        g = self.g
+        for layer, index, sign in todo[: self.taps]:
+            key, name = (layer, index), f"{layer}층 {index:+d}"
+            if key in self.tapped:
+                continue
+            if self.tool.stopping():
+                raise Interrupted("끄기 신호")
+            if g.engine.attempts_left(g.turn) <= 1:
+                # 톡도 블록을 건드린다: 시험이라 꼭 빼야 하는 마지막 시도를 두지 않는다
+                g.turn = Turn("robot")
+            self.clean = False
+            self.mine.add(key)
+            a = self.one(f"{name} 톡", lambda k=layer, i=index, s=sign: self.tap(k, i, s), key)
+            verdict = a.verdict if isinstance(a, Attempt) else "blocked"
+            if verdict == "stopping":
+                raise Interrupted("끄기 신호")
+            value = a.value if isinstance(a, Attempt) and verdict == "tapped" else None
+            self.tapped[key] = value
+            self.result.taps += 1
+            if verdict in CARRIED:
+                self.carried.add(key)
+            said = "값을 못 얻었다" if value is None else f"더 밀어 갈 값 {value:+.3f}"
+            if isinstance(a, Attempt) and a.stop_value is not None:
+                said += f" (그만둘 값 {a.stop_value:+.3f})"
+            self.tool.note(f"{name} 톡: {verdict}, {said}")
+
+        def rank(block: tuple[int, int, int]) -> tuple[int, float]:
+            if block[:2] not in self.tapped:
+                return 1, 0.0
+            value = self.tapped[block[:2]]
+            return (2, 0.0) if value is None else (0, -value)
+
+        order = sorted((b for b in todo if b[:2] not in self.carried), key=rank)
+        self.tool.note(f"톡 쳐 본 뒤 미는 차례 {[(k, i) for k, i, _ in order]}")
+        return order
 
     def return_tool(self) -> None:
         """쥔 도구를 돌려준다. 길이 막히면 대기 자세로 물러난 뒤 한 번 더 하고, 그래도 막히면 선 자리에서 돌려준다: 쥔 채로는 아무것도 이어 갈
@@ -2967,15 +3037,20 @@ def parse_slots(text: str) -> dict[tuple[int, int], float]:
     return out
 
 
-def learned_judges(code: Path, policy: Path) -> Callable[[tf.PushLimits, int, int], tf.Judge]:
+def learned_judges(
+    code: Path, policy: Path, tap: bool = False
+) -> Callable[[tf.PushLimits, int, int], tf.Judge]:
     """밀기의 이어 밀지·그만둘지·물지와 걸음 폭을 배운 값 망이 고르게 하는 판단을 만드는 것 (갈래 008의 `real_judge.py`: code는 그
-    폴더, policy는 값 망 파일). 탑이 통째로 밀림·닿지 않음·안 보임·끝까지 밀림은 규칙 그대로다."""
-    sys.path.insert(0, str(code))
+    폴더, policy는 값 망 파일). 탑이 통째로 밀림·닿지 않음·안 보임·끝까지 밀림은 규칙 그대로다. tap이면 톡 쳐 보기의 판단이다: 닿은 뒤
+    두 걸음에서 그치고, 그 자리에서 값 망이 매긴 값을 남긴다 (`real_judge.tap_judge`)."""
+    if str(code) not in sys.path:
+        sys.path.insert(0, str(code))
     import real_judge  # pyright: ignore[reportMissingImports]
     import senses  # pyright: ignore[reportMissingImports]
 
     net = senses.QPolicy(str(policy))
-    return lambda limits, layer, index: real_judge.learned_judge(tf, net, limits, layer, index)
+    make = real_judge.tap_judge if tap else real_judge.learned_judge
+    return lambda limits, layer, index: make(tf, net, limits, layer, index)
 
 
 def main() -> int:
@@ -3046,6 +3121,14 @@ def main() -> int:
         default=None,
         help="밀기의 판단을 배운 값 망이 한다: 갈래 008의 폴더와 값 망 파일 (없으면 규칙 tower_feel.Judge)",
     )
+    ap.add_argument(
+        "--tap",
+        type=int,
+        default=0,
+        metavar="N",
+        help="사용자가 두는 법 (톡 쳐 보고 고른다): 도구 차례마다 밀기 전에 후보 N개까지를 닿은 뒤 두 걸음만 밀어 보고, 배운 값이 높은"
+        " 블록부터 민다. --learned와 같이 쓴다 (0이면 치지 않는다)",
+    )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument(
         "--slips",
@@ -3108,6 +3191,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.table and args.rehearse is not None and args.errors is None:
         ap.error("돌림판 리허설은 --errors와 같이 쓴다: 축을 틀리게 아는 것까지 넣는다")
+    if args.tap and args.learned is None:
+        ap.error("--tap은 --learned와 같이 쓴다: 톡의 값은 배운 값 망이 매긴다")
     params: JengaParams = grip_at(
         real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
     )
@@ -3260,6 +3345,9 @@ def main() -> int:
                 for path in (code / "real_judge.py", code / "senses.py", policy):
                     shutil.copy2(path, out / "code" / path.name)
                 tool.note(f"밀기의 판단: 배운 값 망 {policy}")
+                if args.tap:
+                    tool.tap_judge = learned_judges(code, policy, tap=True)
+                    tool.note(f"밀기 전에 후보 {args.tap}개까지 톡 쳐 보고 값이 높은 블록부터 민다")
             desk = tool.desk
             desk.wait_s, desk.pause = args.ask_s, run_dir / PAUSE_FILE
             desk.script.extend(args.answers.replace("_", " ").split(",") if args.answers else [])
@@ -3298,6 +3386,7 @@ def main() -> int:
                     stopping=m.stopping,
                 )
                 play = Play(g, tool, executor.run, table.poses_deg)
+                play.taps = args.tap
                 play.last = (run_dir / LAST_FILE).exists
                 play.person.on = args.with_person
                 play.person.solo = (run_dir / SOLO_FILE).exists
