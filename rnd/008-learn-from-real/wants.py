@@ -196,32 +196,26 @@ def gained(before: dict[str, Any] | None, have: dict[str, int], now: float) -> l
     return got
 
 
-def main() -> None:
-    a = argparse.ArgumentParser()
-    a.add_argument("fit", help="값 망을 배운 폴더 (q.npz가 있는 곳)")
-    a.add_argument("real", help="실물 밀기 기록 (real_judge.py tries가 쓴 파일)")
-    a.add_argument("twin", help="그 값 망을 트윈의 견줄 탑에서 돌린 판 폴더")
-    a.add_argument("--out", required=True)
-    a.add_argument("--jobs", type=int, default=3)
-    a.add_argument("--seed", type=int, default=0)
-    o = a.parse_args()
-    rng = np.random.default_rng(o.seed)
+def compute(
+    fit: str, real_file: str, twin_dir: str, out_file: str, jobs: int = 3, seed: int = 0
+) -> dict[str, Any]:
+    """목록을 셈해 out_file에 쓰고 돌려준다. 그 파일이 이미 있으면 그 뒤로 실물에서 더 들어온 종류를 이어 적는다."""
+    rng = np.random.default_rng(seed)
     reward = sn.Reward()
-    tries = json.loads(Path(o.real).read_text(encoding="utf-8"))["tries"]
+    tries = json.loads(Path(real_file).read_text(encoding="utf-8"))["tries"]
     have = kinds(tries)
-    items, real_meta = ef.real_items(o.real, 1, reward)
+    items, real_meta = ef.real_items(real_file, 1, reward)
     real = np.concatenate([i["x"] for i in items]).astype(np.float64)
-    d = ef.dataset([o.twin], 1, o.jobs, reward)
+    d = ef.dataset([twin_dir], 1, jobs, reward)
     pushing = d["a"] < PUSH_ACTIONS
     twin, group = d["x"][pushing].astype(np.float64), d["group"][pushing]
     out = outside(real[:, PUSH], twin[:, PUSH], group, rng)
-    policy = sn.QPolicy(Path(o.fit) / "q.npz")
+    policy = sn.QPolicy(Path(fit) / "q.npz")
     doubt = (float(np.median(spread(policy, real))), float(np.median(spread(policy, twin))))
     touched: dict[int, float] = {}
     for m in d["meta"]:
         touched[int(m["layer"])] = touched.get(int(m["layer"]), 0.0) + 1.0 / len(d["meta"])
     real_layers = {int(m["layer"]) for m in real_meta}
-    wants = wanted(have, out, touched, real_layers, doubt)
     by_try, at = [], 0
     for item, m in zip(items, real_meta, strict=True):
         n = len(item["a"])
@@ -235,14 +229,14 @@ def main() -> None:
             }
         )
         at += n
-    old = Path(o.out)
+    old = Path(out_file)
     before = json.loads(old.read_text(encoding="utf-8")) if old.exists() else None
     made = time.time()
     note = {
         "made": made,
-        "fit": Path(o.fit).name,
-        "real": str(o.real),
-        "twin": Path(o.twin).name,
+        "fit": Path(fit).name,
+        "real": str(real_file),
+        "twin": Path(twin_dir).name,
         "have": have,
         "real_layers": sorted(real_layers),
         "twin_layer_share": {str(k): round(v, 4) for k, v in sorted(touched.items())},
@@ -258,21 +252,48 @@ def main() -> None:
             "by_try": by_try,
         },
         "doubt": {"real_median": round(doubt[0], 4), "twin_median": round(doubt[1], 4)},
-        "wants": wants,
+        "wants": wanted(have, out, touched, real_layers, doubt),
         "gained": gained(before, have, made),
     }
-    Path(o.out).write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"실물 기록: {', '.join(f'{k} {n}' for k, n in have.items())}")
-    print(
-        f"실물 밀기 걸음 {len(real)}개 가운데 트윈 걸음들 밖 {out['share']:.0%} (트윈 걸음끼리는 {100 - FAR:.0f} %)"
-        f" | 망들의 갈림 실물 {doubt[0]:.3f}, 트윈 {doubt[1]:.3f}"
-    )
-    for t in by_try:
-        print(f"  {t['layer']}층 ({t['result']}): 걸음 {t['steps']}개 가운데 밖 {t['outside']}개")
+    old.write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
+    return note
+
+
+def told(note: dict[str, Any]) -> str:
+    """셈한 목록을 사람이 읽는 글로."""
+    o = note["outside"]
+    lines = [
+        f"실물 기록: {', '.join(f'{k} {n}' for k, n in note['have'].items())}",
+        f"실물 밀기 걸음 {o['steps']}개 가운데 트윈 걸음들 밖 {o['share']:.0%} (트윈 걸음끼리는 {o['among_twin']:.0%})"
+        f" | 망들의 갈림 실물 {note['doubt']['real_median']:.3f}, 트윈 {note['doubt']['twin_median']:.3f}",
+    ]
+    lines += [
+        f"  {t['layer']}층 ({t['result']}, {t['game'][:19]}): 걸음 {t['steps']}개 가운데 밖 {t['outside']}개"
+        for t in o["by_try"]
+    ]
     for who, title in (("run", "다음 실물 판에서 얻을 것"), ("code", "적는 길부터 만들 것")):
-        print(f"{title}:")
-        for i, w in enumerate([w for w in wants if w["from"] == who], start=1):
-            print(f"  {i}. {w['what']}: {w['why']}")
+        lines.append(f"{title}:")
+        mine = [w for w in note["wants"] if w["from"] == who]
+        lines += [f"  {i}. {w['what']}: {w['why']}" for i, w in enumerate(mine, start=1)]
+    if note["gained"]:
+        lines.append("청한 뒤 실물에서 들어온 것:")
+        lines += [
+            f"  {g['what']}: {g['was']} → {g['now']} ({g['asked_with']}으로 청함)"
+            for g in note["gained"]
+        ]
+    return "\n".join(lines)
+
+
+def main() -> None:
+    a = argparse.ArgumentParser()
+    a.add_argument("fit", help="값 망을 배운 폴더 (q.npz가 있는 곳)")
+    a.add_argument("real", help="실물 밀기 기록 (real_judge.py tries가 쓴 파일)")
+    a.add_argument("twin", help="그 값 망을 트윈의 견줄 탑에서 돌린 판 폴더")
+    a.add_argument("--out", required=True)
+    a.add_argument("--jobs", type=int, default=3)
+    a.add_argument("--seed", type=int, default=0)
+    o = a.parse_args()
+    print(told(compute(o.fit, o.real, o.twin, o.out, o.jobs, o.seed)))
     print(f"→ {o.out}")
 
 
