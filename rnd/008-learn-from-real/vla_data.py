@@ -117,6 +117,15 @@ FACE_STEEP_PX = 4
 책상): 면 위 한 자리에 높이가 여럿이라 견줄 수 없어 칠하지 않고, 시작 때의 높이로도 적지 않는다. 책상은 7층 높이에서 화소마다
 0.6 mm씩 멀어진다 (네 화소 사이로 재면 2.4 mm라 걸리지 않았고, 12-23 실물 장에서 책상이 빨갛게 칠해졌다). 면 위의 잡음은 여덟
 화소 사이에서 0.8 mm쯤 다르다"""
+MANY_PIXELS = 2
+MANY_SHARE = 0.2
+MANY_GROW = 2
+"""면 위 한 칸에 높이가 여럿이라고 치는 문턱 (`many_heights`): 그 칸에 든 화소 가운데 칸의 가운데 값에서 `FACE_STEEP_MM` 넘게
+벗어난 것이 이 수와 이 몫을 넘으면, 그 칸과 둘레 이만큼의 칸은 견줄 수 없다. 손목 카메라는 밀대 옆에 붙어 탑 면의 끝보다 바깥에서
+보므로 (12-23 실물 여섯 밀기: 0.8 ~ 23 mm 바깥) 탑의 옆면이 비스듬히 보이고, 그 점들은 면 위 끝 칸에 깊이 0 ~ 75 mm로 겹친다.
+깊이가 촘촘하면 가파른 곳으로 빠지지만 실물에서는 드문드문 읽혀 남았다: 안 움직인 곳에서 10 mm 넘게 틀리게 읽힌 화소가 닿기 전
+0.81 %, 닿은 뒤 0.55 %였고 (가운데 값 40 mm), 이 규칙으로 0.012 %와 0.020 %가 되며 화소의 94 ~ 96 %가 남는다. 둘레를 넓히지
+않으면 0.13 ~ 0.17 %가 남고, 화소 하나가 튄 칸까지 치면 화소의 79 ~ 88 %만 남는다 (`log.md` 12-25 밤)"""
 MOVED_FIT_MM = 2.0
 MOVED_SPAN_MM = 50.0
 """안 움직인 쪽(0점)을 찾을 때 한 덩이로 치는 폭과, 보는 범위 (달라진 높이). 그 장의 면은 가장 뒤에 몰린 쪽이라, 위층이 통째로
@@ -535,6 +544,32 @@ def grown(mask: NDArray[np.bool_], by: int) -> NDArray[np.bool_]:
     return out
 
 
+def many_heights(
+    h: NDArray[np.float32], on: NDArray[np.bool_], ia: NDArray[np.int32], ib: NDArray[np.int32]
+) -> NDArray[np.bool_]:
+    """화소마다: 그 화소가 든 면 위 칸(과 둘레 `MANY_GROW`칸)에 높이가 여럿인가. on인 화소들의 높이 h만 보고, on이 아닌 화소는
+    거짓이다. 칸의 가운데 값에서 `FACE_STEEP_MM` 넘게 벗어난 화소가 `MANY_PIXELS`개와 칸의 `MANY_SHARE`를 넘으면 여럿이다 (화소
+    하나가 튄 것은 여럿이 아니다).
+
+    비스듬히 보이는 탑의 옆면과 구멍의 벽이 그렇다: 면에 수직이라 면 위로는 한 자리인데 깊이는 제각각이다. 그런 자리는 시작 때의
+    높이와 견줄 수 없다 (`FACE_STEEP_MM`은 이웃 화소끼리 견주므로, 깊이가 드문드문 읽힌 곳에서는 걸리지 않는다)."""
+    out = np.zeros(on.shape, bool)
+    cell = ib[on].astype(np.int64) * FACE_CELLS + ia[on]
+    if cell.size == 0:
+        return out
+    order = np.lexsort((h[on], cell))
+    cells, heights = cell[order], h[on][order]
+    first = np.flatnonzero(np.r_[True, cells[1:] != cells[:-1]])
+    last = np.r_[first[1:], cells.size]
+    size = last - first
+    off = np.abs(heights - np.repeat(heights[(first + last) // 2], size)) > FACE_STEEP_MM
+    count = np.add.reduceat(off.astype(np.int64), first)
+    many = np.zeros(FACE_CELLS * FACE_CELLS, bool)
+    many[cells[first][(count >= MANY_PIXELS) & (count >= MANY_SHARE * size)]] = True
+    out[on] = grown(many.reshape(FACE_CELLS, FACE_CELLS), MANY_GROW).ravel()[cell]
+    return out
+
+
 def face_of(
     eye: NDArray[np.uint8], depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0
 ) -> Face | None:
@@ -557,7 +592,8 @@ def face_of(
     h, flat, ia, ib = got
     a, b = TINT_COLUMNS
     tool = grown((np.asarray(depth_mm[:, a:b]) > 0) & (h < -FACE_NEAR_MM), TOOL_GROW_PX)
-    flat &= ~tool & (h < FACE_NEAR_MM)
+    flat &= ~tool
+    flat &= ~many_heights(h, flat, ia, ib) & (h < FACE_NEAR_MM)
     height = np.full((FACE_CELLS, FACE_CELLS), np.nan, np.float32)
     height[ib[flat], ia[flat]] = h[flat]
     return Face(normal, right, down, height, tool)
@@ -581,7 +617,8 @@ def moved_since(
 
     쓸 수 있는 화소는 시작 때 탑의 옆면이던 자리뿐이다. 시작 때 못 본 자리(밀대가 가렸거나 깊이가 없던 곳), 처음부터 면보다 깊던
     곳(빠진 블록의 구멍, 탑 옆으로 나와 있는 블록), 밀대(시작 때 면보다 `FACE_NEAR_MM` 넘게 앞에 있던 화소: 밀대는 카메라에 붙어
-    있다), 깊이가 없는 곳, 가파른 곳, `FACE_NEAR_MM` 넘게 앞으로 나온 곳, `TINT_FAR_MM`보다 멀리 물러난 곳은 뺀다: 12-23 실물
+    있다), 깊이가 없는 곳, 가파른 곳, 면 위 한 칸에 높이가 여럿인 곳(`many_heights`: 시작 장에서든 그 장에서든. 탑 면의 끝 너머로
+    비스듬히 보이는 옆면), `FACE_NEAR_MM` 넘게 앞으로 나온 곳, `TINT_FAR_MM`보다 멀리 물러난 곳은 뺀다: 12-23 실물
     장에서 탑 옆으로 나와 있던 블록은 시작 장에 깊이가 없다가 뒤의 장에 생겨, 견줄 것 없이 그 장의 면에 견주면 밀기와 상관없이
     25 ~ 35 mm 물러난 것으로 나왔다."""
     got = face_heights(depth_mm, lens, start.normal, start.right, start.down, sure(eye))
@@ -589,6 +626,7 @@ def moved_since(
         return None
     now, flat, ia, ib = got
     flat &= ~start.tool
+    flat &= ~many_heights(now, flat & (now > -FACE_NEAR_MM), ia, ib)
     was = np.full(now.shape, np.nan, np.float32)
     was[flat] = start.height[ib[flat], ia[flat]]
     known = np.isfinite(was)

@@ -267,9 +267,11 @@ def test_a_wide_part_dragged_far_is_red_and_the_rest_is_the_zero(far_mm: float) 
 
     def read(a: float, b: float) -> float:
         """그 자리 둘레에서 쓸 수 있는 화소의 평균. 시험의 잡음(0.9 mm, 8화소 덩이)이 두 장에서 겹쳐 자리마다 1.3 mm쯤 오르내리고,
-        덩이 사이가 가파른 곳은 시작 때 적지 못한 칸이다."""
-        here = window(a, b, far_mm, 6)
-        assert usable[here].sum() > 30
+        덩이 사이가 가파른 곳은 시작 때 적지 못한 칸이다. 덩이 사이가 3 mm 넘게 끊기면 한 칸에 높이가 여럿이라 그 둘레 2칸(열두
+        화소 네모)도 적지 못한다 (실물의 잡음은 이웃 화소 사이에서 0.1 mm쯤 다르다: 끊기는 것은 이 시험의 잡음뿐이다): 창을 그보다
+        넓게 잡는다."""
+        here = window(a, b, far_mm, 12)
+        assert usable[here].sum() > 120
         return float(moved[here][usable[here]].mean())
 
     still = [(37.5, 37.5), (12.5, 52.5), (62.5, 22.5), (37.5, 67.5), (62.5, 52.5)]
@@ -345,6 +347,55 @@ def test_the_side_of_the_tower_is_not_painted() -> None:
 
     assert abs(redness(spot(out, (100, 600), (820, 900)))) < 8
     assert max(abs(red_at(out, a, b, 20.0)) for a, b in STILL[:2]) < 8
+
+
+END_MM = 40.0
+"""탑 면의 오른쪽 끝 (면 위 자리 [mm]). 이 시험들의 카메라는 면 위 자리로 58.5 mm 앞에 있다 (AT_MM x sin TILT): 끝보다 18.5 mm
+바깥이라 그 너머로 탑의 옆면이 비스듬히 보인다 (12-23 실물 여섯 밀기의 카메라는 끝보다 0.8 ~ 23 mm 바깥에 있었다)"""
+
+
+def seen_past_the_end(height: Height, closer_mm: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """`seen`과 같은데 면이 END_MM에서 끝나고 그 너머로 탑의 옆면(면에 수직, 깊이 75 mm)이 보이는 깊이와, 옆면이 보이는 화소.
+    옆면의 깊이는 여섯 화소에 두 화소만 읽힌다 (실물 D405는 비스듬한 면을 드문드문 읽는다): 읽힌 화소의 좌우 넷째 이웃이 비어
+    있어 가파른지 견줄 수 없다. 밀대는 없다."""
+    us, vs = np.meshgrid(np.arange(SHAPE[1]), np.arange(SHAPE[0]))
+    ray = np.stack(
+        [(us - LENS["cx"]) / LENS["fx"], (vs - LENS["cy"]) / LENS["fy"], np.ones(SHAPE)], axis=-1
+    )
+    along, across = ray @ NORMAL, ray @ RIGHT
+    z = (AT_MM * NORMAL[2] - closer_mm) / along
+    p = closer_mm * NORMAL + ray * z[..., None] - ORIGIN
+    a, b = p @ RIGHT, p @ DOWN
+    eye_at = float((closer_mm * NORMAL - ORIGIN) @ RIGHT)
+    to_side = np.where(across < 0, (END_MM - eye_at) / np.minimum(across, -1e-9), np.inf)
+    deep = closer_mm - AT_MM * NORMAL[2] + along * to_side
+    side = (a > END_MM) & (deep > 0) & (deep < 75.0)
+    depth = np.where(a <= END_MM, z + height(a, b) / along, 0.0)
+    depth = np.where(side & (us % 6 < 2), to_side, depth)
+    return depth.astype(np.float32), side[:, vd.TINT_COLUMNS[0] : vd.TINT_COLUMNS[1]]
+
+
+def test_the_side_of_the_tower_read_only_in_patches_is_not_painted() -> None:
+    """손목 카메라는 밀대 옆에 붙어 있어 탑 면의 끝보다 바깥에서 본다. 그 너머로 보이는 탑의 옆면은 면 위 한 자리(끝)에 깊이가
+    0 ~ 75 mm로 여럿이다. 깊이가 촘촘히 읽히면 가파른 곳으로 빠지지만(위 시험), 실물에서는 드문드문 읽혀 이웃 화소와 견줄 수 없고
+    시작 때 적힌 높이와 견줘 수십 mm 물러난 것으로 칠해졌다 (12-23 실물 여섯 밀기의 안 움직인 곳에서 10 mm 넘게 틀리게 읽힌
+    화소 0.55 ~ 0.81 %, 그 가운데 값 40 mm. `log.md`). 한 칸에 높이가 여럿인 곳은 칠하지 않는다. 면은 끝 가까이까지 그대로 읽힌다."""
+    first, _ = seen_past_the_end(uneven)
+    start = vd.face_of(EYE, first, LENS)
+    assert start is not None
+    depth, side = seen_past_the_end(pushed, closer_mm=20.0)
+    got = vd.moved_since(EYE, depth, LENS, start)
+    assert got is not None
+    moved, usable = got
+
+    wrong = usable & (np.abs(moved) > vd.FACE_STEEP_MM)
+    assert side.sum() > 5000
+    assert wrong[side].mean() < 0.01
+    for a in (12.5, 36.0):  # 끝에서 4 mm 안쪽까지
+        assert usable[window(a, 22.5, 20.0, 2)].all()  # 안 움직인 블록
+        assert abs(float(moved[window(a, 22.5, 20.0, 2)].mean())) < 0.4
+        assert usable[window(a, -7.5, 20.0, 2)].all()  # 6 mm 끌려간 위층
+        assert float(moved[window(a, -7.5, 20.0, 2)].mean()) == pytest.approx(6.0, abs=0.4)
 
 
 def on_face(closer_mm: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
