@@ -8,7 +8,8 @@ VLA는 그림을 보고 움직임을 낸다. 트윈에서 배운 정책이 한 �
   밀대와 같이 가므로, 밀대가 블록에 비틀려 서도 이 틀에서는 그대로다. → `wrist_views.json`
 - check: 실물 걸음 하나를, 그때 로봇이 믿은 탑(장면 기록)과 이 카메라 자리로 그려 실물 사진 옆에 붙인다 (카메라 자리가 맞는지 본다).
 - dark: 실물 장들에서 늘 어두운 화소를 찾는다: 카메라와 같이 가는 까만 그리퍼다. 그림에 그대로 덮는다.
-- write: 빼기 환경 기록(`extract.py run`)의 밀기 구간을 걸음마다 그려 `vla_data.write_episode` 꼴로 쓴다.
+- write: 빼기 환경 기록(`extract.py run`)의 밀기 구간을 걸음마다 그려 `vla_data.write_episode` 꼴로 쓴다. `--tint`면 깊이를 색으로
+  입힌 그림(`vla_data.tinted`)도 같이 쓴다: 그릴 때 나온 깊이를 실물 D405처럼 망친 뒤(`like_d405`) 실물 장과 같은 코드로 입힌다.
 
 실물 사진에는 방이 찍혀 있다. 그림의 뒤 배경은 방을 흉내 내지 않고 판마다 다른 흐린 면으로 둔다 (실물과 트윈의 그림을 섞어 가르칠
 때 카메라 자리와 일의 꼴이 맞는 것이 겉모습보다 먼저다: Maddukuri 2025, sim-and-real co-training).
@@ -21,6 +22,7 @@ VLA는 그림을 보고 움직임을 낸다. 트윈에서 배운 정책이 한 �
 
 import argparse
 import json
+import shutil
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +45,21 @@ SHAPE = (720, 1280)
 BLOCK = np.array([75.0, 25.0, 18.17]) * 1e-3
 TIP = 0.004
 """밀대 끝 상자의 반 크기 (`tower_world.TIP`)"""
+D405_BASE_M = 0.018
+"""D405의 두 눈 사이"""
+D405_NOISE_MM = (0.85, 0.10)
+"""200 mm 앞의 면에서 깊이 잡음: 이웃 화소와 같이 오르내리는 몫과 화소마다 따로인 몫. 12-23 실물 밀기 장 30개의 탑 면에서 쟀다
+(가장 넓은 평면에서 벗어난 양의 이웃 화소 사이 차, 표준편차/√2: 1화소 0.11, 4화소 0.35, 8화소 0.57, 32화소 0.89 mm).
+두 눈의 어긋남으로 재는 깊이라 거리의 제곱에 비례한다"""
+D405_NOISE_PX = 4.0
+"""같이 오르내리는 잡음의 폭 (가우스 흐림의 시그마)"""
+D405_HOLES = 0.044
+"""면 안쪽에서 깊이가 빈 화소의 몫 (같은 장들의 가운데 값. 0.031 ~ 0.073)"""
+D405_SHADOW_PX = 64
+"""가까운 물체의 왼쪽에 생기는 못 읽는 띠가 이보다 넓지는 않다 (오른쪽 눈에서 가려지는 곳: 폭은 두 깊이의 어긋남 차다).
+쓰는 가로 구간만 망칠 때 그 왼쪽으로 이만큼은 같이 본다"""
+D405_EDGE_M = 0.004
+"""이웃 화소와 깊이가 이만큼 넘게 끊기는 모서리는 못 읽는다"""
 
 
 # ---- 자세 ----
@@ -319,6 +336,21 @@ def render(
 ) -> NDArray[np.uint8]:
     """블록들(자세 4 × 4)과 밀대(휘지 않은 끝의 자리, 방향 3 × 3: z가 미는 쪽)를 카메라 T_cam에서 본 RGB 그림. 밀대의 앞 막대는
     휜 만큼(flex_m) 뒤로 물러나 있고, 틀은 팔에 붙어 그대로다. dark는 까만 그리퍼가 가리는 화소다."""
+    return render_both(blocks, K, T_cam, style, tool, flex_m, dark, shape, back)[0]
+
+
+def render_both(
+    blocks: Sequence[F],
+    K: F,
+    T_cam: F,
+    style: dict[str, Any],
+    tool: tuple[F, F] | None = None,
+    flex_m: float = 0.0,
+    dark: NDArray[np.bool_] | None = None,
+    shape: tuple[int, int] = SHAPE,
+    back: NDArray[np.uint8] | None = None,
+) -> tuple[NDArray[np.uint8], NDArray[np.float32]]:
+    """`render`의 그림과, 같은 화소의 깊이 [m] (카메라의 z. 아무것도 없는 화소와 까만 그리퍼가 가리는 화소는 inf)."""
     canvas = Canvas(K, T_cam, backdrop(style, shape) if back is None else back)
     light, gain = style["light"], style["gain"]
     for T in blocks:
@@ -330,11 +362,82 @@ def render(
             T[:3, :3] = R
             T[:3, 3] = tip - R[:, 2] * (behind * 1e-3 + back_m)
             canvas.box(T, np.asarray(size) / 2e3, np.array([242.0, 242.0, 240.0]) * gain, light)
-    out = canvas.image
+    out, depth = canvas.image, canvas.depth
     if dark is not None:
         rng = np.random.default_rng(style["seed"] + 1)
         out[dark] = np.clip(rng.normal(14.0, 3.0, (int(dark.sum()), 3)), 0, 255).astype(np.uint8)
+        depth[dark] = np.inf  # 그리퍼는 D405가 읽기에 너무 가깝다
+    return out, depth
+
+
+def like_d405(
+    depth: NDArray[Any],
+    rng: np.random.Generator,
+    fx: float = 643.0,
+    columns: tuple[int, int] | None = None,
+) -> NDArray[np.float32]:
+    """그린 깊이 [m, 아무것도 없는 화소는 inf]를 실물 D405가 낸 것처럼 망친 것 [m, 못 읽은 화소는 0].
+
+    - 가려서 못 읽는 띠: 깊이는 왼쪽 눈의 격자다. 오른쪽 눈에서 더 가까운 물체에 가리는 화소(가까운 물체의 왼쪽)는 못 읽는다.
+      두 눈의 어긋남(fx × 두 눈 사이 / 깊이)이 x에서 s, 오른쪽 x'에서 s'일 때 s' − s > x' − x이면 가린다: s − x의 오른쪽
+      가장 큰 값과 견주면 된다.
+    - 깊이가 끊기는 모서리(`D405_EDGE_M`)의 화소는 못 읽는다. 아무것도 없는 곳도 못 읽은 것이다 (실물의 뒤 배경은 대부분 범위 밖이다).
+    - 잡음과 면 안쪽의 빈 화소: 크기는 실물 밀기 장에서 잰 것이다 (`D405_NOISE_MM`, `D405_HOLES`).
+
+    columns를 주면 그 가로 구간만 망치고 나머지는 못 읽은 것으로 둔다 (깊이 그림은 가운데만 쓴다: 걸음마다 0.1초를 던다)."""
+    out = np.zeros(depth.shape, np.float32)
+    a, b = (0, depth.shape[1]) if columns is None else columns
+    a0 = max(a - D405_SHADOW_PX, 0)
+    part = np.asarray(depth[:, a0:b], np.float32)
+    h, w = part.shape
+    nothing = ~np.isfinite(part) | (part <= 0)
+    z = np.where(nothing, np.float32(0.0), part)
+    shift = np.where(nothing, np.float32(0.0), np.float32(fx * D405_BASE_M) / np.maximum(z, 1e-6))
+    lean = shift - np.arange(w, dtype=np.float32)
+    ahead = np.maximum.accumulate(lean[:, ::-1], axis=1)[:, ::-1]
+    lost = np.zeros((h, w), bool)
+    lost[:, :-1] = ahead[:, 1:] > lean[:, :-1]
+    far = np.where(nothing, np.float32(10.0), z)
+    box = np.ones((5, 5), np.uint8)
+    edge = cv2.dilate(far, box) - cv2.erode(far, box) > D405_EDGE_M
+    together = cv2.GaussianBlur(rng.standard_normal((h, w), np.float32), (0, 0), D405_NOISE_PX)
+    together *= D405_NOISE_MM[0] / float(together.std())
+    together += D405_NOISE_MM[1] * rng.standard_normal((h, w), np.float32)
+    z = z + (z / np.float32(0.2)) ** 2 * np.float32(1e-3) * together
+    blobs = cv2.GaussianBlur(rng.standard_normal((h, w), np.float32), (0, 0), 3.0)
+    holes = (
+        blobs
+        > np.partition(blobs.ravel(), -max(int(D405_HOLES * blobs.size), 1))[
+            -max(int(D405_HOLES * blobs.size), 1)
+        ]
+    )
+    z[nothing | lost | edge | holes] = 0.0
+    out[:, a:b] = z[:, a - a0 :]
     return out
+
+
+def lens_of(K: F) -> dict[str, float]:
+    return {"fx": float(K[0, 0]), "fy": float(K[1, 1]), "cx": float(K[0, 2]), "cy": float(K[1, 2])}
+
+
+def seen_view(
+    blocks: Sequence[F],
+    K: F,
+    T_cam: F,
+    style: dict[str, Any],
+    tool: tuple[F, F] | None = None,
+    flex_m: float = 0.0,
+    dark: NDArray[np.bool_] | None = None,
+    back: NDArray[np.uint8] | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[NDArray[np.uint8], NDArray[np.float32]]:
+    """`render`의 그림과, 실물 D405가 낸 것처럼 망친 깊이 [mm, 못 읽은 화소는 0] (`like_d405`. `vla_data.TINT_COLUMNS` 안만).
+    깊이 그림은 이것으로 실물 장에 쓰는 것과 같은 코드가 만든다 (`vla_data.face_of`, `vla_data.tinted`)."""
+    image, depth = render_both(blocks, K, T_cam, style, tool, flex_m, dark, back=back)
+    seen = like_d405(
+        depth, np.random.default_rng(0) if rng is None else rng, float(K[0, 0]), vd.TINT_COLUMNS
+    )
+    return image, seen * np.float32(1e3)
 
 
 def edges(image: NDArray[np.uint8], blocks: Sequence[F], K: F, T_cam: F) -> NDArray[np.uint8]:
@@ -423,6 +526,8 @@ def check(o: argparse.Namespace) -> None:
 # ---- 트윈 기록을 데이터셋으로 ----
 
 PUSH_MM = vd.PUSH_MM
+TRUTH = ("block", "above", "beside", "below")
+"""기록의 참값 칸 (`extract.COLS`) 가운데 데이터셋에 같이 적는 것: `vla_data.TRUTH`의 차례"""
 """빼기 환경의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만(3)은 밀기를 끝낸다"""
 
 
@@ -467,6 +572,39 @@ class Shot:
             back=self.back,
         )
         return np.asarray(cv2.resize(image, vd.SIZE, interpolation=cv2.INTER_AREA), np.uint8)
+
+    def pictures(
+        self,
+        hand: NDArray[Any],
+        flex_mm: float,
+        poses: NDArray[Any],
+        rng: np.random.Generator,
+        start: vd.Face | None = None,
+    ) -> tuple[dict[str, NDArray[np.uint8]], vd.Face | None]:
+        """`picture`의 그림(wrist)과, 같은 자리에서 밀기 시작 뒤로 달라진 깊이를 색으로 입힌 그림(tint). start는 그 밀기의 첫 걸음이
+        돌려준 것이다: 첫 걸음에는 주지 않고, 돌려받은 것을 다음 걸음들에 준다. rng는 깊이의 흠을 뽑는 데만 쓴다."""
+        tip = mat(hand)
+        flex_m = flex_mm * 1e-3
+        A = tool_frame(tip[:3, 3] + tip[:3, 0] * (TIP + flex_m), tip[:3, 0])
+        blocks = [mat(q) for q in poses if np.abs(q[3:]).sum() > 0.5]
+        image, seen = seen_view(
+            blocks,
+            self.K,
+            A @ self.cam,
+            self.style,
+            (A[:3, 3], A[:3, :3] @ self.tool_R),
+            flex_m,
+            self.shade,
+            self.back,
+            rng,
+        )
+        lens = lens_of(self.K)
+        face = vd.face_of(seen, lens) if start is None else start
+        views = {
+            "wrist": np.asarray(cv2.resize(image, vd.SIZE, interpolation=cv2.INTER_AREA), np.uint8),
+            vd.TINT: vd.tinted(image, seen, lens, face),
+        }
+        return views, face
 
     def state(self, read: Mapping[str, float], layer: int, place: int) -> list[float | None]:
         """정책이 읽은 숫자(`senses.READ`의 이름 → 값)에서 VLA의 상태 9칸 (`vla_data.STATE`). 못 읽은 것은 None이다."""
@@ -525,7 +663,11 @@ def write(o: argparse.Namespace) -> None:
     teacher = sn.QPolicy(o.relabel) if o.relabel else None
     out = Path(o.out)
     rng = np.random.default_rng(o.seed)
-    done = steps = skipped = changed = 0
+    flaws = np.random.default_rng(
+        [o.seed, 1]
+    )  # 깊이의 흠은 따로 뽑는다: --tint를 줘도 wrist 그림과 고른 것들이 그대로다
+    mine, of = (int(v) for v in o.shard.split("/")) if o.shard else (0, 1)
+    done = steps = skipped = changed = nth = 0
     for part in sorted(q for q in Path(o.data).rglob("part-*.npz") if ".tmp" not in q.name):
         with np.load(part) as z:
             if "reads" not in z or z["reads"].shape[0] != z["rows"].shape[0]:
@@ -550,6 +692,18 @@ def write(o: argparse.Namespace) -> None:
                 push, acts = push[:-1], acts[:-1]
             if len(push) < 2:
                 continue
+            if o.shard:
+                # 여러 프로세스가 나눠 그린다: 밀기마다 제 난수를 써서, 몇으로 나누든 같은 밀기는 같은 그림과 답이 나온다
+                nth += 1
+                if (nth - 1) % of != mine:
+                    continue
+                if (out / f"{part.parent.name}-{m['seed']}-{m['attempt']}" / "meta.json").exists():
+                    # 끊겼다가 다시 띄운 것: 다 쓴 밀기는 건너뛴다 (밀기마다 제 난수라 나머지는 그대로다)
+                    done += 1
+                    steps += len(push)
+                    continue
+                rng = np.random.default_rng([o.seed, 2, nth])
+                flaws = np.random.default_rng([o.seed, 3, nth])
             if teacher is not None:
                 told = []
                 for t in push:
@@ -563,9 +717,18 @@ def write(o: argparse.Namespace) -> None:
                 )
                 acts = told
             shot = shots.draw(m["layer"], rng)
-            pictures, states, moves = [], [], []
+            pictures: dict[str, list[NDArray[np.uint8]]] = {"wrist": []}
+            states, moves, truth = [], [], []
+            start: vd.Face | None = None
             for t, act in zip(push, acts, strict=True):
-                pictures.append(shot.picture(hands[t], float(rows[t, c("flex")]), poses[t]))
+                flex = float(rows[t, c("flex")])
+                if o.tint:
+                    views, start = shot.pictures(hands[t], flex, poses[t], flaws, start)
+                    for view, image in views.items():
+                        pictures.setdefault(view, []).append(image)
+                else:
+                    pictures["wrist"].append(shot.picture(hands[t], flex, poses[t]))
+                truth.append([float(rows[t, c(k)]) for k in TRUTH])
                 states.append(
                     shot.state(
                         dict(zip(sn.READ, (float(v) for v in reads[t]), strict=True)),
@@ -575,14 +738,18 @@ def write(o: argparse.Namespace) -> None:
                 )
                 moves.append((PUSH_MM[act], 0) if act in PUSH_MM else (0, 1))
             name = f"{part.parent.name}-{m['seed']}-{m['attempt']}"
+            if o.shard and (out / name).exists():
+                shutil.rmtree(out / name)  # 쓰다 끊긴 밀기
             vd.write_episode(
                 out / name,
-                {"wrist": pictures},
+                pictures,
                 states,
                 moves,
                 vd.task_of(m["layer"], m["place"]),
                 {
                     "source": "sim",
+                    # 걸음마다의 참값 [mm]: 미는 블록, 위층, 옆 블록, 아래층이 간 양 (`extract.COLS`). 상태의 읽기는 눈의 잡음이 든 값이다
+                    "truth": {k: [row[i] for row in truth] for i, k in enumerate(vd.TRUTH)},
                     "end": m["result"],
                     "who": m.get("who", ""),
                     "policy": part.parent.name,
@@ -597,8 +764,14 @@ def write(o: argparse.Namespace) -> None:
             steps += len(push)
         if o.most and done >= o.most:
             break
-    index = vd.write_index(out)
     said = f", 교사가 답을 바꾼 걸음 {changed}" if teacher is not None else ""
+    if o.shard:
+        # 나눠 그릴 때는 목록을 쓰지 않는다 (같은 파일을 여럿이 쓴다): 다 끝난 뒤 `index`로 한 번 쓴다
+        print(
+            f"밀기 {done}, 걸음 {steps}{said} (읽기가 없어 건너뛴 조각 {skipped}) → {out} ({o.shard})"
+        )
+        return
+    index = vd.write_index(out)
     print(
         f"밀기 {done}, 걸음 {steps}{said} (읽기가 없어 건너뛴 조각 {skipped}) → {out} (모두 {index['steps']}걸음)"
     )
@@ -632,7 +805,18 @@ def main() -> None:
     w.add_argument(
         "--relabel", default="", help="움직임을 이 값 망(q.npz)이 골랐을 손짓으로 바꿔 적는다"
     )
+    w.add_argument("--tint", action="store_true", help="깊이를 색으로 입힌 그림(tint)도 같이 쓴다")
+    w.add_argument(
+        "--shard",
+        default="",
+        help="k/n: 밀기를 n으로 나눈 k째 몫만 쓴다 (여러 프로세스가 같은 폴더에 나눠 그린다)",
+    )
+    x = sub.add_parser("index")
+    x.add_argument("out")
     o = a.parse_args()
+    if o.cmd == "index":
+        print(f"모두 {vd.write_index(Path(o.out))['steps']}걸음 → {o.out}")
+        return
     {"views": views, "dark": dark, "check": check, "write": write}[o.cmd](o)
 
 

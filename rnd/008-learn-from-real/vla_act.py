@@ -28,7 +28,7 @@ import torch
 import vla_twin as vt
 from safetensors.torch import load_file
 from vla_data import STATE, Stats, task_of
-from vla_fit import CHUNK, DEVICE, VIEW, bf16, policy_of, tokens_of
+from vla_fit import CHUNK, DEVICE, VIEW, Look, bf16, policy_of, tokens_of
 
 DRAWS = 4
 MOST = 8
@@ -64,6 +64,9 @@ def serve(o: argparse.Namespace) -> None:
     spec = json.loads((folder / "spec.json").read_text(encoding="utf-8"))
     if tuple(spec["state"]) != STATE or spec["chunk"] != CHUNK:
         raise SystemExit(f"{folder}의 가중치는 지금 코드와 칸이 다르다")
+    if Look.from_json(spec) != Look():
+        # 여기서는 컬러 그림과 상태 9칸을 다 넣는다: 깊이를 입힌 그림을 보거나 상태를 가리고 배운 가중치에 그렇게 넣으면 답이 틀린다
+        raise SystemExit(f"{folder}의 가중치는 다른 것을 보고 배웠다 (spec.json의 view·keep·said)")
     stats = Stats.from_json(spec["stats"])
     policy = policy_of()
     missing = policy.load_state_dict(

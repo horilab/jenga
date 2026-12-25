@@ -8,7 +8,8 @@ numpy와 PIL만 쓴다 (시뮬레이션 쪽 가상환경에서도 그대로 부�
     <데이터셋>/
       dataset.json          칸 이름, 밀기 목록과 걸음 수, 고르게 맞출 평균·표준편차 (`write_index`가 쓴다)
       <밀기 이름>/
-        <보는 자리>/000.png  걸음마다 한 장, RGB 8비트. 지금 보는 자리는 wrist 하나, 640 x 360
+        <보는 자리>/000.png  걸음마다 한 장, RGB 8비트. wrist는 손목 카메라의 컬러 그림 640 x 360,
+                            tint는 같은 눈의 그림에 밀기 시작 뒤로 달라진 깊이를 색으로 입힌 것 512 x 512 (`tinted`. 없는 데이터셋도 있다)
         data.npz            state (T, 9) float32, 못 읽은 칸은 NaN
                             action (T, 2) float32
         meta.json           task (글 지시, 영어 한 문장), steps, views, 그리고 쓴 쪽이 적은 것 (끝, 출처 등)
@@ -73,7 +74,50 @@ STATE = (
     "index",
 )
 ACTION = ("advance_mm", "stop")
+TRUTH = ("block_mm", "above_mm", "beside_mm", "below_mm")
+"""트윈의 밀기에 참값이 같이 적히는 상태 칸 (meta의 truth: 칸 이름 → 걸음마다의 값 [mm], `vla_twin.py write`). 상태의 읽기는
+눈의 잡음이 든 값이라, 그림에서 읽은 것을 잴 때는 참값과 견준다"""
 SIZE = (640, 360)  # 가로, 세로
+TINT = "tint"
+"""밀기 시작 뒤로 달라진 깊이를 색으로 입힌 그림의 보는 자리 이름 (`tinted`)"""
+TINT_SIZE = (512, 512)
+TINT_COLUMNS = (280, 1000)
+"""깊이 그림에 쓰는 원본(1280 x 720)의 가로 구간: 밀대와 탑이 드는 가운데 720 x 720. SmolVLA는 그림을 512 x 512에 맞춰 보므로
+16:9를 통째로 주면 세로가 288줄로 줄어든다"""
+TINT_FULL_MM = 12.0
+"""이만큼 물러나면 색이 다 찬다 (이웃이 끌려가는 양은 0 ~ 10 mm다)"""
+TINT_FAR_MM = 100.0
+"""이보다 멀리 물러난 곳은 칠하지 않는다: 블록 길이(75 mm)보다 깊으면 탑 뒤 배경이다"""
+TINT_LIFT = 70.0
+"""밝기의 바닥: 어두운 곳에서도 색이 보이게 눈의 밝기를 이만큼 올려 쓴다"""
+RED, BLUE = (1.0, 0.1, 0.1), (0.1, 0.25, 1.0)
+PLANE_BAND_MM = (80.0, 450.0)
+"""평면을 찾는 데 쓰는 깊이의 범위 (D405가 읽는 가까운 끝에서 탑 뒤 배경 앞까지)"""
+PLANE_FIT_MM = 2.5
+"""평면에서 이만큼 안의 점은 그 면의 것으로 친다. 실물 깊이는 탑 면 위에서도 0.9 mm쯤 오르내리고 블록마다 1 ~ 2 mm 들쭉날쭉하다:
+0.8 mm로 두었을 때는 면의 점 다섯에 하나만 들어, 뽑는 난수에 따라 평면이 3 mm씩 달라졌다 (12-23 실물 장)"""
+PLANE_SHARE = 0.3
+"""값이 몰린 자리로 치는 문턱: 가장 많이 몰린 자리의 이 몫 넘게 몰려야 한다 (`crowded`)"""
+PLANE_TRIES = 200
+PLANE_MIN_POINTS = 300
+PLANE_FACING = 0.5
+"""평면의 법선이 보는 쪽과 이루는 각의 코사인이 이보다 커야 한다: 책상처럼 누운 면은 탑의 옆면이 아니다"""
+FACE_CELL_MM = 0.75
+FACE_CELLS = 512
+"""시작 때의 면 높이를 적어 두는 격자: 면 위 자리를 이 크기의 칸으로 나눈다 (카메라 바로 앞에서 ±192 mm)"""
+FACE_NEAR_MM = 8.0
+"""면보다 이만큼 넘게 앞에 있는 것은 밀대나 손이다 (블록이 들쭉날쭉한 것은 3 mm 안이다): 칠하지 않고, 시작 때의 면으로도 적지 않는다"""
+TOOL_GROW_PX = 3
+"""밀대로 친 화소의 둘레 이만큼도 밀대로 친다 (깊이의 가장자리는 몇 화소 번진다)"""
+FACE_STEEP_MM = 3.0
+FACE_STEEP_PX = 4
+"""이만큼 떨어진 두 쪽 이웃끼리(여덟 화소 사이) 높이가 이만큼 넘게 다르면 가파른 곳이다 (모서리, 탑의 옆면, 낮은 층에서 보이는
+책상): 면 위 한 자리에 높이가 여럿이라 견줄 수 없어 칠하지 않고, 시작 때의 높이로도 적지 않는다. 책상은 7층 높이에서 화소마다
+0.6 mm씩 멀어진다 (네 화소 사이로 재면 2.4 mm라 걸리지 않았고, 12-23 실물 장에서 책상이 빨갛게 칠해졌다). 면 위의 잡음은 여덟
+화소 사이에서 0.8 mm쯤 다르다"""
+MOVED_FIT_MM = 2.0
+MOVED_SPAN_MM = 30.0
+"""안 움직인 쪽(0점)을 찾을 때 한 덩이로 치는 폭과, 보는 범위 (달라진 높이)"""
 MIN_STD = 1e-3  # 표준편차가 이보다 작으면 늘 같은 칸이다 (지금은 index). 1로 나눈다
 
 JENGA = Path("D:/Study/horilab/jenga")
@@ -143,6 +187,12 @@ def write_episode(
         )
     for view, pictures in images.items():
         for t, p in enumerate(pictures):
+            if view == TINT:
+                if p.dtype != np.uint8 or p.shape != (TINT_SIZE[1], TINT_SIZE[0], 3):
+                    raise ValueError(
+                        f"{view} {t}: {TINT_SIZE} RGB uint8이 아니다 ({p.dtype} {p.shape})"
+                    )
+                continue
             wide = p.ndim == 3 and p.shape[2] == 3 and p.shape[1] * SIZE[1] == p.shape[0] * SIZE[0]
             if p.dtype != np.uint8 or not wide:
                 raise ValueError(f"{view} {t}: RGB uint8 16:9가 아니다 ({p.dtype} {p.shape})")
@@ -153,7 +203,7 @@ def write_episode(
         (folder / view).mkdir(parents=True)
         for t, p in enumerate(pictures):
             im = Image.fromarray(p)
-            if im.size != SIZE:
+            if view != TINT and im.size != SIZE:
                 im = im.resize(SIZE, Image.Resampling.BOX)
             im.save(folder / view / f"{t:03d}.png")
     np.savez(folder / "data.npz", state=state, action=action)
@@ -217,6 +267,309 @@ class Stats:
         return z * self.action_std + self.action_mean
 
 
+def seen_truly(e: Episode) -> F:
+    """밀기의 걸음마다의 상태 (T, 9)에서, 참값이 적힌 칸(`TRUTH`)을 참값으로 바꾼 것. 참값이 없는 밀기(실물)는 읽기 그대로다."""
+    out = np.array(e.state, dtype=np.float32)
+    for name, values in (e.meta.get("truth") or {}).items():
+        out[:, STATE.index(name)] = values
+    return out
+
+
+def keep_only(state: F, cells: Sequence[str]) -> F:
+    """상태에서 cells의 칸만 남기고 나머지는 못 읽은 것(NaN)으로 둔 사본. 눈이 깊이에서 읽은 숫자(block, above, beside, base,
+    below)를 가리고 그림에서 읽게 할 때 쓴다 (spec의 솜씨 줄: VLA는 그림, 밀대의 휨, 걸음 수, 글 지시를 받는다)."""
+    if unknown := [c for c in cells if c not in STATE]:
+        raise ValueError(f"상태에 없는 칸: {unknown}")
+    out = np.full_like(state, np.nan)
+    keep = [STATE.index(c) for c in cells]
+    out[..., keep] = state[..., keep]
+    return out
+
+
+@dataclass(frozen=True)
+class Said:
+    """움직임 뒤에 붙여 같이 말하게 하는 "본 것": 상태의 어느 칸들인지와, 그 칸들을 고르게 맞추는 평균·표준편차 (배우는 밀기만으로 낸다).
+
+    VLA가 움직임 앞에 본 것(블록·위층·옆 블록이 간 양)을 말하게 가르친다 (spec의 CoT 줄, ECoT 2407.08693). 가린 상태 칸의 값이
+    답이라, 그림에서 읽어야 맞힌다. 묶음의 걸음마다 지금 걸음의 값을 적는다 (앞으로의 값이 아니다)."""
+
+    cells: tuple[str, ...]
+    mean: F
+    std: F
+
+    @classmethod
+    def of(cls, cells: Sequence[str], states: Sequence[F]) -> Said:
+        if unknown := [c for c in cells if c not in STATE]:
+            raise ValueError(f"상태에 없는 칸: {unknown}")
+        at = [STATE.index(c) for c in cells]
+        seen = np.concatenate([np.asarray(s, np.float32).reshape(-1, len(STATE)) for s in states])[
+            :, at
+        ]
+        seen[:, np.isnan(seen).all(axis=0)] = 0
+        std = np.nanstd(seen, axis=0)
+        return cls(
+            tuple(cells),
+            np.nanmean(seen, axis=0).astype(np.float32),
+            np.where(std < MIN_STD, 1, std).astype(np.float32),
+        )
+
+    @classmethod
+    def from_json(cls, d: Mapping[str, Any]) -> Said:
+        return cls(
+            tuple(d["cells"]), np.array(d["mean"], np.float32), np.array(d["std"], np.float32)
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cells": list(self.cells),
+            "mean": [float(v) for v in self.mean],
+            "std": [float(v) for v in self.std],
+        }
+
+    def seen(self, state: F) -> F:
+        """상태 (..., 9)에서 말할 칸들 [mm] (못 읽은 칸은 NaN 그대로)."""
+        return np.asarray(state, np.float32)[..., [STATE.index(c) for c in self.cells]]
+
+    def joined(self, move: F, state: F) -> F:
+        """고르게 맞춘 움직임 묶음 (n, 2) 뒤에, 그 걸음의 상태 (9,)에서 뽑은 본 것을 고르게 맞춰 줄마다 붙인다 (n, 2 + 칸 수).
+        못 읽은 칸은 평균(0)이다."""
+        z = (self.seen(state) - self.mean) / self.std
+        z = np.where(np.isnan(z), 0, z).astype(np.float32)
+        return np.concatenate([move, np.broadcast_to(z, (len(move), len(z)))], axis=1)
+
+    def spoken(self, z: NDArray[Any]) -> NDArray[Any]:
+        """모델이 말한 것 (..., 칸 수) → mm."""
+        return z * self.std + self.mean
+
+
+def crowded(
+    values: NDArray[Any], width: float, span: tuple[float, float], pick: str = "most"
+) -> float | None:
+    """값이 몰린 자리: 그 둘레 ±width 안 값들의 가운데 값. span 안의 값이 모자라면 None.
+
+    pick이 "most"면 가장 많이 몰린 자리다. "front"면 몰린 자리들(가장 많이 몰린 자리의 `PLANE_SHARE` 넘게 몰렸고 ±width 안에서
+    가장 높은 곳) 가운데 값이 가장 작은 곳, "back"이면 가장 큰 곳이다."""
+    v = np.asarray(values, np.float64).ravel()
+    v = v[(v > span[0]) & (v < span[1])]
+    if v.size < PLANE_MIN_POINTS:
+        return None
+    step = width / 5
+    edges = np.arange(span[0], span[1] + step, step)
+    mass = np.convolve(np.histogram(v, edges)[0], np.ones(11), mode="same")
+    best = int(np.argmax(mass))
+    if pick != "most":
+        order = range(len(mass)) if pick == "front" else range(len(mass) - 1, -1, -1)
+        for i in order:
+            if mass[i] >= PLANE_SHARE * mass[best] and mass[i] == mass[max(i - 5, 0) : i + 6].max():
+                best = i
+                break
+    near = v[np.abs(v - (edges[best] + step / 2)) < width]
+    if near.size == 0:
+        # 값이 한 점에 다 몰려 있으면 몰린 정도가 그 둘레 열한 칸에서 같아, 고른 칸의 가운데가 값에서 width보다 조금 멀 수 있다:
+        # 그 칸에 몰린 정도로 센 값들(앞뒤 다섯 칸)을 쓴다
+        near = v[(v >= edges[max(best - 5, 0)]) & (v < edges[min(best + 6, len(edges) - 1)])]
+    return float(np.median(near)) if near.size else None
+
+
+PLANE_SPAN_MM = (0.0, PLANE_BAND_MM[1] + 50.0)
+
+
+def face_plane(
+    depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0
+) -> tuple[NDArray[np.float64], float] | None:
+    """깊이 장 [mm, 못 읽은 화소는 0]에서 탑의 옆면: 카메라에서 멀어지는 쪽의 단위 법선 n과 n·p = d의 d [mm] (카메라 좌표: z가
+    앞). `TINT_COLUMNS` 안에서 넷째 화소마다 본다. 점이 모자라거나 카메라를 마주 보는 평면이 없으면 None.
+
+    점이 가장 많이 놓인 평면의 방향을 찾고, 그 방향으로 점이 몰린 자리들 가운데 가장 뒤의 것을 면으로 친다: 밀대의 판은 탑 면과
+    나란하고 더 넓게 보일 수도 있지만 늘 면보다 앞에 있다. 블록 자리나 층을 알 필요가 없는 셈이라 실물 장과 트윈에서 같이 쓴다."""
+    a, b = TINT_COLUMNS
+    vs, us = np.mgrid[0 : depth_mm.shape[0] : 4, a:b:4]
+    z = np.asarray(depth_mm, np.float64)[vs, us]
+    ok = (z > PLANE_BAND_MM[0]) & (z < PLANE_BAND_MM[1])
+    if int(ok.sum()) < PLANE_MIN_POINTS:
+        return None
+    z = z[ok]
+    p = np.stack(
+        [(us[ok] - lens["cx"]) / lens["fx"] * z, (vs[ok] - lens["cy"]) / lens["fy"] * z, z], axis=1
+    )
+    pick = np.random.default_rng(seed).integers(0, len(p), (PLANE_TRIES, 3))
+    n = np.cross(p[pick[:, 1]] - p[pick[:, 0]], p[pick[:, 2]] - p[pick[:, 0]])
+    size = np.linalg.norm(n, axis=1)
+    n = np.where(n[:, 2:] < 0, -n, n) / np.maximum(size, 1e-12)[:, None]
+    good = (size > 1e-9) & (n[:, 2] > PLANE_FACING)
+    if not good.any():
+        return None
+    n, start = n[good], p[pick[good, 0]]
+    d = np.einsum("ij,ij->i", n, start)
+    near = np.abs(p.astype(np.float32) @ n.T.astype(np.float32) - d.astype(np.float32))
+    normal = n[int(np.argmax((near < PLANE_FIT_MM).sum(axis=0)))]
+    for _ in range(3):  # 가장 뒤에 몰린 자리의 점들로 방향을 다시 맞춘다
+        offset = crowded(p @ normal, PLANE_FIT_MM, PLANE_SPAN_MM, "back")
+        if offset is None:
+            return None
+        on = p[np.abs(p @ normal - offset) < PLANE_FIT_MM]
+        if len(on) < PLANE_MIN_POINTS:
+            return None
+        normal = np.linalg.svd(on - on.mean(axis=0), full_matrices=False)[2][2]
+        normal = normal if normal[2] > 0 else -normal
+    offset = crowded(p @ normal, PLANE_FIT_MM, PLANE_SPAN_MM, "back")
+    return None if offset is None else (normal, offset)
+
+
+@dataclass(frozen=True)
+class Face:
+    """밀기를 시작할 때 본 탑의 옆면: 그 뒤의 장들을 견줄 기준이다 (`face_of`, `tinted`).
+
+    normal, right, down은 카메라 좌표의 단위 벡터다 (면에서 멀어지는 쪽, 면 위의 오른쪽과 아래). height는 면 위 자리(`FACE_CELL_MM`
+    격자, 가운데가 카메라 바로 앞)마다 그때의 높이 [mm, 면에서 뒤로 물러난 쪽이 +]이고, 못 본 칸과 가파른 칸은 NaN이다. 면에서
+    `FACE_NEAR_MM` 안의 것만 적는다: 밀대(카메라가 비스듬히 보므로 밀대 바로 아래의 면도 보이고, 그 칸에는 면의 높이가 든다),
+    빠진 블록의 구멍, 탑 옆으로 나와 있는 블록은 탑의 옆면이 아니다."""
+
+    normal: NDArray[np.float64]
+    right: NDArray[np.float64]
+    down: NDArray[np.float64]
+    height: NDArray[np.float32]
+    tool: NDArray[np.bool_]
+    """그때 면보다 `FACE_NEAR_MM` 넘게 앞에 있던 화소 (`TINT_COLUMNS` 안): 밀대와 손은 카메라에 붙어 있어 그 뒤의 장에서도 같은 화소다"""
+
+
+def face_heights(
+    depth_mm: NDArray[Any],
+    lens: Mapping[str, float],
+    normal: NDArray[np.float64],
+    right: NDArray[np.float64],
+    down: NDArray[np.float64],
+) -> tuple[NDArray[np.float32], NDArray[np.bool_], NDArray[np.int32], NDArray[np.int32]] | None:
+    """깊이 장의 화소마다 (`TINT_COLUMNS` 안): 그 장의 면에서의 높이 [mm, 뒤가 +], 쓸 수 있는 화소인가(깊이가 있고 가파르지 않고
+    격자 안이다), 면 위 자리의 칸 (오른쪽, 아래). 면의 방향은 받은 것을 쓰고 거리만 그 장에서 찾는다: 방향까지 장마다 찾으면 끌려간
+    쪽에 끌려 몇 도씩 달라진다 (12-23 실물 장에서 4°). 면을 못 찾으면 None."""
+    a, b = TINT_COLUMNS
+    z = np.asarray(depth_mm[:, a:b], np.float32)
+    x = ((np.arange(a, b) - lens["cx"]) / lens["fx"]).astype(np.float32)[None, :]
+    y = ((np.arange(z.shape[0]) - lens["cy"]) / lens["fy"]).astype(np.float32)[:, None]
+
+    def along(v: NDArray[np.float64]) -> NDArray[np.float32]:
+        return (x * np.float32(v[0]) + y * np.float32(v[1]) + np.float32(v[2])) * z
+
+    ok = z > 0
+    deep = along(normal)
+    offset = crowded(deep[::4, ::4][ok[::4, ::4]], PLANE_FIT_MM, PLANE_SPAN_MM, "back")
+    if offset is None:
+        return None
+    h = deep - np.float32(offset)
+    k = FACE_STEEP_PX
+    steep = np.zeros(z.shape, bool)
+    steep[:, k:-k] = (
+        ok[:, 2 * k :] & ok[:, : -2 * k] & (np.abs(h[:, 2 * k :] - h[:, : -2 * k]) > FACE_STEEP_MM)
+    )
+    steep[k:-k] |= ok[2 * k :] & ok[: -2 * k] & (np.abs(h[2 * k :] - h[: -2 * k]) > FACE_STEEP_MM)
+    half = FACE_CELLS // 2
+    ia = np.rint(along(right) / FACE_CELL_MM).astype(np.int32) + half
+    ib = np.rint(along(down) / FACE_CELL_MM).astype(np.int32) + half
+    flat = ok & ~steep & (ia >= 0) & (ia < FACE_CELLS) & (ib >= 0) & (ib < FACE_CELLS)
+    return h, flat, ia, ib
+
+
+def grown(mask: NDArray[np.bool_], by: int) -> NDArray[np.bool_]:
+    """참인 화소의 둘레 by 화소(네모)까지 참으로 넓힌 것."""
+    wide = mask.copy()
+    for k in range(1, by + 1):
+        wide[:, k:] |= mask[:, :-k]
+        wide[:, :-k] |= mask[:, k:]
+    out = wide.copy()
+    for k in range(1, by + 1):
+        out[k:] |= wide[:-k]
+        out[:-k] |= wide[k:]
+    return out
+
+
+def face_of(depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0) -> Face | None:
+    """밀기의 첫 장에서 `Face`. 탑의 옆면을 못 찾으면 None."""
+    found = face_plane(depth_mm, lens, seed)
+    if found is None:
+        return None
+    normal = found[0]
+    right = np.array([1.0, 0.0, 0.0]) - normal[0] * normal
+    right /= np.linalg.norm(right)
+    down = np.asarray(np.cross(normal, right), np.float64)
+    got = face_heights(depth_mm, lens, normal, right, down)
+    if got is None:
+        return None
+    h, flat, ia, ib = got
+    a, b = TINT_COLUMNS
+    tool = grown((np.asarray(depth_mm[:, a:b]) > 0) & (h < -FACE_NEAR_MM), TOOL_GROW_PX)
+    flat &= ~tool & (h < FACE_NEAR_MM)
+    height = np.full((FACE_CELLS, FACE_CELLS), np.nan, np.float32)
+    height[ib[flat], ia[flat]] = h[flat]
+    return Face(normal, right, down, height, tool)
+
+
+def moved_since(
+    depth_mm: NDArray[Any], lens: Mapping[str, float], start: Face
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]] | None:
+    """밀기의 첫 장(start)과 견줘, 화소마다 (`TINT_COLUMNS` 안) 탑의 옆면이 뒤로 물러난 양 [mm, 앞으로 나왔으면 -]과 그 값을 쓸 수
+    있는 화소. depth_mm은 깊이 [mm, 못 읽은 화소는 0]이다. 그 장에서 면을 못 찾으면 None.
+
+    견주는 것은 면 위의 같은 자리다: 카메라는 밀대와 함께 면의 법선 쪽으로 다가가므로, 화소마다 면 위 자리와 높이를 내면 두 장을
+    맞댈 수 있다 (`face_heights`). 0점은 그 장에서 달라진 높이가 몰린 자리들 가운데 가장 앞의 것이다 (밀면 카메라에서 멀어지므로
+    안 움직인 쪽이 앞에 있다): 블록이 처음부터 들쭉날쭉한 것은 0이고, 면이 통째로 넓게 끌려가도 0점은 안 움직인 쪽이다.
+
+    쓸 수 있는 화소는 시작 때 탑의 옆면이던 자리뿐이다. 시작 때 못 본 자리(밀대가 가렸거나 깊이가 없던 곳), 처음부터 면보다 깊던
+    곳(빠진 블록의 구멍, 탑 옆으로 나와 있는 블록), 밀대(시작 때 면보다 `FACE_NEAR_MM` 넘게 앞에 있던 화소: 밀대는 카메라에 붙어
+    있다), 깊이가 없는 곳, 가파른 곳, `FACE_NEAR_MM` 넘게 앞으로 나온 곳, `TINT_FAR_MM`보다 멀리 물러난 곳은 뺀다: 12-23 실물
+    장에서 탑 옆으로 나와 있던 블록은 시작 장에 깊이가 없다가 뒤의 장에 생겨, 견줄 것 없이 그 장의 면에 견주면 밀기와 상관없이
+    25 ~ 35 mm 물러난 것으로 나왔다."""
+    got = face_heights(depth_mm, lens, start.normal, start.right, start.down)
+    if got is None:
+        return None
+    now, flat, ia, ib = got
+    flat &= ~start.tool
+    was = np.full(now.shape, np.nan, np.float32)
+    was[flat] = start.height[ib[flat], ia[flat]]
+    known = np.isfinite(was)
+    moved = np.where(known, now - was, np.float32(0.0))
+    span = (-MOVED_SPAN_MM, MOVED_SPAN_MM)
+    near = known & (now > -FACE_NEAR_MM)  # 새로 앞에 든 것(손)은 0점을 찾는 데 쓰지 않는다
+    zero = crowded(moved[::2, ::2][near[::2, ::2]], MOVED_FIT_MM, span, "front")
+    moved -= np.float32(zero or 0.0)
+    return moved, known & (moved > -FACE_NEAR_MM) & (moved < TINT_FAR_MM)
+
+
+def tinted(
+    eye: NDArray[np.uint8],
+    depth_mm: NDArray[Any],
+    lens: Mapping[str, float],
+    start: Face | None = None,
+    seed: int = 0,
+) -> NDArray[np.uint8]:
+    """눈의 그림(1280 x 720 RGB)에, 밀기를 시작한 뒤로 달라진 깊이를 색으로 입힌 그림 (`TINT_SIZE`). depth_mm은 같은 화소 격자의
+    깊이 [mm, 못 읽은 화소는 0]이고, start는 그 밀기의 첫 장에서 낸 `face_of`다 (없으면 이 장이 첫 장이다).
+
+    시작 때보다 뒤로 물러난 곳은 빨갛게, 앞으로 나온 곳은 파랗게 칠하고, 색의 짙기가 그 양이다 (`TINT_FULL_MM`에서 다 찬다). 밝기는
+    눈의 그림 그대로다. 물러난 양과 칠하는 화소는 `moved_since`가 낸다: 시작 때 탑의 옆면이던 자리만 칠한다. 한 장 안에서 면에
+    견준 높이만으로는 끌림을 읽기 어렵다: 12-23 실물의 끌려간 위층(7 mm)이 0.4 ~ 4.5 mm로 보였고, 시작과 견주면 4 ~ 6.5 mm로
+    보였다 (`log.md`)."""
+    a, b = TINT_COLUMNS
+    h = depth_mm.shape[0]
+    if eye.shape[:2] != depth_mm.shape or depth_mm.shape[1] < b:
+        raise ValueError(f"그림 {eye.shape}과 깊이 {depth_mm.shape}의 크기가 맞지 않는다")
+    grey = np.asarray(eye[:, a:b, :3], np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+    light = (TINT_LIFT + (1 - TINT_LIFT / 255) * grey)[..., None]
+    paint = np.ones((h, b - a, 3), np.float32)
+    face = face_of(depth_mm, lens, seed) if start is None else start
+    got = None if face is None else moved_since(depth_mm, lens, face)
+    if got is not None:
+        moved, show = got
+        deep = np.where(show, np.minimum(np.abs(moved) / TINT_FULL_MM, 1), 0).astype(np.float32)
+        back = moved > 0
+        for c in range(3):
+            paint[..., c] = 1 - deep * np.where(
+                back, np.float32(1 - RED[c]), np.float32(1 - BLUE[c])
+            )
+    out = np.clip(light * paint, 0, 255).astype(np.uint8)
+    return np.asarray(Image.fromarray(out).resize(TINT_SIZE, Image.Resampling.BOX), np.uint8)
+
+
 def chunk_of(action: F, t: int, n: int, alone: bool = False) -> tuple[F, NDArray[np.bool_]]:
     """걸음 t부터 n걸음의 움직임과, 모르는 칸 표시. 그만둔 뒤는 계속 그만 (0, 1)이고, 그만 없이 끊긴 뒤는 모르는 칸이다.
 
@@ -267,6 +620,60 @@ def real_frames(game: Path) -> dict[str, list[dict[str, str]]]:
     return out
 
 
+Cams = dict[Path, tuple[dict[str, float], float]]
+
+
+def seen_of(
+    game: Path, row: Mapping[str, str], cams: Cams
+) -> tuple[NDArray[np.uint8], NDArray[np.float32], dict[str, float]] | None:
+    """판 폴더의 장 한 줄(frames.csv)에서 왼쪽 눈의 그림, 같은 격자의 깊이 [mm, 못 읽은 화소는 0], 렌즈. 그 줄에 깊이나 왼쪽 눈의
+    그림이 없으면 None.
+
+    D405의 깊이는 왼쪽 눈의 격자다: 밝기는 같은 격자의 왼쪽 눈 그림(infrared 칸. D405는 이 눈도 컬러다)에서 가져온다. color 칸의
+    그림은 렌즈 값이 조금 달라 깊이와 몇 화소 어긋난다. cams는 판마다 한 번 읽은 렌즈와 깊이 단위를 넣어 두는 곳이다."""
+    wrist = game / "camera/wrist"
+    if not row.get("depth") or not row.get("infrared"):
+        return None
+    depth, eye = wrist / row["depth"], wrist / row["infrared"]
+    if not depth.exists() or not eye.exists() or not (wrist / "meta.json").exists():
+        return None
+    if wrist not in cams:
+        meta = json.loads((wrist / "meta.json").read_text(encoding="utf-8"))
+        lens = {k: float(meta["intrinsics"]["depth"][k]) for k in ("fx", "fy", "cx", "cy")}
+        cams[wrist] = (lens, float(meta["depth_scale"]) * 1e3)
+    lens, scale = cams[wrist]
+    with Image.open(depth) as im:
+        raw = np.asarray(im)
+    mm = raw.astype(np.float32) * scale
+    mm[raw >= 65535] = 0
+    with Image.open(eye) as im:
+        return np.asarray(im.convert("RGB")), mm, lens
+
+
+def views_of(
+    game: Path, rows: Sequence[Mapping[str, str]], cams: Cams, tint: bool = True
+) -> dict[str, list[NDArray[np.uint8]]]:
+    """걸음마다의 장(frames.csv의 줄)에서 보는 자리마다의 그림: wrist는 컬러 그림, tint는 첫 걸음의 장과 견줘 달라진 깊이를 입힌
+    그림 (`tinted`). 깊이 그림은 걸음 모두에서 만들 수 있을 때만 넣는다 (tint가 거짓이면 만들지 않는다)."""
+    out: dict[str, list[NDArray[np.uint8]]] = {"wrist": []}
+    tints: list[NDArray[np.uint8]] = []
+    start: Face | None = None
+    for k, row in enumerate(rows):
+        with Image.open(game / "camera/wrist" / row["color"]) as im:
+            out["wrist"].append(np.asarray(im.convert("RGB")))
+        got = seen_of(game, row, cams) if tint else None
+        if got is None:
+            continue
+        eye, mm, lens = got
+        if k == 0:
+            start = face_of(mm, lens)
+        if start is not None:
+            tints.append(tinted(eye, mm, lens, start))
+    if len(tints) == len(rows):
+        out[TINT] = tints
+    return out
+
+
 def real_episodes(out: Path) -> None:
     """2026-12-23 실물 밀기 여섯.
 
@@ -276,6 +683,7 @@ def real_episodes(out: Path) -> None:
     """
     pushes = json.loads(DRIVE.read_text(encoding="utf-8"))["pushes"]
     nth: dict[str, int] = defaultdict(int)
+    cams: Cams = {}
     frames = {g: real_frames(GAMES / g) for g in {p["game"] for p in pushes}}
     for p in pushes:
         game, steps = p["game"], p["steps"]
@@ -287,15 +695,11 @@ def real_episodes(out: Path) -> None:
         late = taken - taken[0] - np.array([s["shot"] - steps[0]["shot"] for s in steps])
         if len(drawn) != len(steps) or np.abs(late).max() > 0.5:
             raise ValueError(f"{p['name']}: 장 {len(drawn)}, 걸음 {len(steps)}, 시각 차 {late}")
-        pictures = []
-        for s in shots:
-            with Image.open(GAMES / game / "camera/wrist" / s[-1]["color"]) as im:
-                pictures.append(np.asarray(im.convert("RGB")))
         sent = [s["sent_mm"] for s in steps]
         ahead = [b - a for a, b in pairwise(sent)]
         write_episode(
             out / p["name"],
-            {"wrist": pictures},
+            views_of(GAMES / game, [s[-1] for s in shots], cams),
             [[*(s[c] for c in STATE[:7]), p["layer"], p["index"]] for s in steps],
             [*((mm, 0) for mm in ahead), (0, 1)],
             task_of(p["layer"], p["index"]),
@@ -440,19 +844,23 @@ def push_name(game: str, n: int, layer: int, index: int) -> str:
     return f"{when}-{n:02d}-{layer:02d}{index:+d}"
 
 
-def game_episodes(out: Path, games: Sequence[Path], skip: Collection[str] = ()) -> dict[str, Any]:
+def game_episodes(
+    out: Path, games: Sequence[Path], skip: Collection[str] = (), tint: bool = True
+) -> dict[str, Any]:
     """실물 판들의 밀기를 판 폴더에서 바로 데이터셋으로 쓴다 (쓴 밀기 수, 걸음 수, 그 가운데 스스로 끝낸 밀기 수, 뺀 밀기와 까닭).
 
     - 밀기는 어떻게 끝났든 모은다 (톡, 위험이나 눈의 판정으로 끝난 것, 무너진 것도): 판 폴더는 PC에서 지우므로 여기서 한 번에
       모으고, 무엇을 가르칠지는 답을 붙이는 쪽이 정한다. 쓸 걸음(`game_pushes`)이 둘보다 적은 것, 걸음마다의 장을 못 이은 것은 뺀다.
     - 그림은 `camera/wrist/`의 원본 장이다 (걸음마다 여러 장이면 움직임을 정하기 바로 앞의 마지막 장. `real_episodes`와 같다).
-      장의 찍은 시각이 걸음 차례와 어긋나면 꼬리표가 잘못 이어진 것이라 뺀다.
+      장의 찍은 시각이 걸음 차례와 어긋나면 꼬리표가 잘못 이어진 것이라 뺀다. 같은 장의 깊이가 있으면 깊이를 색으로 입힌 그림
+      (tint)도 같이 쓴다 (`views_of`): 판 폴더를 지운 뒤에는 만들 수 없다. tint가 거짓이면 만들지 않는다 (걸음마다 0.3초쯤 든다).
     - 움직임은 실물에서 한 대로다: 다음 걸음에 보낸 깊이의 차. 스스로 끝낸 밀기는 마지막이 그만이고, 그 밖의 끝은 그만 없이
       끝난다. 교사의 답은 `teach`가 붙인다.
     - skip에 든 판(폴더 이름)은 건너뛴다: 이미 데이터셋에 든 판이다.
     """
     done = steps = chosen = 0
     left: list[str] = []
+    cams: Cams = {}
     for game in games:
         if game.name in skip:
             continue
@@ -475,13 +883,9 @@ def game_episodes(out: Path, games: Sequence[Path], skip: Collection[str] = ()) 
             ahead = [
                 (float(b["sent_mm"]) - float(a["sent_mm"]), 0) for a, b in pairwise(p["steps"])
             ]
-            pictures = []
-            for s in shots:
-                with Image.open(game / "camera/wrist" / s[-1]["color"]) as im:
-                    pictures.append(np.asarray(im.convert("RGB")))
             write_episode(
                 out / push_name(game.name, p["n"], p["layer"], p["index"]),
-                {"wrist": pictures},
+                views_of(game, [s[-1] for s in shots], cams, tint),
                 [[*(s.get(c) for c in STATE[:7]), p["layer"], p["index"]] for s in part],
                 [*ahead, (0, 1)] if p["verdict"] in CHOSEN else ahead,
                 task_of(p["layer"], p["index"]),

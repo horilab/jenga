@@ -233,8 +233,10 @@ def vla(o: argparse.Namespace) -> None:
     params.update(extra(o.param))
     metrics: dict[str, float] = {}
     # before는 가르치기 전의 가중치가 배운 적 없는 실물 판의 걸음에서 낸 점수다 (`vla_fit.py marks`의 fresh, 판 뒤의 `vla_again.sh`)
+    # held_sim은 빼 둔 트윈 탑의 걸음이다 (`vla_fit.py fit --hold-sim`): 참값이 있어 본 것을 말한 점수는 여기서 잰다
     sides = {
         "held": done.get("held"),
+        "held_sim": done.get("held_sim"),
         "learn": done.get("learn"),
         "before": (done.get("before") or {}).get("fresh"),
     }
@@ -249,6 +251,11 @@ def vla(o: argparse.Namespace) -> None:
         ):
             if got and got.get(key) is not None:
                 metrics[f"{side}_{key}"] = float(got[key])
+        # 본 것을 말한 점수 (`vla_marks.said_score`): 칸마다 틀림, 그림 없이 낼 수 있는 답의 틀림, 그림을 따라간 몫
+        for cell, marks in ((got or {}).get("said") or {}).items():
+            for key, v in marks.items():
+                if v is not None:
+                    metrics[f"{side}_say_{cell}_{key}"] = float(v)
     for key in ("step_s", "peak_GB", "total_s"):
         if key in done:
             metrics[key] = float(done[key])

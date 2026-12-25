@@ -24,16 +24,29 @@ import vla_data as vd  # noqa: E402
 NAME = "2026-12-25_10-30-00_real-a"
 
 
-def game(folder: Path, pushes: list[dict[str, Any]], clock: bool = True) -> Path:
+DEEPER = ((100, 200), (500, 700), 6.0)
+"""`game(depth=True)`의 깊이 장에서, 둘째 걸음부터 뒤로 물러나 있는 곳: 화소의 줄 구간과 칸 구간, 물러난 양 [mm]"""
+
+
+def game(
+    folder: Path, pushes: list[dict[str, Any]], clock: bool = True, depth: bool = False
+) -> Path:
     """판 프로그램이 남기는 꼴의 가짜 판 폴더: 걸음 기록(tool/steps.jsonl)과 손목 카메라 장(camera/wrist/frames.csv와 그림).
 
     밀기마다 n(판 프로그램이 센 시도 번호: 장 꼬리표에만 있다), layer, index, verdict, sent(걸음마다 보낸 깊이)를 준다.
     걸음마다 장을 둘 찍는다: 그림의 밝기는 앞 장이 100 + 걸음 번호, 뒤 장(움직임을 정하기 바로 앞)이 시도 번호 × 10 + 걸음 번호다.
     걸음 줄의 시각(t)은 판 프로그램의 시계라 장의 찍은 시각과 늘 같은 만큼(여기서는 990초) 다르다. 시도 사이는 30초다.
-    shots=False인 밀기는 장이 없고, rows=False인 밀기는 걸음 줄이 없다 (장만 남은 시도). clock=False면 걸음 줄에 시각이 없다."""
+    shots=False인 밀기는 장이 없고, rows=False인 밀기는 걸음 줄이 없다 (장만 남은 시도). clock=False면 걸음 줄에 시각이 없다.
+    depth=True면 장마다 깊이와 왼쪽 눈의 그림(1280 x 720)도 남긴다: 카메라 앞 200 mm의 면이고, 둘째 걸음부터 `DEEPER`의 자리가
+    뒤로 물러나 있다."""
     (folder / "tool").mkdir(parents=True)
     wrist = folder / "camera/wrist"
     wrist.mkdir(parents=True)
+    if depth:
+        lens = {"fx": 643.0, "fy": 643.0, "cx": 635.8, "cy": 358.8}
+        (wrist / "meta.json").write_text(
+            json.dumps({"intrinsics": {"depth": lens}, "depth_scale": 1e-4}), encoding="utf-8"
+        )
     rows, frames, t = [], [], 1000.0
     for p in pushes:
         t += 30.0
@@ -66,19 +79,29 @@ def game(folder: Path, pushes: list[dict[str, Any]], clock: bool = True) -> Path
                     continue
                 name = f"{int(t * 1000)}_color.png"
                 Image.fromarray(np.full((36, 64, 3), shade, np.uint8)).save(wrist / name)
-                frames.append(
-                    {
-                        "captured": t,
-                        "color": name,
-                        "exposure_us": 45848,
-                        "tag": f"tool/{p['n']:02d}-{p['layer']:02d}{p['index']:+d}/{k:02d}",
-                    }
-                )
+                frame = {
+                    "captured": t,
+                    "color": name,
+                    "exposure_us": 45848,
+                    "tag": f"tool/{p['n']:02d}-{p['layer']:02d}{p['index']:+d}/{k:02d}",
+                }
+                if depth:
+                    (r0, r1), (c0, c1), back = DEEPER
+                    mm = np.full((720, 1280), 200.0)
+                    if k > 1:
+                        mm[r0:r1, c0:c1] += back
+                    frame["depth"] = name.replace("color", "depth")
+                    frame["infrared"] = name.replace("color", "infrared")
+                    Image.fromarray((mm * 10).astype(np.uint16)).save(wrist / frame["depth"])
+                    Image.fromarray(np.full((720, 1280, 3), 150, np.uint8)).save(
+                        wrist / frame["infrared"]
+                    )
+                frames.append(frame)
     (folder / "tool/steps.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
     )
     with (wrist / "frames.csv").open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, ["captured", "color", "exposure_us", "tag"])
+        w = csv.DictWriter(f, ["captured", "color", "exposure_us", "tag", "depth", "infrared"])
         w.writeheader()
         w.writerows(frames)
     return folder
@@ -323,8 +346,9 @@ REAL = [
     reason="12-23 실물 판의 기록과 그것으로 만든 첫 데이터셋이 이 PC에 있을 때만 돈다",
 )
 def test_real_games_give_the_first_dataset_again(tmp_path: Path) -> None:
-    """12-23 실물 판 둘을 판 폴더에서 바로 쓰면, 손으로 뽑은 목록(real_drive.json)으로 만든 첫 데이터셋과 걸음·움직임·그림이 같다."""
-    done = vd.game_episodes(tmp_path / "set", REAL)
+    """12-23 실물 판 둘을 판 폴더에서 바로 쓰면, 손으로 뽑은 목록(real_drive.json)으로 만든 첫 데이터셋과 걸음·움직임·그림이 같다.
+    (깊이를 입힌 그림은 여기서 만들지 않는다: 117걸음에 30초 넘게 걸리고, 만드는 길은 아래 가짜 판의 시험이 본다.)"""
+    done = vd.game_episodes(tmp_path / "set", REAL, tint=False)
     assert (done["pushes"], done["steps"], done["left"]) == (6, 117, [])
     old = {(e.meta["game"], e.meta["tag"]): e for e in vd.read_dataset(OLD)}
     for e in vd.read_dataset(tmp_path / "set"):
@@ -334,6 +358,30 @@ def test_real_games_give_the_first_dataset_again(tmp_path: Path) -> None:
         assert e.meta["frames"] == o.meta["frames"] and e.task == o.task
         for t in (0, len(e) - 1):
             np.testing.assert_array_equal(e.image(t), o.image(t))
+
+
+def test_the_depth_picture_is_gathered_with_the_pushes_of_a_game(tmp_path: Path) -> None:
+    """판 폴더는 PC에서 지우므로, 깊이를 입힌 그림(tint)은 판의 밀기를 모을 때 같이 만든다. 장에 깊이와 왼쪽 눈의 그림이 있으면
+    걸음마다 한 장씩 쓰고, 없는 판(옛 기록)은 컬러 그림만 쓴다. 밀기의 첫 걸음과 견줘 뒤로 물러난 곳이 빨갛다."""
+    push = {"n": 1, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0, -1.0]}
+    seen = game(tmp_path / NAME, [push], depth=True)
+    blind = game(tmp_path / "2026-12-25_11-00-00_real-b", [push])
+    done = vd.game_episodes(tmp_path / "set", [seen, blind])
+    assert (done["pushes"], done["steps"], done["left"]) == (2, 6, [])
+    with_depth, without = vd.read_dataset(tmp_path / "set")
+    assert with_depth.meta["views"] == ["wrist", vd.TINT] and without.meta["views"] == ["wrist"]
+
+    def red(t: int) -> float:
+        # `DEEPER`의 자리가 그림(가로 280 ~ 1000을 512 x 512로)에서 차지하는 곳의 안쪽
+        spot = with_depth.image(t, vd.TINT)[85:130, 170:285].reshape(-1, 3).mean(axis=0)
+        return float(spot[0]) - float(spot[2])
+
+    assert with_depth.image(0, vd.TINT).shape == (vd.TINT_SIZE[1], vd.TINT_SIZE[0], 3)
+    assert abs(red(0)) < 3 and red(1) > 50 and red(2) > 50
+
+    plain = vd.game_episodes(tmp_path / "plain", [seen], tint=False)
+    assert plain["pushes"] == 1
+    assert vd.read_dataset(tmp_path / "plain")[0].meta["views"] == ["wrist"]
 
 
 def test_one_loop_needs_real_pictures_taught_with_the_value_net(
