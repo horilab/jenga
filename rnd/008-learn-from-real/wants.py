@@ -182,7 +182,7 @@ def pull_outside(
 
 
 def pull_twin(
-    straight: Sequence[str], d: dict[str, Any], jobs: int, reward: sn.Reward
+    straight: Sequence[str], d: dict[str, Any], jobs: int, reward: sn.Reward, ends: bool = False
 ) -> tuple[dict[str, Any], str]:
     """실물 당기기 걸음과 견줄 트윈의 걸음들과 그 이름. 옆에서 보지 않고 바로 문 판의 기록(straight의 폴더들, `straight.sh`)이 있으면
     그것을 실물 판 프로그램의 눈으로 읽은 것이고("straight"), 없으면 견줄 탑의 판(d) 그대로다 ("looked": 옆에서 보고 문 판을 트윈의
@@ -190,7 +190,7 @@ def pull_twin(
     folders = [f for f in straight if ef.part_files([f])]
     if not folders:
         return d, "looked"
-    return ef.dataset(folders, 1, jobs, reward, eyes="real"), "straight"
+    return ef.dataset(folders, 1, jobs, reward, eyes="real", ends=ends), "straight"
 
 
 def spread(policy: sn.QPolicy, x: NDArray[Any]) -> F:
@@ -323,17 +323,18 @@ def compute(
     book = json.loads(Path(real_file).read_text(encoding="utf-8"))
     rows: tuple[Rows, Rows, Rows] = (book["tries"], book.get("pulls", []), book.get("places", []))
     have = kinds(*rows)
-    items, real_meta = ef.real_items(real_file, 1, reward)
+    # 값 망이 배운 눈으로 읽는다 (끝면 층만 읽는 눈으로 배운 망이면 실물도 트윈도 그 눈의 줄을 쓴다)
+    policy = sn.QPolicy(Path(fit) / "q.npz")
+    items, real_meta = ef.real_items(real_file, 1, reward, policy.ends)
     # 트윈 밖인지는 밀기 걸음끼리 견준다: 시도에 붙은 당기기 걸음은 뺀다
     pushed = [i["a"] < PUSH_ACTIONS for i in items]
     real = np.concatenate([i["x"][k] for i, k in zip(items, pushed, strict=True)]).astype(
         np.float64
     )
-    d = ef.dataset([twin_dir], 1, jobs, reward)
+    d = ef.dataset([twin_dir], 1, jobs, reward, ends=policy.ends)
     pushing = d["a"] < PUSH_ACTIONS
     twin, group = d["x"][pushing].astype(np.float64), d["group"][pushing]
     out = outside(real[:, PUSH], twin[:, PUSH], group, rng)
-    policy = sn.QPolicy(Path(fit) / "q.npz")
     doubt = (float(np.median(spread(policy, real))), float(np.median(spread(policy, twin))))
     touched: dict[int, float] = {}
     for m in d["meta"]:
@@ -353,7 +354,7 @@ def compute(
             }
         )
         at += n
-    pulled, pulled_as = pull_twin(straight, d, jobs, reward)
+    pulled, pulled_as = pull_twin(straight, d, jobs, reward, policy.ends)
     apart = pull_outside(items, pulled, rng)
     if apart is not None:
         apart["twin"] = pulled_as

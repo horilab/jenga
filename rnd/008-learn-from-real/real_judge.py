@@ -143,9 +143,10 @@ def pull_part(
     return reads, actions, drag
 
 
-def push_read(row: Mapping[str, Any]) -> list[float]:
+def push_read(row: Mapping[str, Any], ends: bool = False) -> list[float]:
     """걸음 기록 한 줄(`tool/steps.jsonl`)을 값 망이 보는 읽기 한 줄로 (`senses.READ`). 잰 그대로다: `learned_judge`가 판 중에 넣는
-    것과 같다."""
+    것과 같다. ends면 위층 칸은 그 걸음의 블록마다 읽은 값(faces)에서 끝면이 보이는 층만으로 낸 믿을 읽기다 (`senses.seen_above`.
+    그 눈으로 배운 값 망이 보는 것이고, 읽을 것이 없으면 빈 칸이다)."""
     r = sn.READ.index
     read = [float("nan")] * len(sn.READ)
     read[r("phase")] = float(sn.PUSHING)
@@ -153,6 +154,8 @@ def push_read(row: Mapping[str, Any]) -> list[float]:
     for col in ("at", "flex", "block", "above", "beside", "below"):
         v = row.get(f"{col}_mm")
         read[r(col)] = float("nan") if v is None else float(v)
+    if ends:
+        read[r("above")] = sn.seen_above(row.get("faces"), int(row["layer"]))
     return read
 
 
@@ -165,7 +168,7 @@ def told(policy: sn.QPolicy, part: Sequence[Mapping[str, Any]]) -> list[int]:
     reads: list[list[float]] = []
     picks: list[int] = []
     for row in part:
-        reads.append(push_read(row))
+        reads.append(push_read({**row, "layer": layer}, ends_of(policy)))
         bits = mask_of(float(row["sent_mm"]), row.get("block_mm"))
         mask = np.array([bool(bits >> k & 1) for k in range(ACTIONS)])
         picks.append(policy.pick(sn.features(np.array(reads), layer, index), mask, rng))
@@ -182,7 +185,9 @@ def tries_of(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """실물 판 하나의 밀기들을 값 망이 배우는 꼴의 시도로 바꾼다 (바꾼 시도들, 뺀 밀기와 그 까닭).
 
-    - 걸음마다의 읽기는 `learned_judge`가 판 중에 값 망에 넣는 것과 같다 (잰 그대로).
+    - 걸음마다의 읽기는 `learned_judge`가 판 중에 값 망에 넣는 것과 같다 (잰 그대로). 줄이 둘이다: `reads`는 판의 눈이 낸
+      위층 값(위층 모두에서 가장 큰 것) 그대로이고, `reads_ends`는 위층을 끝면이 보이는 층만으로 읽은 것이다 (`push_read`의 ends.
+      당기기 줄은 저마다 제 밀기 끝의 값에서 이어 간다). 값 망은 배운 눈의 줄을 쓴다 (`extract_fit.py fit --ends`).
     - 손짓: 다음 걸음의 폭이 1 mm 밀기나 4 mm 밀기이고, 마지막은 실물의 판정이다 (끝까지 밀림 → 물기, 끌림 → 그만두기).
     - 끝: 그만두기는 "left". 물기는 그 블록이 빼낸 목록에 있으면 "out", fell(층, 자리)에 적어 주면 "fell", 둘 다 아니면 "let-go"다.
       당기다가 탑이 무너진 것은 판 기록에 없어 사람이 적어 준다 (기록의 fell은 탑 위에 놓았다가 떨어진 블록이다).
@@ -232,9 +237,10 @@ def tries_of(
         if verdict not in ("out", "dragged", "tapped") and not toppled:
             skipped.append(f"{game.name} {name}: {verdict}")
             continue
-        reads, actions, masks = [], [], []
+        reads, seen, actions, masks = [], [], [], []
         for i, row in enumerate(part):
             reads.append(push_read(row))
+            seen.append(push_read({**row, "layer": layer}, ends=True))
             if i + 1 < len(part):
                 wide = part[i + 1]["sent_mm"] - row["sent_mm"] >= STEP_SPLIT_MM
                 act = PUSH4 if wide else PUSH1
@@ -244,7 +250,7 @@ def tries_of(
             masks.append(mask_of(float(row["sent_mm"]), row.get("block_mm")) | 1 << act)
         if toppled:
             end = "fell"
-            reads, actions, masks = reads[:-1], actions[:-1], masks[:-1]
+            reads, seen, actions, masks = reads[:-1], seen[:-1], actions[:-1], masks[:-1]
         elif verdict in ("dragged", "tapped"):
             end = "left"
         elif cut:
@@ -276,6 +282,7 @@ def tries_of(
             else:
                 acts.append(PULL)  # 걸음이 하나도 안 남았다: 문 자리에서 당긴 것이 끝이다
             taken = [*acts, *([] if end != "cut" else [PULL])][: len(more)]
+            seen += pull_part(last, seen)[0][: len(more)]
             reads += more
             actions += acts
             masks += [
@@ -302,6 +309,7 @@ def tries_of(
                 "over_mm": round(over, 2),
                 "placed": name in result.get("placed", []),
                 "reads": reads,
+                "reads_ends": seen,
                 "actions": actions,
                 "masks": masks,
                 **({} if pull is None else {"pull": pull}),
@@ -335,8 +343,9 @@ def tries(o: argparse.Namespace) -> None:
     )
 
 
-def row_of(sent: float, st: Any) -> list[float]:
-    """판 프로그램의 걸음 하나(`tower_feel.PushStep`)를 값 망이 보는 읽기 한 줄로 (`senses.READ`)."""
+def row_of(sent: float, st: Any, ends: bool = False, layer: int = 0) -> list[float]:
+    """판 프로그램의 걸음 하나(`tower_feel.PushStep`)를 값 망이 보는 읽기 한 줄로 (`senses.READ`). ends면 위층 칸은 그 걸음의
+    블록마다 읽은 값(`PushStep.faces`)에서 끝면이 보이는 층(layer층 위)만으로 낸 믿을 읽기다 (`push_read`와 같다)."""
     r = sn.READ.index
     row = [float("nan")] * len(sn.READ)
     row[r("phase")] = float(sn.PUSHING)
@@ -350,13 +359,35 @@ def row_of(sent: float, st: Any) -> list[float]:
         ("below", st.below_mm),
     ):
         row[r(name)] = float("nan") if value is None else float(value)
+    if ends:
+        row[r("above")] = sn.seen_above(getattr(st, "faces", None), layer)
     return row
+
+
+def ends_of(policy: Any) -> bool:
+    """그 값 망이 위층을 끝면이 보이는 층만으로 읽게 배웠는가 (`senses.QPolicy.ends`. 그 표시가 없는 것은 판의 눈이다)."""
+    return bool(getattr(policy, "ends", False))
+
+
+def faces_of(tf: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+    """걸음 기록 한 줄에서 `tower_feel.PushStep`에 줄 블록마다의 읽기 (그 칸이 없는 앞 판 프로그램이면 빈 것)."""
+    return {"faces": row.get("faces")} if "faces" in tf.PushStep.__dataclass_fields__ else {}
+
+
+def eyes_fit(tf: Any, policy: sn.QPolicy) -> None:
+    """끝면 층만 읽는 눈으로 배운 값 망은, 판 프로그램이 걸음마다 블록별 읽기를 실어 줘야 쓸 수 있다 (`PushStep.faces`). 없는 판
+    프로그램에 물리면 위층 칸이 늘 비어 조용히 틀린 판단을 하므로, 판정을 만들 때 멈춘다."""
+    if ends_of(policy) and "faces" not in getattr(tf.PushStep, "__dataclass_fields__", {}):
+        raise ValueError(
+            "이 값 망은 위층을 끝면이 보이는 층만으로 읽게 배웠다: 판 프로그램의 걸음(PushStep)에 블록마다 읽은 값(faces)이 없다"
+        )
 
 
 def tap_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) -> Any:
     """톡 쳐 보기의 판단: 닿은 뒤 두 걸음만 1 mm씩 밀고 "tapped"로 그친다 (`senses.tapped`). 그친 자리의 읽기에서 값 망이 "더 밀어
     갈 때"(두 밀기 손짓 가운데 큰 값)와 "그만둘 때"에 매긴 값을 `value`와 `stop_value`에 둔다. 위험과 눈의 판정(`SAFETY`)은
     규칙 그대로 먼저이고, 그때는 값이 없다."""
+    eyes_fit(tf, policy)
 
     class TapJudge(tf.Judge):
         def __init__(self) -> None:
@@ -375,7 +406,7 @@ def tap_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) 
 
         def add(self, st: Any) -> str:
             rule = super().add(st)
-            self.reads.append(row_of(self.sent, st))
+            self.reads.append(row_of(self.sent, st, ends_of(policy), layer))
             if rule in SAFETY:
                 self.picks.append(-1)
                 self.sure = True  # 톡은 여기서 접는다: 곁에 더 밀지 묻지 않는다
@@ -394,6 +425,7 @@ def tap_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) 
 
 def learned_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: int) -> Any:
     """`tower_feel`(갈래 007의 모듈)의 `Judge`를 이어, 판정을 배운 값 망에서 내는 것을 만든다."""
+    eyes_fit(tf, policy)
 
     class LearnedJudge(tf.Judge):
         def __init__(self) -> None:
@@ -412,7 +444,7 @@ def learned_judge(tf: Any, policy: sn.QPolicy, limits: Any, layer: int, index: i
 
         def add(self, st: Any) -> str:
             rule = super().add(st)
-            self.reads.append(row_of(self.sent, st))
+            self.reads.append(row_of(self.sent, st, ends_of(policy), layer))
             if rule in SAFETY:
                 self.picks.append(-1)
                 return str(rule)
@@ -462,6 +494,7 @@ def replay(o: argparse.Namespace) -> None:
                     },
                     base_mm=row["base_mm"],
                     below_mm=row["below_mm"],
+                    **faces_of(tf, row),
                 )
                 verdict = judge.add(st)
                 if verdict != "go":
@@ -530,6 +563,7 @@ def taps(o: argparse.Namespace) -> None:
                     },
                     base_mm=row["base_mm"],
                     below_mm=row["below_mm"],
+                    **faces_of(tf, row),
                 )
                 verdict = judge.add(st)
                 if verdict != "go":
@@ -580,7 +614,8 @@ def pull_views(policy: Any, t: dict[str, Any]) -> list[dict[str, Any]]:
     자리마다 당긴 양(`at_mm`), 실물이 한 손짓(`did`. 끝을 모르는 당기기의 마지막 자리는 None), 값 망이 골랐을 손짓(`best`), 고를 수
     있는 손짓마다의 값(`values`)이다. 고를 수 있는 손짓은 트윈의 것이다 (`pull_mask`): 실물이 한 손짓을 더하지 않는다."""
     r = sn.READ.index
-    reads = np.array(t["reads"], dtype=np.float64)
+    # 끝면 층만 읽는 눈으로 배운 값 망에는 그 눈으로 읽은 줄을 넣는다 (`tries_of`)
+    reads = np.array(t["reads_ends" if ends_of(policy) else "reads"], dtype=np.float64)
     seen: list[dict[str, Any]] = []
     for i in np.flatnonzero(reads[:, r("phase")] == sn.PULLING):
         q = policy.values(sn.features(reads[: i + 1], t["layer"], t["index"])).mean(axis=0)

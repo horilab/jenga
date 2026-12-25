@@ -776,6 +776,10 @@ def write(o: argparse.Namespace) -> None:
                     seen[t - a, sn.READ.index("above")] += gone[t][0]
                     seen[t - a, sn.READ.index("beside")] += gone[t][1]
             if teacher is not None:
+                if teacher.ends != bool(m.get("ends", False)):
+                    raise ValueError(
+                        "교사 값 망이 배운 눈과 이 기록을 읽은 눈이 다르다 (위층 칸의 뜻이 다르다): 같은 눈으로 둔 기록에만 답을 붙인다"
+                    )
                 told = []
                 for t in push:
                     bits = int(rows[t, c("mask")])

@@ -13,6 +13,10 @@
 
 읽기의 잡음은 기록의 참값에 여기서 새로 섞는다 (시도마다 `--draws`번): 같은 판을 다르게 읽은 것들이 된다.
 
+`--ends`면 위층이 간 양을 끝면이 보이는 층만으로 읽은 값으로 배운다 (`senses.Ends`): 트윈의 시도는 기록의 블록 자세에서 그 눈으로
+다시 읽고, 실물 시도는 걸음 기록의 블록마다 읽은 값에서 같은 셈으로 낸 줄(`reads_ends`)을 쓴다. 값 망 파일에 그 눈으로 배웠다고
+적혀(`ends`), 쓰는 쪽(트윈의 견줌과 실물 판 프로그램)이 같은 읽기를 넣는다.
+
     python extract_fit.py fit <기록 폴더>... --out <폴더> [--how mc|fqi]
     python extract_fit.py real <npz> <길 파일>      # 12-23 실물 밀기 여섯의 걸음 기록에 대 본다
 """
@@ -71,9 +75,38 @@ def read_parts(folders: list[str]) -> tuple[list[F], list[dict[str, Any]], tuple
     return rows, meta, cols
 
 
-def one(job: tuple[F, dict[str, Any], tuple[str, ...], int, int, sn.Reward]) -> dict[str, Any]:
-    """시도 하나에서 걸음들을 뽑는다: 읽기를 draws번 새로 뽑아 칸을 만든다."""
-    rows, meta, cols, draws, seed, reward = job
+def read_seen(folders: list[str]) -> list[F]:
+    """폴더들의 조각에서 시도마다, 걸음마다 블록이 미는 쪽으로 간 양 (걸음, 블록) [mm]. 탑에 없는 블록은 nan이다.
+
+    끝면 층만 읽는 눈(`senses.Ends`)에 줄 참값이다. 블록 자세(돌림판을 돌린 뒤에도 처음 틀로 되돌려 적혀 있다)를 첫 줄(손대기
+    전)에 견줘 낸다. 차례는 `read_parts`와 같다."""
+    out: list[F] = []
+    for p in part_files(folders):
+        with np.load(p) as z:
+            if "poses" not in z:
+                raise ValueError(
+                    f"{p}에 블록 자세가 없다: 끝면 층만 읽는 눈으로는 이 기록을 못 읽는다"
+                )
+            poses, first = z["poses"], z["first"]
+            meta = json.loads(str(z["meta"]))
+        for i, m in enumerate(meta):
+            part = poses[first[i] : first[i + 1]].astype(np.float64)
+            if not len(part):
+                out.append(np.zeros((0, len(sn.ORDER))))
+                continue
+            gone = (part[:, :, :3] - part[:1, :, :3]) @ np.array(m["u"], dtype=np.float64) * 1e3
+            gone[np.abs(part[:, :, 3:]).sum(axis=2) == 0.0] = np.nan
+            out.append(gone)
+    return out
+
+
+def one(job: tuple[Any, ...]) -> dict[str, Any]:
+    """시도 하나에서 걸음들을 뽑는다: 읽기를 draws번 새로 뽑아 칸을 만든다.
+
+    job은 (참값 줄들, 적어 둔 것, 칸 이름, draws, 씨앗, 점수)이고, 일곱째로 블록마다 간 양(`read_seen`)을 주면 위층을 끝면이 보이는
+    층만으로 읽는다 (`senses.Ends`. 다른 칸의 읽기는 한 숫자도 달라지지 않는다)."""
+    rows, meta, cols, draws, seed, reward, *more = job
+    gone: F | None = more[0] if more else None
     c = cols.index
     steps = len(rows) - 1
     acts = rows[1:, c("action")].astype(np.int64)
@@ -84,9 +117,14 @@ def one(job: tuple[F, dict[str, Any], tuple[str, ...], int, int, sn.Reward]) -> 
     g = np.cumsum(r[::-1])[::-1]
     xs, nxt = [], []
     for d in range(draws):
+        ends = None
+        if gone is not None:
+            ends = sn.Ends(
+                np.random.default_rng([seed, d, 1]), sn.ORDER, ~np.isnan(gone[0]), meta["layer"]
+            )
         reads = sn.Senses(
-            np.random.default_rng([seed, d]), eyes=meta.get("read_eyes", "twin")
-        ).read(rows, cols)
+            np.random.default_rng([seed, d]), eyes=meta.get("read_eyes", "twin"), ends=ends
+        ).read(rows, cols, gone)
         f = np.stack(
             [sn.features(reads[: t + 1], meta["layer"], meta["place"]) for t in range(steps + 1)]
         )
@@ -108,19 +146,24 @@ def one(job: tuple[F, dict[str, Any], tuple[str, ...], int, int, sn.Reward]) -> 
 
 
 def real_items(
-    path: str, times: int, reward: sn.Reward
+    path: str, times: int, reward: sn.Reward, ends: bool = False
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """실물 밀기(`real_judge.py tries`가 쓴 파일)를 걸음 묶음으로 (묶음들, 적어 둔 것들).
 
     읽기는 실물에서 잰 그대로 쓰고 새로 뽑지 않는다: times번 되풀이해 무게만 준다 (트윈의 시도는 읽기를 draws번 새로 뽑는다).
     끝 점수는 실물의 끝에서 온다. 물기에서 자른 시도("cut": 손짓이 읽기보다 하나 적다)는 끝이 없다: 끝 점수를 모르는 걸음이라
     (known이 False) 끝 점수에 맞추는 첫 단계에서는 빼고, 다음 걸음의 값을 이어 받는 단계에서만 쓴다.
-    씨앗은 음수로 적는다: 떼어 두는 탑에 들지 않고 늘 배우는 쪽에 든다."""
+    씨앗은 음수로 적는다: 떼어 두는 탑에 들지 않고 늘 배우는 쪽에 든다.
+    ends면 위층을 끝면이 보이는 층만으로 읽은 줄(`reads_ends`)을 쓴다: 없는 파일(앞서 만든 것)이면 다시 만들라고 멈춘다."""
     book = json.loads(Path(path).read_text(encoding="utf-8"))["tries"]
     items: list[dict[str, Any]] = []
     meta: list[dict[str, Any]] = []
     for i, p in enumerate(book):
-        reads = np.array(p["reads"], dtype=np.float64)
+        if ends and "reads_ends" not in p:
+            raise ValueError(
+                f"{path}에 끝면 층만 읽은 줄(reads_ends)이 없다: real_judge.py tries(판 뒤에는 cycle.py after)로 다시 만든다"
+            )
+        reads = np.array(p["reads_ends" if ends else "reads"], dtype=np.float64)
         f = np.stack(
             [sn.features(reads[: t + 1], p["layer"], p["index"]) for t in range(len(reads))]
         )
@@ -170,20 +213,26 @@ def dataset(
     real: str = "",
     times: int = 0,
     eyes: str = "twin",
+    ends: bool = False,
 ) -> dict[str, Any]:
     """eyes가 "real"이면 옆에서 보지 않고 바로 문 시도(실물 판 프로그램의 차례, 적어 둔 것의 `straight`)의 당기기 단계를 실물 판
     프로그램의 눈으로 읽는다 (`senses.Senses`): 실물 당기기 걸음(`real_judge.pull_part`)과 같은 짜임의 칸이 된다. 옆에서 본
-    시도는 그대로 읽는다 (그 걸음은 트윈에만 있다)."""
+    시도는 그대로 읽는다 (그 걸음은 트윈에만 있다).
+
+    ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서."""
     rows, meta, cols = read_parts(folders)
     keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
     if eyes == "real":
         meta = [{**m, "read_eyes": "real"} if m.get("straight") else m for m in meta]
-    work = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
+    work: list[tuple[Any, ...]] = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
+    if ends:
+        seen = read_seen(folders)
+        work = [(*job, seen[i]) for job, i in zip(work, keep, strict=True)]
     with ProcessPoolExecutor(jobs) as pool:
         got = list(pool.map(one, work, chunksize=64))
     kept = [meta[i] for i in keep]
     if real:
-        items, more = real_items(real, times, reward)
+        items, more = real_items(real, times, reward, ends)
         got += items
         kept += more
     sizes = [len(g["a"]) for g in got]
@@ -471,7 +520,7 @@ def fit(o: argparse.Namespace) -> None:
         import hashlib
 
         digest = hashlib.sha256(digest.encode() + Path(o.real).read_bytes()).hexdigest()
-    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes)
+    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes, o.ends)
     meta = d["meta"]
     n_try = len(meta)
     ends: dict[str, int] = {}
@@ -572,6 +621,7 @@ def fit(o: argparse.Namespace) -> None:
         "mean": mean,
         "scale": scale,
         "clip": sn.CLIP,
+        "ends": bool(o.ends),
     }
     for k, given in enumerate(layers):
         for i, (w, b) in enumerate(given):
@@ -608,6 +658,7 @@ def fit(o: argparse.Namespace) -> None:
         "real_learned_tries": sum(1 for m in meta if m.get("who") == "real-q"),
         "straight_tries": sum(1 for m in meta if m.get("straight")),
         "real_eyes_tries": sum(1 for m in meta if m.get("read_eyes") == "real"),
+        "end_eyes": bool(o.ends),
         "data": o.data,
         "tries": n_try,
         "steps": len(d["a"]) // o.draws,
@@ -639,6 +690,9 @@ def real(o: argparse.Namespace) -> None:
         steps = p["steps"]
         reads = np.zeros((len(steps), len(sn.READ)))
         for i, s in enumerate(steps):
+            if policy.ends:
+                # 끝면 층만 읽는 눈으로 배운 값 망: 걸음 기록의 블록마다 읽은 값에서 같은 셈으로 낸다
+                s = {**s, "above_mm": sn.seen_above(s.get("faces"), p["layer"])}
             for key, col in (
                 ("sent_mm", "sent"),
                 ("at_mm", "at"),
@@ -744,6 +798,11 @@ def main() -> None:
     )
     f.add_argument(
         "--real-times", type=int, default=40, help="실물 시도 하나를 이만큼 되풀이해 넣는다 (무게)"
+    )
+    f.add_argument(
+        "--ends",
+        action="store_true",
+        help="위층이 간 양을 끝면이 보이는 층만으로 읽은 값으로 배운다 (senses.Ends): 쓰는 쪽도 같은 읽기를 넣는다",
     )
     r = sub.add_parser("real")
     r.add_argument("policy")

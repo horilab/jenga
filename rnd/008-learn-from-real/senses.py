@@ -9,12 +9,13 @@
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Any
 
+import eye_layers
 import numpy as np
 from numpy.typing import NDArray
 
@@ -91,6 +92,23 @@ class Noise:
     읽어 본 적이 없어 아직 넣지 않았다. 다음 실물 판의 `tool/pulls.jsonl`로 잰다)"""
     pull_lost: float = 0.0
     """그 눈으로 본 걸음의 장이 안 읽히는 몫 (확인 필요: 위와 같다)"""
+    end: float = 0.2
+    """끝면이 보이는 위층의 블록 하나를 읽는 걸음마다의 잡음 (`Ends`). 12-23 실물 밀기 여섯의 가만한 끝면 블록에서 밀기 안의
+    흔들림이 0.20(아래층, 853 읽기), 0.19(안 끌린 위층, 166 읽기)였다"""
+    end_bias: float = 0.2
+    """그 블록마다 시도 내내 같은 치우침: 같은 블록들의 밀기 안 평균이 표준편차 0.20, 0.16으로 흩어졌다"""
+    end_wrong: float = 0.04
+    """블록이 통째로 틀리게 읽히는 몫: 위쪽 끝면 블록 23개(블록·밀기) 가운데 하나가 -21 mm로 읽혔다 (11층 밀기의 13층).
+    확인 필요: 한 번 본 것이다"""
+    end_wrong_mm: tuple[float, float] = (8.0, 25.0)
+    end_wrong_step: float = 3.0
+    """틀리게 읽힌 블록이 벗어난 크기의 범위(부호는 반반)와 걸음마다의 흔들림 (그 블록은 -22.7 ~ -8.3 mm, 표준편차 3.1이었다)"""
+    end_dim: float = 0.17
+    """밀다가 읽기가 끊기는 블록의 몫: 그 23개 가운데 넷이 어느 걸음부터 안 읽혔다 (셋은 위층이 끌려간 7층 밀기에서).
+    확인 필요: 끌려가서 끊긴 것인지 가려서 끊긴 것인지 모른다"""
+    end_dim_from: tuple[int, int] = (3, 21)
+    end_dim_lost: float = 0.8
+    """끊기기 시작하는 걸음의 범위와, 그 뒤 걸음이 안 읽히는 몫 (실물: 5걸음째부터 10걸음 가운데 8, 12걸음째부터 3걸음 모두)"""
 
 
 CLEAR_RUN_MM = 6.5
@@ -115,14 +133,99 @@ def _along(src: Sequence[float], first: int, steps: int) -> F:
     return a[np.where(j < len(a), j, span - j)]
 
 
+ORDER: list[tuple[int, int]] = [(layer, i) for layer in range(1, 14) for i in (-1, 0, 1)]
+"""탑의 블록 자리 (층, 자리)의 차례: 빼기 환경의 기록이 블록 자세를 이 차례로 적는다 (`extract.ORDER`가 이것이다)"""
+
+
+class Ends:
+    """끝면이 보이는 위층의 블록들을 읽는 눈 (시도 하나 동안): 위층이 간 양을 실물 판의 믿을 읽기와 같은 셈으로 낸다.
+
+    손목 카메라는 미는 쪽으로 보고, 무늬가 있어야 깊이를 읽는다. 미는 층과 홀짝이 같은 위층은 블록의 끝면(줄무늬)이 보여 블록마다
+    간 양이 ±0.5 mm 안으로 읽히고, 다른 층은 긴 옆면(민무늬)이 층을 가려 -9 ~ +7 mm로 튄다 (12-23 실물 밀기 여섯). 판의 눈이
+    내던 위층 값(위층 모두에서 가장 큰 것)은 그 튐이 섞여 값 망이 쓰지 못했다 (log 12-25 밤: 위층 읽기에 +20 mm를 줘도 그대로
+    밀었다). 여기서는 끝면 층의 블록마다 참값에 실물만큼의 틀림을 넣고, 판 기록을 읽는 것과 같은 함수(`eye_layers.above`)로
+    층들을 합친다: 서로 맞게 읽힌 블록이 둘 넘는 끝면 위층 가운데 가장 많이 간 층의 값이다. 끝면 위층이 없거나(13층 탑의
+    12층 밀기) 그런 층이 없으면 못 읽는다 (nan).
+
+    order는 블록의 차례(`extract.ORDER`), there는 그 차례로 탑에 있는 블록, layer는 미는 층이다."""
+
+    def __init__(
+        self,
+        rng: np.random.Generator,
+        order: Sequence[tuple[int, int]],
+        there: Sequence[bool],
+        layer: int,
+        noise: Noise = Noise(),
+    ) -> None:
+        self.rng, self.noise, self.layer = rng, noise, layer
+        on = np.asarray(there, dtype=np.bool_)
+        self.below = [j for j, (k, _) in enumerate(order) if on[j] and k < layer]
+        """미는 층보다 아래층의 블록들: 판의 눈은 팔 셈의 틀림을 빼려고 이 블록들의 가운데 값에 견준다 (갈래 007
+        `tower_feel.advances`)"""
+        self.at = [
+            j for j, (k, _) in enumerate(order) if on[j] and k > layer and (k - layer) % 2 == 0
+        ]
+        self.names = [f"{order[j][0]}/{order[j][1]:+d}" for j in self.at]
+        n = len(self.at)
+        self.bias = rng.normal(0.0, noise.end_bias, n)
+        wrong = rng.random(n) < noise.end_wrong
+        self.off = np.where(
+            wrong, rng.choice((-1.0, 1.0), n) * rng.uniform(*noise.end_wrong_mm, n), 0.0
+        )
+        self.shake = np.where(wrong, noise.end_wrong_step, noise.end)
+        dim = rng.random(n) < noise.end_dim
+        self.dim_from = np.where(dim, rng.integers(*noise.end_dim_from, n), np.iinfo(np.int64).max)
+        """블록마다 읽기가 끊기기 시작하는 걸음 (안 끊기는 블록은 끝없이 뒤다)"""
+        self.seen = 0
+        """지금까지 읽은 걸음 수: 걸음을 하나씩 읽어도 끊기는 걸음이 이어진다"""
+
+    def read(self, gone: F) -> F:
+        """블록마다 미는 쪽으로 간 양의 참값 (걸음, 블록) [mm, 없는 블록은 nan] → 걸음마다 읽은 위층의 간 양 (걸음,)."""
+        a = np.atleast_2d(np.asarray(gone, dtype=np.float64))
+        steps, n = len(a), len(self.at)
+        out = np.full(steps, np.nan)
+        if not n:
+            return out
+        base = np.median(a[:, self.below], axis=1) if self.below else np.zeros(steps)
+        read = a[:, self.at] - base[:, None] + self.bias + self.off
+        read += self.rng.normal(0.0, 1.0, (steps, n)) * self.shake
+        k = self.seen + np.arange(steps)[:, None]
+        lost = (k >= self.dim_from) & (self.rng.random((steps, n)) < self.noise.end_dim_lost)
+        self.seen += steps
+        for t in range(steps):
+            faces = {
+                name: None if lost[t, j] else float(read[t, j]) for j, name in enumerate(self.names)
+            }
+            out[t] = eye_layers.above(faces, self.layer, "end", eye_layers.AGREE_MM)
+        return out
+
+
+def seen_above(faces: Mapping[Any, float | None] | None, layer: int) -> float:
+    """블록마다 읽은 간 양에서, 미는 층(layer) 위의 끝면이 보이는 층만으로 낸 믿을 읽기 [mm]. 읽을 것이 없으면 nan.
+
+    faces는 판 프로그램이 걸음마다 읽은 것이다 (걸음 기록 `tool/steps.jsonl`의 faces나 `tower_feel.Advances.mm`: 이름은 "층/자리"나
+    (층, 자리)). 트윈의 `Ends.read`와 같은 셈이다 (`eye_layers.above`): 서로 맞는 블록이 둘 넘게 읽힌 층만 쓴다."""
+    if not faces:
+        return float("nan")
+    named = {k if isinstance(k, str) else f"{k[0]}/{k[1]:+d}": v for k, v in faces.items()}
+    return float(eye_layers.above(named, layer, "end", eye_layers.AGREE_MM))
+
+
 class Senses:
     """시도 하나 동안의 읽기. 시도마다 한 번 뽑는 치우침(카메라가 처음 본 자리의 틀림)과 걸음마다의 잡음을 섞는다."""
 
     def __init__(
-        self, rng: np.random.Generator, noise: Noise = Noise(), eyes: str = "twin"
+        self,
+        rng: np.random.Generator,
+        noise: Noise = Noise(),
+        eyes: str = "twin",
+        ends: Ends | None = None,
     ) -> None:
         self.rng, self.noise = rng, noise
         self.eyes = eyes
+        self.ends = ends
+        """위층이 간 양을 끝면이 보이는 층만으로 읽는 눈. 없으면 판의 눈이 내던 값(위층 모두에서 가장 큰 것)의 틀림으로 읽는다.
+        이 눈으로 읽을 때는 `read`에 블록마다의 간 양을 같이 준다. 제 난수를 따로 가져 다른 읽기의 난수 차례를 건드리지 않는다"""
         """당기기 단계를 읽는 눈: "twin"은 밀기와 같이 값을 그대로 읽고, "real"은 실물 판 프로그램처럼 걸음마다 따라온 양만
         읽는다 (`_as_real`)"""
         self.own = rng.spawn(1)[0] if eyes == "real" else rng
@@ -155,8 +258,11 @@ class Senses:
         self.seen, self.seen_on = 0, 0
         """지금까지 읽은 걸음 수와 그 가운데 닿아 있던 걸음 수: 걸음을 하나씩 읽을 때 토막의 다음 자리로 간다"""
 
-    def read(self, rows: F, cols: Sequence[str]) -> F:
-        """참값의 줄들 (걸음, 칸) → 읽기 (걸음, len(READ)). cols는 참값 칸의 이름이다 (`extract.COLS`)."""
+    def read(self, rows: F, cols: Sequence[str], gone: F | None = None) -> F:
+        """참값의 줄들 (걸음, 칸) → 읽기 (걸음, len(READ)). cols는 참값 칸의 이름이다 (`extract.COLS`). gone은 그 걸음들에서 블록마다
+        미는 쪽으로 간 양 (걸음, 블록)이고, 끝면 층만 읽는 눈(`ends`)이 있을 때만 쓴다."""
+        if self.ends is not None and gone is None:
+            raise ValueError("끝면 층만 읽는 눈에는 블록마다의 간 양이 있어야 한다")
         a = np.atleast_2d(np.asarray(rows, dtype=np.float64))
         c, n, rng, steps = list(cols).index, self.noise, self.rng, len(a)
         pull = a[:, c("phase")] == PULLING
@@ -196,6 +302,9 @@ class Senses:
                 src, first, scale = self.real[key]
                 out[:, r(key)] = a[:, c(key)] + _along(src, first + self.seen, steps) * scale
         self.seen += steps
+        if self.ends is not None:
+            # 위의 위층 읽기(식이든 실물 토막이든 판의 눈이 내던 값의 틀림이다)를 끝면 층만 읽은 값으로 바꾼다
+            out[:, r("above")] = self.ends.read(np.asarray(gone))
         look = a[:, c("phase")] == LOOKING
         if look.any():
             # 옆에서 본 걸음: 도구는 물러나 있고, 간 양들은 가로 자리로 읽어 치우침과 튀는 값이 없다
@@ -395,6 +504,8 @@ class QPolicy:
         self.b = [[z[f"b{k}_{i}"] for i in range(self.layers)] for k in range(self.nets)]
         self.mean, self.scale = z["mean"], z["scale"]
         self.clip = float(z["clip"]) if "clip" in z else np.inf
+        self.ends = bool(z["ends"]) if "ends" in z else False
+        """위층 칸을 끝면이 보이는 층만의 읽기로 배웠는가 (`Ends`, `extract_fit.py fit --ends`): 쓰는 쪽이 같은 읽기를 넣어야 한다"""
         self.eps, self.doubt = eps, doubt
 
     def values(self, x: NDArray[np.float32]) -> F:

@@ -525,6 +525,7 @@ class Old:
     def __call__(self, at: ToolAttempt, rng: np.random.Generator) -> int:
         if at.phase == CHOOSING:
             return TAKE[self.name]
+        ex.same_eyes(self.policy, at)
         reads = np.array(at.reads)[1:]
         reads[:, sn.READ.index("flex")] *= min(1.0, TOOLS[at.tool].ratio)
         x = sn.features(reads, at.layer, at.slot[1])

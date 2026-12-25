@@ -46,7 +46,7 @@ from numpy.typing import NDArray
 from tower_world import F, Slot
 
 HERE = Path(__file__).parent
-ORDER: list[Slot] = [(layer, i) for layer in range(1, 14) for i in (-1, 0, 1)]
+ORDER: list[Slot] = sn.ORDER
 """자세를 적는 차례 (39칸). 치운 블록의 칸은 0이다"""
 
 PUSH1, PUSH4, GRIP, LEAVE, PULL, PULL_DOWN, PULL_UP, PULL_FAR, RELEASE = range(9)
@@ -306,7 +306,16 @@ class Attempt:
         self.block_down, self.unstable = False, False
         self.done, self.result = False, ""
         self.rows: list[list[float]] = []
-        self.senses = sn.Senses(np.random.default_rng(int(rng.integers(2**62))), eyes=_EYES[0])
+        seed = int(rng.integers(2**62))
+        self.senses = sn.Senses(
+            np.random.default_rng(seed),
+            eyes=_EYES[0],
+            ends=sn.Ends(
+                np.random.default_rng([seed, 1]), ORDER, [s in t.poses for s in ORDER], self.layer
+            )
+            if _ENDS[0]
+            else None,
+        )
         self.reads: list[F] = []
         """걸음마다 로봇이 읽은 숫자 (`senses.READ`): 참값에 실물만큼의 잡음을 섞은 것이다"""
         self.poses: list[NDArray[np.float32]] = []
@@ -609,7 +618,11 @@ class Attempt:
         self.rows[-1][COLS.index("mask")] = float(
             sum(1 << i for i, ok in enumerate(self.mask()) if ok)
         )
-        self.reads.append(self.senses.read(np.asarray(self.rows[-1]), COLS)[0])
+        seen = None
+        if self.senses.ends is not None:
+            # 끝면 층만 읽는 눈에는 블록마다 간 양을 준다 (얼려 둔 아래층은 0, 탑에 없는 블록은 nan)
+            seen = np.array([[gone.get(b, 0.0) if b in self.t.poses else np.nan for b in ORDER]])
+        self.reads.append(self.senses.read(np.asarray(self.rows[-1]), COLS, seen)[0])
         pose = np.zeros((len(ORDER), 7), np.float32)
         for i, s in enumerate(ORDER):
             if s in now:
@@ -669,6 +682,7 @@ class Attempt:
                 "turned_deg": round(self.turned, 2),
                 "straight": not self.look_first,
                 "eyes": self.senses.eyes,
+                "ends": self.senses.ends is not None,
             },
         }
 
@@ -811,8 +825,16 @@ class Learned:
         self.policy = sn.QPolicy(path, eps, doubt)
 
     def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        same_eyes(self.policy, at)
         x = sn.features(np.asarray(at.reads), at.layer, at.slot[1])
         return self.policy.pick(x, at.mask(), rng)
+
+
+def same_eyes(policy: sn.QPolicy, at: Attempt) -> None:
+    """값 망이 배운 눈과 이 시도의 눈이 같은가: 위층 칸의 뜻이 달라, 다르면 견줌이 뜻을 잃는다 (`run --ends`)."""
+    if policy.ends != (at.senses.ends is not None):
+        want = "끝면 층만 읽는 눈(run --ends)" if policy.ends else "판의 눈(--ends 없이)"
+        raise ValueError(f"이 값 망은 위층을 {want}으로 배웠다: 시도의 눈이 다르다")
 
 
 class Parts:
@@ -933,6 +955,7 @@ class Taps:
 
     def worth(self, at: "Attempt") -> tuple[float, float]:
         """(더 밀어 갈 때의 값, 그만둘 때의 값): 망들이 손짓마다 매긴 값의 평균에서, 두 밀기 손짓 가운데 큰 것과 LEAVE."""
+        same_eyes(self.policy, at)
         q = self.policy.values(sn.features(np.asarray(at.reads), at.layer, at.slot[1])).mean(axis=0)
         return float(max(q[PUSH1], q[PUSH4])), float(q[LEAVE])
 
@@ -1048,15 +1071,38 @@ _LOOK = [True]
 """시도가 물기 전에 옆에서 보는가 (일꾼마다 `_init`이 정한다)"""
 _EYES = ["twin"]
 """당기기 단계를 읽는 눈 (`senses.Senses`의 eyes. 일꾼마다 `_init`이 정한다)"""
+_ENDS = [False]
+"""위층이 간 양을 끝면이 보이는 층만으로 읽는가 (`senses.Ends`. 일꾼마다 `_init`이 정한다)"""
 
 
-def _init(look: bool = True, eyes: str = "twin") -> None:
+def _init(look: bool = True, eyes: str = "twin", ends: bool = False) -> None:
     _LOOK[0] = look
     _EYES[0] = eyes
+    _ENDS[0] = ends
     if sys.platform == "win32":
         # 낮은 우선순위: 다른 일(원격, 편집기)이 늘 먼저 CPU를 받는다
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)
     _TRACES.append(Traces.load())
+
+
+def net_ends(who: str) -> bool | None:
+    """고르는 쪽의 이름에 값 망이 들어 있으면, 그 망이 위층을 끝면이 보이는 층만으로 읽게 배웠는가 (값 망이 없는 이름이면 None)."""
+    kind, *rest = who.split("|")
+    at = {"q": 0, "parts": 0, "tap": 0, "vla": 1}.get(kind)
+    if at is None or len(rest) <= at:
+        return None
+    return sn.QPolicy(rest[at]).ends
+
+
+def eyes_for(who: str, ends: bool) -> bool:
+    """이 판들을 어느 눈으로 읽을까. 값 망이 고르는 판은 그 망이 배운 눈을 따른다: 견주는 스크립트가 눈을 따로 적지 않아도 어긋나지
+    않는다. 값 망이 없는 판(버릇, 규칙)은 준 대로다 (`run --ends`). 판의 눈으로 배운 값 망에 --ends를 주면 멈춘다."""
+    taught = net_ends(who)
+    if taught is None or taught == ends:
+        return ends
+    if ends:
+        raise ValueError("이 값 망은 위층을 판의 눈으로 배웠다: --ends를 빼고 돌린다")
+    return True
 
 
 def run(o: argparse.Namespace) -> None:
@@ -1064,7 +1110,14 @@ def run(o: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     seeds = list(range(o.first, o.first + o.seeds))
     began = time.time()
-    with ProcessPoolExecutor(o.jobs, initializer=_init, initargs=(not o.straight, o.eyes)) as pool:
+    ends = eyes_for(o.who, o.ends)
+    if ends and not o.ends:
+        print(
+            "값 망이 위층을 끝면이 보이는 층만으로 읽게 배웠다: 그 눈으로 읽으며 둔다", flush=True
+        )
+    with ProcessPoolExecutor(
+        o.jobs, initializer=_init, initargs=(not o.straight, o.eyes, ends)
+    ) as pool:
         for a in range(0, len(seeds), o.chunk):
             part = out / f"part-{seeds[a]:07d}.npz"
             if part.exists():
@@ -1310,6 +1363,11 @@ def main() -> None:
         default="twin",
         choices=["twin", "real"],
         help="당기기 단계를 읽는 눈: real은 실물 판 프로그램처럼 걸음마다 위아래 층이 따라온 양만 읽는다 (senses.Senses)",
+    )
+    r.add_argument(
+        "--ends",
+        action="store_true",
+        help="위층이 간 양을 끝면이 보이는 층만으로 읽는다 (senses.Ends): 그 눈으로 배운 값 망(extract_fit.py fit --ends)과 같이 쓴다",
     )
     r.add_argument("--out", required=True)
     s = sub.add_parser("show")
