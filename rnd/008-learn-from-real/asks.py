@@ -110,21 +110,34 @@ def turntable() -> Found:
 
 
 def one_loop() -> Found:
-    """넷이 다 있어야 됨이다: (1) 값 망이 트윈에서 둔 밀기를 그림으로 써서 SmolVLA를 가르침 (2) 그 SmolVLA가 트윈 안에서 직접 밂
-    (3) SmolVLA가 제 손으로 간 걸음에 값 망의 답을 붙여 SmolVLA를 다시 가르침 (4) SmolVLA가 둔 판이 값 망의 학습 기록에 듦."""
+    """다섯이 다 있어야 됨이다: (1) 값 망이 트윈에서 둔 밀기를 그림으로 써서 SmolVLA를 가르침 (2) 그 SmolVLA가 트윈 안에서 직접 밂
+    (3) SmolVLA가 제 손으로 간 걸음에 값 망의 답을 붙여 SmolVLA를 다시 가르침 (4) SmolVLA가 둔 판이 값 망의 학습 기록에 듦
+    (5) 실물 판의 걸음 그림에 값 망의 답을 붙여 SmolVLA를 가르침 (`vla_again.sh`). 앞의 넷은 트윈 안의 것이다: 실물 판의 그림이
+    값 망의 답과 함께 SmolVLA로 가지 않으면 실물 데이터로는 값 망만 자란다."""
     by_value, relabeled = 0, set()
     for file in B.glob("vla-twin/*/*/meta.json"):
         meta = json.loads(file.read_text(encoding="utf-8"))
         by_value += meta.get("who") == "q"
         if meta.get("who") == "vla" and meta.get("labels"):
             relabeled.add(file.parent.parent.name)
-    mixed, again = [], []
+    mixed, again, real = [], [], []
     for file in B.glob("vla-twin/hold-*/result.json"):
         done = json.loads(file.read_text(encoding="utf-8"))
         if done.get("learn_sim_steps", 0) > 0 and (file.parent / MARK).exists():
             mixed.append(file.parent.name)
             if relabeled & {Path(d).name for d in done.get("data", [])}:
                 again.append(file.parent.name)
+            # 실물 걸음의 답을 붙인 값 망의 이름 (빈 이름은 실물에서 한 대로 적은 것이라 세지 않는다)
+            teachers = [x for x in done.get("real_labels", []) if x]
+            if teachers and done.get("learn_real_steps", 0) > 0:
+                real.append(
+                    f"{file.parent.name}(답은 {', '.join(teachers)}, 실물 판 {len(done.get('real_games', []))}개"
+                    f" 걸음 {done['learn_real_steps']})"
+                )
+    by_q = sum(
+        json.loads(f.read_text(encoding="utf-8")).get("who") == "q"
+        for f in B.glob("vla-real/raw/*/meta.json")
+    )
     acted = sum(1 for m in metas("extract-*/**/part-*.npz") if m.get("who") == "vla")
     fed = []
     for file in B.glob("extract-fit/*/fit.json"):
@@ -132,11 +145,13 @@ def one_loop() -> Found:
         if note.get("vla_tries", 0) > 0 and (file.parent / MARK).exists():
             fed.append(f"{file.parent.name}({note['vla_tries']})")
     return (
-        by_value > 0 and bool(mixed) and acted > 0 and bool(again) and bool(fed),
+        by_value > 0 and bool(mixed) and acted > 0 and bool(again) and bool(fed) and bool(real),
         f"(1) 값 망이 둔 밀기 {by_value}개를 그림으로 가르친 SmolVLA 학습 {len(mixed)}개"
         f" (2) SmolVLA가 트윈 안에서 직접 민 시도 {acted}개"
         f" (3) 그 걸음에 값 망의 답을 붙여 다시 가르친 SmolVLA 학습: {', '.join(again) or '없음'}"
-        f" (4) SmolVLA가 둔 판으로 배운 값 망: {', '.join(fed) or '없음'}",
+        f" (4) SmolVLA가 둔 판으로 배운 값 망: {', '.join(fed) or '없음'}"
+        f" (5) 실물 판의 걸음 그림에 값 망의 답을 붙여 가르친 SmolVLA 학습: {', '.join(real) or '없음'}"
+        f" (모아 둔 새 실물 밀기 가운데 값 망이 민 것 {by_q}개)",
     )
 
 

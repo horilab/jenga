@@ -28,7 +28,16 @@ above_mm 위층, beside_mm 옆 블록, base_mm 맨 아래쪽, below_mm 아래층
 
 실물 데이터셋 만들기:
 
-    python -X utf8 vla_data.py --out <데이터셋 폴더>
+    python -X utf8 vla_data.py --out <데이터셋 폴더>                    # 12-23 실물 밀기 여섯 (real_drive.json)
+    python -X utf8 vla_data.py --out <모으는 데이터셋> --book <real-runs.json> --skip-in <있는 데이터셋…>
+                                        # 장부의 실물 판 가운데 아직 안 든 판의 밀기를 판 폴더에서 바로, 한 대로 적어 더한다
+    python -X utf8 vla_data.py --out <데이터셋 폴더> --again --teach <실물 데이터셋…> --relabel <q.npz>
+                                        # 실물 밀기들의 그림에 그 값 망의 답을 붙여 새 데이터셋으로 쓴다
+
+뒤의 둘은 판 뒤에 SmolVLA를 다시 가르치려고 있다 (`vla_again.sh`). 판의 밀기는 한 번만 모은다 (`game_episodes`: 판 폴더가 PC에서
+지워져도 데이터셋에 남는다). 답 붙이기(`teach`)는 그렇게 모은 데이터셋만 읽는다: 움직임을 걸음마다 그 값 망이 그 자리에서 골랐을
+손짓으로 적는다 (`real_judge.told`. 트윈에서 `vla_twin.py write --relabel`이 하는 것과 같다). 값 망이 다시 배울 때마다 실물
+밀기 모두에 새로 붙인다.
 """
 
 from __future__ import annotations
@@ -36,9 +45,11 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import shutil
+from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -303,16 +314,339 @@ def real_episodes(out: Path) -> None:
         )
 
 
+TAG = re.compile(r"^tool/(\d+)-(\d+)([+-]\d+)/(\d+)$")
+"""판 프로그램이 밀기 걸음의 장에 붙이는 꼬리표: tool/<시도 번호>-<층><칸>/<걸음 번호>"""
+CHOSEN = ("out", "dragged")
+"""정책(규칙이나 값 망)이 스스로 고른 끝: 끝까지 밀림(물기로 간다)과 그만두기. 톡(tapped)은 정해진 차례에 그친 것이고, 위험과 눈의
+판정(탑이 통째로 밀림, 안 닿음, 안 보임 등)은 고른 것이 아니다: 그런 밀기의 마지막 걸음에는 움직임이 없다"""
+PUSH_MM = {0: 1.0, 1: 4.0}
+"""값 망의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만두기(3)는 밀기를 끝낸다"""
+NAMED = re.compile(r"^\d{4}-(\d\d)-(\d\d)_(\d\d)-(\d\d)-\d\d_")
+CLOCK_S = 2.0
+"""걸음 기록의 시각과 장의 찍은 시각의 차가 판 안에서 이만큼 안에 모인다 (12-23의 두 판은 0.11초, 0.42초 안이었다). 시도 사이는
+이보다 훨씬 길다"""
+
+Shots = dict[tuple[int, int, int], dict[int, list[dict[str, str]]]]
+
+
+def clock_gap(rows: Sequence[Mapping[str, Any]], seen: Shots) -> float | None:
+    """걸음 기록의 시각(t: 판 프로그램의 시계)과 장의 찍은 시각(captured) 사이의 차. 한 판에서는 늘 같다.
+
+    시도 번호를 모르는 채로 낸다: 걸음마다 같은 블록·같은 걸음 번호의 장 모두와 차를 내면, 제 짝과의 차는 걸음 수만큼 한 값에
+    모이고 다른 시도의 장과의 차는 흩어진다. 가장 많이 모인 `CLOCK_S` 창의 가운데 값이다. 걸음 기록에 시각이 없거나 같은 수가
+    두 군데에 모이면 None이다 (그때는 번호의 차례로만 잇는다)."""
+    gaps = sorted(
+        float(by_k[int(row["k"])][-1]["captured"]) - float(row["t"])
+        for row in rows
+        if row.get("t") is not None
+        for (_, layer, index), by_k in seen.items()
+        if (layer, index) == (int(row["layer"]), int(row["index"])) and int(row["k"]) in by_k
+    )
+    if not gaps:
+        return None
+    ends = [bisect_right(gaps, g + CLOCK_S) for g in gaps]
+    most = max(end - i for i, end in enumerate(ends))
+    firsts = [i for i, end in enumerate(ends) if end - i == most]
+    if gaps[firsts[-1]] - gaps[firsts[0]] > CLOCK_S:
+        return None  # 같은 수가 두 군데에 모였다: 시각으로는 가르지 못한다
+    return float(np.median(gaps[firsts[0] : ends[firsts[0]]]))
+
+
+def fits(
+    by_k: Mapping[int, Sequence[Mapping[str, str]]],
+    kept: Sequence[Mapping[str, Any]],
+    gap: float | None,
+) -> bool:
+    """한 시도의 장들(걸음 번호 → 장들)이 쓸 걸음 모두에 있고, 찍은 시각이 걸음 기록의 시각과 맞는가 (`clock_gap`)."""
+    if not all(int(s["k"]) in by_k for s in kept):
+        return False
+    if gap is None or any(s.get("t") is None for s in kept):
+        return True
+    return all(
+        abs(float(by_k[int(s["k"])][-1]["captured"]) - float(s["t"]) - gap) <= CLOCK_S for s in kept
+    )
+
+
+def game_pushes(game: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """실물 판 하나의 밀기들과, 걸음마다의 장을 잇지 못한 밀기의 까닭.
+
+    걸음 기록(`tool/steps.jsonl`)을 걸음 번호가 1로 돌아가는 데서 밀기로 가르고, 걸음마다 그때 받은 원본 장
+    (`camera/wrist/*.csv`의 줄들, 찍은 차례)을 붙인다. 둘은 장 꼬리표 `tool/NN-LL±I/KK`로 이어진다. NN은 판 프로그램이 센 시도
+    번호라 걸음 기록에는 없다 (걸음 없이 끝난 시도도 번호를 쓴다): 걸음 기록의 차례대로, 같은 블록이고 번호가 앞 밀기보다 크고
+    쓸 걸음의 장이 모두 있고 그 장들의 찍은 시각이 걸음 기록의 시각과 맞는(`clock_gap`에서 `CLOCK_S` 안) 가장 앞 번호를 잇는다.
+
+    쓸 걸음(kept)은 움직임이 있는 걸음이다: 정책이 스스로 끝낸 밀기(`CHOSEN`)는 모두(마지막은 그만), 그 밖의 끝(톡, 위험, 눈의
+    판정, 무너짐)은 마지막 걸음을 뺀 것이다 (그 걸음 뒤에 정책이 고른 것이 없다. 트윈에서 쓰는 것과 같다)."""
+    rows = [
+        json.loads(s)
+        for s in (game / "tool/steps.jsonl").read_text(encoding="utf-8").splitlines()
+        if s.strip()
+    ]
+    seen: Shots = defaultdict(dict)
+    for table in sorted((game / "camera/wrist").glob("*.csv")):
+        with table.open(encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                if m := TAG.match(row["tag"]):
+                    n, layer, index, k = (int(v) for v in m.groups())
+                    seen[n, layer, index].setdefault(k, []).append(row)
+    gap = clock_gap(rows, seen)
+    first = [i for i, row in enumerate(rows) if row["k"] == 1] + [len(rows)]
+    pushes: list[dict[str, Any]] = []
+    lost: list[str] = []
+    last = 0
+    for a, b in pairwise(first):
+        part = rows[a:b]
+        layer, index = int(part[0]["layer"]), int(part[0]["index"])
+        verdict = part[-1]["verdict"]
+        kept = part if verdict in CHOSEN else part[:-1]
+
+        n = next(
+            (
+                n
+                for n, la, ix in sorted(seen)
+                if kept
+                and n > last
+                and (la, ix) == (layer, index)
+                and fits(seen[n, la, ix], kept, gap)
+            ),
+            None,
+        )
+        if n is None:
+            why = (
+                "걸음마다의 장을 못 찾았다" if kept else "걸음이 하나뿐이고 스스로 끝낸 것이 아니다"
+            )
+            lost.append(f"{game.name} {layer}층 {index:+d} ({len(part)}걸음, {verdict}): {why}")
+            continue
+        last = n
+        pushes.append(
+            {
+                "game": game.name,
+                "n": n,
+                "layer": layer,
+                "index": index,
+                "verdict": verdict,
+                "steps": part,
+                "kept": len(kept),
+                "shots": [seen[n, layer, index][int(s["k"])] for s in kept],
+            }
+        )
+    return pushes, lost
+
+
+def push_name(game: str, n: int, layer: int, index: int) -> str:
+    """밀기의 이름: 판의 날짜와 시각, 시도 번호, 블록. 예: 1225-1030-07-09+0 (판 폴더 이름이 날짜 꼴이 아니면 그 이름을 그대로 쓴다)."""
+    m = NAMED.match(game)
+    when = f"{m[1]}{m[2]}-{m[3]}{m[4]}" if m else game
+    return f"{when}-{n:02d}-{layer:02d}{index:+d}"
+
+
+def game_episodes(out: Path, games: Sequence[Path], skip: Collection[str] = ()) -> dict[str, Any]:
+    """실물 판들의 밀기를 판 폴더에서 바로 데이터셋으로 쓴다 (쓴 밀기 수, 걸음 수, 그 가운데 스스로 끝낸 밀기 수, 뺀 밀기와 까닭).
+
+    - 밀기는 어떻게 끝났든 모은다 (톡, 위험이나 눈의 판정으로 끝난 것, 무너진 것도): 판 폴더는 PC에서 지우므로 여기서 한 번에
+      모으고, 무엇을 가르칠지는 답을 붙이는 쪽이 정한다. 쓸 걸음(`game_pushes`)이 둘보다 적은 것, 걸음마다의 장을 못 이은 것은 뺀다.
+    - 그림은 `camera/wrist/`의 원본 장이다 (걸음마다 여러 장이면 움직임을 정하기 바로 앞의 마지막 장. `real_episodes`와 같다).
+      장의 찍은 시각이 걸음 차례와 어긋나면 꼬리표가 잘못 이어진 것이라 뺀다.
+    - 움직임은 실물에서 한 대로다: 다음 걸음에 보낸 깊이의 차. 스스로 끝낸 밀기는 마지막이 그만이고, 그 밖의 끝은 그만 없이
+      끝난다. 교사의 답은 `teach`가 붙인다.
+    - skip에 든 판(폴더 이름)은 건너뛴다: 이미 데이터셋에 든 판이다.
+    """
+    done = steps = chosen = 0
+    left: list[str] = []
+    for game in games:
+        if game.name in skip:
+            continue
+        if not (game / "tool/steps.jsonl").exists() or not (game / "camera/wrist").is_dir():
+            left.append(f"{game.name}: 걸음 기록이나 손목 카메라 장이 없다")
+            continue
+        pushes, lost = game_pushes(game)
+        left += lost
+        for p in pushes:
+            shots = p["shots"]
+            part = p["steps"][: p["kept"]]
+            said = f"{game.name} {p['layer']}층 {p['index']:+d} ({p['verdict']})"
+            if len(part) < 2:
+                left.append(f"{said}: 쓸 걸음이 하나뿐이다")
+                continue
+            taken = [float(s[-1]["captured"]) for s in shots]
+            if any(b <= a for a, b in pairwise(taken)):
+                left.append(f"{said}: 장의 찍은 시각이 걸음 차례와 다르다")
+                continue
+            ahead = [
+                (float(b["sent_mm"]) - float(a["sent_mm"]), 0) for a, b in pairwise(p["steps"])
+            ]
+            pictures = []
+            for s in shots:
+                with Image.open(game / "camera/wrist" / s[-1]["color"]) as im:
+                    pictures.append(np.asarray(im.convert("RGB")))
+            write_episode(
+                out / push_name(game.name, p["n"], p["layer"], p["index"]),
+                {"wrist": pictures},
+                [[*(s.get(c) for c in STATE[:7]), p["layer"], p["index"]] for s in part],
+                [*ahead, (0, 1)] if p["verdict"] in CHOSEN else ahead,
+                task_of(p["layer"], p["index"]),
+                {
+                    "source": "real",
+                    "end": p["verdict"],
+                    "game": game.name,
+                    "tag": f"tool/{p['n']:02d}-{p['layer']:02d}{p['index']:+d}",
+                    "frames": [s[-1]["color"] for s in shots],
+                    "sent_mm": [float(s["sent_mm"]) for s in part],
+                    "exposure_us": float(shots[0][-1]["exposure_us"]),
+                    # 걸음 줄의 pick: 그 걸음에서 값 망이 고른 손짓 (규칙이 민 판에는 없다)
+                    "who": "q"
+                    if any(s.get("pick") is not None and s["pick"] >= 0 for s in part)
+                    else "rule",
+                },
+            )
+            done += 1
+            steps += len(part)
+            chosen += p["verdict"] in CHOSEN
+    return {"pushes": done, "steps": steps, "chosen": chosen, "left": left}
+
+
+def games_in(folders: Sequence[Path]) -> set[str]:
+    """데이터셋들에 이미 든 실물 판의 이름 (없는 폴더는 빈 데이터셋으로 친다)."""
+    return {
+        str(e.meta["game"])
+        for folder in folders
+        if folder.exists()
+        for e in read_dataset(folder)
+        if e.meta.get("game")
+    }
+
+
+def rows_of(e: Episode) -> list[dict[str, Any]]:
+    """데이터셋의 실물 밀기 하나를 걸음 기록의 줄 꼴로 되돌린다 (`real_judge.told`가 읽는 칸만): 답을 붙이는 데 판 폴더가 없어도 된다."""
+    rows = []
+    for t, sent in enumerate(e.meta["sent_mm"]):
+        row: dict[str, Any] = {
+            "k": t + 1,
+            "layer": int(e.state[t, STATE.index("layer")]),
+            "index": int(e.state[t, STATE.index("index")]),
+            "sent_mm": float(sent),
+        }
+        for c, col in enumerate(STATE[:7]):
+            row[col] = None if np.isnan(e.state[t, c]) else float(e.state[t, c])
+        rows.append(row)
+    return rows
+
+
+def teach(out: Path, sources: Sequence[Path], teacher: Any, labels: str) -> dict[str, int]:
+    """실물 밀기들의 그림에 교사(값 망, `senses.QPolicy`)의 답을 붙여 새 데이터셋으로 쓴다 (밀기 수, 걸음 수, 답이 바뀐 걸음 수).
+
+    sources의 데이터셋들에서 실물 밀기(한 대로 적힌 것: `real_episodes`와 `game_episodes`가 쓴 것)를 읽어, 그림과 상태는 그대로
+    두고 움직임만 걸음마다 그 값 망이 그 자리에서 골랐을 손짓으로 바꾼다 (meta의 labels에 그 값 망의 이름). 끝까지 밀려 끝난
+    밀기의 마지막 걸음은 그만으로 둔다: 그 걸음은 규칙이 끝낸다 (값 망은 그 걸음에서 고르지 않는다, `real_judge.SAFETY`).
+    어떻게 끝난 밀기든 답을 붙인다: 답은 실물에서 한 것이 아니라 그 그림과 읽기에서 교사가 할 것이라, 톡이나 위험으로 끊긴
+    밀기의 걸음도 가르칠 수 있다. 바뀐 걸음은 한 대로와 답이 다른 걸음이다: 그만과 밀기가 바뀌었거나, 좁은 걸음과 넓은 걸음이
+    바뀌었다."""
+    import real_judge as rj  # 값 망 쪽: 답을 붙일 때만 읽는다
+
+    done = steps = changed = 0
+    for folder in sources:
+        for e in read_dataset(folder):
+            if e.meta.get("source") != "real":
+                continue
+            if e.meta.get("labels"):
+                raise ValueError(
+                    f"{e.folder}: 이미 답이 붙은 밀기다. 한 대로 적힌 데이터셋에서 읽는다"
+                )
+            told = [k if k in PUSH_MM else None for k in rj.told(teacher, rows_of(e))]
+            if e.meta["end"] == "out":
+                told[-1] = None
+            did = [None if stop else int(mm >= rj.STEP_SPLIT_MM) for mm, stop in e.action]
+            changed += sum(x != y for x, y in zip(did, told, strict=True))
+            write_episode(
+                out / e.folder.name,
+                {view: [e.image(t, view) for t in range(len(e))] for view in e.meta["views"]},
+                e.state,
+                [(0, 1) if k is None else (PUSH_MM[k], 0) for k in told],
+                e.task,
+                {
+                    **{k: v for k, v in e.meta.items() if k not in ("task", "steps", "views")},
+                    "labels": labels,
+                },
+            )
+            done += 1
+            steps += len(e)
+    return {"pushes": done, "steps": steps, "changed": changed}
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="실물 밀기 여섯을 데이터셋으로 쓴다")
+    ap = argparse.ArgumentParser(description="실물 밀기를 데이터셋으로 쓴다")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--again", action="store_true", help="있는 데이터셋 폴더를 지우고 다시 쓴다")
+    ap.add_argument(
+        "--games", type=Path, nargs="*", default=[], help="판 폴더들 (판 폴더에서 바로 쓴다)"
+    )
+    ap.add_argument(
+        "--book", type=Path, help="실물 판의 장부 (real-runs.json): 거기 적힌 판들을 쓴다"
+    )
+    ap.add_argument(
+        "--skip-in",
+        type=Path,
+        nargs="*",
+        default=[],
+        help="이 데이터셋들에 이미 든 판은 건너뛴다 (--out에 이미 든 판은 늘 건너뛴다)",
+    )
+    ap.add_argument(
+        "--teach", type=Path, nargs="*", default=[], help="이 데이터셋들의 실물 밀기에 답을 붙인다"
+    )
+    ap.add_argument(
+        "--relabel",
+        default="",
+        help="--teach의 답을 낼 값 망 (q.npz): 그것이 골랐을 손짓으로 적는다",
+    )
     a = ap.parse_args()
-    if a.again and (a.out / "dataset.json").exists():
+    if bool(a.teach) != bool(a.relabel) or (a.teach and (a.games or a.book)):
+        raise SystemExit(
+            "--teach와 --relabel은 같이 주고, 판 폴더(--games, --book)와는 같이 주지 않는다"
+        )
+    if a.again and a.out.exists():
+        # 데이터셋 폴더만 지운다: 밀기 폴더(그림 폴더나 meta.json이 든 폴더)와 dataset.json 말고 다른 것이 있으면 지우지 않는다
+        other = [
+            p.name
+            for p in a.out.iterdir()
+            if p.name != "dataset.json"
+            and not (p.is_dir() and ((p / "meta.json").exists() or (p / "wrist").is_dir()))
+        ]
+        if other:
+            raise SystemExit(f"{a.out}: 데이터셋 폴더가 아니다 ({other[0]}이 있다). 지우지 않는다")
         shutil.rmtree(a.out)
-    real_episodes(a.out)
-    index = write_index(a.out)
-    print(f"모두 {index['steps']}걸음 → {a.out}")
+    if a.teach:
+        import senses as sn
+
+        name = Path(a.relabel).parent.name
+        done = teach(a.out, a.teach, sn.QPolicy(a.relabel), name)
+        if done["pushes"]:
+            write_index(a.out)
+        print(
+            f"실물 밀기 {done['pushes']}개, 걸음 {done['steps']}개에 교사({name})의 답을 붙임:"
+            f" 한 대로와 다른 걸음 {done['changed']} → {a.out}"
+        )
+        return
+    games = list(a.games)
+    if a.book:
+        games += [Path(r["game"]) for r in json.loads(a.book.read_text(encoding="utf-8"))]
+    if not games:
+        real_episodes(a.out)
+        index = write_index(a.out)
+        print(f"모두 {index['steps']}걸음 → {a.out}")
+        return
+    skip = games_in([*a.skip_in, a.out])
+    done = game_episodes(a.out, games, skip)
+    for line in done["left"]:
+        print(f"  뺌: {line}")
+    if done["pushes"]:
+        index = write_index(a.out)
+        said = f"데이터셋에는 모두 밀기 {len(index['episodes'])}, 걸음 {index['steps']}"
+    else:
+        said = "더한 것이 없다"
+    print(
+        f"새 실물 판 {len({g.name for g in games} - skip)}개에서 밀기 {done['pushes']}(스스로 끝낸 것 {done['chosen']}),"
+        f" 걸음 {done['steps']}, 뺀 것 {len(done['left'])} ({said}) → {a.out}"
+    )
 
 
 if __name__ == "__main__":

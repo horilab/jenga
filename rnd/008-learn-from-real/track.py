@@ -226,12 +226,29 @@ def vla(o: argparse.Namespace) -> None:
     }
     params["hold"] = done["hold"] if isinstance(done["hold"], str) else ",".join(done["hold"])
     params["base"] = "lerobot/smolvla_base"
+    if "real_games" in done:
+        # 배운 실물 판의 수와, 실물 걸음의 답을 붙인 값 망 (빈 이름은 실물에서 한 대로)
+        params["real_games"] = len(done["real_games"])
+        params["real_labels"] = ",".join(x or "as-done" for x in done.get("real_labels", []))
     params.update(extra(o.param))
     metrics: dict[str, float] = {}
-    for side in ("held", "learn"):
-        for key in ("mae_mm", "usual_mae_mm", "swapped_shift_mm", "steps"):
-            if key in done.get(side, {}):
-                metrics[f"{side}_{key}"] = float(done[side][key])
+    # before는 가르치기 전의 가중치가 배운 적 없는 실물 판의 걸음에서 낸 점수다 (`vla_fit.py marks`의 fresh, 판 뒤의 `vla_again.sh`)
+    sides = {
+        "held": done.get("held"),
+        "learn": done.get("learn"),
+        "before": (done.get("before") or {}).get("fresh"),
+    }
+    for side, got in sides.items():
+        for key in (
+            "mae_mm",
+            "usual_mae_mm",
+            "swapped_shift_mm",
+            "steps",
+            "same_stop",
+            "same_move",
+        ):
+            if got and got.get(key) is not None:
+                metrics[f"{side}_{key}"] = float(got[key])
     for key in ("step_s", "peak_GB", "total_s"):
         if key in done:
             metrics[key] = float(done[key])

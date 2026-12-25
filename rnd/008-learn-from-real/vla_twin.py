@@ -422,7 +422,7 @@ def check(o: argparse.Namespace) -> None:
 
 # ---- 트윈 기록을 데이터셋으로 ----
 
-PUSH_MM = {0: 1.0, 1: 4.0}
+PUSH_MM = vd.PUSH_MM
 """빼기 환경의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만(3)은 밀기를 끝낸다"""
 
 

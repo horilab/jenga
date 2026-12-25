@@ -8,12 +8,15 @@
 #   3. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
+#   4. 그 판의 밀기 걸음 그림에 방금 가르친 값 망의 답을 붙여 SmolVLA를 다시 가르친다 (vla_again.sh): 실물 판에서 값 망이 배운
+#      것이 그림을 보는 쪽으로 간다. 가르치기 전의 SmolVLA가 그 판의 처음 보는 그림에서 값 망과 같은 쪽을 고른 몫이 판마다 남는다
 #
 # - 다른 셈이 없을 때 돌린다: 이 PC는 CPU가 12/20 넘게 차면 가르치기 걸음이 서너 배 느려진다 (log 12-25).
 # - NO_FIT=1이면 3을 건너뛴다. FOLDER=<폴더>를 주면 장부와 옮긴 기록을 거기에 두고 3을 건너뛴다 (리허설 기록으로 돌려 볼 때).
 # - 3은 통째로 46분쯤이다 (12-25에 빈 PC에서 잼: 가르치기 5분, 실물 판과 같은 조합 16분, 탑 120개 18분, 실물 차례·눈 7분).
-#   QUICK=1이면 다음 판에 쓸지를 정하는 줄(실물 판과 같은 조합)까지만 하고 끝낸다 (22분쯤). 남은 견줌은 PC가 빌 때
-#   끝에 찍힌 줄(REST=1 ... loop.sh)로 잇는다.
+#   QUICK=1이면 다음 판에 쓸지를 정하는 줄(실물 판과 같은 조합)까지만 하고 끝낸다 (22분쯤). 남은 견줌과 4는 PC가 빌 때
+#   끝에 찍힌 줄(REST=1 ... loop.sh, vla_again.sh)로 잇는다.
+# - 4는 GPU를 쓴다. 판 폴더의 밀기는 여기서 한 번 모아 둔다 (build/008/vla-real/raw): 4가 끝나기 전에는 판 폴더를 지우지 않는다.
 # - 트윈의 기록은 묶어 둔다 (DROP, FETCH, BASE. 아래 3의 주석): 새 값 망이 같은 트윈 기록으로 가르친 값 망(BASE)과 다른 것은
 #   실물 판의 기록뿐이라, 그 둘의 짝 견줌이 실물 기록이 바꾼 것이다.
 # - 새 값 망을 다음 판에 쓸지는 같은 탑끼리 짝지은 줄(pairs.py: "한쪽만 해낸 탑의 수 | 우연히 이만큼 갈릴 확률")로 정한다:
@@ -67,4 +70,21 @@ echo "$(date +%H:%M:%S) 3. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B
 DROP=${DROP-extract-q4} FETCH=${FETCH:-0} BASE=${BASE-v5-noq4b} EYES=real GATHER=0 JOBS=${JOBS:-10} UNTIL=${QUICK:+4b} \
   bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 >$B/loop-v$N.log 2>&1
 grep -v "$F" $B/loop-v$N.log | grep "\[v$N\]" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
-echo "$(date +%H:%M:%S) 끝: 표는 $B/loop.md"
+echo "$(date +%H:%M:%S) 값 망 쪽 끝: 표는 $B/loop.md"
+
+# 교사는 방금 가르친 값 망이다: 이 판의 실물 끝을 본 값 망은 이것뿐이다. SmolVLA는 실물 판에서 아직 밀지 않으므로, 이 값 망을
+# 다음 판에 안 쓰기로 해도 판을 망치지 않는다 (그때는 쓰기로 한 값 망의 이름으로 아래 줄을 다시 친다)
+AGAIN="bash $W/vla_again.sh real-v$N v$N"
+if [ -n "${QUICK:-}" ]; then
+  echo "$(date +%H:%M:%S) 4. SmolVLA 다시 가르치기는 건너뜀 (QUICK). PC와 GPU가 빌 때: $AGAIN"
+  exit 0
+fi
+echo "$(date +%H:%M:%S) 4. SmolVLA 다시 가르치기: 이 판의 밀기 걸음 그림에 v$N의 답을 붙인다 (기록은 $B/vla-real/real-v$N.*.log)"
+$AGAIN 2>&1 | grep -v "$F" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
+code=${PIPESTATUS[0]}
+if [ "$code" = 2 ]; then
+  echo "GPU가 비면 다시: $AGAIN"
+elif [ "$code" != 0 ]; then
+  echo "SmolVLA 다시 가르치기가 실패로 끝남 (코드 $code). 값 망 쪽 결과는 그대로다. 다시: $AGAIN"
+fi
+echo "$(date +%H:%M:%S) 끝"

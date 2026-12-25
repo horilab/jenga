@@ -6,6 +6,7 @@
     python -X utf8 vla_fit.py infer --data <데이터셋> --out <폴더>
     python -X utf8 vla_fit.py fit --data <데이터셋> --out <폴더> --hold run2-10
     python -X utf8 vla_fit.py fit --data <실물 데이터셋> <트윈 데이터셋> --out <폴더> --hold run2-10 --name mix
+    python -X utf8 vla_fit.py marks --weights <가르친 가중치 폴더> --data <데이터셋> --out <폴더>   # 가르치지 않고 맞혀만 본다
 
 데이터셋을 여럿 주면 섞어 배운다 (실물 밀기 몇 개 + 트윈에서 그린 밀기 많이). 배치의 실물 몫은 `--real-share`로 정한다: 실물이
 훨씬 적어, 고르게 뽑으면 실물 걸음이 거의 안 나온다 (Maddukuri 2025의 섞는 비율).
@@ -52,6 +53,8 @@ VIEW = "observation.images.wrist"
 CHUNK = 4
 DRAWS = 16
 DEVICE = "cuda"
+WIDE_MM = 2.5
+"""더 갈 양이 이보다 크면 넓은 밀기(4 mm), 작으면 좁은 밀기(1 mm)로 옮긴다 (`extract.py`의 `vla|…`가 옮기는 경계와 같다)"""
 
 Batch = dict[str, torch.Tensor]
 
@@ -220,15 +223,25 @@ def score(rows: Sequence[dict[str, Any]], usual_mm: float) -> dict[str, Any]:
     real = np.array([r["real_mm"] for r in rows])
     mm = np.array([r["guess_mm"] for r in rows])
     go = np.array([r["real_stop"] == 0 for r in rows])
+    said_go = np.array([r["stop_share"] <= 0.5 for r in rows])
     pushes = list(dict.fromkeys(r["push"] for r in rows))
     return {
         "steps": len(rows),
-        "mae_mm": round(float(np.abs(mm - real)[go].mean()), 3),
-        "usual_mae_mm": round(float(np.abs(usual_mm - real)[go].mean()), 3),
+        # 답과 같은 쪽을 고른 걸음의 몫: 그만과 밀기만 가른 것, 좁은 밀기·넓은 밀기·그만 셋으로 가른 것
+        "same_stop": round(float((go == said_go).mean()), 3),
+        "same_move": round(
+            float(((go == said_go) & (~go | ((real >= WIDE_MM) == (mm >= WIDE_MM)))).mean()), 3
+        ),
+        "mae_mm": round(float(np.abs(mm - real)[go].mean()), 3) if go.any() else None,
+        "usual_mae_mm": round(float(np.abs(usual_mm - real)[go].mean()), 3) if go.any() else None,
         "swapped_shift_mm": round(
             float(np.mean([abs(r["swapped_mm"] - r["guess_mm"]) for r in rows])), 3
         ),
         "real_stop_at": {p: max(r["k"] for r in rows if r["push"] == p) for p in pushes},
+        # 답이 그만인 걸음 (한 대로 적힌 밀기는 마지막 걸음 하나, 교사의 답이 붙은 밀기는 여럿일 수 있다)
+        "told_stop_at": {
+            p: [r["k"] for r in rows if r["push"] == p and r["real_stop"] == 1] for p in pushes
+        },
         "guess_stop_at": {
             p: [r["k"] for r in rows if r["push"] == p and r["stop_share"] > 0.5] for p in pushes
         },
@@ -285,6 +298,75 @@ def infer(a: argparse.Namespace) -> None:
         json.dumps({**done, "rows": rows}, ensure_ascii=False), encoding="utf-8"
     )
     print(json.dumps(done, ensure_ascii=False))
+
+
+def games_seen(weights: Path) -> set[str]:
+    """그 가중치가 배운 실물 판의 이름. 가르칠 때 적어 둔 것(result.json의 real_games)이 없으면 가르친 데이터셋들(data)에서
+    모은다 (그때는 지워진 데이터셋의 판을 알 수 없다)."""
+    file = weights / "result.json"
+    if not file.exists():
+        return set()
+    done = json.loads(file.read_text(encoding="utf-8"))
+    if "real_games" in done:
+        return set(done["real_games"])
+    seen: set[str] = set()
+    for folder in done.get("data", []):
+        for meta in Path(folder).glob("*/meta.json"):
+            seen.add(str(json.loads(meta.read_text(encoding="utf-8")).get("game", "")))
+    return seen - {""}
+
+
+def marks(a: argparse.Namespace) -> None:
+    """이미 가르친 가중치(`--weights` 폴더: expert.safetensors, spec.json)로 데이터셋의 걸음을 맞혀 본다. 가르치지 않는다.
+
+    판 뒤에 새 실물 판의 걸음에서 SmolVLA가 교사와 같은 답을 내는지 잰다 (`vla_again.sh`): 걸음마다의 예측과 답은 marks.csv에,
+    요약은 marks.json에 쓴다. 요약의 fresh는 그 가중치가 배운 적 없는 판(`games_seen`에 없는 판)의 걸음만 센 것이다:
+    데이터셋에는 앞 판들도 같이 들어 있어서, 판마다 남기는 숫자는 이것이다. `--fresh`면 그 걸음만 맞혀 본다 (없으면 모델을
+    읽지 않고 fresh를 비워 끝낸다)."""
+    started = time.perf_counter()
+    episodes = read_dataset(a.data)
+    if not episodes:
+        raise SystemExit(f"{a.data}에 밀기가 없다")
+    seen = games_seen(a.weights)
+    game_of = {e.folder.name: str(e.meta.get("game", "")) for e in episodes}
+    if a.fresh:
+        episodes = [e for e in episodes if game_of[e.folder.name] not in seen]
+    done: dict[str, Any] = {
+        "weights": a.weights.name,
+        "data": str(a.data),
+        "seen_games": sorted(seen),
+        "pushes": len(episodes),
+        "labels": sorted({str(e.meta.get("labels", "")) for e in episodes}),
+        "steps": 0,
+        "fresh": None,
+    }
+    if episodes:
+        spec = json.loads((a.weights / "spec.json").read_text(encoding="utf-8"))
+        stats = Stats.from_json(spec["stats"])
+        policy = policy_of()
+        missing = policy.load_state_dict(
+            load_file(a.weights / "expert.safetensors", device=DEVICE), strict=False
+        )
+        if missing.unexpected_keys:
+            raise SystemExit(f"가중치에 모르는 칸이 있다: {missing.unexpected_keys[:3]}")
+        steps = Steps(episodes, stats, tokens_of([e.task for e in episodes], policy.config))
+        policy.eval()
+        rows = table_of(policy, steps)
+        write_table(a.out / "marks.csv", rows)
+        usual = float(stats.action_mean[0])
+        fresh = [r for r in rows if game_of[r["push"]] not in seen]
+        done.update(score(rows, usual))
+        if fresh:
+            done["fresh"] = {
+                "games": sorted({game_of[r["push"]] for r in fresh}),
+                "pushes": len({r["push"] for r in fresh}),
+                **score(fresh, usual),
+            }
+    done["total_s"] = round(time.perf_counter() - started, 1)
+    (a.out / "marks.json").write_text(
+        json.dumps(done, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    print(json.dumps(done, ensure_ascii=False, indent=1))
 
 
 def warm_then_cosine(warm: int, steps: int) -> Callable[[int], float]:
@@ -415,6 +497,17 @@ def fit(a: argparse.Namespace) -> None:
     done = {
         "hold": a.hold,
         "data": [str(d) for d in a.data],
+        # 배운 실물 판과, 실물 걸음의 답을 붙인 값 망 (판 뒤의 `marks`가 "배운 적 없는 판"을 가르는 데 쓴다)
+        "real_games": sorted(
+            {
+                str(e.meta["game"])
+                for e in learn
+                if e.meta.get("source") != "sim" and "game" in e.meta
+            }
+        ),
+        "real_labels": sorted(
+            {str(e.meta.get("labels", "")) for e in learn if e.meta.get("source") != "sim"}
+        ),
         "half": a.half,
         "no_state": a.no_state,
         "learn_steps": len(inside),
@@ -433,6 +526,9 @@ def fit(a: argparse.Namespace) -> None:
         "held": score(held_rows, usual),
         "learn": score(learn_rows, usual),
     }
+    if a.before:
+        # 가르치기 전의 가중치가 새 실물 판의 걸음(그 가중치가 배운 적 없는 그림)에서 낸 점수 (`marks`의 fresh): 같은 실행에 남긴다
+        done["before"] = json.loads(a.before.read_text(encoding="utf-8"))
     if a.save:
         # 배운 부분만 쓴다 (나머지는 미리 배운 가중치 그대로다). 다시 읽어 같은 답이 나오는지 본다
         file = out / "expert.safetensors"
@@ -470,13 +566,22 @@ def fit(a: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="SmolVLA를 우리 밀기 그림으로 돌린다")
     sub = ap.add_subparsers(dest="do", required=True)
-    for name, run in (("infer", infer), ("fit", fit)):
+    for name, run in (("infer", infer), ("fit", fit), ("marks", marks)):
         p = sub.add_parser(name)
         p.set_defaults(run=run)
         p.add_argument("--out", type=Path, required=True)
         if name == "infer":
             p.add_argument("--data", type=Path, required=True)
+        if name == "marks":
+            p.add_argument("--data", type=Path, required=True)
+            p.add_argument("--weights", type=Path, required=True, help="가르친 가중치의 폴더")
+            p.add_argument(
+                "--fresh", action="store_true", help="그 가중치가 배운 적 없는 판의 걸음만 본다"
+            )
         if name == "fit":
+            p.add_argument(
+                "--before", type=Path, help="가르치기 전 가중치의 marks.json (결과에 같이 적는다)"
+            )
             p.add_argument("--data", type=Path, nargs="+", required=True)
             p.add_argument("--hold", nargs="+", required=True, help="빼 두는 밀기 이름들")
             p.add_argument("--name", default="", help="결과 폴더 이름에 붙일 말")

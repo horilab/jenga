@@ -1,0 +1,400 @@
+"""실물 판 폴더의 밀기를 SmolVLA 학습 데이터로 옮기는 길의 시험 (`vla_data.game_pushes`, `game_episodes`, `teach`,
+`real_judge.told`).
+
+실물 판 하나가 끝나면 그 판의 걸음 그림이 값 망의 답과 함께 SmolVLA의 다음 학습에 들어가야 한다: 값 망만 다시 배우고 그림을 보는
+쪽을 그대로 두면 배우고 → 실물에서 해 보고 → 다시 배우는 순환이 반쪽이다. 판의 밀기는 한 번만 모으고(판 폴더는 PC에서 지운다),
+답은 값 망이 다시 배울 때마다 모은 밀기 모두에 새로 붙인다."""
+
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import pytest
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import real_judge as rj  # noqa: E402
+import vla_data as vd  # noqa: E402
+
+NAME = "2026-12-25_10-30-00_real-a"
+
+
+def game(folder: Path, pushes: list[dict[str, Any]], clock: bool = True) -> Path:
+    """판 프로그램이 남기는 꼴의 가짜 판 폴더: 걸음 기록(tool/steps.jsonl)과 손목 카메라 장(camera/wrist/frames.csv와 그림).
+
+    밀기마다 n(판 프로그램이 센 시도 번호: 장 꼬리표에만 있다), layer, index, verdict, sent(걸음마다 보낸 깊이)를 준다.
+    걸음마다 장을 둘 찍는다: 그림의 밝기는 앞 장이 100 + 걸음 번호, 뒤 장(움직임을 정하기 바로 앞)이 시도 번호 × 10 + 걸음 번호다.
+    걸음 줄의 시각(t)은 판 프로그램의 시계라 장의 찍은 시각과 늘 같은 만큼(여기서는 990초) 다르다. 시도 사이는 30초다.
+    shots=False인 밀기는 장이 없고, rows=False인 밀기는 걸음 줄이 없다 (장만 남은 시도). clock=False면 걸음 줄에 시각이 없다."""
+    (folder / "tool").mkdir(parents=True)
+    wrist = folder / "camera/wrist"
+    wrist.mkdir(parents=True)
+    rows, frames, t = [], [], 1000.0
+    for p in pushes:
+        t += 30.0
+        for k, sent in enumerate(p["sent"], start=1):
+            last = k == len(p["sent"])
+            row = {
+                "t": round(t + 0.4 - 990.0, 3),
+                "layer": p["layer"],
+                "index": p["index"],
+                "k": k,
+                "sent_mm": sent,
+                "at_mm": sent - 0.5,
+                "flex_mm": 0.1,
+                "block_mm": max(sent, 0.0),
+                "above_mm": 0.0,
+                "beside_mm": None,
+                "base_mm": 0.02,
+                "below_mm": 0.0,
+                "verdict": p["verdict"] if last else "go",
+            }
+            if "picks" in p:
+                row["pick"] = p["picks"][k - 1]
+            if not clock:
+                del row["t"]
+            if p.get("rows", True):
+                rows.append(row)
+            for shade in (100 + k, p["n"] * 10 + k):
+                t += 0.2
+                if not p.get("shots", True):
+                    continue
+                name = f"{int(t * 1000)}_color.png"
+                Image.fromarray(np.full((36, 64, 3), shade, np.uint8)).save(wrist / name)
+                frames.append(
+                    {
+                        "captured": t,
+                        "color": name,
+                        "exposure_us": 45848,
+                        "tag": f"tool/{p['n']:02d}-{p['layer']:02d}{p['index']:+d}/{k:02d}",
+                    }
+                )
+    (folder / "tool/steps.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
+    )
+    with (wrist / "frames.csv").open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, ["captured", "color", "exposure_us", "tag"])
+        w.writeheader()
+        w.writerows(frames)
+    return folder
+
+
+def shade(e: vd.Episode, t: int) -> int:
+    return int(e.image(t)[0, 0, 0])
+
+
+def test_steps_join_their_frames_by_tag(tmp_path: Path) -> None:
+    """걸음 없이 끝난 시도(2번)도 번호를 쓴다: 걸음 기록의 둘째 밀기는 시도 3번의 장과 이어진다."""
+    folder = game(
+        tmp_path / NAME,
+        [
+            {"n": 1, "layer": 12, "index": 0, "verdict": "out", "sent": [-3.0, -2.0, 2.0]},
+            {"n": 3, "layer": 8, "index": 1, "verdict": "dragged", "sent": [-3.0, -2.0]},
+        ],
+    )
+    pushes, lost = vd.game_pushes(folder)
+    assert lost == []
+    assert [(p["n"], p["layer"], p["index"], p["verdict"]) for p in pushes] == [
+        (1, 12, 0, "out"),
+        (3, 8, 1, "dragged"),
+    ]
+    assert [len(p["shots"]) for p in pushes] == [3, 2]
+    assert all(len(shots) == 2 for p in pushes for shots in p["shots"])
+
+
+@pytest.mark.parametrize("clock", [True, False])
+def test_a_tap_and_a_push_of_the_same_block(tmp_path: Path, clock: bool) -> None:
+    """같은 블록을 톡으로 쳐 본 뒤에 민다: 톡은 앞 번호의 장, 밀기는 뒤 번호의 장과 이어진다. 밀기가 톡보다 걸음이 적어도
+    (둘째 걸음에서 그만둠) 톡의 장으로 이어지면 안 된다. 걸음 줄에 시각이 없던 때의 기록(clock=False)은 번호의 차례로만 잇는다."""
+    folder = game(
+        tmp_path / NAME,
+        [
+            {"n": 1, "layer": 9, "index": 0, "verdict": "tapped", "sent": [-3.0, -2.0, -1.0]},
+            {"n": 2, "layer": 7, "index": 0, "verdict": "tapped", "sent": [-3.0, -2.0, -1.0]},
+            {"n": 4, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]},
+        ],
+        clock,
+    )
+    pushes, _ = vd.game_pushes(folder)
+    assert [p["n"] for p in pushes] == [1, 2, 4]
+    done = vd.game_episodes(tmp_path / "set", [folder])
+    assert (done["pushes"], done["steps"], done["chosen"], done["left"]) == (3, 6, 1, [])
+    tap, _, e = vd.read_dataset(tmp_path / "set")
+    assert e.folder.name == "1225-1030-04-09+0"
+    # 걸음마다 뒤 장(움직임을 정하기 바로 앞)을 쓴다: 밝기는 시도 번호 × 10 + 걸음 번호
+    assert [shade(e, t) for t in range(2)] == [41, 42]
+    # 톡은 정해진 차례에 그친 것이라 마지막 걸음에 움직임이 없다: 앞의 두 걸음만, 그만 없이 적는다
+    assert tap.folder.name == "1225-1030-01-09+0" and tap.meta["end"] == "tapped"
+    np.testing.assert_allclose(tap.action, [(1, 0), (1, 0)])
+    assert [shade(tap, t) for t in range(2)] == [11, 12] and tap.meta["sent_mm"] == [-3.0, -2.0]
+
+
+def test_frames_are_matched_to_steps_by_their_clock_too(tmp_path: Path) -> None:
+    """장만 남고 걸음 줄이 없는 시도(2번)가 있어도, 같은 블록의 뒤 밀기(3번)는 제 장과 이어진다: 찍은 시각이 걸음 줄의 시각과 맞는
+    번호를 고른다 (번호의 차례로만 이으면 2번의 장과 이어진다)."""
+    push = {"layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]}
+    other = {"n": 1, "layer": 12, "index": 0, "verdict": "out", "sent": [-3.0, -2.0, -1.0]}
+    folder = game(tmp_path / NAME, [other, {"n": 2, **push, "rows": False}, {"n": 3, **push}])
+    pushes, lost = vd.game_pushes(folder)
+    assert [p["n"] for p in pushes] == [1, 3] and lost == []
+    vd.game_episodes(tmp_path / "set", [folder])
+    e = vd.read_dataset(tmp_path / "set")[1]
+    assert e.folder.name == "1225-1030-03-09+0" and [shade(e, t) for t in range(2)] == [31, 32]
+    # 제 장이 없으면(3번의 장을 지움) 다른 시도의 장으로 잇지 않고 뺀다
+    table = folder / "camera/wrist/frames.csv"
+    kept = [s for s in table.read_text(encoding="utf-8").splitlines() if "tool/03-" not in s]
+    table.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    pushes, lost = vd.game_pushes(folder)
+    assert [p["n"] for p in pushes] == [1] and len(lost) == 1 and "장을 못 찾았다" in lost[0]
+
+
+def test_what_was_done_is_the_answer(tmp_path: Path) -> None:
+    folder = game(
+        tmp_path / NAME,
+        [
+            {
+                "n": 1,
+                "layer": 12,
+                "index": -1,
+                "verdict": "out",
+                "sent": [-3.0, -2.0, 2.0, 6.0],
+                "picks": [0, 1, 1, 2],
+            }
+        ],
+    )
+    done = vd.game_episodes(tmp_path / "set", [folder])
+    assert (done["pushes"], done["left"]) == (1, [])
+    (e,) = vd.read_dataset(tmp_path / "set")
+    np.testing.assert_allclose(e.action, [(1, 0), (4, 0), (4, 0), (0, 1)])
+    assert e.state.shape == (4, len(vd.STATE))
+    np.testing.assert_allclose(e.state[2, :3], [1.5, 0.1, 2.0])  # at, flex, block
+    assert np.isnan(e.state[0, vd.STATE.index("beside_mm")])
+    np.testing.assert_allclose(e.state[:, -2:], [[12, -1]] * 4)
+    assert e.meta["source"] == "real" and e.meta["end"] == "out" and e.meta["who"] == "q"
+    assert e.meta["game"] == NAME and e.meta["tag"] == "tool/01-12-1" and "labels" not in e.meta
+    assert e.task == vd.task_of(12, -1)
+
+
+def test_pushes_however_they_ended_are_gathered(tmp_path: Path) -> None:
+    """위험이나 눈의 판정으로 끝난 밀기도 모은다 (마지막 걸음은 빼고, 그만 없이). 쓸 걸음이 하나뿐인 밀기와 장이 없는 밀기는 뺀다."""
+    folder = game(
+        tmp_path / NAME,
+        [
+            {"n": 1, "layer": 12, "index": 0, "verdict": "slid", "sent": [-3.0, -2.0, -1.0]},
+            {"n": 2, "layer": 11, "index": 0, "verdict": "dragged", "sent": [-3.0]},
+            {
+                "n": 3,
+                "layer": 10,
+                "index": 0,
+                "verdict": "out",
+                "sent": [-3.0, -2.0],
+                "shots": False,
+            },
+            {"n": 4, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]},
+        ],
+    )
+    done = vd.game_episodes(tmp_path / "set", [folder])
+    assert (done["pushes"], done["steps"], done["chosen"]) == (2, 4, 1)
+    assert len(done["left"]) == 2
+    slid, dragged = vd.read_dataset(tmp_path / "set")
+    assert (slid.folder.name, dragged.folder.name) == ("1225-1030-01-12+0", "1225-1030-04-09+0")
+    np.testing.assert_allclose(slid.action, [(1, 0), (1, 0)])
+    np.testing.assert_allclose(dragged.action, [(1, 0), (0, 1)])
+    assert slid.meta["end"] == "slid" and len(slid.meta["frames"]) == 2
+    # 그만 없이 끝난 밀기에도 교사의 답이 걸음마다 붙는다 (그만일 수도 있다)
+    done = vd.teach(
+        tmp_path / "taught", [tmp_path / "set"], Teacher([rj.PUSH4, rj.LEAVE] * 2), "v9"
+    )
+    assert (done["pushes"], done["steps"], done["changed"]) == (2, 4, 3)
+    np.testing.assert_allclose(vd.read_dataset(tmp_path / "taught")[0].action, [(4, 0), (0, 1)])
+    # 걸음 기록이나 손목 카메라 장이 없는 판(리허설)과 이미 다른 데이터셋에 든 판은 건너뛴다
+    bare = tmp_path / "2026-12-25_11-00-00_sim-b"
+    (bare / "tool").mkdir(parents=True)
+    (bare / "tool/steps.jsonl").write_text("", encoding="utf-8")
+    more = vd.game_episodes(tmp_path / "set2", [bare, folder], skip={NAME})
+    assert more["pushes"] == 0 and len(more["left"]) == 1
+
+
+def test_a_new_game_is_added_to_what_was_gathered(tmp_path: Path) -> None:
+    """판의 밀기는 한 번만 모은다: 이미 든 판은 건너뛰고 새 판만 같은 데이터셋에 더한다 (앞 판의 폴더가 지워져도 그 밀기는 남는다)."""
+    push = {"layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]}
+    first = game(tmp_path / NAME, [{"n": 1, **push}])
+    second = game(tmp_path / "2026-12-25_11-40-00_real-b", [{"n": 2, **push}])
+    raw = tmp_path / "raw"
+    assert vd.games_in([raw]) == set()
+    assert vd.game_episodes(raw, [first], vd.games_in([raw]))["pushes"] == 1
+    again = vd.game_episodes(raw, [first, second], vd.games_in([raw]))
+    assert (again["pushes"], again["left"]) == (1, [])
+    assert [e.folder.name for e in vd.read_dataset(raw)] == [
+        "1225-1030-01-09+0",
+        "1225-1140-02-09+0",
+    ]
+    assert vd.games_in([raw, tmp_path / "none"]) == {first.name, second.name}
+
+
+class Teacher:
+    """정해 둔 손짓을 차례로 내는 가짜 교사. 받은 것(걸음마다의 읽기 수, 고를 수 있는 손짓)을 적어 둔다."""
+
+    def __init__(self, picks: list[int]) -> None:
+        self.picks, self.seen = list(picks), list[tuple[int, list[bool]]]()
+
+    def pick(self, x: Any, mask: Any, rng: Any) -> int:
+        self.seen.append((len(self.seen) + 1, [bool(m) for m in mask]))
+        return self.picks[len(self.seen) - 1]
+
+
+def test_teacher_answers_replace_what_was_done(tmp_path: Path) -> None:
+    """모은 밀기에 교사의 답을 붙이면 걸음마다 교사가 그 자리에서 골랐을 손짓이 답이다: 실물은 계속 밀었어도 교사가 그만이라고
+    하면 그만을 가르친다. 그림과 상태, 모은 쪽의 한 대로는 그대로다."""
+    sent = [-3.0, -2.0, 2.0, 6.0, 10.0, 14.0, 18.0]
+    folder = game(
+        tmp_path / NAME,
+        [
+            {"n": 1, "layer": 8, "index": 0, "verdict": "dragged", "sent": sent},
+            {"n": 2, "layer": 12, "index": 0, "verdict": "out", "sent": sent[:4]},
+        ],
+    )
+    # 8층: 넷째 걸음부터 그만두기 (실물은 일곱째까지 밀었다). 12층: 끝까지 1 mm 밀기 (실물은 넷째에서 끝까지 밀렸다)
+    teacher = Teacher(
+        [rj.PUSH1, rj.PUSH4, rj.PUSH4, rj.LEAVE, rj.LEAVE, rj.GRIP, rj.LEAVE] + [0] * 4
+    )
+    raw = tmp_path / "raw"
+    vd.game_episodes(raw, [folder])
+    done = vd.teach(tmp_path / "set", [raw], teacher, "v9")
+    assert (done["pushes"], done["steps"]) == (2, 11)
+    low, high = vd.read_dataset(tmp_path / "set")
+    np.testing.assert_allclose(low.action, [(1, 0), (4, 0), (4, 0), (0, 1), (0, 1), (0, 1), (0, 1)])
+    # 끝까지 밀려 끝난 밀기의 마지막 걸음은 규칙이 끝낸 것이라 그만으로 둔다
+    np.testing.assert_allclose(high.action, [(1, 0), (1, 0), (1, 0), (0, 1)])
+    assert low.meta["labels"] == high.meta["labels"] == "v9"
+    # 한 대로(1, 4, 4, 4, 4, 4, 그만 / 1, 4, 4, 그만)와 다른 걸음: 8층의 넷째 ~ 여섯째, 12층의 둘째와 셋째
+    assert done["changed"] == 5
+    # 물기는 블록이 16 mm 넘게 나온 걸음에서만 고를 수 있다 (`real_judge.mask_of`): 8층의 일곱째 걸음(18 mm)뿐이다
+    assert [mask[rj.GRIP] for _, mask in teacher.seen[:7]] == [False] * 6 + [True]
+    # 그림, 상태, 판의 꼬리표는 모은 것 그대로이고, 모은 쪽의 움직임은 한 대로 남는다
+    was_low, was_high = vd.read_dataset(raw)
+    np.testing.assert_array_equal(low.state, was_low.state)
+    assert [shade(low, t) for t in range(7)] == [shade(was_low, t) for t in range(7)]
+    assert (low.meta["game"], low.meta["end"], low.meta["who"]) == (NAME, "dragged", "rule")
+    assert high.meta["tag"] == was_high.meta["tag"] and low.task == was_low.task
+    np.testing.assert_allclose(was_low.action[:, 0], [1, 4, 4, 4, 4, 4, 0])
+    assert "labels" not in was_low.meta
+    # 값 망이 다시 배우면 모은 것에서 새로 붙인다. 이미 답이 붙은 데이터셋에서는 붙이지 않는다 (한 대로를 알 수 없다)
+    other = vd.teach(tmp_path / "set2", [raw], Teacher([rj.LEAVE] * 11), "v10")
+    assert other["changed"] == 6 + 3  # 마지막 걸음들만 한 대로(그만)와 같다
+    with pytest.raises(ValueError, match="이미 답이 붙은"):
+        vd.teach(tmp_path / "set3", [tmp_path / "set"], Teacher([rj.PUSH1] * 11), "v11")
+
+
+def test_told_reads_the_steps_the_way_the_game_does() -> None:
+    """`real_judge.told`가 값 망에 넣는 읽기는 판 중의 것(`learned_judge`: 걸음이 쌓일수록 한 줄씩 는다)과 같은 꼴이다."""
+
+    class Seen:
+        def __init__(self) -> None:
+            self.shapes = list[tuple[int, ...]]()
+
+        def pick(self, x: Any, mask: Any, rng: Any) -> int:
+            self.shapes.append(np.asarray(x).shape)
+            return rj.PUSH1
+
+    rows = [
+        {"layer": 9, "index": 0, "k": k, "sent_mm": s, "at_mm": s, "flex_mm": 0.0, "block_mm": None}
+        for k, s in enumerate([-3.0, -2.0, -1.0], start=1)
+    ]
+    seen = Seen()
+    assert rj.told(cast(Any, seen), rows) == [rj.PUSH1] * 3
+    assert len(set(seen.shapes)) == 1 and len(seen.shapes) == 3
+
+
+OLD = vd.JENGA / "build/008/vla-a/dataset"
+REAL = [
+    vd.GAMES / g
+    for g in ("2026-12-23_20-48-22_real-push-tower", "2026-12-23_21-13-38_real-push-tower")
+]
+
+
+@pytest.mark.skipif(
+    not (OLD / "dataset.json").exists() or not all((g / "camera/wrist").is_dir() for g in REAL),
+    reason="12-23 실물 판의 기록과 그것으로 만든 첫 데이터셋이 이 PC에 있을 때만 돈다",
+)
+def test_real_games_give_the_first_dataset_again(tmp_path: Path) -> None:
+    """12-23 실물 판 둘을 판 폴더에서 바로 쓰면, 손으로 뽑은 목록(real_drive.json)으로 만든 첫 데이터셋과 걸음·움직임·그림이 같다."""
+    done = vd.game_episodes(tmp_path / "set", REAL)
+    assert (done["pushes"], done["steps"], done["left"]) == (6, 117, [])
+    old = {(e.meta["game"], e.meta["tag"]): e for e in vd.read_dataset(OLD)}
+    for e in vd.read_dataset(tmp_path / "set"):
+        o = old[e.meta["game"], e.meta["tag"]]
+        np.testing.assert_array_equal(e.state, o.state)
+        np.testing.assert_array_equal(e.action, o.action)
+        assert e.meta["frames"] == o.meta["frames"] and e.task == o.task
+        for t in (0, len(e) - 1):
+            np.testing.assert_array_equal(e.image(t), o.image(t))
+
+
+def test_one_loop_needs_real_pictures_taught_with_the_value_net(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """요구 목록의 "강화학습과 VLA가 한 고리"는 트윈 안의 넷만으로는 됨이 아니다: 실물 판의 걸음 그림에 값 망의 답을 붙여 가르친
+    SmolVLA 학습이 있어야 한다. 실물에서 한 대로만 가르친 학습은 세지 않는다."""
+    import asks
+
+    monkeypatch.setattr(asks, "B", tmp_path)
+
+    def put(file: str, words: Any, mark: bool = False) -> None:
+        path = tmp_path / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(words), encoding="utf-8")
+        if mark:
+            (path.parent / asks.MARK).write_text("0" * 32, encoding="utf-8")
+
+    put("vla-twin/v1/p0/meta.json", {"who": "q"})
+    put("vla-twin/d1/p0/meta.json", {"who": "vla", "labels": "v4"})
+    twin = {"learn_sim_steps": 10, "learn_real_steps": 96, "data": [str(tmp_path / "vla-twin/d1")]}
+    put("vla-twin/hold-a/result.json", {**twin, "real_labels": [""], "real_games": ["g1"]}, True)
+    (tmp_path / "extract-a").mkdir()
+    np.savez(tmp_path / "extract-a/part-0000000.npz", meta=json.dumps([{"who": "vla"}]))
+    put("extract-fit/v9/fit.json", {"vla_tries": 3}, True)
+    done, text = asks.one_loop()
+    assert (
+        not done and "(5) 실물 판의 걸음 그림에 값 망의 답을 붙여 가르친 SmolVLA 학습: 없음" in text
+    )
+    put("vla-real/raw/1225-1030-01-09+0/meta.json", {"who": "q"})
+    put(
+        "vla-twin/hold-b/result.json",
+        {**twin, "real_labels": ["v9"], "real_games": ["g1", "g2"]},
+        True,
+    )
+    done, text = asks.one_loop()
+    assert done and "hold-b(답은 v9, 실물 판 2개 걸음 96)" in text and "값 망이 민 것 1개" in text
+
+
+V4 = vd.JENGA / "build/008/extract-fit/v4/q.npz"
+
+
+@pytest.mark.skipif(
+    not (OLD / "dataset.json").exists()
+    or not V4.exists()
+    or not all((g / "tool/steps.jsonl").exists() for g in REAL),
+    reason="12-23 실물 판의 걸음 기록, 그것으로 만든 첫 데이터셋, 값 망 v4가 이 PC에 있을 때만 돈다",
+)
+def test_answers_from_the_dataset_are_those_from_the_game_folder() -> None:
+    """데이터셋에 든 상태(32비트)로 붙인 답이 판 폴더의 걸음 기록으로 바로 붙인 답과 같다: 판 폴더를 지운 뒤에도 같은 답이 붙는다."""
+    import senses as sn
+
+    teacher = sn.QPolicy(str(V4))
+    old = {(e.meta["game"], e.meta["tag"]): e for e in vd.read_dataset(OLD)}
+    seen = 0
+    for g in REAL:
+        pushes, _ = vd.game_pushes(g)
+        for p in pushes:
+            if p["verdict"] not in vd.CHOSEN:
+                continue
+            e = old[g.name, f"tool/{p['n']:02d}-{p['layer']:02d}{p['index']:+d}"]
+            assert rj.told(teacher, vd.rows_of(e)) == rj.told(teacher, p["steps"])
+            seen += len(e)
+    assert seen == 117

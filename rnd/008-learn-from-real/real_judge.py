@@ -34,7 +34,7 @@ import argparse
 import itertools
 import json
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +143,35 @@ def pull_part(
     return reads, actions, drag
 
 
+def push_read(row: Mapping[str, Any]) -> list[float]:
+    """걸음 기록 한 줄(`tool/steps.jsonl`)을 값 망이 보는 읽기 한 줄로 (`senses.READ`). 잰 그대로다: `learned_judge`가 판 중에 넣는
+    것과 같다."""
+    r = sn.READ.index
+    read = [float("nan")] * len(sn.READ)
+    read[r("phase")] = float(sn.PUSHING)
+    read[r("sent")] = float(row["sent_mm"])
+    for col in ("at", "flex", "block", "above", "beside", "below"):
+        v = row.get(f"{col}_mm")
+        read[r(col)] = float("nan") if v is None else float(v)
+    return read
+
+
+def told(policy: sn.QPolicy, part: Sequence[Mapping[str, Any]]) -> list[int]:
+    """실물 밀기 하나의 걸음 줄들에서, 걸음마다 그 값 망이 그 자리에서 골랐을 손짓 (`learned_judge`가 판 중에 하는 것과 같은 읽기와
+    같은 막기). 걸음은 이미 간 것이고 답만 붙인다: 실물 걸음의 그림에 교사의 답을 달아 SmolVLA를 가르치는 데 쓴다
+    (`vla_data.py --relabel`)."""
+    layer, index = int(part[0]["layer"]), int(part[0]["index"])
+    rng = np.random.default_rng(0)
+    reads: list[list[float]] = []
+    picks: list[int] = []
+    for row in part:
+        reads.append(push_read(row))
+        bits = mask_of(float(row["sent_mm"]), row.get("block_mm"))
+        mask = np.array([bool(bits >> k & 1) for k in range(ACTIONS)])
+        picks.append(policy.pick(sn.features(np.array(reads), layer, index), mask, rng))
+    return picks
+
+
 def grasps_of(game: Path) -> list[dict[str, Any]]:
     """그 판에서 블록을 문 것들 (숫자 기록이 없는 판은 빈 목록: 당기기는 옮기지 않는다)."""
     return rn.read_pulls(game) or []
@@ -205,13 +234,7 @@ def tries_of(
             continue
         reads, actions, masks = [], [], []
         for i, row in enumerate(part):
-            read = [float("nan")] * len(sn.READ)
-            read[r("phase")] = float(sn.PUSHING)
-            read[r("sent")] = float(row["sent_mm"])
-            for col in ("at", "flex", "block", "above", "beside", "below"):
-                v = row.get(f"{col}_mm")
-                read[r(col)] = float("nan") if v is None else float(v)
-            reads.append(read)
+            reads.append(push_read(row))
             if i + 1 < len(part):
                 wide = part[i + 1]["sent_mm"] - row["sent_mm"] >= STEP_SPLIT_MM
                 act = PUSH4 if wide else PUSH1
