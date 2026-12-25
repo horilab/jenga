@@ -163,8 +163,11 @@ def partners(
 
 
 def column(rows: Sequence[Row], name: str) -> NDArray[np.float64]:
-    """표의 칸 하나 (없거나 빈 값은 NaN)."""
-    return np.array([float(r.get(name, np.nan)) for r in rows], np.float64).reshape(len(rows))
+    """표의 칸 하나 (없거나 빈 값은 NaN). 빈 글도 빈 값이다: 표를 쓰기 전의 줄은 짝이 없는 걸음의 칸을 빈 글로 둔다."""
+    values = (r.get(name) for r in rows)
+    return np.array(
+        [np.nan if v is None or v == "" else float(v) for v in values], np.float64
+    ).reshape(len(rows))
 
 
 def said_score(

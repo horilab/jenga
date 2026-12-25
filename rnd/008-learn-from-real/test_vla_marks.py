@@ -313,6 +313,18 @@ def test_a_table_without_another_push_has_no_across_score() -> None:
     assert vm.said_score(rows, "above_mm", usual=1.0)["across_follows_of"] == 5
 
 
+def test_an_empty_cell_is_an_unknown_one() -> None:
+    # 표를 쓰기 전의 줄(`vla_fit.table_of`)은 짝이 없는 걸음의 칸을 빈 글로 둔다: 그 줄로 바로 점수를 낸다
+    got = vm.column([{"a": ""}, {"a": "1.5"}, {}, {"a": None}, {"a": 2}], "a")
+    assert np.isnan(got[[0, 2, 3]]).all()
+    assert got[[1, 4]].tolist() == [1.5, 2.0]
+    rows = two_pushes(lambda at, seen: seen)
+    for r in rows[12:]:
+        r["across_push"] = ""
+        r["across_seen_above_mm"] = r["across_say_above_mm"] = ""
+    assert vm.said_score(rows, "above_mm", usual=1.0)["across_follows_of"] == 5
+
+
 def test_steps_without_the_truth_are_not_scored() -> None:
     rows = reading(1.0)
     rows[0]["seen_above_mm"] = float("nan")
