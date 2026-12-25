@@ -580,6 +580,49 @@ def test_push_judge_is_the_rule_unless_a_learned_one_is_plugged_in(tmp_path: Pat
     assert made == [(30.0, 7, -1)]
 
 
+def test_a_step_carries_what_each_block_was_read_to_have_gone() -> None:
+    """위층을 끝면이 보이는 층만으로 읽게 배운 값 망(갈래 008)은 걸음마다 블록별 읽기를 받는다. 규칙의 판정과 걸음끼리의 같음은
+    그대로다."""
+    adv = tf.Advances(0.1, {(8, 0): 5.0, (9, 0): 7.4, (10, -1): 0.2, (10, 0): 0.3}, 5.0)
+    st = tf.step_of(4.0, 0.2, 8, 0, adv)
+    assert st.faces == adv.mm
+    assert st == tf.PushStep(4.0, 0.2, 5.0, 7.4, None, 0.1, None)
+    assert tf.step_of(4.0, 0.2, 8, 0, None).faces is None
+    # 걸음 기록에 적는 숫자에는 블록별 읽기가 들지 않는다 (판 프로그램이 따로 적는다)
+    assert st.numbers() == {
+        "at_mm": 4.0,
+        "flex_mm": 0.2,
+        "block_mm": 5.0,
+        "above_mm": 7.4,
+        "beside_mm": None,
+        "base_mm": 0.1,
+        "below_mm": None,
+    }
+
+
+def test_the_step_record_is_written_with_the_blocks_once(tmp_path: Path) -> None:
+    """걸음 기록 한 줄: 걸음의 숫자와 블록마다의 읽기가 한 번씩 들어간다 (걸음이 블록별 읽기를 실어도 그대로 써진다)."""
+    arm = tool_arm(object(), tmp_path)
+    adv = tf.Advances(0.1, {(8, 0): 5.0, (10, -1): 0.2, (10, 0): 0.31234}, 5.0)
+    st = tf.step_of(4.0, 0.2, 8, 0, adv)
+    a = pt.Attempt(layer=8, index=0, sign=1, verdict="")
+
+    class Calm:
+        tripped, load_change_percent = False, None
+
+    arm.record(a, st, "go", "", Calm(), adv, 5.0)  # type: ignore[arg-type]
+    row = json.loads((tmp_path / "steps.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert row["faces"] == {"8/+0": 5.0, "10/-1": 0.2, "10/+0": 0.31}
+    assert row["above_mm"] == 0.256 and row["block_mm"] == 5.0 and row["sent_mm"] == 5.0
+
+
+def test_the_eyes_of_a_net_are_read_from_its_file(tmp_path: Path) -> None:
+    np.savez(tmp_path / "old.npz", nets=1)
+    np.savez(tmp_path / "new.npz", nets=1, ends=True)
+    assert pt.net_eyes(tmp_path / "old.npz") == "위층 모두"
+    assert pt.net_eyes(tmp_path / "new.npz") == "끝면이 보이는 층만"
+
+
 def test_pull_numbers_are_written_line_by_line(tmp_path: Path) -> None:
     """당기기의 숫자 기록(`tower_grip.Eyes.pulled`)은 줄마다 바로 판 폴더에 쓴다: 당기다 탑이 무너져 판이 끊겨도 그 앞 걸음은 남는다."""
     arm = tool_arm(object(), tmp_path)

@@ -1873,7 +1873,7 @@ class ToolArm:
             "sign": a.sign,
             "k": a.steps,
             "sent_mm": sent_mm,
-            **{k: None if v is None else round(v, 3) for k, v in asdict(st).items()},
+            **st.numbers(),
             "verdict": verdict,
             **({} if pick is None else {"pick": pick}),
             "why": why,
@@ -3049,6 +3049,12 @@ def parse_slots(text: str) -> dict[tuple[int, int], float]:
     return out
 
 
+def net_eyes(policy: Path) -> str:
+    """그 값 망이 위층이 간 양을 무엇으로 읽게 배웠는가 (값 망 파일의 `ends`, 갈래 008 `senses.QPolicy`)."""
+    with np.load(policy) as z:
+        return "끝면이 보이는 층만" if "ends" in z and bool(z["ends"]) else "위층 모두"
+
+
 def learned_judges(
     code: Path, policy: Path, tap: bool = False
 ) -> Callable[[tf.PushLimits, int, int], tf.Judge]:
@@ -3061,6 +3067,8 @@ def learned_judges(
     import senses  # pyright: ignore[reportMissingImports]
 
     net = senses.QPolicy(str(policy))
+    # 값 망이 배운 눈을 이 판 프로그램이 낼 수 있는가 (끝면 층만 읽는 눈은 걸음의 블록별 읽기를 쓴다): 못 내면 판을 띄우지 않는다
+    real_judge.eyes_fit(tf, net)
     make = real_judge.tap_judge if tap else real_judge.learned_judge
     return lambda limits, layer, index: make(tf, net, limits, layer, index)
 
@@ -3354,9 +3362,14 @@ def main() -> int:
             if args.learned is not None:
                 code, policy = args.learned
                 tool.judge = learned_judges(code, policy)
-                for path in (code / "real_judge.py", code / "senses.py", policy):
+                for path in (
+                    code / "real_judge.py",
+                    code / "senses.py",
+                    code / "eye_layers.py",
+                    policy,
+                ):
                     shutil.copy2(path, out / "code" / path.name)
-                tool.note(f"밀기의 판단: 배운 값 망 {policy}")
+                tool.note(f"밀기의 판단: 배운 값 망 {policy} (위층 읽기: {net_eyes(policy)})")
                 if args.tap:
                     tool.tap_judge = learned_judges(code, policy, tap=True)
                     tool.note(f"밀기 전에 후보 {args.tap}개까지 톡 쳐 보고 값이 높은 블록부터 민다")

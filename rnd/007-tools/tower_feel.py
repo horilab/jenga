@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 import numpy as np
@@ -225,6 +225,15 @@ class PushStep:
     """아래층들이 팔 셈에 견주어 간 양"""
     below_mm: float | None = None
     """바로 아래층이 다른 아래층들에 견주어 간 양 (층의 가운데 값)"""
+    faces: Mapping[tuple[int, int], float] | None = field(default=None, compare=False, repr=False)
+    """블록마다 아래층에 견주어 간 양 (`Advances.mm` 그대로). 판정(`Judge`)은 쓰지 않는다: 위층을 끝면이 보이는 층만으로 읽게 배운
+    값 망(갈래 008 `real_judge.py`)이 여기서 제 읽기를 낸다. 걸음끼리 견줄 때는 보지 않는다"""
+
+    def numbers(self) -> dict[str, float | None]:
+        """걸음 기록에 적는 이 걸음의 숫자들 (블록마다의 읽기는 판 프로그램이 따로 적는다)."""
+        return {
+            k: None if v is None else round(v, 3) for k, v in asdict(self).items() if k != "faces"
+        }
 
 
 @dataclass(frozen=True)
@@ -423,4 +432,5 @@ def step_of(
         beside_mm=max(beside, default=None),
         base_mm=adv.base_mm,
         below_mm=adv.layer(layer - 1),
+        faces=dict(adv.mm),
     )
