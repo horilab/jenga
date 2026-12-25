@@ -129,16 +129,24 @@ fi
 # 바퀴 번호는 cycle.py의 next_round와 같은 셈이다: 가르치기를 끝낸(fit.json이 있는) v<번호>의 가장 큰 것 다음
 LAST=$(ls $B/extract-fit/v*/fit.json 2>/dev/null | sed -E 's#.*/v([0-9]+)[^/]*/fit\.json#\1#' | sort -n | tail -1)
 N=$((${LAST:-0} + 1))
-echo "$(date +%H:%M:%S) 4. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt), 기록은 $B/loop-v$N.log)"
+# 눈: 새 값 망은 지금 쓰는 값 망과 같은 눈으로 가르친다. 판 프로그램은 값 망이 배운 눈으로 위층을 읽어 준다 (끝면이 보이는 층만 /
+# 위층 모두: q.npz의 ends). 견줄 값 망(BASE)도 같은 눈의 것이라야 새 값 망과 다른 것이 실물 판의 기록뿐이다
+ENDS=$($RP -X utf8 -c "import sys, numpy as np; z = np.load(sys.argv[1]); print('--ends' if 'ends' in z.files and bool(z['ends']) else '')" \
+  $BW/extract-fit/$(cat $B/chosen-fit.txt)/q.npz) || {
+  echo "지금 쓰는 값 망을 읽지 못했다: $B/chosen-fit.txt"
+  exit 1
+}
+echo "$(date +%H:%M:%S) 4. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt)${ENDS:+, 위층은 끝면이 보이는 층만으로 읽는다}, 기록은 $B/loop-v$N.log)"
 # 되풀이 25: 같은 기록에서 60과 견줘 나쁘지 않고(탑 120개: 29 / 36 / −0.373 대 32 / 40 / −0.426, 29 / 43 / −0.470) 가르치기가
 # 짧다 (시도 14,570개로 25는 10분, 60은 31 ~ 40분이었다. 아래처럼 묶어 둔 기록 6,601개로는 4분 33초. log 12-25 "값 망 고르기")
 # 트윈의 기록은 v5-noq4·v5-noq4b와 같게 묶어 둔다 (지문이 같다):
 #   FETCH=0: 다른 PC가 그 뒤에 모은 판은 여기서 가져오지 않는다 (같은 탑에서 따로 견준 뒤에 넣는다)
 #   DROP=extract-q4: v4가 스스로 둔 판을 넣어 가르친 값 망 셋은 v4보다 뚜렷이 더 떨어뜨렸고(짝 견줌 0.01 밑), 뺀 v5-noq4는
 #     v4와 갈리지 않았다 (0.10). 까닭은 모른다 (log 12-25 "기록이 늘자 값 망이 더 떨어뜨린다")
-#   BASE: 같은 트윈 기록에 실물 판만 뺀 값 망. 새 값 망을 지금 쓰는 값 망과 이것 둘 다와 짝지어 견준다
-DROP=${DROP-extract-q4} FETCH=${FETCH:-0} BASE=${BASE-v5-noq4b} EYES=real GATHER=0 JOBS=${JOBS:-10} UNTIL=${QUICK:+4b} \
-  bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 >$B/loop-v$N.log 2>&1
+#   BASE: 같은 트윈 기록에 실물 판만 뺀 값 망. 새 값 망을 지금 쓰는 값 망과 이것 둘 다와 짝지어 견준다. 끝면 층만 읽는 눈이면
+#     같은 기록을 그 눈으로 가르친 v5-noq4b-ends다 (log 12-26 새벽)
+DROP=${DROP-extract-q4} FETCH=${FETCH:-0} BASE=${BASE-v5-noq4b${ENDS:+-ends}} EYES=real GATHER=0 JOBS=${JOBS:-10} UNTIL=${QUICK:+4b} \
+  bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 $ENDS >$B/loop-v$N.log 2>&1
 grep -v "$F" $B/loop-v$N.log | grep "\[v$N\]" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
 echo "$(date +%H:%M:%S) 값 망 쪽 끝: 표는 $B/loop.md"
 

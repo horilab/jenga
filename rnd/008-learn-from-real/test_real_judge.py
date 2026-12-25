@@ -24,8 +24,10 @@ import tower_feel as tf  # noqa: E402  # pyright: ignore[reportMissingImports]
 class Scripted:
     """정해 둔 차례로 고르는 가짜 값 망: 받은 칸과 고를 수 있는 손짓을 적어 둔다."""
 
-    def __init__(self, picks: list[int]) -> None:
+    def __init__(self, picks: list[int], ends: bool = False) -> None:
         self.picks, self.seen = list(picks), []
+        self.ends = ends
+        """위층을 끝면이 보이는 층만으로 읽게 배운 값 망인가 (`senses.QPolicy.ends`)"""
 
     def pick(self, features: Any, mask: Any, rng: Any) -> int:
         self.seen.append((np.asarray(features).copy(), np.asarray(mask).copy()))
@@ -98,6 +100,42 @@ class Valued:
     def values(self, features: Any) -> Any:
         self.seen.append(np.asarray(features).copy())
         return self.q
+
+
+def test_a_net_taught_with_end_eyes_is_given_the_end_layers_of_each_step() -> None:
+    """끝면 층만 읽는 눈으로 배운 값 망에는, 판 프로그램의 걸음이 실어 온 블록마다의 읽기에서 낸 값이 위층 칸으로 들어간다
+    (긴 옆면만 보이는 10층이 7.4 mm로 튀어도 끝면이 보이는 13층의 두 블록 4.0, 4.4 mm를 읽는다). 판의 눈으로 배운 값 망에는
+    전과 같이 위층 모두에서 가장 큰 값이 들어간다."""
+    if "faces" not in tf.PushStep.__dataclass_fields__:
+        pytest.skip("판 프로그램의 걸음에 블록마다의 읽기가 아직 없다")
+    adv = tf.Advances(
+        0.0,
+        {
+            (8, 0): 0.0,
+            (9, 0): 1.0,
+            (10, 0): 7.4,
+            (11, -1): 0.1,
+            (11, 0): -0.2,
+            (11, 1): 0.3,
+            (13, -1): 4.0,
+            (13, 0): 4.4,
+        },
+        1.0,
+    )
+    seen = {}
+    for ends in (False, True):
+        policy = Scripted([rj.PUSH1], ends)
+        j = rj.learned_judge(tf, policy, tf.PushLimits(goal_mm=38.0), 9, 0)  # type: ignore[arg-type]
+        j.next_mm(-8.0)
+        assert j.add(tf.step_of(1.0, 0.3, 9, 0, adv)) == "go"
+        seen[ends] = float(policy.seen[-1][0][11]) * 5.0
+    assert seen[False] == pytest.approx(7.4)
+    assert seen[True] == pytest.approx(4.2)
+    # 톡의 판단도 같은 읽기를 쌓는다
+    probe = rj.tap_judge(tf, Scripted([], True), tf.PushLimits(goal_mm=38.0), 9, 0)  # type: ignore[arg-type]
+    probe.next_mm(-8.0)
+    probe.add(tf.step_of(1.0, 0.3, 9, 0, adv))
+    assert probe.reads[-1][rj.sn.READ.index("above")] == pytest.approx(4.2)
 
 
 def tap(policy: Any) -> Any:

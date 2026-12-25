@@ -1026,8 +1026,12 @@ def games_in(folders: Sequence[Path]) -> set[str]:
 
 
 def rows_of(e: Episode) -> list[dict[str, Any]]:
-    """데이터셋의 실물 밀기 하나를 걸음 기록의 줄 꼴로 되돌린다 (`real_judge.told`가 읽는 칸만): 답을 붙이는 데 판 폴더가 없어도 된다."""
+    """데이터셋의 실물 밀기 하나를 걸음 기록의 줄 꼴로 되돌린다 (`real_judge.told`가 읽는 칸만): 답을 붙이는 데 판 폴더가 없어도 된다.
+
+    걸음 줄의 블록마다의 읽기(faces)는 데이터셋에 없다. 거기서 낸 믿을 읽기(meta의 sure: 끝면이 보이는 층만)가 적혀 있으면 그
+    위층 값을 `seen_above_mm`으로 싣는다: 그 눈으로 배운 교사가 판 폴더의 걸음 줄에서와 같은 값을 받는다 (`real_judge.push_read`)."""
     rows = []
+    seen = (e.meta.get("sure") or {}).get("above_mm")
     for t, sent in enumerate(e.meta["sent_mm"]):
         row: dict[str, Any] = {
             "k": t + 1,
@@ -1037,6 +1041,8 @@ def rows_of(e: Episode) -> list[dict[str, Any]]:
         }
         for c, col in enumerate(STATE[:7]):
             row[col] = None if np.isnan(e.state[t, c]) else float(e.state[t, c])
+        if seen is not None:
+            row["seen_above_mm"] = seen[t]
         rows.append(row)
     return rows
 
@@ -1060,6 +1066,11 @@ def teach(out: Path, sources: Sequence[Path], teacher: Any, labels: str) -> dict
             if e.meta.get("labels"):
                 raise ValueError(
                     f"{e.folder}: 이미 답이 붙은 밀기다. 한 대로 적힌 데이터셋에서 읽는다"
+                )
+            if rj.ends_of(teacher) and "above_mm" not in (e.meta.get("sure") or {}):
+                raise ValueError(
+                    f"{e.folder}: 믿을 읽기(끝면이 보이는 층만으로 낸 위층 값)가 없는 데이터셋이다. 이 교사는 위층을 그 눈으로"
+                    " 읽는다: 판 폴더에서 데이터셋을 다시 만든다"
                 )
             told = [k if k in PUSH_MM else None for k in rj.told(teacher, rows_of(e))]
             if e.meta["end"] == "out":

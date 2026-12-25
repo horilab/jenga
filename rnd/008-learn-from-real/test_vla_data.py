@@ -367,6 +367,71 @@ def test_teacher_answers_replace_what_was_done(tmp_path: Path) -> None:
         vd.teach(tmp_path / "set3", [tmp_path / "set"], Teacher([rj.PUSH1] * 11), "v11")
 
 
+class EndTeacher(Teacher):
+    """위층을 끝면이 보이는 층만으로 읽게 배운 가짜 교사 (`senses.QPolicy.ends`): 걸음마다 받은 위층 칸(지금 값 [mm])도 적어 둔다."""
+
+    ends = True
+
+    def __init__(self, picks: list[int]) -> None:
+        super().__init__(picks)
+        self.above = list[float]()
+
+    def pick(self, x: Any, mask: Any, rng: Any) -> int:
+        self.above.append(float(np.asarray(x)[11]) * 5.0)
+        return super().pick(x, mask, rng)
+
+
+def test_a_teacher_with_end_eyes_reads_the_end_layers_from_the_dataset(tmp_path: Path) -> None:
+    """끝면 층만 읽는 눈으로 배운 교사는, 데이터셋으로 옮긴 실물 밀기에서도 판 폴더의 걸음 기록에서와 같은 위층 읽기를 받는다
+    (데이터셋에는 블록마다의 읽기 대신 거기서 낸 믿을 읽기가 적혀 있다: meta의 sure). 긴 옆면만 보이는 층이 튀어도 끝면이 보이는
+    층의 서로 맞는 블록만 읽고, 읽을 것이 없는 걸음은 빈 칸(값 망에는 0)이다. 판의 눈으로 배운 교사는 전과 같이 걸음 줄의 위층
+    값을 받는다."""
+    sent = [-3.0, -2.0, 2.0, 6.0]
+    faces = [
+        {"10/+0": 7.4, "11/-1": 0.1, "11/+0": 0.3},
+        {"10/+0": -5.0, "11/-1": 1.9, "11/+0": 2.1},
+        {"10/+0": 6.0, "11/-1": 4.0, "11/+0": 9.0},  # 서로 안 맞는다: 못 읽은 걸음
+        {"10/+0": 3.0, "11/-1": 4.0, "11/+0": 4.4},
+    ]
+    push = {"n": 1, "layer": 9, "index": 0, "verdict": "dragged", "sent": sent, "faces": faces}
+    folder = game(tmp_path / NAME, [push])
+    raw = tmp_path / "raw"
+    vd.game_episodes(raw, [folder])
+    (e,) = vd.read_dataset(raw)
+    pushes, _ = vd.game_pushes(folder)
+    from_game, from_set = EndTeacher([rj.PUSH1] * 4), EndTeacher([rj.PUSH1] * 4)
+    rj.told(cast(Any, from_game), pushes[0]["steps"])
+    rj.told(cast(Any, from_set), vd.rows_of(e))
+    np.testing.assert_allclose(from_game.above, [0.2, 2.0, 0.0, 4.2], atol=1e-6)
+    np.testing.assert_allclose(from_set.above, from_game.above, atol=1e-3)
+    teacher = EndTeacher([rj.PUSH1] * 4)
+    vd.teach(tmp_path / "set", [raw], teacher, "v9-ends")
+    np.testing.assert_allclose(teacher.above, from_game.above, atol=1e-3)
+    # 판의 눈으로 배운 교사가 받는 것은 그대로다 (가짜 판의 걸음 줄은 위층 0)
+    plain = EndTeacher([rj.PUSH1] * 4)
+    plain.ends = False  # type: ignore[misc]
+    rj.told(cast(Any, plain), vd.rows_of(e))
+    np.testing.assert_allclose(plain.above, [0.0] * 4)
+
+
+def test_a_teacher_with_end_eyes_is_not_given_a_dataset_without_the_end_readings(
+    tmp_path: Path,
+) -> None:
+    """믿을 읽기(meta의 sure)가 적히지 않은 옛 데이터셋에는 끝면 층 눈의 교사가 답을 붙이지 않는다: 위층을 못 본 채로 고른 답을
+    조용히 가르치지 않는다."""
+    push = {"n": 1, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]}
+    raw = tmp_path / "raw"
+    vd.game_episodes(raw, [game(tmp_path / NAME, [push])])
+    (e,) = vd.read_dataset(raw)
+    path = e.folder / "meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    del meta["sure"]
+    path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="믿을 읽기"):
+        vd.teach(tmp_path / "set", [raw], EndTeacher([rj.PUSH1] * 2), "v9-ends")
+    assert vd.teach(tmp_path / "set", [raw], Teacher([rj.PUSH1] * 2), "v9")["pushes"] == 1
+
+
 def test_told_reads_the_steps_the_way_the_game_does() -> None:
     """`real_judge.told`가 값 망에 넣는 읽기는 판 중의 것(`learned_judge`: 걸음이 쌓일수록 한 줄씩 는다)과 같은 꼴이다."""
 

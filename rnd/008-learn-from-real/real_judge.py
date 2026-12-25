@@ -146,7 +146,8 @@ def pull_part(
 def push_read(row: Mapping[str, Any], ends: bool = False) -> list[float]:
     """걸음 기록 한 줄(`tool/steps.jsonl`)을 값 망이 보는 읽기 한 줄로 (`senses.READ`). 잰 그대로다: `learned_judge`가 판 중에 넣는
     것과 같다. ends면 위층 칸은 그 걸음의 블록마다 읽은 값(faces)에서 끝면이 보이는 층만으로 낸 믿을 읽기다 (`senses.seen_above`.
-    그 눈으로 배운 값 망이 보는 것이고, 읽을 것이 없으면 빈 칸이다)."""
+    그 눈으로 배운 값 망이 보는 것이고, 읽을 것이 없으면 빈 칸이다). 블록마다의 읽기 대신 거기서 이미 낸 값(`seen_above_mm`:
+    데이터셋으로 옮긴 실물 밀기, `vla_data.rows_of`)이 적힌 줄은 그 값을 쓴다."""
     r = sn.READ.index
     read = [float("nan")] * len(sn.READ)
     read[r("phase")] = float(sn.PUSHING)
@@ -154,7 +155,10 @@ def push_read(row: Mapping[str, Any], ends: bool = False) -> list[float]:
     for col in ("at", "flex", "block", "above", "beside", "below"):
         v = row.get(f"{col}_mm")
         read[r(col)] = float("nan") if v is None else float(v)
-    if ends:
+    if ends and "seen_above_mm" in row:
+        seen = row["seen_above_mm"]
+        read[r("above")] = float("nan") if seen is None else float(seen)
+    elif ends:
         read[r("above")] = sn.seen_above(row.get("faces"), int(row["layer"]))
     return read
 
