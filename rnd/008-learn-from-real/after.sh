@@ -9,7 +9,8 @@
 #      트윈으로 정답을 그리고(vision_again.py labels: 인식 모델을 다시 가르칠 재료다), 판에 쓰는 인식 모델이 그 정답 면을 몇 개
 #      찾나 잰다 (score). 다시 가르친 인식 모델이 있으면 (build/008/vision-real/candidate.txt에 그 폴더) 같은 장에서 같이 재서
 #      나란히 찍는다: 둘 다 그 판의 장을 본 적이 없다. 그 판의 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을
-#      트윈과도 견준다 (vision_seen.py): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다
+#      트윈과도 견준다 (vision_seen.py): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다 (바꾸기는 vision.sh use,
+#      되돌리기는 back). 바꾼 뒤에는 앞서 쓰던 모델(previous.txt)도 같이 재서, 바꾼 것이 맞았는지가 판마다 남는다
 #   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
@@ -92,7 +93,9 @@ echo "$(date +%H:%M:%S) 3. 인식: 이 판의 먼 보기 장에 탑 트윈으로
 PYTHONPATH="$PP" $RP -X utf8 $W/vision_again.py labels "$RUN" --out "$VIS" >"$VIS/after.log" 2>&1
 grep -v "$F" "$VIS/after.log" | sed 's/ → .*//'
 BUNDLE=$VIS/$(basename "$RUN")
+# 재는 모델: (앞서 쓰던 것,) 판에 쓰는 것(, 후보). 이웃한 둘끼리 짝지어 견준다
 MODELS="--model $ROOT/models/far-view"
+[ -s "$B/vision-real/previous.txt" ] && MODELS="--model $(cat "$B/vision-real/previous.txt") $MODELS"
 [ -s "$B/vision-real/candidate.txt" ] && MODELS="$MODELS --model $(cat "$B/vision-real/candidate.txt")"
 if [ -f "$BUNDLE/index.json" ] && grep -q '"name"' "$BUNDLE/index.json"; then
   # shellcheck disable=SC2086

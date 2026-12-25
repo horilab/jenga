@@ -1,6 +1,6 @@
 """기록된 먼 보기를 판 중 인식 그대로 다시 돌려, 인식 모델마다 낸 블록을 그때의 탑 트윈과 견준다.
 
-    python -X utf8 vision_seen.py <판 폴더…> --model <모델 폴더> [--model <모델 폴더>] [--split <split.json>] [--out <파일>]
+    python -X utf8 vision_seen.py <판 폴더…> --model <모델 폴더> [--model <모델 폴더> …] [--split <split.json>] [--out <파일>]
 
 `vision_again.py score`는 모델이 낸 조각을 정답 면과 견준다 (모델만의 몫). 이것은 그 조각이 판 중 인식의 나머지(장 사이 묶기, 깊이
 평면, 블록 상자, 블록 꼴 검사, 믿음: `jenga_perception.far.see_far`)를 지나 판 프로그램이 받는 블록이 되었을 때를 잰다. 판에 쓰는
@@ -17,7 +17,7 @@
   짝이 없는 블록은 "트윈에 없는 블록"으로 센다. 판 프로그램이 답에 적은 카메라 자세는 장마다 몇 mm, 1도쯤 틀려 있어 (log 12-25)
   진짜 블록도 짝을 못 찾을 수 있다: 그 틀림은 두 모델에 똑같이 든다.
 - 보이는 트윈 블록 수 (그 카메라 자세로 그렸을 때 면이 정답 그리기의 잣대만큼 보이는 블록): 견줄 때의 바탕이다.
-모델이 둘이면 같은 보기의 같은 트윈 블록끼리 짝지어 한쪽만 본 블록을 센다 (`pairs.sign_p`).
+모델이 여럿이면 준 차례로 이웃한 둘마다, 같은 보기의 같은 트윈 블록끼리 짝지어 한쪽만 본 블록을 센다 (`pairs.sign_p`).
 
 트윈에 "떨어진" 블록이 있던 때의 보기는 견주지 않는다 (트윈이 그 장의 탑과 어긋나 있다: `vision_again.py`의 머리말).
 `--split`을 주면 판을 무리로 나눠 찍는다: 가르칠 때 넣지 않은 판(test), 가르치는 동안 재는 데만 쓴 판(hold), 가르친 판. 새
@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -264,7 +265,11 @@ def main() -> None:
     )
     parser.add_argument("games", nargs="+", type=Path, help="판 폴더")
     parser.add_argument(
-        "--model", action="append", type=Path, required=True, help="모델 폴더 (둘까지)"
+        "--model",
+        action="append",
+        type=Path,
+        required=True,
+        help="모델 폴더 (여럿이면 이웃한 둘끼리 견준다)",
     )
     parser.add_argument(
         "--split", type=Path, help="판을 무리로 나눈 파일 (`vision_again.py train`의 split.json)"
@@ -312,14 +317,18 @@ def main() -> None:
                     f"{word} ({len({r['game'] for r in part})}판)", version, totals[group][version]
                 )
             )
-        if len(models) == 2:
-            (one, _), (other, _) = models
+        totals[group]["paired"] = []
+        for (one, _), (other, _) in itertools.pairwise(models):
             only_one, only_other, p = paired(part, one, other)
-            totals[group]["paired"] = {
-                "only_first": only_one,
-                "only_second": only_other,
-                "p": round(p, 4),
-            }
+            totals[group]["paired"].append(
+                {
+                    "first": one,
+                    "second": other,
+                    "only_first": only_one,
+                    "only_second": only_other,
+                    "p": round(p, 4),
+                }
+            )
             print(
                 f"{word}, 같은 트윈 블록끼리: {one}만 본 블록 {only_one}, {other}만 본 블록 {only_other}"
                 f" | 우연히 이만큼 갈릴 확률 {p:.3f}"
@@ -333,8 +342,7 @@ def main() -> None:
                     total_of(records, version),
                 )
             )
-        if len(models) == 2:
-            (one, _), (other, _) = models
+        for (one, _), (other, _) in itertools.pairwise(models):
             only_one, only_other, p = paired(records, one, other)
             print(
                 f"같은 트윈 블록끼리: {one}만 본 블록 {only_one}, {other}만 본 블록 {only_other}"

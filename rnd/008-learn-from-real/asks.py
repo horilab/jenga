@@ -176,10 +176,11 @@ def cycle() -> Found:
 
 
 def vision() -> Found:
-    """셋이 다 있어야 됨이다: (1) 실물 판의 먼 보기 장에 그린 정답 묶음 (`vision_again.py labels`) (2) 그 정답을 더해 다시 가르친 인식
+    """넷이 다 있어야 됨이다: (1) 실물 판의 먼 보기 장에 그린 정답 묶음 (`vision_again.py labels`) (2) 그 정답을 더해 다시 가르친 인식
     모델을 받아 견준 기록 (`take`가 쓰는 `take.json`: MLflow 실행 id가 든다) (3) 가르칠 때 넣지 않은 실물 판의 장에서 그 모델이 판에
-    쓰는 모델보다 정답 면을 우연 넘게(같은 면끼리 짝지은 검정 0.05 밑) 더 찾았다. 정답만 그려 둔 것, 일을 넣기만 한 것은 됨이
-    아니다. 판에 쓰는 모델을 바꾸는 것은 이 검사가 보지 않는다 (사람이 정한다)."""
+    쓰는 모델보다 정답 면을 우연 넘게(같은 면끼리 짝지은 검정 0.05 밑) 더 찾았다 (4) 실물 판의 장으로 다시 가르친 모델을 판에
+    넣고(`vision_again.py use`가 쓰는 `used.json`) 둔 실물 판이 있다 (그 판의 정답 묶음에 그 판이 쓴 모델이 적힌다). 정답만 그려 둔
+    것, 일을 넣기만 한 것, 기록된 장에서 더 찾기만 한 것은 됨이 아니다: 판에서 써야 로봇의 눈이 좋아진 것이다."""
     folder = B / "vision-real"
     games = images = faces = 0
     for file in sorted(folder.glob("*/index.json")):
@@ -210,10 +211,22 @@ def vision() -> Found:
     else:
         got = "없음"
     more = taken.get("only_new", 0) > taken.get("only_base", 0) and taken.get("p", 1.0) < 0.05
+    file = folder / "used.json"
+    used = json.loads(file.read_text(encoding="utf-8")) if file.exists() else []
+    learned = {u["to"] for u in used if u.get("experiment") == "far-view-games"}
+    played = 0
+    for file in sorted(folder.glob("*/index.json")):
+        by = {item.get("model") for item in json.loads(file.read_text(encoding="utf-8"))["images"]}
+        again = file.parent / "seen.json"
+        if again.exists():
+            by |= {
+                r["recorded_model"] for r in json.loads(again.read_text(encoding="utf-8"))["looks"]
+            }
+        played += bool(by & learned)
     return (
-        images > 0 and bool(taken.get("mlflow_run")) and more,
+        images > 0 and bool(taken.get("mlflow_run")) and more and played > 0,
         f"실물 판 {games}개의 먼 보기 {images}장에 그린 정답 면 {faces}개, 그 정답을 더해 인식 모델을 다시 가르치는 일:"
-        f" {sent}, 받아 견준 모델: {got}",
+        f" {sent}, 받아 견준 모델: {got}, 다시 가르친 모델로 둔 실물 판 {played}",
     )
 
 

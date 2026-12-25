@@ -601,6 +601,121 @@ def test_a_retrained_model_becomes_the_candidate_only_if_it_finds_more(
     assert not (tmp_path / "candidate.txt").exists()
 
 
+def fake_model(folder: Path, body: bytes, experiment: str = "far-view") -> str:
+    """모델 폴더 (가중치와 명세). 가중치의 지문을 돌려준다."""
+    import hashlib
+
+    folder.mkdir(parents=True)
+    (folder / "w.pth").write_bytes(body)
+    sha = hashlib.sha256(body).hexdigest()
+    spec = {
+        "name": "rfdetr-seg-medium",
+        "file": "w.pth",
+        "sha256": sha,
+        "classes": ["end", "side", "top"],
+        "resolution": 576,
+        "source": {"experiment": experiment},
+    }
+    (folder / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    return sha
+
+
+def use_args(bundles: Path, live: Path, model: Path | None = None, back: bool = False) -> Any:
+    import argparse
+
+    return argparse.Namespace(bundles=bundles, live=live, model=model, back=back)
+
+
+def test_the_model_for_games_is_swapped_and_the_old_one_is_kept(tmp_path: Path) -> None:
+    """판에 쓰는 모델을 후보로 바꾸면 앞의 것이 옆에 남고, 되돌리면 그대로 돌아온다."""
+    from horilab_vision.spec import checked_weights
+
+    live, bundles = tmp_path / "models/far-view", tmp_path / "bundles"
+    old = fake_model(live, b"old")
+    new = fake_model(bundles / "models/abc", b"new", "far-view-games")
+    (bundles / "candidate.txt").write_text((bundles / "models/abc").as_posix(), encoding="utf-8")
+    va.use(use_args(bundles, live))  # 모델을 안 주면 후보를 쓴다
+    assert checked_weights(live)[0].sha256 == new
+    kept = tmp_path / f"models/far-view-{old[:12]}"
+    assert checked_weights(kept)[0].sha256 == old
+    assert Path((bundles / "previous.txt").read_text(encoding="utf-8")) == kept
+    assert not (bundles / "candidate.txt").exists()  # 후보가 판에 쓰는 모델이 됐다
+    assert sorted(p.name for p in (tmp_path / "models").iterdir()) == [live.name, kept.name]
+    used = json.loads((bundles / "used.json").read_text(encoding="utf-8"))
+    assert [(u["from"][-12:], u["to"][-12:]) for u in used] == [(old[:12], new[:12])]
+    assert used[0]["experiment"] == "far-view-games"  # 어느 실험의 모델인지 (명세의 source)
+    # 같은 모델을 또 쓰라고 하면 아무것도 바꾸지 않는다
+    va.use(use_args(bundles, live, model=bundles / "models/abc"))
+    assert Path((bundles / "previous.txt").read_text(encoding="utf-8")) == kept
+    assert len(json.loads((bundles / "used.json").read_text(encoding="utf-8"))) == 1
+    # 되돌리기: 앞의 것이 돌아오고, 방금 쓰던 것이 앞의 것이 된다
+    va.use(use_args(bundles, live, back=True))
+    assert checked_weights(live)[0].sha256 == old
+    after = Path((bundles / "previous.txt").read_text(encoding="utf-8"))
+    assert after == tmp_path / f"models/far-view-{new[:12]}"
+    assert checked_weights(after)[0].sha256 == new
+
+
+def test_a_model_that_cannot_be_read_is_not_put_in(tmp_path: Path) -> None:
+    from horilab_vision.spec import checked_weights
+
+    live, bundles = tmp_path / "models/far-view", tmp_path / "bundles"
+    old = fake_model(live, b"old")
+    fake_model(bundles / "models/bad", b"new")
+    (bundles / "models/bad/w.pth").write_bytes(b"other")  # 가중치의 지문이 명세와 다르다
+    with pytest.raises(SystemExit):
+        va.use(use_args(bundles, live, model=bundles / "models/bad"))
+    with pytest.raises(SystemExit):  # 후보도 없고 모델도 안 줬다
+        va.use(use_args(bundles, live))
+    with pytest.raises(SystemExit):  # 되돌릴 것이 없다
+        va.use(use_args(bundles, live, back=True))
+    assert checked_weights(live)[0].sha256 == old
+    assert not (bundles / "previous.txt").exists()
+    assert [p.name for p in (tmp_path / "models").iterdir()] == [live.name]
+
+
+def test_vision_is_done_only_after_a_game_with_the_retrained_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """요구 목록의 인식 줄: 정답, 받아 견준 기록, 더 찾은 것에 더해, 다시 가르친 모델을 판에 넣고 둔 실물 판이 있어야 됨이다."""
+    import asks
+
+    monkeypatch.setattr(asks, "B", tmp_path)
+    folder = tmp_path / "vision-real"
+
+    def game(name: str, model: str) -> None:
+        (folder / name).mkdir(parents=True)
+        body = {"images": [{"model": model}], "summary": {"images": 1, "faces": 20}}
+        (folder / name / "index.json").write_text(json.dumps(body), encoding="utf-8")
+
+    game("2026-12-23_21-13-38_real-a", "seg@old")
+    assert asks.vision()[0] is False
+    taken = {"mlflow_run": "r" * 32, "tests": ["a"], "images": 2, "faces": 56, "dataset": "d"}
+    taken |= {
+        "hit_base": 24,
+        "hit_new": 48,
+        "only_base": 0,
+        "only_new": 24,
+        "p": 0.0,
+        "new": "seg@new",
+    }
+    (folder / "take.json").write_text(json.dumps(taken), encoding="utf-8")
+    done, text = asks.vision()
+    assert (
+        done is False and "다시 가르친 모델로 둔 실물 판 0" in text
+    )  # 더 찾았어도 판에서 쓴 적이 없다
+    used = [{"at": "t", "from": "seg@old", "to": "seg@new", "experiment": "far-view-games"}]
+    (folder / "used.json").write_text(json.dumps(used), encoding="utf-8")
+    assert asks.vision()[0] is False  # 판에 넣기만 했다
+    game("2026-12-25_15-00-00_real-b", "seg@new")
+    done, text = asks.vision()
+    assert done is True and "다시 가르친 모델로 둔 실물 판 1" in text
+    # 사진 판만으로 가르친 모델을 넣고 둔 판은 세지 않는다
+    used[0]["experiment"] = "far-view"
+    (folder / "used.json").write_text(json.dumps(used), encoding="utf-8")
+    assert asks.vision()[0] is False
+
+
 @pytest.mark.skipif(
     not (REAL / "moves.jsonl").exists(), reason="12-23 실물 판의 기록이 이 PC에 없다"
 )

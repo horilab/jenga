@@ -8,6 +8,7 @@
     python -X utf8 vision_again.py score <정답 묶음…> --model <모델 폴더>   # 그 모델이 그 장들에서 정답 면을 몇 개 찾나
     python -X utf8 vision_again.py train --bundles <폴더> --hold <판…> --test <판…>   # 다시 가르치는 일을 파이프라인에 넣는다
     python -X utf8 vision_again.py take --bundles <폴더> --base <판에 쓰는 모델 폴더>   # 가르친 모델을 받아 견주고 후보로 적는다
+    python -X utf8 vision_again.py use [<모델 폴더>] --bundles <폴더> --live <판에 쓰는 모델 폴더>   # 판에 쓰는 모델을 바꾼다 (--back: 되돌린다)
 
 `train`은 정답 묶음들을 NAS에 올리고, 사진 판의 정답으로 만든 데이터셋 판에 그것을 더한 새 판을 만들어(`dataset` 단계의 셈
 그대로) `train-seg` 일을 넣는다. 집 PC의 일꾼이 가르치고 MLflow `far-view-games`에 올린다 (`far-view`와 따로 둔다: 판에 쓰는
@@ -800,6 +801,75 @@ def take(a: argparse.Namespace) -> None:
         print("후보로 적지 않음: 넣지 않은 판의 장에서 판에 쓰는 모델보다 더 찾지 못했다")
 
 
+def use(a: argparse.Namespace) -> None:
+    """판에 쓰는 모델 폴더(`models/far-view`)의 모델을 바꾼다. 바꿀지는 견준 숫자를 보고 사람이 정하고, 그 뒤에 친다.
+
+    모델 폴더를 안 주면 후보(`candidate.txt`)를, `--back`이면 앞서 쓰던 것(`previous.txt`)을 넣는다. 쓰던 것은 옆에 지문 이름의
+    폴더(`far-view-<지문 12자>`)로 남기고 `previous.txt`에 적는다: 되돌릴 때와, 판 뒤에 그 판의 새 장에서 둘을 나란히 잴 때
+    쓴다 (`after.sh`). 바꾼 때와 앞뒤 모델은 `used.json`에 쌓인다. 판이 도는 동안에는 치지 않는다 (인식 모듈은 뜰 때 한 번 읽는다)."""
+    import shutil
+
+    from horilab_vision.spec import checked_weights
+
+    previous_file, candidate_file = a.bundles / "previous.txt", a.bundles / "candidate.txt"
+    if a.back:
+        if not previous_file.exists():
+            raise SystemExit(f"되돌릴 모델이 없다 ({previous_file}이 없다)")
+        chosen = Path(previous_file.read_text(encoding="utf-8").strip())
+    elif a.model is not None:
+        chosen = a.model
+    elif candidate_file.exists():
+        chosen = Path(candidate_file.read_text(encoding="utf-8").strip())
+    else:
+        raise SystemExit(
+            "넣을 모델이 없다: 모델 폴더를 주거나, take가 후보(candidate.txt)를 적은 뒤에 친다"
+        )
+    try:
+        new, _ = checked_weights(chosen)
+        old, _ = checked_weights(a.live)
+    except (OSError, ValueError, KeyError) as error:
+        raise SystemExit(f"모델을 바꾸지 않았다: {error}") from error
+    if new.sha256 == old.sha256:
+        print(f"이미 판에 쓰는 모델이다: {old.version}")
+        return
+    kept = a.live.with_name(f"{a.live.name}-{old.sha256[:12]}")
+    if not kept.exists():
+        shutil.copytree(a.live, kept)
+    coming, going = (
+        a.live.with_name(a.live.name + ".coming"),
+        a.live.with_name(a.live.name + ".going"),
+    )
+    for stale in (coming, going):
+        if stale.exists():
+            shutil.rmtree(stale)
+    shutil.copytree(chosen, coming)
+    checked_weights(coming)  # 옮긴 것의 지문을 다시 본 뒤에 갈아 끼운다
+    a.live.rename(going)
+    coming.rename(a.live)
+    shutil.rmtree(going)
+    previous_file.write_text(kept.as_posix(), encoding="utf-8")
+    if candidate_file.exists():
+        named = Path(candidate_file.read_text(encoding="utf-8").strip())
+        if named.resolve() == chosen.resolve():
+            candidate_file.unlink()  # 후보가 판에 쓰는 모델이 됐다
+    used_file = a.bundles / "used.json"
+    used = json.loads(used_file.read_text(encoding="utf-8")) if used_file.exists() else []
+    used.append(
+        {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "from": old.version,
+            "to": new.version,
+            "experiment": new.source.get("experiment"),
+            "folder": chosen.as_posix(),
+        }
+    )
+    used_file.write_text(json.dumps(used, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(
+        f"판에 쓰는 모델을 바꿈: {old.version} → {new.version} ({a.live})."
+        f" 앞의 것은 {kept}에 있다 (되돌리기: vision.sh back)"
+    )
+
+
 def train(a: argparse.Namespace) -> None:
     from horilab_archive.nas import Nas
     from horilab_archive.settings import Settings
@@ -999,6 +1069,16 @@ def main() -> None:
         default=Path(__file__).resolve().parents[2] / "params",
         help="값 파일 폴더",
     )
+    p = sub.add_parser("use")
+    p.set_defaults(run=use)
+    p.add_argument(
+        "model", type=Path, nargs="?", help="넣을 모델 폴더 (안 주면 후보: candidate.txt)"
+    )
+    p.add_argument(
+        "--bundles", type=Path, required=True, help="판마다 정답 묶음이 든 폴더 (train에 준 것)"
+    )
+    p.add_argument("--live", type=Path, required=True, help="판에 쓰는 모델 폴더 (models/far-view)")
+    p.add_argument("--back", action="store_true", help="앞서 쓰던 모델로 되돌린다 (previous.txt)")
     a = ap.parse_args()
     a.run(a)
 
