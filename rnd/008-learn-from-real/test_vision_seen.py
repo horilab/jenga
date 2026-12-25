@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import vision_again as va
 import vision_seen as vs
-from test_vision_again import SHAPE, TRUE, WRONG, tower, truth, write_game
+from mcap.writer import Writer
+from test_vision_again import SHAPE, TRUE, WRONG, pose_of, tower, truth, write_game
 
 from horilab_vision.models import Piece
 
@@ -62,6 +64,45 @@ def game_at(folder: Path, looks: list[dict[str, Any]]) -> Path:
     for image in (game / "camera/wrist").glob("i*.png"):
         cv2.imwrite(str(image), where())
     return game
+
+
+def on_a_table(game: Path, deg: float = 150.0) -> np.ndarray:
+    """가짜 판 폴더를 돌림판 위에서 둔 판으로 바꾼다. 판의 기록(moves.jsonl)은 탑에 붙은 좌표라 그대로 둔다: 탑은 돌지 않고 판의
+    윗면이 높이 0이다 (갈래 007 `tower_table`). 돌림판 파일을 두고, 버스 기록에 인식 모듈이 낸 답(셀 좌표의 카메라 자세)을 적는다.
+    탑 좌표 → 셀 (4 × 4)을 낸다. 판이 150도 돌아 있어, 셀에서 탑은 값 파일의 탑 자리 둘레(볼 곳을 안 알려 줄 때 보는 곳) 밖이다."""
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    x, y, high = 0.205, 0.192, 0.0424
+    out = np.eye(4)
+    out[:2, :2] = [[c, -s], [s, c]]
+    out[:3, 3] = [x - c * x + s * y, y - s * x - c * y, high]
+    kept = {"axis_mm": [x * 1e3, y * 1e3], "height_mm": high * 1e3, "turns": []}
+    (game / "table.json").write_text(json.dumps(kept), encoding="utf-8")
+    (game / "bus").mkdir()
+    with (game / "bus/bus.mcap").open("wb") as f:
+        writer = Writer(f)
+        writer.start(profile="", library="test")
+        state = writer.register_channel(
+            topic="robot/horibot/state", message_encoding="json", schema_id=0
+        )
+        seen = writer.register_channel(
+            topic="jenga/perception/seen", message_encoding="json", schema_id=0
+        )
+        writer.add_message(channel_id=state, log_time=1, publish_time=1, data=b"{}", sequence=0)
+        lines = (game / "moves.jsonl").read_text(encoding="utf-8").splitlines()
+        for k, m in enumerate(json.loads(line) for line in lines):
+            if m["type"] != "Seen" or not m["body"].get("camera"):
+                continue
+            camera = pose_of(out @ va.matrix_of(m["body"]["camera"]))
+            body = {"sender": "perception", "type": "seen", "body": m["body"] | {"camera": camera}}
+            writer.add_message(
+                channel_id=seen,
+                log_time=k + 2,
+                publish_time=k + 2,
+                data=json.dumps(body).encode(),
+                sequence=k,
+            )
+        writer.finish()
+    return out
 
 
 def test_blocks_pair_with_the_nearest_twin_block_once() -> None:
@@ -174,6 +215,54 @@ def test_the_tower_place_solved_from_the_blocks_is_measured(tmp_path: Path) -> N
     plain, _ = vs.replay(game, models[:1], PARAMS)
     assert plain[0]["models"]["seg@abc"]["place"] == {"used": good["place"]["used"]}
     assert vs.total_of(plain, "seg@abc")["place_off_mm_median"] is None
+
+
+def test_a_game_on_the_turntable_is_replayed_in_the_cell_frame(tmp_path: Path) -> None:
+    """돌림판 위의 판은 기록이 탑에 붙은 좌표다. 인식은 셀 좌표로 보고 답했다: 버스 기록의 그 답에서 카메라 자세를 찾아 그 자세로
+    다시 돌리고, 낸 블록을 탑 좌표로 되돌려 트윈과 견준다. 같은 장면을 책상에서 둔 판으로 적은 것과 같은 블록이 나온다."""
+    look = {"twin": tower(), "said": TRUE}
+    desk = game_at(tmp_path / "2026-12-25_09-10-16_real-f", [look])
+    table = game_at(tmp_path / "2026-12-25_09-10-17_real-g", [look])
+    on_a_table(table)
+    models = [("seg@abc", sees_all)]
+    plain, _ = vs.replay(desk, models, PARAMS)
+    turned, left = vs.replay(table, models, PARAMS)
+    assert left == [] and plain[0]["on_table"] is False and turned[0]["on_table"] is True
+    a, b = plain[0]["models"]["seg@abc"], turned[0]["models"]["seg@abc"]
+    assert len(a["matched"]) >= 6 and b["matched"] == a["matched"]
+    assert b["alone"] == 0 and b["below"] == 0 and max(b["gap_mm"]) < 6.0
+    assert a["place"] is not None and b["place"] == a["place"]  # 탑 자리도 탑 좌표의 블록으로 푼다
+    # 버스 기록에 그 보기의 답이 없으면 견주지 않고 까닭을 적는다
+    (table / "bus/bus.mcap").unlink()
+    done, left = vs.replay(table, models, PARAMS)
+    assert done == [] and any("버스 기록" in why for why in left)
+
+
+def test_blocks_below_the_turntable_top_are_left_out(tmp_path: Path) -> None:
+    """판 프로그램은 돌림판 윗면보다 낮은 블록(책상에 떨어진 것)을 탑의 것으로 치지 않는다 (갈래 007 `in_tower_frame`). 다시
+    돌릴 때도 빼고, 뺀 수를 적는다. 같은 그림이 나오게 탑과 카메라를 같이 낮춘 판으로 본다: 맨 아래층이 판 윗면보다 낮다."""
+
+    def lower(T: np.ndarray) -> np.ndarray:
+        out = T.copy()
+        out[2, 3] -= 0.020
+        return out
+
+    game = game_at(tmp_path / "2026-12-25_09-10-18_real-h", [{"twin": tower(), "said": TRUE}])
+    low = {name: lower(T) for name, T in tower().items()}
+    sunk = game_at(
+        tmp_path / "2026-12-25_09-10-19_real-i",
+        [{"twin": low, "said": lower(TRUE), "true": lower(TRUE)}],
+    )
+    on_a_table(game)
+    on_a_table(sunk)
+    models = [("seg@abc", sees_all)]
+    whole = vs.replay(game, models, PARAMS)[0][0]["models"]["seg@abc"]
+    cut = vs.replay(sunk, models, PARAMS)[0][0]["models"]["seg@abc"]
+    first = [name for name in whole["matched"] if "/01/" in name]
+    assert first, "맨 아래층에서 본 블록이 있어야 이 시험이 뜻이 있다"
+    assert cut["below"] == len(first) and cut["blocks"] == whole["blocks"] - len(first)
+    assert cut["matched"] == [name for name in whole["matched"] if "/01/" not in name]
+    assert vs.total_of(vs.replay(sunk, models, PARAMS)[0], "seg@abc")["below"] == len(first)
 
 
 def test_a_look_without_its_frames_is_left_out(tmp_path: Path) -> None:

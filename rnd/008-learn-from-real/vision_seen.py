@@ -28,6 +28,12 @@
 덜 맞은 장)은 판의 트윈 그대로 견주고 자리의 차는 재지 않는다.
 모델이 여럿이면 준 차례로 이웃한 둘마다, 같은 보기의 같은 트윈 블록끼리 짝지어 한쪽만 본 블록을 센다 (`pairs.sign_p`).
 
+돌림판 위에서 둔 판 (판 폴더에 `table.json`이 있다): 판의 기록은 탑에 붙은 좌표다 (갈래 007 `tower_table`: 탑은 돌지 않고
+판의 윗면이 높이 0이다). 인식 모듈은 셀 좌표로 보고 답했고, 그 답을 버스에 다시 낸 것이 판 폴더의 버스 기록(`bus/bus.mcap`)에
+남는다. 쓴 장이 같은 답을 거기서 찾아 그 카메라 자세(셀)로 다시 돌린다. 판 프로그램이 인식에 알려 준 볼 곳(탑 둘레의 자리들:
+`tower_table.to_look_at`)도 같은 셈으로 다시 만들고, 낸 블록은 탑 좌표로 되돌려 트윈과 견준다. 판의 윗면보다 낮은 블록(책상에
+떨어진 것)은 판 프로그램처럼 뺀다 (뺀 수를 적는다). 버스 기록에 그 답이 없는 보기는 견주지 않는다.
+
 트윈에 "떨어진" 블록이 있던 때의 보기는 견주지 않는다 (트윈이 그 장의 탑과 어긋나 있다: `vision_again.py`의 머리말).
 `--split`을 주면 판을 무리로 나눠 찍는다: 가르칠 때 넣지 않은 판(test), 가르치는 동안 재는 데만 쓴 판(hold), 가르친 판. 새
 모델은 가르친 판의 장을 이미 봤으므로, 그 무리의 숫자는 견줌으로 치지 않는다.
@@ -65,6 +71,12 @@ SURE = 0.3
 NEAR_M = 0.012
 """낸 블록의 가운데와 트윈 블록의 가운데가 이 안이면 같은 블록으로 본다: 한 층에서 이웃한 블록 사이(25 mm)의 반보다 작다"""
 GROUPS = {"test": "넣지 않은 판", "hold": "재는 데만 쓴 판", "train": "가르친 판"}
+TABLE_FILE = "table.json"
+"""돌림판 위에서 둔 판의 폴더에 있는 파일 (갈래 007 `table_run.KEPT`)"""
+AROUND_M = 0.055
+"""돌림판 위의 판에서 인식에 알려 주는 볼 곳: 탑 가운데에서 이만큼 벗어난 자리까지 (갈래 007 `tower_table.AROUND_MM`과 같게 둔다)"""
+TALLEST = 17
+"""그 볼 곳의 높이: 이 층 수에서 셋을 뺀 높이까지 (갈래 007 `tower_table.TALLEST`)"""
 
 Predict = Callable[[np.ndarray, float], list[Any]]
 """자른 장(BGR), 점수 문턱 → 조각들 (`horilab_vision.models.Piece`)"""
@@ -123,6 +135,56 @@ def twin_of(
     return Twin(names, np.array([T[:3, 3] for T in poses]).reshape(-1, 3), visible, poses)
 
 
+def bus_cameras(game: Path) -> dict[tuple[int, ...], np.ndarray]:
+    """판 폴더의 버스 기록에서 인식 모듈이 낸 답마다: 쓴 장들 → 그 답의 카메라 자세 (셀 좌표, 4 × 4, m)."""
+    from mcap.reader import make_reader
+
+    from jenga_msgs.look import seen_key
+
+    path = game / "bus/bus.mcap"
+    out: dict[tuple[int, ...], np.ndarray] = {}
+    if not path.exists():
+        return out
+    with path.open("rb") as f:
+        for _, _, message in make_reader(f).iter_messages(topics=[seen_key("jenga")]):
+            body = json.loads(message.data).get("body") or {}
+            if body.get("camera") and body.get("frames"):
+                out[tuple(int(v) for v in body["frames"])] = matrix_of(body["camera"])
+    return out
+
+
+def scene_around(look: Look, out_of: np.ndarray, thick: float) -> Any:
+    """돌림판 위의 판에서 판 프로그램이 인식에 알려 준 볼 곳 (`jenga_msgs.SceneState`, 셀 좌표): 탑 가운데 둘레의 네 자리를 맨
+    아래층 높이와 `TALLEST`에서 세 층 낮은 높이에 둔 것 (갈래 007 `tower_table.to_look_at`). 탑 가운데는 그 보기의 트윈에서 잡는다
+    (판 프로그램은 보기 앞에 믿던 탑 자리를 쓴다: 몇 mm 다를 수 있다). out_of는 탑 좌표 → 셀이다."""
+    from horilab_msgs import Pose
+    from jenga_msgs import SceneState
+    from jenga_msgs.scene import SceneBlock
+
+    at = np.array(
+        [matrix_of(v["pose"])[:2, 3] for k, v in look.boxes.items() if FALLEN not in k]
+    ).reshape(-1, 2)
+    x, y = (at.min(axis=0) + at.max(axis=0)) / 2
+    blocks = []
+    for z in (0.5 * thick, (TALLEST - 3) * thick):
+        for dx, dy in ((AROUND_M, 0.0), (-AROUND_M, 0.0), (0.0, AROUND_M), (0.0, -AROUND_M)):
+            T = np.eye(4)
+            T[:3, 3] = (x + dx, y + dy, z)
+            blocks.append(
+                SceneBlock(
+                    id=len(blocks),
+                    pose=Pose.from_matrix(out_of @ T),
+                    sigma_mm=10.0,
+                    sigma_deg=10.0,
+                    shape="unknown",
+                    shape_from="none",
+                    seen=0,
+                    last_seen_ms=0,
+                )
+            )
+    return SceneState(t_ms=0, blocks=blocks)
+
+
 def match(
     found: np.ndarray, twin: np.ndarray, near: float = NEAR_M
 ) -> dict[int, tuple[int, float]]:
@@ -143,8 +205,15 @@ def match(
     return out
 
 
-def hold_of(game: Path, look: Look, rows: dict[int, dict[str, str]], scale: float) -> Any | None:
-    """보기 하나가 쓴 장들로 버티기를 다시 만든다 (`jenga_perception.hold.Hold`). 장이 기록에 없으면 None이다."""
+def hold_of(
+    game: Path,
+    look: Look,
+    rows: dict[int, dict[str, str]],
+    scale: float,
+    camera: np.ndarray | None = None,
+) -> Any | None:
+    """보기 하나가 쓴 장들로 버티기를 다시 만든다 (`jenga_perception.hold.Hold`). 장이 기록에 없으면 None이다. camera는 인식이
+    본 카메라 자세(셀)이고, 안 주면 판의 기록에 적힌 것이다 (책상에서 둔 판은 둘이 같다)."""
     from jenga_perception.hold import Hold
 
     folder = game / "camera/wrist"
@@ -166,7 +235,7 @@ def hold_of(game: Path, look: Look, rows: dict[int, dict[str, str]], scale: floa
         images=tuple(images),
         depths=tuple(depths),
         K=lens_of(game, middle["mode"]),
-        T_cam=look.camera,
+        T_cam=look.camera if camera is None else camera,
         t_ms=round(float(middle.get("captured_ms") or 0.0)),
         frames=tuple(str(f) for f in look.frames),
     )
@@ -187,6 +256,8 @@ def replay(
 
     looks, left = looks_of(game)
     settles = settles_of(bundle)
+    on_table = (game / TABLE_FILE).exists()
+    cameras = bus_cameras(game) if on_table else {}
     rows = frame_rows(game)
     meta = json.loads((game / "camera/wrist/meta.json").read_text(encoding="utf-8"))
     scale = float(meta["depth_scale"])
@@ -198,7 +269,19 @@ def replay(
         if fallen:
             left.append(f"{look.view} (장 {look.frame}): 트윈에 떨어진 블록 {fallen}개가 있던 때다")
             continue
-        hold = hold_of(game, look, rows, scale) if look.ask is not None else None
+        out_of = np.eye(4)
+        """판의 기록 좌표 → 인식이 본 셀 좌표 (책상에서 둔 판은 같은 좌표다)"""
+        if on_table:
+            cell = cameras.get(tuple(look.frames))
+            if cell is None:
+                left.append(
+                    f"{look.view} (장 {look.frame}): 돌림판 위의 판인데 버스 기록에 이 보기의 답이 없다"
+                )
+                continue
+            out_of = cell @ np.linalg.inv(look.camera)
+        hold = None
+        if look.ask is not None:
+            hold = hold_of(game, look, rows, scale, out_of @ look.camera)
         if hold is None:
             left.append(f"{look.view} (장 {look.frame}): 물음이나 쓴 장이 기록에 없다")
             continue
@@ -208,6 +291,9 @@ def replay(
             left.append(f"{look.view} (장 {look.frame}): 트윈의 블록 크기가 하나가 아니다")
             continue
         ask = Ask.model_validate(look.ask)
+        if on_table:
+            ask = ask.model_copy(update={"scene": scene_around(look, out_of, p.block.thickness)})
+        back = np.linalg.inv(out_of)
         truth = (
             None
             if moved is None
@@ -218,6 +304,7 @@ def replay(
             "view": look.view,
             "frame": look.frame,
             "settled": moved is not None,
+            "on_table": on_table,
             "twin": len(twin.names),
             "visible": sorted(twin.visible),
             "recorded": look.seen,
@@ -233,20 +320,32 @@ def replay(
                 return Held(hold, False)
 
             seen = Looker(p, taker, segment, cast(Any, None), model=version).answer(ask)
-            centers = np.array([b.pose.xyz_mm for b in seen.blocks], float).reshape(-1, 3) / 1e3
+            blocks = list(seen.blocks)
+            below = 0
+            if (
+                on_table
+            ):  # 탑 좌표로 되돌리고, 판의 윗면보다 낮은 블록은 뺀다 (갈래 007 `in_tower_frame`)
+                turned = [
+                    b.model_copy(update={"pose": Pose.from_matrix(back @ b.pose.to_matrix())})
+                    for b in blocks
+                ]
+                blocks = [b for b in turned if b.pose.xyz_mm[2] > 0.0]
+                below = len(turned) - len(blocks)
+            centers = np.array([b.pose.xyz_mm for b in blocks], float).reshape(-1, 3) / 1e3
             pairs = match(centers, twin.centers)
-            sure = [i for i, b in enumerate(seen.blocks) if b.confidence > SURE]
-            found = locate_tower(p, list(seen.blocks))
+            sure = [i for i, b in enumerate(blocks) if b.confidence > SURE]
+            found = locate_tower(p, blocks)
             place: dict[str, Any] | None = None if found is None else {"used": found.used}
             if place is not None and found is not None and truth is not None:
                 off, turn = moved_by(truth.place, found.place)
                 place |= {"off_mm": round(off * 1e3, 1), "off_deg": round(math.degrees(turn), 2)}
             record["models"][version] = {
-                "blocks": len(seen.blocks),
+                "blocks": len(blocks),
+                "below": below,
                 "sure": len(sure),
                 "matched": sorted(twin.names[j] for j, _ in pairs.values()),
                 "matched_sure": sorted(twin.names[pairs[i][0]] for i in sure if i in pairs),
-                "alone": len(seen.blocks) - len(pairs),
+                "alone": len(blocks) - len(pairs),
                 "alone_sure": sum(i not in pairs for i in sure),
                 "gap_mm": [round(gap * 1e3, 1) for _, gap in pairs.values()],
                 "place": place,
@@ -269,6 +368,7 @@ def total_of(records: Sequence[dict[str, Any]], version: str) -> dict[str, Any]:
         "looks": len(records),
         "visible": sum(len(r["visible"]) for r in records),
         "blocks": sum(row["blocks"] for row in rows),
+        "below": sum(row["below"] for row in rows),
         "sure": sum(row["sure"] for row in rows),
         "matched": sum(len(row["matched"]) for row in rows),
         "matched_sure": sum(len(row["matched_sure"]) for row in rows),
@@ -305,6 +405,8 @@ def told(name: str, version: str, total: dict[str, Any]) -> str:
         else f", 가운데 사이 거리의 가운데 값 {total['gap_mm_median']} mm"
     )
     place = f" | 탑 자리를 푼 보기 {total['placed']}"
+    if total["below"]:
+        place = f", 돌림판 윗면보다 낮아 뺀 블록 {total['below']}{place}"
     if total["settled_looks"]:
         near = (
             ""
