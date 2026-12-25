@@ -36,8 +36,15 @@ class Wait(Exception):
         self.reason = reason
 
 
+JOBS_ENV = "HORILAB_JOBS"
+"""작업 폴더를 둘 곳을 바꾸는 환경 변수. 시험이 쓴다: 일꾼은 뜰 때 표에 없는 일의 작업 폴더를 지우므로, 시험의 일꾼이 이 PC의
+진짜 자리를 쓰면 진짜 일꾼이 돌리는 일의 폴더를 지운다"""
+
+
 def jobs_dir() -> Path:
     """일 번호마다의 작업 폴더를 두는 곳 (이 PC). 일이 끝나면 일꾼이 지운다."""
+    if given := os.environ.get(JOBS_ENV):
+        return Path(given)
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA")
         return (Path(local) if local else Path.home() / "AppData" / "Local") / "horilab" / "jobs"
