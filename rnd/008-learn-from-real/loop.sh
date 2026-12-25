@@ -15,6 +15,7 @@
 #   BASE=v5-noq4b bash loop.sh 6 ...              # 지금 쓰는 값 망 말고 이 값 망과도 같은 탑끼리 짝지어 견준다
 #   UNTIL=4b EYES=real bash loop.sh 6 ...         # 실물 판과 같은 조합의 견줌(다음 판에 쓸지를 정하는 줄)까지만 하고 끝낸다
 #   REST=1 EYES=real bash loop.sh 6               # 가르치기는 건너뛰고 남은 견줌만 잇는다 (끝난 조각은 다시 두지 않는다)
+#   REST=1 MORE=1 UNTIL=4b EYES=real bash loop.sh 6   # 실물 판과 같은 조합을 다른 탑 72개에서 더 두고(23 ~ 25분) 합친 120개로 짝 견줌
 #
 # 견줄 탑(씨앗 900000 ~ 900119)은 모으기에 쓰지 않는다. 다른 PC의 씨앗은 바퀴마다 다르다.
 set -u
@@ -107,10 +108,35 @@ if [ "${EYES:-}" = real ]; then
       $RP -X utf8 $W/pairs.py $BW/extract-eval/$T $BW/extract-eval/tap6-$o-push-sr 2>&1 | while IFS= read -r l; do say "$l"; done
     fi
   done
+  # 탑 48개에서 새 값 망이 뚜렷이 진 것으로 나오면(0.05 밑) 버리기 전에 다른 탑 72개(씨앗 900048 ~)를 더 둬서 합친 120개로 본다
+  # (MORE=1). 12-25에 같은 두 값 망(v4, v5-noq4b)이 앞 48개에서는 v4 쪽으로, 뒤 72개에서는 반대쪽으로(0.04) 갈리고 합치면 같았다.
+  # 합친 조각은 build/008/joined/에 둔다: extract-*가 아닌 자리라 표와 요구 목록의 셈에 같은 판이 두 번 들어가지 않는다
+  if [ "${MORE:-0}" = 1 ]; then
+    $PY -X utf8 $W/extract.py run --seeds 72 --first 900048 --jobs ${JOBS:-10} --chunk 24 --tries 5 --straight --eyes real \
+      --who "tap|$BW/extract-fit/$NAME/q.npz|6|push" --out $BW/extract-eval/$T-b >$E/$T-b.log 2>&1
+    $PY -X utf8 $W/extract.py show $BW/extract-eval/$T-b >$E/$T-b.show.txt 2>&1
+    cp $E/$T-b.show.txt $E/$T-b/show.txt
+    if [ ! -f $E/$T-b/mlflow_run.txt ]; then
+      $RP -X utf8 $W/track.py baseline $T-b $BW/extract-eval/$T-b --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push" \
+        --param straight=1 --param eyes=real 2>&1 | grep -v 'View \|^$'
+    fi
+    say "실물 판과 같은 조합, 다른 탑 72개: $(line $E/$T-b.show.txt)"
+    join() { mkdir -p $B/joined/$1-120 && cp $E/$1/part-*.npz $E/$1-b/part-*.npz $B/joined/$1-120/; }
+    join $T
+    for o in $(echo $NOW ${BASE:-} | tr ' ' '\n' | awk '!seen[$0]++'); do
+      if [ "$o" != "$NAME" ] && [ -d $E/tap6-$o-push-sr ] && [ -d $E/tap6-$o-push-sr-b ]; then
+        join tap6-$o-push-sr
+        $RP -X utf8 $W/pairs.py $BW/joined/$T-120 $BW/joined/tap6-$o-push-sr-120 2>&1 | while IFS= read -r l; do say "$l"; done
+      fi
+    done
+  fi
 fi
 
 if [ "${UNTIL:-}" = 4b ]; then
   say "여기까지 (UNTIL=4b). 남은 견줌은 PC가 빌 때: REST=1 ${TAG:+TAG=$TAG }EYES=${EYES:-} BASE=${BASE:-} JOBS=${JOBS:-10} bash loop.sh $N"
+  if [ "${MORE:-0}" != 1 ]; then
+    say "새 값 망이 진 쪽이면서 0.05 밑이면 버리기 전에 탑 72개를 더 본다: REST=1 MORE=1 UNTIL=4b ${TAG:+TAG=$TAG }EYES=${EYES:-} BASE=${BASE:-} JOBS=${JOBS:-10} bash loop.sh $N"
+  fi
   exit 0
 fi
 
