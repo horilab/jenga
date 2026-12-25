@@ -6,6 +6,8 @@
 # 후보 (셋 다 같은 기록, 같은 빼 둔 걸음):
 #   color  컬러 그림 + 가린 상태(밀대가 간 깊이, 휨, 층, 칸만) + 본 것 말하기
 #   tint   밀기 시작 뒤로 달라진 깊이를 입힌 그림 + 가린 상태 + 본 것 말하기
+#   sight  tint에서 휨까지 가린 것 (밀대가 간 깊이, 층, 칸만). tint는 실물에서 위층이 간 양을 그림이 아니라 휨으로 짐작했다
+#          (12-25 밤: 칠을 다 지운 그림에도 같은 값을 말하고, 휨을 0.05로 주면 그림을 읽는다. `log.md`)
 #   full   컬러 그림 + 상태 다 (눈이 깊이에서 읽은 숫자까지), 움직임만 (지금 판 뒤에 가르치는 꼴: 견줄 바탕)
 #   끝에 +real을 붙이면(tint+real) 실물 걸음에서도 본 것을 가르친다. 답은 눈의 읽기인데, 위층·아래층은 믿을 읽기만 쓴다
 #   (끝면이 보이는 층 가운데 블록들이 서로 맞게 읽힌 층: `vla_data.sure_of`. 실물 재료의 meta에 sure가 있을 때. 없는 걸음은 안 가르친다)
@@ -40,11 +42,13 @@ for WHO in "$@"; do
     continue
   fi
   KIND=${WHO%+real}
-  HIDE="--keep at_mm flex_mm layer index --say"
-  [ "$KIND" != "$WHO" ] && HIDE="$HIDE --say-real"
+  SAY="--say"
+  [ "$KIND" != "$WHO" ] && SAY="$SAY --say-real"
+  HIDE="--keep at_mm flex_mm layer index $SAY"
   case $KIND in
     color) LOOK="--view wrist $HIDE" ;;
     tint) LOOK="--view tint $HIDE" ;;
+    sight) LOOK="--view tint --keep at_mm layer index $SAY" ;;
     full) LOOK="--view wrist" ;;
     *)
       echo "모르는 후보: $WHO" | tee -a "$OUT/$HEAD.log"
