@@ -175,6 +175,48 @@ def cycle() -> Found:
     )
 
 
+def vision() -> Found:
+    """셋이 다 있어야 됨이다: (1) 실물 판의 먼 보기 장에 그린 정답 묶음 (`vision_again.py labels`) (2) 그 정답을 더해 다시 가르친 인식
+    모델을 받아 견준 기록 (`take`가 쓰는 `take.json`: MLflow 실행 id가 든다) (3) 가르칠 때 넣지 않은 실물 판의 장에서 그 모델이 판에
+    쓰는 모델보다 정답 면을 우연 넘게(같은 면끼리 짝지은 검정 0.05 밑) 더 찾았다. 정답만 그려 둔 것, 일을 넣기만 한 것은 됨이
+    아니다. 판에 쓰는 모델을 바꾸는 것은 이 검사가 보지 않는다 (사람이 정한다)."""
+    folder = B / "vision-real"
+    games = images = faces = 0
+    for file in sorted(folder.glob("*/index.json")):
+        s = json.loads(file.read_text(encoding="utf-8"))["summary"]
+        games += s["images"] > 0
+        images += s["images"]
+        faces += s["faces"]
+    file = folder / "train.json"
+    queued = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+    file = folder / "take.json"
+    taken = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+    if queued.get("queued"):
+        sent = (
+            f"{queued['at']}에 넣음 (실물 판 {len(queued['games'])}개의 장을 더해 가르칠 장 {queued['train']},"
+            f" 재는 장 {queued['val']})"
+        )
+    else:
+        sent = "넣은 적 없음"
+    if taken.get("mlflow_run"):
+        got = (
+            f"MLflow 실행 {str(taken['mlflow_run'])[:8]}, 넣지 않은 실물 판 {len(taken['tests'])}개의 먼 보기"
+            f" {taken['images']}장의 정답 면 {taken['faces']}개 가운데 판에 쓰는 모델이 찾은 것 {taken['hit_base']},"
+            f" 다시 가르친 모델이 찾은 것 {taken['hit_new']} (한쪽만 찾은 면 {taken['only_base']} 대"
+            f" {taken['only_new']}, 우연히 이만큼 갈릴 확률 {taken['p']})"
+        )
+        if queued.get("dataset") != taken.get("dataset"):
+            got += " | 그 뒤에 넣은 일은 아직 받아 견주지 않았다"
+    else:
+        got = "없음"
+    more = taken.get("only_new", 0) > taken.get("only_base", 0) and taken.get("p", 1.0) < 0.05
+    return (
+        images > 0 and bool(taken.get("mlflow_run")) and more,
+        f"실물 판 {games}개의 먼 보기 {images}장에 그린 정답 면 {faces}개, 그 정답을 더해 인식 모델을 다시 가르치는 일:"
+        f" {sent}, 받아 견준 모델: {got}",
+    )
+
+
 def motion() -> Found:
     """실물 팔에서 잰 것만 됨이다: 팔이 스스로 값을 해 보고 고른 판(`arm_trials.py real`)의 마지막 견주기에서, 찾은 값이 지금 값보다
     잡음 넘게 나았다. 모형 안에서 강화학습으로 배운 100 Hz 정책은 실물 팔에 보낼 길(컨트롤러의 기능)이 아직 없어 숫자로만 적는다:
@@ -348,6 +390,11 @@ ASKS: list[tuple[str, str, Callable[[], Found]]] = [
         "배우고 실물에서 해 보고 다시 배우는 순환",
         "시뮬레이션 학습 → 실물 테스트 → 실패 데이터 수집 → 모델 개선 → 재학습 (12-24, 사용자가 붙인 평가)",
         cycle,
+    ),
+    (
+        "실물 데이터로 인식(비전)도 좋아지기",
+        "실물데이터 모이면 다시 돌면서 점점 좋아지는 구조야? 여기에는 비전 + 강화학습 + vla 다 좋아지는 구조 맞아? (12-24)",
+        vision,
     ),
     (
         "필요한 실물 데이터만 골라 청하기",

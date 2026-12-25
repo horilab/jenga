@@ -5,19 +5,31 @@
 #
 #   1. 판 기록을 장부와 학습 기록으로 옮기고, 실물 당기기 걸음을 트윈·값 망과 견주고, 다음에 얻을 것을 다시 셈한다 (cycle.py after)
 #   2. 요구 목록을 다시 낸다 (asks.py): 아직 안 된 줄만 보인다
-#   3. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
+#   3. 인식: 앞 판 뒤에 넣은 다시 가르치기가 끝났으면 그 모델을 받아 견준다 (vision.sh take). 그 판의 먼 보기 장에 그때의 탑
+#      트윈으로 정답을 그리고(vision_again.py labels: 인식 모델을 다시 가르칠 재료다), 판에 쓰는 인식 모델이 그 정답 면을 몇 개
+#      찾나 잰다 (score). 다시 가르친 인식 모델이 있으면 (build/008/vision-real/candidate.txt에 그 폴더) 같은 장에서 같이 재서
+#      나란히 찍는다: 둘 다 그 판의 장을 본 적이 없다
+#   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
-#   4. 그 판의 밀기 걸음 그림에 방금 가르친 값 망의 답을 붙여 SmolVLA를 다시 가르친다 (vla_again.sh): 실물 판에서 값 망이 배운
+#   5. 그 판의 밀기 걸음 그림에 방금 가르친 값 망의 답을 붙여 SmolVLA를 다시 가르친다 (vla_again.sh): 실물 판에서 값 망이 배운
 #      것이 그림을 보는 쪽으로 간다. 가르치기 전의 SmolVLA가 그 판의 처음 보는 그림에서 값 망과 같은 쪽을 고른 몫이 판마다 남는다
+#   6. 3이 그린 정답을 더해 인식 모델을 다시 가르치는 일을 넣는다 (vision.sh train). 넣기만 하고 기다리지 않는다: 집 PC의
+#      일꾼이 GPU로 가르치고, 다음 판 뒤의 3이 받아 견준다
 #
 # - 다른 셈이 없을 때 돌린다: 이 PC는 CPU가 12/20 넘게 차면 가르치기 걸음이 서너 배 느려진다 (log 12-25).
-# - NO_FIT=1이면 3을 건너뛴다. FOLDER=<폴더>를 주면 장부와 옮긴 기록을 거기에 두고 3을 건너뛴다 (리허설 기록으로 돌려 볼 때).
-# - 3은 통째로 46분쯤이다 (12-25에 빈 PC에서 잼: 가르치기 5분, 실물 판과 같은 조합 16분, 탑 120개 18분, 실물 차례·눈 7분).
-#   QUICK=1이면 다음 판에 쓸지를 정하는 줄(실물 판과 같은 조합)까지만 하고 끝낸다 (22분쯤). 남은 견줌과 4는 PC가 빌 때
-#   끝에 찍힌 줄(REST=1 ... loop.sh, vla_again.sh)로 잇는다.
-# - 4는 GPU를 쓴다. 판 폴더의 밀기는 여기서 한 번 모아 둔다 (build/008/vla-real/raw): 4가 끝나기 전에는 판 폴더를 지우지 않는다.
-# - 트윈의 기록은 묶어 둔다 (DROP, FETCH, BASE. 아래 3의 주석): 새 값 망이 같은 트윈 기록으로 가르친 값 망(BASE)과 다른 것은
+# - NO_FIT=1이면 4 ~ 6을 건너뛴다. FOLDER=<폴더>를 주면 장부와 옮긴 기록을 거기에 두고 4 ~ 6을 건너뛴다 (리허설 기록으로 돌려 볼 때).
+# - 3의 정답 그리기는 CPU 일이다: 장마다 카메라 자세를 그 장의 깊이에 맞춰 고친다 (프로세스 여섯으로 나눠 돈다. 걸리는 시간은
+#   log 12-25 "판 뒤에 인식도 다시 배우게"). 모델을 재는 데 GPU를 30초쯤 쓴다.
+# - 4는 통째로 46분쯤이다 (12-25에 빈 PC에서 잼: 가르치기 5분, 실물 판과 같은 조합 16분, 탑 120개 18분, 실물 차례·눈 7분).
+#   QUICK=1이면 다음 판에 쓸지를 정하는 줄(실물 판과 같은 조합)까지만 하고 끝낸다 (22분쯤). 남은 견줌과 5, 6은 PC가 빌 때
+#   끝에 찍힌 줄(REST=1 ... loop.sh, vla_again.sh, vision.sh train)로 잇는다.
+# - 6이 넣은 일은 GPU를 75분 넘게 쓴다 (12-08의 같은 크기 학습이 74분). 그 사이에 실물 판을 띄워도 된다: 판의 묶음이 GPU를
+#   붙잡아(push-tower.toml의 hold-gpu) 일꾼이 학습을 비켰다가 마지막 저장 지점부터 잇는다. 이 줄도 도는 동안 GPU를 붙잡는다
+#   (아래 HOLD): 3의 재기와 5의 SmolVLA가 GPU를 쓰고, 4의 가르치기는 다른 셈과 겹치면 느려진다. 판마다 넣으면 판 수만큼 학습이
+#   줄을 서므로 QUICK(다음 판을 곧 한다)이면 넣지 않고, 그날 판을 다 한 뒤에 한 번 넣는다.
+# - 5는 GPU를 쓴다. 판 폴더의 밀기는 여기서 한 번 모아 둔다 (build/008/vla-real/raw): 5가 끝나기 전에는 판 폴더를 지우지 않는다.
+# - 트윈의 기록은 묶어 둔다 (DROP, FETCH, BASE. 아래 4의 주석): 새 값 망이 같은 트윈 기록으로 가르친 값 망(BASE)과 다른 것은
 #   실물 판의 기록뿐이라, 그 둘의 짝 견줌이 실물 기록이 바꾼 것이다.
 # - 새 값 망을 다음 판에 쓸지는 같은 탑끼리 짝지은 줄(pairs.py: "한쪽만 해낸 탑의 수 | 우연히 이만큼 갈릴 확률")로 정한다:
 #   새 망이 진 쪽인데 그 확률이 0.05 밑이면 버리기 전에 다른 탑 72개를 더 둬서(끝에 찍히는 MORE=1 줄, 23 ~ 25분) 합친 120개에서도
@@ -39,6 +51,23 @@ PP=$(ls -d $WT/base/*/src $WT/modules/*/src | sed 's#^/d/#D:/#' | tr '\n' ';')
 LOG=${FOLDER:-$B}/after.log
 mkdir -p "$(dirname "$LOG")"
 
+# 이 줄이 도는 동안 집 PC 일꾼의 GPU 일(앞 판 뒤에 6이 넣은 인식 모델 학습)을 비켜 둔다. 비킨 학습은 시도 수에 세지 않고 마지막
+# 저장 지점부터 잇는다 (horilab_pipeline.gpu). 깃발 파일을 지우면 풀린다 (끝나거나 6 앞에서). 이 줄이 죽어 깃발이 남아도 세 시간
+# 뒤에는 스스로 풀린다. 가상환경의 python.exe는 진짜 파이썬을 자식으로 띄워서, 프로세스를 죽여서 푸는 길은 쓰지 않는다
+HOLD=$B/after.hold
+release() { rm -f "$HOLD"; }
+if [ -z "${FOLDER:-}" ]; then
+  date >"$HOLD"
+  trap release EXIT
+  PYTHONPATH="$PP" $RP -X utf8 -c '
+import sys, time
+from pathlib import Path
+from horilab_pipeline.gpu import hold_gpu
+flag = Path(sys.argv[1])
+hold_gpu("판 뒤 다시 배우기", stop=lambda: not flag.exists() or time.time() - flag.stat().st_mtime > 3 * 3600)
+' "$BW/after.hold" >/dev/null 2>&1 &
+fi
+
 echo "$(date +%H:%M:%S) 1. 판 기록 옮기기: $RUN"
 # shellcheck disable=SC2086
 PYTHONPATH="$PP" $RP -X utf8 $W/cycle.py after "$RUN" "$@" ${FOLDER:+--folder "$FOLDER"} >"$LOG" 2>&1
@@ -52,6 +81,25 @@ fi
 echo "$(date +%H:%M:%S) 2. 아직 안 된 요구"
 PYTHONPATH="$PP" $RP -X utf8 $W/asks.py 2>&1 | grep -v "$F" | grep '안 됨' | cut -d'|' -f2,4 | cut -c1-330
 
+VIS=${FOLDER:-$B}/vision-real
+mkdir -p "$VIS"
+if [ -z "${FOLDER:-}" ] && [ -f "$B/vision-real/train.json" ]; then
+  echo "$(date +%H:%M:%S) 3. 인식: 앞서 넣은 다시 가르치기가 끝났으면 그 모델을 받아 견준다 (아직이면 넘어간다)"
+  bash $W/vision.sh take | grep "정답 면\|같은 면끼리\|후보로\|받지 못했다\|이미 받아\|다른 데이터셋\|견줄 판"
+fi
+echo "$(date +%H:%M:%S) 3. 인식: 이 판의 먼 보기 장에 탑 트윈으로 정답을 그린다 (기록은 $VIS/after.log)"
+PYTHONPATH="$PP" $RP -X utf8 $W/vision_again.py labels "$RUN" --out "$VIS" >"$VIS/after.log" 2>&1
+grep -v "$F" "$VIS/after.log" | sed 's/ → .*//'
+BUNDLE=$VIS/$(basename "$RUN")
+if [ -f "$BUNDLE/index.json" ] && grep -q '"name"' "$BUNDLE/index.json"; then
+  MODELS="--model $ROOT/models/far-view"
+  [ -s "$B/vision-real/candidate.txt" ] && MODELS="$MODELS --model $(cat "$B/vision-real/candidate.txt")"
+  # shellcheck disable=SC2086
+  PYTHONPATH="$PP" $RP -X utf8 $W/vision_again.py score "$BUNDLE" $MODELS >"$VIS/score.log" 2>&1
+  FOUND=$(grep "정답 면\|같은 면끼리" "$VIS/score.log")
+  if [ -n "$FOUND" ]; then echo "$FOUND"; else echo "인식 모델을 재지 못했다: $VIS/score.log"; fi
+fi
+
 if [ "${NO_FIT:-0}" = 1 ] || [ -n "${FOLDER:-}" ]; then
   echo "$(date +%H:%M:%S) 다시 배우기는 건너뛴다"
   exit 0
@@ -59,7 +107,7 @@ fi
 # 바퀴 번호는 cycle.py의 next_round와 같은 셈이다: 가르치기를 끝낸(fit.json이 있는) v<번호>의 가장 큰 것 다음
 LAST=$(ls $B/extract-fit/v*/fit.json 2>/dev/null | sed -E 's#.*/v([0-9]+)[^/]*/fit\.json#\1#' | sort -n | tail -1)
 N=$((${LAST:-0} + 1))
-echo "$(date +%H:%M:%S) 3. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt), 기록은 $B/loop-v$N.log)"
+echo "$(date +%H:%M:%S) 4. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt), 기록은 $B/loop-v$N.log)"
 # 되풀이 25: 같은 기록에서 60과 견줘 나쁘지 않고(탑 120개: 29 / 36 / −0.373 대 32 / 40 / −0.426, 29 / 43 / −0.470) 가르치기가
 # 짧다 (시도 14,570개로 25는 10분, 60은 31 ~ 40분이었다. 아래처럼 묶어 둔 기록 6,601개로는 4분 33초. log 12-25 "값 망 고르기")
 # 트윈의 기록은 v5-noq4·v5-noq4b와 같게 묶어 둔다 (지문이 같다):
@@ -75,16 +123,26 @@ echo "$(date +%H:%M:%S) 값 망 쪽 끝: 표는 $B/loop.md"
 # 교사는 방금 가르친 값 망이다: 이 판의 실물 끝을 본 값 망은 이것뿐이다. SmolVLA는 실물 판에서 아직 밀지 않으므로, 이 값 망을
 # 다음 판에 안 쓰기로 해도 판을 망치지 않는다 (그때는 쓰기로 한 값 망의 이름으로 아래 줄을 다시 친다)
 AGAIN="bash $W/vla_again.sh real-v$N v$N"
+VTRAIN="bash $W/vision.sh train"
 if [ -n "${QUICK:-}" ]; then
-  echo "$(date +%H:%M:%S) 4. SmolVLA 다시 가르치기는 건너뜀 (QUICK). PC와 GPU가 빌 때: $AGAIN"
+  echo "$(date +%H:%M:%S) 5. SmolVLA 다시 가르치기는 건너뜀 (QUICK). PC와 GPU가 빌 때: $AGAIN"
+  echo "$(date +%H:%M:%S) 6. 인식 모델 다시 가르치기도 건너뜀 (QUICK). 오늘 판을 다 한 뒤에: $VTRAIN"
   exit 0
 fi
-echo "$(date +%H:%M:%S) 4. SmolVLA 다시 가르치기: 이 판의 밀기 걸음 그림에 v$N의 답을 붙인다 (기록은 $B/vla-real/real-v$N.*.log)"
+echo "$(date +%H:%M:%S) 5. SmolVLA 다시 가르치기: 이 판의 밀기 걸음 그림에 v$N의 답을 붙인다 (기록은 $B/vla-real/real-v$N.*.log)"
 $AGAIN 2>&1 | grep -v "$F" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
 code=${PIPESTATUS[0]}
 if [ "$code" = 2 ]; then
   echo "GPU가 비면 다시: $AGAIN"
 elif [ "$code" != 0 ]; then
   echo "SmolVLA 다시 가르치기가 실패로 끝남 (코드 $code). 값 망 쪽 결과는 그대로다. 다시: $AGAIN"
+fi
+
+echo "$(date +%H:%M:%S) 6. 인식 모델 다시 가르치기: 이 판의 정답을 더해 일을 넣는다 (집 PC의 일꾼이 GPU로 가르친다. 다음 판 뒤에 받아 견준다)"
+release # GPU 붙잡기를 풀어야 일꾼이 넣은 일을 잡는다
+$VTRAIN
+code=$?
+if [ "$code" != 0 ]; then
+  echo "인식 모델 다시 가르치기를 넣지 못함 (코드 $code). 다시: $VTRAIN"
 fi
 echo "$(date +%H:%M:%S) 끝"
