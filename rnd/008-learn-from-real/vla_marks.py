@@ -8,12 +8,19 @@
     real_stop, stop_share                 답이 그만인가(1), 뽑은 것 가운데 그만의 몫
     seen_<칸>, say_<칸>                    그 걸음의 참값(트윈)이나 눈의 읽기(실물) [mm], 모델이 말한 값 [mm]
     swapped_seen_<칸>, swapped_say_<칸>    같은 밀기의 다른 걸음 그림으로 바꿔 넣었을 때: 그 그림의 참값, 그때 말한 값
+    across_seen_<칸>, across_say_<칸>      다른 밀기의 깊이가 같은 걸음 그림으로 바꿔 넣었을 때 (`partners`가 고른 짝. 없으면 빈 칸)
 
 재는 것과 까닭:
-- 말한 값의 틀림(mae_mm)은 그림을 안 보고도 낼 수 있는 두 답과 견준다: 늘 배운 걸음의 평균(usual)을 말하기, 밀대가 간 깊이만
-  알고 말하기(`ByDepth`). 깊이 밀수록 더 끌려가므로 깊이만 알아도 꽤 맞힌다: 그보다 잘 맞혀야 그림에서 읽은 것이다.
+- 말한 값의 틀림(mae_mm)은 그림을 안 보고도 낼 수 있는 답과 견준다: 늘 배운 걸음의 평균(usual)을 말하기, 밀대가 간 깊이만
+  알고 말하기(`ByDepth`), 모델이 받는 상태 숫자를 다 알고 말하기(`ByState`: 밀대 깊이, 휨, 층, 칸). 그림에서 읽은 것인지는
+  마지막 것과 견줘야 안다: 위층이 끌려갈 때 밀대가 더 휘고 층마다 끌리는 정도가 달라서, 12-25의 트윈 기록에서 상태 숫자만으로
+  위층이 간 양을 1.28 mm 틀림으로 맞혔다 (늘 평균 2.86, 깊이만 2.64. 컬러 그림을 받은 모델이 1.30, 깊이 그림을 받은 모델이 0.91).
 - 그림을 따라가는가(follows, slope)는 그림만 바꾸고 상태는 그대로 둔 채 말이 얼마나 옮겨 가는지로 잰다. 깊이로만 말하는 모델은
   옮겨 가지 않는다.
+- 바꿔 넣는 그림은 다른 밀기의 깊이가 같은 걸음 것이어야 한다 (across_*, `partners`). 같은 밀기의 다른 걸음 그림(swapped_*)은
+  상태의 깊이와 어긋난다: 위층은 미는 블록보다 더 갈 수 없으므로, 밀대가 아직 얕은 상태에 깊이 민 걸음의 그림을 넣으면 그림을
+  읽는 모델도 0에 가깝게 말하는 것이 맞다. 12-25의 첫 깊이 그림 모델에서 "얕은 상태 + 깊은 걸음의 그림"은 slope 0.105,
+  "깊은 상태 + 얕은 걸음의 그림"은 0.405였다 (합쳐 0.274). swapped_*는 옛 결과와 견주려고 남긴다.
 - 두 모델의 판단은 같은 걸음에서 짝지어 견준다 (`paired`): 걸음마다 쉬운 정도가 달라, 따로 낸 몫의 차보다 짝이 또렷하다.
 
     python vla_marks.py compare <hold-* 폴더 A> <hold-* 폴더 B>      # 두 모델의 표를 짝지어 견준다
@@ -38,8 +45,14 @@ TWIN_PUSH = re.compile(r"^.+-(\d+)-\d+$")
 """트윈 밀기의 이름: <기록 폴더>-<탑 씨앗>-<시도> (`vla_twin.py write`)"""
 APART_MM = 1.0
 """그림을 바꿔 볼 때, 두 걸음의 참값이 이만큼 넘게 달라야 센다 (같은 값이면 따라갈 것이 없다)"""
+ACROSS_DEPTH_MM = 1.0
+"""다른 밀기의 그림으로 바꿔 볼 때, 두 걸음의 밀대 깊이가 이 안이어야 한다 (좁은 밀기 한 걸음)"""
 DEPTH_BIN_MM = 2.0
-NAMES = ("data", "push")
+STATE_NEAR = 10
+"""상태만 알고 말하기에서 평균을 내는 이웃 걸음의 수. 12-25의 트윈 기록(배우는 탑 안에서 넷으로 갈라 잼)에서 5, 10, 25, 50개가 위층
+1.33, 1.28, 1.31, 1.29 mm 틀렸다: 어느 것이나 비슷하다"""
+RESAMPLES = 1000
+NAMES = ("data", "push", "across_data", "across_push")
 
 Row = Mapping[str, Any]
 
@@ -85,6 +98,70 @@ class ByDepth:
         return self.means[pick]
 
 
+@dataclass(frozen=True)
+class ByState:
+    """모델이 받는 상태 숫자만 알고 말하는 셈: 배운 걸음 가운데 상태가 가장 가까운 near개의 평균. 거리는 칸마다 배운 걸음의
+    표준편차로 나눈 차의 제곱 합이다 (늘 같은 칸은 1로 나눈다). 상태나 참값을 모르는 걸음은 배운 걸음에서 빼고, 상태를 모르는
+    걸음에서는 말하지 못한다(NaN)."""
+
+    spread: NDArray[np.float64]
+    state: NDArray[np.float64]
+    seen: NDArray[np.float64]
+    near: int
+
+    @classmethod
+    def of(cls, state: NDArray[Any], seen: NDArray[Any], near: int = STATE_NEAR) -> ByState:
+        """state는 (걸음, 칸), seen은 걸음마다의 참값."""
+        x, y = np.asarray(state, np.float64), np.asarray(seen, np.float64)
+        ok = np.isfinite(x).all(axis=1) & np.isfinite(y)
+        x, y = x[ok], y[ok]
+        spread = x.std(axis=0) if len(x) else np.ones(x.shape[1])
+        spread = np.where(spread > 1e-9, spread, 1.0)
+        return cls(spread, x / spread, y, near)
+
+    def __call__(self, state: NDArray[Any]) -> NDArray[np.float64]:
+        q = np.asarray(state, np.float64) / self.spread
+        out = np.full(len(q), np.nan)
+        k = min(self.near, len(self.seen))
+        if k:
+            for i in np.flatnonzero(np.isfinite(q).all(axis=1)):
+                d = ((self.state - q[i]) ** 2).sum(axis=1)
+                out[i] = self.seen[np.argpartition(d, k - 1)[:k]].mean()
+        return out
+
+
+def partners(
+    push: NDArray[Any],
+    kind: NDArray[Any],
+    at_mm: NDArray[Any],
+    seen: NDArray[Any],
+    within_mm: float = ACROSS_DEPTH_MM,
+    apart_mm: float = APART_MM,
+) -> NDArray[np.int64]:
+    """걸음마다, 그림을 바꿔 넣어 볼 다른 밀기의 걸음 번호 (없으면 -1).
+
+    짝은 다른 밀기(push가 다르다)의 걸음이고, 꼴이 같고(kind: 층과 칸. 상태에 남는 숫자라 그림과 어긋나면 안 된다), 밀대가 간
+    깊이가 within_mm 안이고, 참값(seen)이 apart_mm 넘게 다르다. 여럿이면 깊이가 가장 가까운 것이다: 상태와 그림이 가장 덜
+    어긋난다 (같으면 참값이 더 다른 것, 그래도 같으면 앞선 것). 깊이나 참값을 모르는 걸음은 짝이 없고 짝이 되지도 않는다."""
+    push, kind = np.asarray(push), np.asarray(kind)
+    at, value = np.asarray(at_mm, np.float64), np.asarray(seen, np.float64)
+    ok = np.isfinite(at) & np.isfinite(value)
+    out = np.full(len(at), -1, np.int64)
+    with np.errstate(invalid="ignore"):
+        for n in np.flatnonzero(ok):
+            gap, differ = np.abs(at - at[n]), np.abs(value - value[n])
+            can = np.flatnonzero(
+                ok
+                & (push != push[n])
+                & (kind == kind[n])
+                & (gap <= within_mm)
+                & (differ > apart_mm)
+            )
+            if len(can):
+                out[n] = can[np.lexsort((-differ[can], gap[can]))[0]]
+    return out
+
+
 def column(rows: Sequence[Row], name: str) -> NDArray[np.float64]:
     """표의 칸 하나 (없거나 빈 값은 NaN)."""
     return np.array([float(r.get(name, np.nan)) for r in rows], np.float64).reshape(len(rows))
@@ -96,6 +173,8 @@ def said_score(
     usual: float,
     by_depth: ByDepth | None = None,
     apart_mm: float = APART_MM,
+    by_state: ByState | None = None,
+    state_cells: Sequence[str] = (),
 ) -> dict[str, Any]:
     """표에서 칸 하나(예: above_mm)를 말한 것의 점수. 참값과 말한 값이 다 있는 걸음만 센다.
 
@@ -103,10 +182,20 @@ def said_score(
     mae_mm         말한 값과 참값의 차의 평균
     usual_mae_mm   늘 usual(배운 걸음의 평균)을 말할 때의 것
     depth_mae_mm   밀대가 간 깊이만 알고 말할 때의 것 (by_depth를 주면)
+    state_mae_mm   모델이 받는 상태 숫자만 알고 말할 때의 것 (by_state와, 표에서 그 숫자가 적힌 칸 state_cells를 주면)
+    state_gain_mm  걸음마다 (상태만 알고 말한 값의 틀림 - 모델의 틀림)의 평균: 그림에서 읽어 줄인 틀림
+    state_gain_low_mm
+                   그 평균을, 걸음을 다시 뽑아 낸 것들의 아래 2.5 % 값. 0보다 크면 뽑힌 걸음 탓이 아니다. 걸음 수로 견주지 않는
+                   까닭: 대부분의 걸음은 아무것도 안 끌려가 둘 다 0 가까이 말하고, 차이는 끌려간 걸음에서 난다
+    moved_steps, moved_mae_mm, moved_state_mae_mm
+                   그 칸이 apart_mm 넘게 간 걸음만의 수, 모델의 틀림, 상태만 알고 말할 때의 틀림
     follows        그림만 다른 걸음의 것으로 바꿨을 때, 말한 값이 그 그림의 참값에 더 가까워진 걸음의 몫
     follows_of     그 몫을 낸 걸음 수 (두 걸음의 참값이 apart_mm 넘게 다른 걸음만)
     slope          그때 말한 값이 옮겨 간 양 / 참값의 차 (원점을 지나는 최소제곱 기울기): 1이면 그림을 따라 다 옮겨 갔고 0이면 그림을
                    안 본다
+    across_follows, across_follows_of, across_slope
+                   위의 셋을 다른 밀기의 깊이가 같은 걸음 그림으로 바꿔 잰 것 (표에 그 칸이 있고 짝이 있는 걸음만). 그림을
+                   따라가는지는 이것으로 본다: 위의 셋은 같은 밀기의 걸음끼리라 상태의 깊이와 그림이 어긋난다
     """
     seen, say = column(rows, f"seen_{cell}"), column(rows, f"say_{cell}")
     ok = np.isfinite(seen) & np.isfinite(say)
@@ -118,26 +207,56 @@ def said_score(
         "follows": None,
         "follows_of": 0,
         "slope": None,
+        "across_follows": None,
+        "across_follows_of": 0,
+        "across_slope": None,
+        "state_mae_mm": None,
+        "state_gain_mm": None,
+        "state_gain_low_mm": None,
+        "moved_steps": 0,
+        "moved_mae_mm": None,
+        "moved_state_mae_mm": None,
     }
     if not ok.any():
         return out
     out["mae_mm"] = round(float(np.abs(say - seen)[ok].mean()), 3)
     out["usual_mae_mm"] = round(float(np.abs(usual - seen)[ok].mean()), 3)
+    with np.errstate(invalid="ignore"):
+        moved = ok & (np.abs(seen) > apart_mm)
+    out["moved_steps"] = int(moved.sum())
+    if moved.any():
+        out["moved_mae_mm"] = round(float(np.abs(say - seen)[moved].mean()), 3)
+    if by_state is not None and state_cells:
+        blind = by_state(np.column_stack([column(rows, c) for c in state_cells]))
+        both = ok & np.isfinite(blind)
+        if both.any():
+            gain = (np.abs(blind - seen) - np.abs(say - seen))[both]
+            again = np.random.default_rng(0).integers(0, len(gain), (RESAMPLES, len(gain)))
+            out["state_mae_mm"] = round(float(np.abs(blind - seen)[both].mean()), 3)
+            out["state_gain_mm"] = round(float(gain.mean()), 3)
+            out["state_gain_low_mm"] = round(float(np.percentile(gain[again].mean(axis=1), 2.5)), 3)
+            if (both & moved).any():
+                out["moved_state_mae_mm"] = round(
+                    float(np.abs(blind - seen)[both & moved].mean()), 3
+                )
     if by_depth is not None:
         blind = by_depth(column(rows, "at_mm"))
         both = ok & np.isfinite(blind)
         if both.any():
             out["depth_mae_mm"] = round(float(np.abs(blind - seen)[both].mean()), 3)
-    other, swapped = column(rows, f"swapped_seen_{cell}"), column(rows, f"swapped_say_{cell}")
-    with np.errstate(invalid="ignore"):
-        pair = ok & np.isfinite(other) & np.isfinite(swapped) & (np.abs(other - seen) > apart_mm)
-    if pair.any():
-        truth, moved = (other - seen)[pair], (swapped - say)[pair]
-        out["follows"] = round(
-            float((np.abs(swapped - other)[pair] < np.abs(say - other)[pair]).mean()), 3
-        )
-        out["follows_of"] = int(pair.sum())
-        out["slope"] = round(float((truth * moved).sum() / (truth * truth).sum()), 3)
+    for way, head in (("swapped", ""), ("across", "across_")):
+        other, swapped = column(rows, f"{way}_seen_{cell}"), column(rows, f"{way}_say_{cell}")
+        with np.errstate(invalid="ignore"):
+            pair = (
+                ok & np.isfinite(other) & np.isfinite(swapped) & (np.abs(other - seen) > apart_mm)
+            )
+        if pair.any():
+            truth, moved = (other - seen)[pair], (swapped - say)[pair]
+            out[f"{head}follows"] = round(
+                float((np.abs(swapped - other)[pair] < np.abs(say - other)[pair]).mean()), 3
+            )
+            out[f"{head}follows_of"] = int(pair.sum())
+            out[f"{head}slope"] = round(float((truth * moved).sum() / (truth * truth).sum()), 3)
     return out
 
 

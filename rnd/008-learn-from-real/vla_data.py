@@ -13,6 +13,7 @@ numpy와 PIL만 쓴다 (시뮬레이션 쪽 가상환경에서도 그대로 부�
         data.npz            state (T, 9) float32, 못 읽은 칸은 NaN
                             action (T, 2) float32
         meta.json           task (글 지시, 영어 한 문장), steps, views, 그리고 쓴 쪽이 적은 것 (끝, 출처 등)
+                            트윈 밀기의 truth는 걸음마다의 참값, 실물 밀기의 sure는 믿을 만하게 읽힌 값이다 (`seen_truly`)
                             마지막에 쓴다: 이것이 있으면 다 쓴 밀기다
 
 걸음 t의 그림과 상태는 그 걸음을 밀고 멈춘 뒤에 본 것이고, 움직임은 그것을 보고 다음에 할 일이다.
@@ -56,6 +57,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import eye_layers
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
@@ -116,8 +118,16 @@ FACE_STEEP_PX = 4
 0.6 mm씩 멀어진다 (네 화소 사이로 재면 2.4 mm라 걸리지 않았고, 12-23 실물 장에서 책상이 빨갛게 칠해졌다). 면 위의 잡음은 여덟
 화소 사이에서 0.8 mm쯤 다르다"""
 MOVED_FIT_MM = 2.0
-MOVED_SPAN_MM = 30.0
-"""안 움직인 쪽(0점)을 찾을 때 한 덩이로 치는 폭과, 보는 범위 (달라진 높이)"""
+MOVED_SPAN_MM = 50.0
+"""안 움직인 쪽(0점)을 찾을 때 한 덩이로 치는 폭과, 보는 범위 (달라진 높이). 그 장의 면은 가장 뒤에 몰린 쪽이라, 위층이 통째로
+업혀 가면 안 움직인 쪽이 그 장의 면보다 간 양만큼 앞에 있다 (트윈 기록에서 가장 크게 39 mm)"""
+SURE_WINDOW_PX = (15, 5)  # 가로, 세로
+SURE_TEXTURE = 2.0
+"""깊이를 믿는 곳: 눈의 그림에서 둘레 이 창 안의 가로 밝기 기울기(제곱 평균의 뿌리)가 이만큼 [밝기 단계 / 화소]을 넘는 화소 (`sure`).
+실물 12-23 밀기의 닿기 전 걸음 17장에서 잰 것이다 (아무것도 안 움직였으므로 첫 장과 다르게 읽힌 것은 모두 깊이의 틀림이다):
+기울기가 1 아래인 곳은 38 ~ 43 %가 못 읽혔고 읽힌 화소의 35 ~ 47 %가 3 mm 넘게 달랐으며, 2를 넘는 곳은 3 ~ 4 %가 못 읽혔고
+3 ~ 4 %가 3 mm 넘게 달랐다. 이 문턱으로 긴 옆면만 보이는 층(민무늬)은 다 빠지고 끝면이 보이는 층은 그대로 남는다. 창이 세로로
+길면 민무늬 층의 가장자리가 이웃 층의 무늬 덕에 남는데, 그 테두리는 9 %가 3 mm 넘게 달랐다 (15 x 15 창과 15 x 5 창의 차)"""
 MIN_STD = 1e-3  # 표준편차가 이보다 작으면 늘 같은 칸이다 (지금은 index). 1로 나눈다
 
 JENGA = Path("D:/Study/horilab/jenga")
@@ -268,10 +278,27 @@ class Stats:
 
 
 def seen_truly(e: Episode) -> F:
-    """밀기의 걸음마다의 상태 (T, 9)에서, 참값이 적힌 칸(`TRUTH`)을 참값으로 바꾼 것. 참값이 없는 밀기(실물)는 읽기 그대로다."""
+    """밀기의 걸음마다의 상태 (T, 9)에서, 참값이 적힌 칸(`TRUTH`)을 참값으로 바꾼 것: 본 것의 답이다.
+
+    트윈 밀기는 meta의 truth(참값)다. 실물 밀기는 눈의 읽기 그대로인데, 믿을 읽기(meta의 sure: `sure_of`)가 적혀 있으면 그 칸은 그
+    값으로 바꾼다 (못 낸 걸음은 NaN: 모르는 칸). 눈이 내는 위층·아래층의 값은 긴 옆면만 보이는 층에서 튀어 답으로 못 쓴다."""
     out = np.array(e.state, dtype=np.float32)
     for name, values in (e.meta.get("truth") or {}).items():
         out[:, STATE.index(name)] = values
+    for name, values in (e.meta.get("sure") or {}).items():
+        out[:, STATE.index(name)] = [np.nan if v is None else v for v in values]
+    return out
+
+
+def sure_of(steps: Sequence[Mapping[str, Any]], layer: int) -> dict[str, list[float | None]]:
+    """실물 밀기의 걸음마다, 위층과 아래층이 간 양을 믿을 만한 층만으로 다시 낸 것 [mm] (못 내면 None).
+
+    걸음 줄의 faces(눈이 블록마다 읽은 간 양)에서 `eye_layers`로 낸다: 끝면이 보이는 층 가운데 서로 맞는 블록이 둘 넘게 읽힌
+    층만 쓴다. faces가 없던 때의 걸음은 모두 None이다."""
+    out: dict[str, list[float | None]] = {}
+    for name, most in (("above_mm", eye_layers.above), ("below_mm", eye_layers.below)):
+        values = [most(s.get("faces"), layer, "end", eye_layers.AGREE_MM) for s in steps]
+        out[name] = [round(v, 3) if np.isfinite(v) else None for v in values]
     return out
 
 
@@ -340,6 +367,27 @@ class Said:
     def spoken(self, z: NDArray[Any]) -> NDArray[Any]:
         """모델이 말한 것 (..., 칸 수) → mm."""
         return z * self.std + self.mean
+
+
+def sure(eye: NDArray[np.uint8]) -> NDArray[np.bool_]:
+    """눈의 그림(왼쪽 눈, 높이 x 너비 x 3)에서 깊이를 믿을 수 있는 화소 (높이 x 너비): 둘레 `SURE_WINDOW_PX` 창 안의 가로 밝기 기울기가
+    `SURE_TEXTURE`를 넘는 곳.
+
+    D405는 빛을 쏘지 않고 두 눈의 그림을 가로로 맞대어 깊이를 낸다. 가로로 무늬가 없는 면(블록의 긴 옆면, 밀대의 흰 면)은 맞댈
+    것이 없어 못 읽거나 장마다 몇 mm씩 다르게 읽는다: 그런 화소의 깊이는 못 읽은 것으로 친다. 가로 줄(가로로는 밝기가 그대로다)과
+    카메라의 잡음(화소마다 2 단계면 기울기 0.9)은 무늬가 아니다. 실물 장과 트윈의 그림에서 같은 코드다: 트윈의 깊이는 민무늬
+    면에서도 반듯하게 그려지므로, 여기서 가리지 않으면 트윈의 그림에만 긴 옆면 층의 끌림이 보인다."""
+    grey = np.asarray(eye[..., :3], np.float32).mean(axis=2)
+    gx = np.zeros_like(grey)
+    d = grey[:, 2:] - grey[:, :-2]
+    gx[1:-1, 1:-1] = (d[:-2] + 2 * d[1:-1] + d[2:]) / 8  # 3 x 3 소벨 / 8: 밝기 단계 / 화소
+    kx, ky = SURE_WINDOW_PX[0] // 2, SURE_WINDOW_PX[1] // 2
+    nx, ny = 2 * kx + 1, 2 * ky + 1
+    total = np.cumsum(
+        np.cumsum(np.pad(gx * gx, ((ky + 1, ky), (kx + 1, kx))), axis=0, dtype=np.float64), axis=1
+    )
+    inside = total[ny:, nx:] - total[:-ny, nx:] - total[ny:, :-nx] + total[:-ny, :-nx]
+    return np.asarray(inside > SURE_TEXTURE**2 * nx * ny, np.bool_)
 
 
 def crowded(
@@ -439,10 +487,14 @@ def face_heights(
     normal: NDArray[np.float64],
     right: NDArray[np.float64],
     down: NDArray[np.float64],
+    trust: NDArray[np.bool_] | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_], NDArray[np.int32], NDArray[np.int32]] | None:
     """깊이 장의 화소마다 (`TINT_COLUMNS` 안): 그 장의 면에서의 높이 [mm, 뒤가 +], 쓸 수 있는 화소인가(깊이가 있고 가파르지 않고
     격자 안이다), 면 위 자리의 칸 (오른쪽, 아래). 면의 방향은 받은 것을 쓰고 거리만 그 장에서 찾는다: 방향까지 장마다 찾으면 끌려간
-    쪽에 끌려 몇 도씩 달라진다 (12-23 실물 장에서 4°). 면을 못 찾으면 None."""
+    쪽에 끌려 몇 도씩 달라진다 (12-23 실물 장에서 4°). 면을 못 찾으면 None.
+
+    trust(그림 전체 크기: `sure`)를 주면 그 화소의 깊이만 믿는다: 면의 거리를 찾는 데와 쓸 수 있는 화소에 그것만 든다. 높이는 깊이가
+    있는 화소 모두에서 낸다 (밀대를 적어 두는 데 쓴다: `face_of`)."""
     a, b = TINT_COLUMNS
     z = np.asarray(depth_mm[:, a:b], np.float32)
     x = ((np.arange(a, b) - lens["cx"]) / lens["fx"]).astype(np.float32)[None, :]
@@ -451,7 +503,7 @@ def face_heights(
     def along(v: NDArray[np.float64]) -> NDArray[np.float32]:
         return (x * np.float32(v[0]) + y * np.float32(v[1]) + np.float32(v[2])) * z
 
-    ok = z > 0
+    ok = z > 0 if trust is None else (z > 0) & trust[:, a:b]
     deep = along(normal)
     offset = crowded(deep[::4, ::4][ok[::4, ::4]], PLANE_FIT_MM, PLANE_SPAN_MM, "back")
     if offset is None:
@@ -483,16 +535,23 @@ def grown(mask: NDArray[np.bool_], by: int) -> NDArray[np.bool_]:
     return out
 
 
-def face_of(depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0) -> Face | None:
-    """밀기의 첫 장에서 `Face`. 탑의 옆면을 못 찾으면 None."""
-    found = face_plane(depth_mm, lens, seed)
+def face_of(
+    eye: NDArray[np.uint8], depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0
+) -> Face | None:
+    """밀기의 첫 장(눈의 그림과 같은 격자의 깊이)에서 `Face`. 탑의 옆면을 못 찾으면 None.
+
+    면과 그때의 높이는 깊이를 믿을 수 있는 화소(`sure`: 눈의 그림에 가로 무늬가 있는 곳)로만 낸다. 밀대는 깊이가 있는 화소
+    모두에서 적는다: 밀대의 흰 면은 무늬가 없어 깊이가 틀리지만 그래도 면보다 한참 앞이고, 밀다가 그 화소에 무늬가 생겨도(그림자,
+    블록의 모서리) 면으로 치면 안 된다."""
+    trust = sure(eye)
+    found = face_plane(np.where(trust, depth_mm, 0), lens, seed)
     if found is None:
         return None
     normal = found[0]
     right = np.array([1.0, 0.0, 0.0]) - normal[0] * normal
     right /= np.linalg.norm(right)
     down = np.asarray(np.cross(normal, right), np.float64)
-    got = face_heights(depth_mm, lens, normal, right, down)
+    got = face_heights(depth_mm, lens, normal, right, down, trust)
     if got is None:
         return None
     h, flat, ia, ib = got
@@ -505,21 +564,27 @@ def face_of(depth_mm: NDArray[Any], lens: Mapping[str, float], seed: int = 0) ->
 
 
 def moved_since(
-    depth_mm: NDArray[Any], lens: Mapping[str, float], start: Face
+    eye: NDArray[np.uint8], depth_mm: NDArray[Any], lens: Mapping[str, float], start: Face
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_]] | None:
     """밀기의 첫 장(start)과 견줘, 화소마다 (`TINT_COLUMNS` 안) 탑의 옆면이 뒤로 물러난 양 [mm, 앞으로 나왔으면 -]과 그 값을 쓸 수
-    있는 화소. depth_mm은 깊이 [mm, 못 읽은 화소는 0]이다. 그 장에서 면을 못 찾으면 None.
+    있는 화소. eye는 그 장의 눈의 그림이고 depth_mm은 같은 격자의 깊이 [mm, 못 읽은 화소는 0]이다. 그 장에서 면을 못 찾으면 None.
+
+    깊이는 믿을 수 있는 화소(`sure`: 눈의 그림에 가로 무늬가 있는 곳)의 것만 쓴다. 긴 옆면만 보이는 층은 무늬가 없어 실물에서
+    아무것도 안 움직여도 장마다 몇 mm씩 다르게 읽힌다: 그 층은 쓸 수 없는 화소다.
 
     견주는 것은 면 위의 같은 자리다: 카메라는 밀대와 함께 면의 법선 쪽으로 다가가므로, 화소마다 면 위 자리와 높이를 내면 두 장을
     맞댈 수 있다 (`face_heights`). 0점은 그 장에서 달라진 높이가 몰린 자리들 가운데 가장 앞의 것이다 (밀면 카메라에서 멀어지므로
-    안 움직인 쪽이 앞에 있다): 블록이 처음부터 들쭉날쭉한 것은 0이고, 면이 통째로 넓게 끌려가도 0점은 안 움직인 쪽이다.
+    안 움직인 쪽이 앞에 있다): 블록이 처음부터 들쭉날쭉한 것은 0이고, 면이 통째로 넓게 끌려가도 0점은 안 움직인 쪽이다. 0점은
+    시작 때 면이던 자리 모두에서 찾는다: 그 장의 면(가장 뒤에 몰린 쪽)에 견줘 앞에 있는 것을 빼고 찾으면, 위층이 8 mm 넘게 통째로
+    업혀 간 걸음에서 안 움직인 쪽이 빠져 0점이 끌려간 쪽에 잡힌다 (12-25 트윈 그림에서 본 흠. 실물 12-23의 117장에서는 두 셈의
+    0점이 한 장(0.25 mm)만 달랐다).
 
     쓸 수 있는 화소는 시작 때 탑의 옆면이던 자리뿐이다. 시작 때 못 본 자리(밀대가 가렸거나 깊이가 없던 곳), 처음부터 면보다 깊던
     곳(빠진 블록의 구멍, 탑 옆으로 나와 있는 블록), 밀대(시작 때 면보다 `FACE_NEAR_MM` 넘게 앞에 있던 화소: 밀대는 카메라에 붙어
     있다), 깊이가 없는 곳, 가파른 곳, `FACE_NEAR_MM` 넘게 앞으로 나온 곳, `TINT_FAR_MM`보다 멀리 물러난 곳은 뺀다: 12-23 실물
     장에서 탑 옆으로 나와 있던 블록은 시작 장에 깊이가 없다가 뒤의 장에 생겨, 견줄 것 없이 그 장의 면에 견주면 밀기와 상관없이
     25 ~ 35 mm 물러난 것으로 나왔다."""
-    got = face_heights(depth_mm, lens, start.normal, start.right, start.down)
+    got = face_heights(depth_mm, lens, start.normal, start.right, start.down, sure(eye))
     if got is None:
         return None
     now, flat, ia, ib = got
@@ -529,8 +594,7 @@ def moved_since(
     known = np.isfinite(was)
     moved = np.where(known, now - was, np.float32(0.0))
     span = (-MOVED_SPAN_MM, MOVED_SPAN_MM)
-    near = known & (now > -FACE_NEAR_MM)  # 새로 앞에 든 것(손)은 0점을 찾는 데 쓰지 않는다
-    zero = crowded(moved[::2, ::2][near[::2, ::2]], MOVED_FIT_MM, span, "front")
+    zero = crowded(moved[::2, ::2][known[::2, ::2]], MOVED_FIT_MM, span, "front")
     moved -= np.float32(zero or 0.0)
     return moved, known & (moved > -FACE_NEAR_MM) & (moved < TINT_FAR_MM)
 
@@ -546,7 +610,8 @@ def tinted(
     깊이 [mm, 못 읽은 화소는 0]이고, start는 그 밀기의 첫 장에서 낸 `face_of`다 (없으면 이 장이 첫 장이다).
 
     시작 때보다 뒤로 물러난 곳은 빨갛게, 앞으로 나온 곳은 파랗게 칠하고, 색의 짙기가 그 양이다 (`TINT_FULL_MM`에서 다 찬다). 밝기는
-    눈의 그림 그대로다. 물러난 양과 칠하는 화소는 `moved_since`가 낸다: 시작 때 탑의 옆면이던 자리만 칠한다. 한 장 안에서 면에
+    눈의 그림 그대로다. 물러난 양과 칠하는 화소는 `moved_since`가 낸다: 시작 때 탑의 옆면이던 자리 가운데 깊이를 믿을 수 있는
+    곳(눈의 그림에 가로 무늬가 있는 곳: 끝면이 보이는 층)만 칠한다. 한 장 안에서 면에
     견준 높이만으로는 끌림을 읽기 어렵다: 12-23 실물의 끌려간 위층(7 mm)이 0.4 ~ 4.5 mm로 보였고, 시작과 견주면 4 ~ 6.5 mm로
     보였다 (`log.md`)."""
     a, b = TINT_COLUMNS
@@ -556,8 +621,8 @@ def tinted(
     grey = np.asarray(eye[:, a:b, :3], np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
     light = (TINT_LIFT + (1 - TINT_LIFT / 255) * grey)[..., None]
     paint = np.ones((h, b - a, 3), np.float32)
-    face = face_of(depth_mm, lens, seed) if start is None else start
-    got = None if face is None else moved_since(depth_mm, lens, face)
+    face = face_of(eye, depth_mm, lens, seed) if start is None else start
+    got = None if face is None else moved_since(eye, depth_mm, lens, face)
     if got is not None:
         moved, show = got
         deep = np.where(show, np.minimum(np.abs(moved) / TINT_FULL_MM, 1), 0).astype(np.float32)
@@ -666,7 +731,7 @@ def views_of(
             continue
         eye, mm, lens = got
         if k == 0:
-            start = face_of(mm, lens)
+            start = face_of(eye, mm, lens)
         if start is not None:
             tints.append(tinted(eye, mm, lens, start))
     if len(tints) == len(rows):
@@ -711,6 +776,7 @@ def real_episodes(out: Path) -> None:
                 "frames": [s[-1]["color"] for s in shots],
                 "sent_mm": sent,
                 "exposure_us": float(shots[0][-1]["exposure_us"]),
+                "sure": sure_of(steps, p["layer"]),
             },
         )
         print(
@@ -901,6 +967,7 @@ def game_episodes(
                     "who": "q"
                     if any(s.get("pick") is not None and s["pick"] >= 0 for s in part)
                     else "rule",
+                    "sure": sure_of(part, p["layer"]),
                 },
             )
             done += 1

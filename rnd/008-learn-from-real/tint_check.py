@@ -48,10 +48,10 @@ def push_marks(e: vd.Episode, games: Path, cams: vd.Cams) -> dict[str, Any] | No
         got = vd.seen_of(game, by_color[name], cams) if name in by_color else None
         if got is None:
             return None
-        _, mm, lens = got
+        eye, mm, lens = got
         if t == 0:
-            start = vd.face_of(mm, lens)
-        moved = None if start is None else vd.moved_since(mm, lens, start)
+            start = vd.face_of(eye, mm, lens)
+        moved = None if start is None else vd.moved_since(eye, mm, lens, start)
         if moved is None:
             back.append(None)
             continue

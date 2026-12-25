@@ -34,11 +34,12 @@ def game(
     """판 프로그램이 남기는 꼴의 가짜 판 폴더: 걸음 기록(tool/steps.jsonl)과 손목 카메라 장(camera/wrist/frames.csv와 그림).
 
     밀기마다 n(판 프로그램이 센 시도 번호: 장 꼬리표에만 있다), layer, index, verdict, sent(걸음마다 보낸 깊이)를 준다.
+    faces를 주면 걸음마다 눈이 블록마다 읽은 간 양("층/칸" → mm)을 걸음 줄에 적는다.
     걸음마다 장을 둘 찍는다: 그림의 밝기는 앞 장이 100 + 걸음 번호, 뒤 장(움직임을 정하기 바로 앞)이 시도 번호 × 10 + 걸음 번호다.
     걸음 줄의 시각(t)은 판 프로그램의 시계라 장의 찍은 시각과 늘 같은 만큼(여기서는 990초) 다르다. 시도 사이는 30초다.
     shots=False인 밀기는 장이 없고, rows=False인 밀기는 걸음 줄이 없다 (장만 남은 시도). clock=False면 걸음 줄에 시각이 없다.
-    depth=True면 장마다 깊이와 왼쪽 눈의 그림(1280 x 720)도 남긴다: 카메라 앞 200 mm의 면이고, 둘째 걸음부터 `DEEPER`의 자리가
-    뒤로 물러나 있다."""
+    depth=True면 장마다 깊이와 왼쪽 눈의 그림(1280 x 720, 세로 줄 무늬)도 남긴다: 카메라 앞 200 mm의 면이고, 둘째 걸음부터
+    `DEEPER`의 자리가 뒤로 물러나 있다."""
     (folder / "tool").mkdir(parents=True)
     wrist = folder / "camera/wrist"
     wrist.mkdir(parents=True)
@@ -69,6 +70,8 @@ def game(
             }
             if "picks" in p:
                 row["pick"] = p["picks"][k - 1]
+            if "faces" in p:
+                row["faces"] = p["faces"][k - 1]
             if not clock:
                 del row["t"]
             if p.get("rows", True):
@@ -93,9 +96,9 @@ def game(
                     frame["depth"] = name.replace("color", "depth")
                     frame["infrared"] = name.replace("color", "infrared")
                     Image.fromarray((mm * 10).astype(np.uint16)).save(wrist / frame["depth"])
-                    Image.fromarray(np.full((720, 1280, 3), 150, np.uint8)).save(
-                        wrist / frame["infrared"]
-                    )
+                    eye = np.full((720, 1280, 3), 150, np.uint8)
+                    eye[:, ::6] = 130  # 세로 줄: 가로 무늬가 있어야 깊이를 믿는다 (`vla_data.sure`)
+                    Image.fromarray(eye).save(wrist / frame["infrared"])
                 frames.append(frame)
     (folder / "tool/steps.jsonl").write_text(
         "\n".join(json.dumps(r) for r in rows), encoding="utf-8"
@@ -201,6 +204,56 @@ def test_what_was_done_is_the_answer(tmp_path: Path) -> None:
     assert e.meta["source"] == "real" and e.meta["end"] == "out" and e.meta["who"] == "q"
     assert e.meta["game"] == NAME and e.meta["tag"] == "tool/01-12-1" and "labels" not in e.meta
     assert e.task == vd.task_of(12, -1)
+
+
+def test_a_real_push_carries_the_reading_of_the_layers_that_can_be_believed(tmp_path: Path) -> None:
+    """실물 밀기에는 끝면이 보이는 층에서 믿을 만하게 읽힌 위층·아래층이 간 양을 같이 적는다 (`eye_layers`): 눈의 값은 긴 옆면만
+    보이는 층에서 튄다. 본 것의 답(`seen_truly`)은 그 값이고 못 낸 걸음은 모르는 칸이다. 모델이 받는 상태는 눈의 값 그대로다."""
+    faces = [
+        # 9층(끝면)의 두 블록은 0.1과 0.3, 8층(긴 옆면)은 5.0으로 튄다. 아래의 끝면 층은 5층이다
+        {"9/+0": 0.1, "9/+1": 0.3, "8/+1": 5.0, "5/+0": 0.0, "5/+1": 0.2},
+        {"9/+0": 2.0, "9/+1": 2.4, "8/+1": 0.1, "5/+0": 0.1, "5/+1": 0.1},
+        # 두 블록이 어긋났다: 어느 쪽이 맞는지 모른다. 아래층은 읽히지 않았다
+        {"9/+0": 0.2, "9/+1": -22.5},
+    ]
+    push = {"n": 1, "layer": 7, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0, 2.0]}
+    folder = game(tmp_path / NAME, [{**push, "faces": faces}])
+    vd.game_episodes(tmp_path / "set", [folder])
+    (e,) = vd.read_dataset(tmp_path / "set")
+    assert e.meta["sure"] == {"above_mm": [0.2, 2.2, None], "below_mm": [0.1, 0.1, None]}
+    col = vd.STATE.index
+    seen = vd.seen_truly(e)
+    np.testing.assert_allclose(seen[:, col("above_mm")], [0.2, 2.2, np.nan])
+    np.testing.assert_allclose(seen[:, col("below_mm")], [0.1, 0.1, np.nan])
+    np.testing.assert_allclose(seen[:, col("block_mm")], e.state[:, col("block_mm")])
+    np.testing.assert_allclose(e.state[:, col("above_mm")], [0.0, 0.0, 0.0])
+    # 교사의 답을 붙인 데이터셋에도 그대로 남는다
+    vd.teach(tmp_path / "taught", [tmp_path / "set"], Teacher([rj.PUSH1] * 3), "v9")
+    (taught,) = vd.read_dataset(tmp_path / "taught")
+    assert taught.meta["sure"] == e.meta["sure"]
+
+
+def test_a_real_push_whose_blocks_were_not_written_down_has_no_such_reading(tmp_path: Path) -> None:
+    """걸음 줄에 블록마다의 읽기가 없던 때의 판: 위층·아래층의 답은 모르는 칸이다 (튀는 눈의 값을 답으로 쓰지 않는다)."""
+    push = {"n": 1, "layer": 7, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0]}
+    vd.game_episodes(tmp_path / "set", [game(tmp_path / NAME, [push])])
+    (e,) = vd.read_dataset(tmp_path / "set")
+    assert e.meta["sure"] == {"above_mm": [None, None], "below_mm": [None, None]}
+    assert np.isnan(vd.seen_truly(e)[:, vd.STATE.index("above_mm")]).all()
+
+
+def test_a_real_push_gathered_before_this_keeps_the_eyes_reading(tmp_path: Path) -> None:
+    """믿을 읽기를 적기 전에 모은 데이터셋(meta에 sure가 없다)은 본 것이 눈의 값 그대로다."""
+    vd.write_episode(
+        tmp_path / "set/old",
+        {"wrist": [np.zeros((36, 64, 3), np.uint8)] * 2},
+        [[0.0, 0.1, 0.0, 3.5, None, 0.0, 0.0, 7, 0]] * 2,
+        [(1, 0), (0, 1)],
+        vd.task_of(7, 0),
+        {"source": "real", "end": "dragged"},
+    )
+    (e,) = vd.read_dataset(tmp_path / "set")
+    np.testing.assert_allclose(vd.seen_truly(e)[:, vd.STATE.index("above_mm")], [3.5, 3.5])
 
 
 def test_pushes_however_they_ended_are_gathered(tmp_path: Path) -> None:

@@ -27,7 +27,11 @@ DOWN = np.array([0.0, 1.0, 0.0])
 ORIGIN = np.array([0.0, 0.0, AT_MM])
 TOOL = ((300, 560), (330, 520), 45.0)
 """밀대의 판: 화소의 줄 구간과 칸 구간, 처음에 면보다 앞에 있는 양 [mm]"""
-EYE = np.full((*SHAPE, 3), 150, np.uint8)
+PLAIN = np.full((*SHAPE, 3), 150, np.uint8)
+"""무늬가 없는 눈의 그림: D405는 이런 면의 깊이를 못 읽거나 틀리게 읽는다"""
+EYE = PLAIN.copy()
+EYE[:, ::6] = 130
+"""세로 줄이 여섯 화소마다 있는 눈의 그림 (가로 밝기 기울기가 실물 블록 끝면의 것쯤이다): 어디서나 깊이를 믿을 수 있다"""
 Height = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
 
@@ -107,12 +111,20 @@ def red_at(image: np.ndarray, a: float, b: float, closer_mm: float = 0.0, half: 
     )
 
 
+def window(a: float, b: float, closer_mm: float, half: int) -> tuple[slice, slice]:
+    """면 위 자리 (a, b)가 `moved_since`의 결과(가로 `TINT_COLUMNS` 안)에서 보이는 곳 둘레의 창 (카메라가 closer_mm 다가가 있을 때)."""
+    p = ORIGIN + a * RIGHT + b * DOWN - closer_mm * NORMAL
+    y = round(LENS["fy"] * p[1] / p[2] + LENS["cy"])
+    x = round(LENS["fx"] * p[0] / p[2] + LENS["cx"]) - vd.TINT_COLUMNS[0]
+    return slice(y - half, y + half + 1), slice(x - half, x + half + 1)
+
+
 STILL = ((37.5, 22.5), (12.5, -22.5), (62.5, 37.5), (12.5, 52.5))
 """`pushed`에서 안 움직인 블록의 가운데들"""
 
 
 def test_what_went_back_since_the_push_began_is_red() -> None:
-    start = vd.face_of(seen(uneven), LENS)
+    start = vd.face_of(EYE, seen(uneven), LENS)
     assert start is not None
     out = vd.tinted(EYE, seen(pushed, closer_mm=20.0), LENS, start)
 
@@ -129,9 +141,9 @@ def test_what_went_back_since_the_push_began_is_red() -> None:
 def test_how_far_the_face_went_back_is_given_in_millimetres() -> None:
     """색만이 아니라 물러난 양도 낸다 (`moved_since`): 실물 밀기에서 "시작과 견줘 몇 mm 넘게 물러난 면의 몫"을 재는 데 쓴다
     (`tint_check.py`). 끌려간 위층은 6 mm, 옆 블록은 3 mm, 안 움직인 곳은 0이다."""
-    start = vd.face_of(seen(uneven), LENS)
+    start = vd.face_of(EYE, seen(uneven), LENS)
     assert start is not None
-    got = vd.moved_since(seen(pushed, closer_mm=20.0), LENS, start)
+    got = vd.moved_since(EYE, seen(pushed, closer_mm=20.0), LENS, start)
     assert got is not None
     moved, usable = got
     lo, hi = vd.TINT_COLUMNS
@@ -150,7 +162,7 @@ def test_how_far_the_face_went_back_is_given_in_millimetres() -> None:
     # 밀대의 화소와 깊이가 없는 화소는 쓸 수 없는 화소다
     (r0, r1), (c0, c1), _ = TOOL
     assert not usable[r0 + 10 : r1 - 10, c0 - lo + 10 : c1 - lo - 10].any()
-    assert vd.moved_since(np.zeros(SHAPE, np.float32), LENS, start) is None
+    assert vd.moved_since(EYE, np.zeros(SHAPE, np.float32), LENS, start) is None
 
 
 def test_the_tool_coming_close_to_the_face_does_not_become_the_zero() -> None:
@@ -169,9 +181,9 @@ def test_the_tool_coming_close_to_the_face_does_not_become_the_zero() -> None:
         depth[rows[0] : rows[1], cols[0] : cols[1]] = plate[None, :]
         return depth
 
-    start = vd.face_of(frame(0.0), LENS)
+    start = vd.face_of(EYE, frame(0.0), LENS)
     assert start is not None
-    got = vd.moved_since(frame(90.0), LENS, start)
+    got = vd.moved_since(EYE, frame(90.0), LENS, start)
     assert got is not None
     moved, usable = got
     lo, _ = vd.TINT_COLUMNS
@@ -185,7 +197,7 @@ def test_the_tool_coming_close_to_the_face_does_not_become_the_zero() -> None:
 def test_blocks_that_were_uneven_from_the_start_are_not_painted() -> None:
     """블록은 처음부터 1 ~ 2 mm씩 들쭉날쭉하다. 칠하는 것은 시작 뒤로 달라진 것뿐이다: 카메라가 다가가기만 했으면 아무것도 칠하지
     않는다. 한 장 안에서 면에 견주면 들쭉날쭉한 만큼 칠해져, 실물의 끌림(3 ~ 7 mm)과 가를 수 없었다."""
-    start = vd.face_of(seen(uneven), LENS)
+    start = vd.face_of(EYE, seen(uneven), LENS)
     out = vd.tinted(EYE, seen(uneven, closer_mm=22.0), LENS, start)
 
     spots = [(a, b) for a in (12.5, 37.5, 62.5) for b in (-37.5, -22.5, -7.5, 7.5, 22.5, 37.5)]
@@ -206,7 +218,9 @@ def test_the_colour_is_the_same_whatever_the_seed() -> None:
     """실물 깊이는 면 위에서도 0.9 mm쯤 오르내린다. 그래도 색은 뽑는 난수와 상관없이 같아야 한다: 걸음마다 색이 제멋대로 바뀌면
     그림에서 읽을 수 없다."""
     first, now = noisy(seen(uneven), 0), noisy(seen(pushed, closer_mm=20.0), 1)
-    outs = [vd.tinted(EYE, now, LENS, vd.face_of(first, LENS, seed), seed) for seed in range(5)]
+    outs = [
+        vd.tinted(EYE, now, LENS, vd.face_of(EYE, first, LENS, seed), seed) for seed in range(5)
+    ]
     spots = ((37.5, 22.5), (37.5, -7.5), (37.5, 7.5))
     reds = [[red_at(out, a, b, 20.0, half=12) for a, b in spots] for out in outs]
 
@@ -224,13 +238,46 @@ def test_what_did_not_move_is_the_zero_even_when_most_of_the_face_was_dragged() 
     def dragged(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         return uneven(a, b) + np.where(b < 22.0, 7.0, 0.0)  # 면의 60 %가 7 mm 끌려갔다
 
-    start = vd.face_of(noisy(seen(uneven), 0), LENS)
+    start = vd.face_of(EYE, noisy(seen(uneven), 0), LENS)
     out = vd.tinted(EYE, noisy(seen(dragged, closer_mm=10.0), 1), LENS, start)
 
     assert abs(red_at(out, 37.5, 37.5, 10.0, half=12)) < 10
     assert abs(red_at(out, 12.5, 52.5, 10.0, half=12)) < 10
     assert red_at(out, 37.5, -22.5, 10.0, half=12) > 60
     assert red_at(out, 12.5, 7.5, 10.0, half=12) > 60
+
+
+@pytest.mark.parametrize("far_mm", [14.0, 24.0, 38.0])
+def test_a_wide_part_dragged_far_is_red_and_the_rest_is_the_zero(far_mm: float) -> None:
+    """미는 층 위가 통째로 블록을 업고 멀리(8 mm 넘게) 가면, 그 장에서 가장 뒤에 몰린 면은 끌려간 쪽이다. 그래도 0점은 안 움직인
+    쪽이다: 끌려간 쪽이 다 찬 빨강이고 안 움직인 쪽은 칠하지 않는다. 트윈 12-25의 그림(`t1-vla1`, 위층이 14 ~ 24 mm 업혀 간
+    걸음)에서 본 흠: 안 움직인 쪽이 "면보다 8 mm 넘게 앞에 새로 든 것"으로 빠져 0점이 끌려간 쪽에 잡히고, 그림에는 아무것도
+    빨갛지 않았다."""
+
+    def dragged(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return uneven(a, b) + np.where(b < 0.0, far_mm, 0.0)  # 면의 위쪽 반이 통째로 갔다
+
+    start = vd.face_of(EYE, noisy(seen(uneven), 0), LENS)
+    assert start is not None
+    depth = noisy(seen(dragged, closer_mm=far_mm), 1)
+    out = vd.tinted(EYE, depth, LENS, start)
+    got = vd.moved_since(EYE, depth, LENS, start)
+    assert got is not None
+    moved, usable = got
+
+    def read(a: float, b: float) -> float:
+        """그 자리 둘레에서 쓸 수 있는 화소의 평균. 시험의 잡음(0.9 mm, 8화소 덩이)이 두 장에서 겹쳐 자리마다 1.3 mm쯤 오르내리고,
+        덩이 사이가 가파른 곳은 시작 때 적지 못한 칸이다."""
+        here = window(a, b, far_mm, 6)
+        assert usable[here].sum() > 30
+        return float(moved[here][usable[here]].mean())
+
+    still = [(37.5, 37.5), (12.5, 52.5), (62.5, 22.5), (37.5, 67.5), (62.5, 52.5)]
+    gone = [(37.5, -22.5), (12.5, -37.5), (62.5, -52.5), (37.5, -52.5)]
+    assert max(abs(red_at(out, a, b, far_mm, half=12)) for a, b in still) < 16
+    assert min(red_at(out, a, b, far_mm, half=12) for a, b in gone) > 100
+    assert abs(np.mean([read(a, b) for a, b in still])) < 1.0
+    assert np.mean([read(a, b) for a, b in gone]) == pytest.approx(far_mm, abs=1.0)
 
 
 def test_the_tower_face_is_the_plane_even_when_the_tool_plate_looks_bigger() -> None:
@@ -240,7 +287,7 @@ def test_the_tower_face_is_the_plane_even_when_the_tool_plate_looks_bigger() -> 
     assert (first[:, 300:640] > 0).sum() > 1.5 * (
         first[:, 640:] > 0
     ).sum()  # 판이 면보다 넓게 보인다
-    start = vd.face_of(first, LENS)
+    start = vd.face_of(EYE, first, LENS)
     out = vd.tinted(EYE, seen(pushed, closer_mm=20.0, tool=plate, wide_mm=80.0), LENS, start)
 
     assert red_at(out, 12.5, 7.5, 20.0) > 120
@@ -271,7 +318,7 @@ def test_only_what_was_the_face_at_the_start_is_painted() -> None:
             + np.where((a > -116) & (a < -98) & (b > 5) & (b < 35), 4.0, 0.0)
         )
 
-    start = vd.face_of(seen(gap), LENS)
+    start = vd.face_of(EYE, seen(gap), LENS)
     out = vd.tinted(EYE, seen(later, closer_mm=20.0), LENS, start)
 
     assert abs(red_at(out, -107.0, 20.0, 20.0)) < 2  # 시작 때 밀대가 가렸던 자리
@@ -293,16 +340,124 @@ def test_the_side_of_the_tower_is_not_painted() -> None:
         )  # 화소마다 0.9 mm씩 멀어지는 면
         return out
 
-    start = vd.face_of(with_side(seen(uneven)), LENS)
+    start = vd.face_of(EYE, with_side(seen(uneven)), LENS)
     out = vd.tinted(EYE, with_side(seen(uneven, closer_mm=20.0)), LENS, start)
 
     assert abs(redness(spot(out, (100, 600), (820, 900)))) < 8
     assert max(abs(red_at(out, a, b, 20.0)) for a, b in STILL[:2]) < 8
 
 
+def on_face(closer_mm: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """화소마다 보이는 면 위 자리 (오른쪽 a, 아래 b [mm]). 면을 평평하다고 친 것이다 (`seen`과 같은 셈)."""
+    us, vs = np.meshgrid(np.arange(SHAPE[1]), np.arange(SHAPE[0]))
+    ray = np.stack(
+        [(us - LENS["cx"]) / LENS["fx"], (vs - LENS["cy"]) / LENS["fy"], np.ones(SHAPE)], axis=-1
+    )
+    z = (AT_MM * NORMAL[2] - closer_mm) / (ray @ NORMAL)
+    p = closer_mm * NORMAL + ray * z[..., None] - ORIGIN
+    return p @ RIGHT, p @ DOWN
+
+
+def long_side(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """긴 옆면만 보이는 층인가: 15 mm 층을 하나 걸러 하나씩 (실물 탑은 층마다 엇갈려 쌓여, 미는 쪽에서 끝면과 긴 옆면이 번갈아 보인다)."""
+    return np.floor(b / 15.0).astype(int) % 2 == 1
+
+
+def eye_of(
+    plain: Callable[[np.ndarray, np.ndarray], np.ndarray], closer_mm: float = 0.0
+) -> np.ndarray:
+    """면 위에 2 mm마다 세로 줄이 있고, plain(a, b)가 참인 곳만 무늬가 없는 눈의 그림 (카메라가 closer_mm 다가가 있을 때)."""
+    a, b = on_face(closer_mm)
+    line = (np.floor(a).astype(int) % 2 == 0) & ~plain(a, b)
+    return np.repeat(np.where(line, 130, 150).astype(np.uint8)[..., None], 3, axis=2)
+
+
+def test_depth_is_trusted_only_where_the_eye_sees_marks_side_by_side() -> None:
+    """D405는 빛을 쏘지 않고 두 눈의 그림을 가로로 맞대어 깊이를 낸다: 가로로 무늬가 없는 면은 맞댈 것이 없어 못 읽거나 틀리게 읽는다.
+    실물 12-23 밀기의 닿기 전 걸음 17장(아무것도 안 움직였다)에서, 눈의 그림의 가로 밝기 기울기가 1 단계/화소 아래인 곳은 43 %가
+    못 읽혔고 읽힌 화소의 35 ~ 47 %가 첫 장과 3 mm 넘게 달랐다. 2를 넘는 곳은 3 %가 못 읽혔고 3 ~ 4 %가 3 mm 넘게 달랐다
+    (`log.md`). 가로 줄 무늬(가로로는 밝기가 그대로다)와 카메라의 잡음은 무늬가 아니다."""
+    eye = PLAIN.copy()
+    eye[:240, ::6] = 130  # 세로 줄: 가로로 밝기가 바뀐다
+    eye[240:480:6] = 130  # 가로 줄
+    noise = np.random.default_rng(0).normal(0.0, 2.0, (240, SHAPE[1], 1))
+    eye[480:] = np.clip(150 + noise, 0, 255).astype(np.uint8)  # 무늬 없는 면에 카메라의 잡음만
+
+    ok = vd.sure(eye)
+
+    assert ok.shape == SHAPE and ok.dtype == np.bool_
+    assert ok[20:220, 20:-20].all()
+    assert not ok[260:460, 20:-20].any()
+    assert not ok[500:700, 20:-20].any()
+    assert not vd.sure(PLAIN).any()
+
+
+@pytest.mark.parametrize("wrong_mm", [-5.0, 8.0])
+def test_a_face_without_marks_is_not_painted_however_its_depth_reads(wrong_mm: float) -> None:
+    """긴 옆면만 보이는 층은 무늬가 없다. 실물에서 그런 층의 깊이는 아무것도 안 움직였는데도 장마다 다르게 읽혔다 (12-23의 닿기 전
+    17장: 층의 가운데 값이 첫 장과 1.7 ~ 2.3 mm, 가장 크게 9.7 mm 달랐고, 끝면이 보이는 층은 0.1 mm였다). 그런 면은 칠하지 않고
+    0점을 찾는 데도 쓰지 않는다: 가까이 읽힌 민무늬 면이 0점이 되면 안 움직인 면 전체가 물러난 것으로 칠해진다. 끝면이 보이는
+    층이 끌려간 것은 그대로 읽힌다."""
+
+    def read(wrong: float, dragged_mm: float = 0.0) -> Height:
+        def height(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            out = uneven(a, b) + np.where(long_side(a, b), wrong, 0.0)
+            # 끝면이 보이는 층 하나가 끌려갔다
+            return out + np.where((b >= -30) & (b < -15), dragged_mm, 0.0)
+
+        return height
+
+    start = vd.face_of(eye_of(long_side), seen(read(2.0)), LENS)
+    assert start is not None
+    eye, depth = eye_of(long_side, 20.0), seen(read(wrong_mm, 6.0), closer_mm=20.0)
+    out = vd.tinted(eye, depth, LENS, start)
+    got = vd.moved_since(eye, depth, LENS, start)
+    assert got is not None
+    moved, usable = got
+
+    for a, b in ((12.5, 22.5), (37.5, -7.5), (62.5, 52.5)):  # 긴 옆면만 보이는 층
+        assert abs(red_at(out, a, b, 20.0)) < 8
+        assert not usable[window(a, b, 20.0, 4)].any()
+    for a, b in ((12.5, 7.5), (37.5, 37.5), (62.5, -52.5)):  # 끝면이 보이는, 안 움직인 층
+        assert abs(red_at(out, a, b, 20.0)) < 8
+        assert usable[window(a, b, 20.0, 4)].all()
+        assert abs(float(moved[window(a, b, 20.0, 4)].mean())) < 0.4
+    assert red_at(out, 37.5, -22.5, 20.0) > 50  # 끝면이 보이는, 6 mm 끌려간 층
+    assert float(moved[window(37.5, -22.5, 20.0, 4)].mean()) == pytest.approx(6.0, abs=0.4)
+
+
+def test_with_no_marks_anywhere_the_picture_is_left_untinted() -> None:
+    """눈의 그림에 무늬가 하나도 없으면 믿을 깊이가 없다: 면을 못 찾은 것으로 치고 칠하지 않는다."""
+    assert vd.face_of(PLAIN, seen(uneven), LENS) is None
+    start = vd.face_of(EYE, seen(uneven), LENS)
+    assert start is not None
+    assert vd.moved_since(PLAIN, seen(pushed, closer_mm=20.0), LENS, start) is None
+    out = vd.tinted(PLAIN, seen(pushed, closer_mm=20.0), LENS, start)
+    assert (out[..., 0] == out[..., 2]).all()
+
+
+def test_the_tool_is_left_out_even_where_it_has_no_marks() -> None:
+    """밀대는 흰 면이 많아 무늬가 없다. 그래도 시작 때 면보다 한참 앞에 읽힌 화소는 밀대로 적어 둔다 (밀대의 깊이는 틀려도 면보다
+    한참 앞이다): 밀다가 그 화소에 무늬가 생겨도(그림자, 블록의 모서리) 면으로 치지 않는다."""
+    plain_tool = EYE.copy()
+    (r0, r1), (c0, c1), _ = TOOL
+    plain_tool[r0:r1, c0:c1] = 150
+    start = vd.face_of(plain_tool, seen(uneven), LENS)
+    assert start is not None
+    lo, _ = vd.TINT_COLUMNS
+
+    assert start.tool[r0 + 10 : r1 - 10, c0 - lo + 10 : c1 - lo - 10].all()
+    # 밀대가 면 5 mm 앞까지 왔고 그 화소에 무늬가 보인다: 그래도 쓰지 않는다
+    near = seen(uneven, closer_mm=40.0)
+    got = vd.moved_since(EYE, near, LENS, start)
+    assert got is not None
+    assert not got[1][r0 + 10 : r1 - 10, c0 - lo + 10 : c1 - lo - 10].any()
+
+
 def test_the_brightness_is_that_of_the_eye() -> None:
     eye = np.full((*SHAPE, 3), 60, np.uint8)
     eye[:, 640:] = 200
+    eye[:, ::6] -= 20
     out = vd.tinted(eye, seen(uneven, tool=None), LENS)
 
     dark, bright = spot(out, (100, 600), (400, 600)), spot(out, (100, 600), (700, 880))
@@ -314,7 +469,7 @@ def test_with_too_little_depth_the_picture_is_left_untinted() -> None:
     out = vd.tinted(EYE, np.zeros(SHAPE, np.float32), LENS)
 
     assert (out[..., 0] == out[..., 2]).all()
-    assert vd.face_of(np.zeros(SHAPE, np.float32), LENS) is None
+    assert vd.face_of(EYE, np.zeros(SHAPE, np.float32), LENS) is None
 
 
 def test_the_heap_in_front_or_at_the_back_can_be_picked() -> None:
@@ -375,20 +530,22 @@ def test_values_all_at_one_point_still_give_that_point() -> None:
     flat = np.full(2000, 200.0)
     for pick in ("most", "front", "back"):
         assert vd.crowded(flat, 2.5, (0.0, 500.0), pick) == pytest.approx(200.0)
-    assert vd.face_of(np.full(SHAPE, 200.0, np.float32), LENS) is not None
+    assert vd.face_of(EYE, np.full(SHAPE, 200.0, np.float32), LENS) is not None
 
 
-def test_the_twin_picture_shows_the_layer_dragged_along_in_red() -> None:
-    """트윈에서 그린 깊이 그림: 미는 블록이 20 mm 들어가고 바로 위층이 6 mm 끌려가면, 20 mm 다가간 카메라의 그림에서 위층의 면만
-    빨갛다. 블록이 처음부터 1 mm씩 들쭉날쭉한 것은 칠해지지 않는다."""
+def test_the_twin_picture_shows_the_layers_dragged_along_in_red() -> None:
+    """트윈에서 그린 깊이 그림: 미는 블록이 20 mm 들어가고 위의 두 층이 6 mm 끌려가면, 20 mm 다가간 카메라의 그림에서 두 층 위(끝면이
+    보이는 층)의 면이 빨갛다. 바로 위층은 긴 옆면만 보인다: 무늬가 없어 실물 D405가 깊이를 못 읽는 면이라 트윈에서도 칠하지
+    않는다 (`vla_data.sure`). 블록이 처음부터 1 mm씩 들쭉날쭉한 것은 칠해지지 않는다."""
     layer = 8  # 긴 쪽이 x인 층의 가운데 블록을 +x로 민다
     K = vt.lens_matrix(LENS)
     style = vt.look(np.random.default_rng(0))
     still = tower(rough_m=0.001)
     moved = [T.copy() for T in still]
     moved[3 * layer + 1][0, 3] += 0.020
-    for i in range(3):
-        moved[3 * (layer + 1) + i][0, 3] += 0.006
+    for k in (layer + 1, layer + 2):
+        for i in range(3):
+            moved[3 * k + i][0, 3] += 0.006
     first, near = camera(layer), camera(layer, closer_m=0.020)
 
     def face(image: np.ndarray, k: int, T_cam: np.ndarray) -> float:
@@ -403,16 +560,19 @@ def test_the_twin_picture_shows_the_layer_dragged_along_in_red() -> None:
 
     rng = np.random.default_rng(1)
     image, mm = vt.seen_view(still, K, first, style, rng=rng)
-    start = vd.face_of(mm, LENS)
+    start = vd.face_of(image, mm, LENS)
     assert start is not None
     before = vd.tinted(image, mm, LENS, start)
     image, mm = vt.seen_view(moved, K, near, style, rng=rng)
     after = vd.tinted(image, mm, LENS, start)
 
     assert before.shape == (vd.TINT_SIZE[1], vd.TINT_SIZE[0], 3)
-    for k in (layer + 1, layer - 2, layer + 3):
+    for k in (layer + 1, layer + 2, layer - 2, layer + 3):
         assert abs(face(before, k, first)) < 12
-    assert face(after, layer + 1, near) > 50  # 끌려간 위층만 빨갛다
+    assert face(after, layer + 2, near) > 50  # 끌려간 층 가운데 끝면이 보이는 층만 빨갛다
+    assert (
+        abs(face(after, layer + 1, near)) < 12
+    )  # 같이 끌려갔지만 긴 옆면만 보이는 층: 칠하지 않는다
     assert abs(face(after, layer - 2, near)) < 12 and abs(face(after, layer + 3, near)) < 12
 
 

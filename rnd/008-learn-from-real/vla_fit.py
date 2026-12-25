@@ -7,6 +7,7 @@
     python -X utf8 vla_fit.py fit --data <데이터셋> --out <폴더> --hold run2-10
     python -X utf8 vla_fit.py fit --data <실물 데이터셋> <트윈 데이터셋> --out <폴더> --hold run2-10 --name mix
     python -X utf8 vla_fit.py marks --weights <가르친 가중치 폴더> --data <데이터셋> --out <폴더>   # 가르치지 않고 맞혀만 본다
+    python -X utf8 vla_fit.py again --weights <가르친 가중치 폴더> --out <폴더>   # 가르칠 때 빼 둔 걸음의 표를 다시 낸다
     python -X utf8 vla_fit.py fit --data <실물> <트윈…> --out <폴더> --hold run2-10 --hold-sim 5 --name tint \
         --view tint --keep at_mm flex_mm layer index --say block_mm above_mm beside_mm below_mm
                                         # 깊이를 입힌 그림만 보고 (눈이 깊이에서 읽은 숫자는 가린다) 본 것을 말하며 배운다
@@ -74,7 +75,7 @@ from vla_data import (
     read_dataset,
     seen_truly,
 )
-from vla_marks import ByDepth, kept_out, said_score
+from vla_marks import ByDepth, ByState, kept_out, partners, said_score
 
 BASE = "lerobot/smolvla_base"
 VIEW = "observation.images.wrist"
@@ -85,6 +86,8 @@ SAY = slice(len(ACTION), None)
 CHUNK = 4
 DRAWS = 16
 DEVICE = "cuda"
+ACROSS_CELL = "above_mm"
+"""다른 밀기의 그림으로 바꿔 볼 때 짝을 고르는 칸: 이 칸의 참값이 다른 걸음을 짝으로 삼는다 (`across_of`)"""
 WIDE_MM = 2.5
 """더 갈 양이 이보다 크면 넓은 밀기(4 mm), 작으면 좁은 밀기(1 mm)로 옮긴다 (`extract.py`의 `vla|…`가 옮기는 경계와 같다)"""
 
@@ -309,12 +312,19 @@ def loss_of(policy: SmolVLAPolicy, steps: Steps) -> dict[str, float]:
 
 
 @torch.inference_mode()
-def guess(policy: SmolVLAPolicy, steps: Steps, n: int, picture: int | None = None) -> np.ndarray:
+def guess(
+    policy: SmolVLAPolicy,
+    steps: Steps,
+    n: int,
+    picture: int | None = None,
+    of: int | None = None,
+) -> np.ndarray:
     """걸음 하나에서 뽑은 것 (DRAWS, CHUNK, 2 + 말하는 칸 수): 움직임 [mm, 그만]과, 본 것을 말하게 했으면 그 뒤에 말한 값 [mm].
-    `picture`를 주면 같은 밀기의 그 걸음 그림으로 바꿔 본다 (상태는 그대로다)."""
+    `picture`를 주면 그 걸음의 그림으로 바꿔 본다 (상태와 뽑는 난수는 그대로다): 같은 밀기의 걸음이고, `of`를 주면 그 번호
+    밀기(`steps.episodes`)의 걸음이다."""
     one = steps[n]
     if picture is not None:
-        e = steps.episodes[steps.at[n][0]]
+        e = steps.episodes[steps.at[n][0] if of is None else of]
         one[VIEW] = torch.from_numpy(e.image(picture, steps.look.view).copy()).permute(2, 0, 1)
     batch = {k: v.expand(DRAWS, *v.shape) for k, v in to_gpu(one).items() if "action" not in k}
     with bf16():
@@ -325,13 +335,40 @@ def guess(policy: SmolVLAPolicy, steps: Steps, n: int, picture: int | None = Non
     return move if said is None else np.concatenate([move, said.spoken(z[..., SAY])], axis=-1)
 
 
+def across_of(steps: Steps) -> dict[tuple[int, int], tuple[int, int]]:
+    """걸음 (밀기 번호, 걸음) → 그림을 바꿔 넣어 볼 다른 밀기의 걸음 (`vla_marks.partners`: 층과 칸이 같고 밀대 깊이가 같으며
+    위층이 간 양이 다른 걸음).
+
+    참값이 있는 트윈 밀기끼리만 짝짓는다 (실물의 "본 것"은 튀는 눈의 읽기다). 짝은 재는 걸음(`steps.at`)만이 아니라 그 밀기들의
+    걸음 모두에서 찾는다: 뽑은 걸음끼리만 찾으면 깊이가 같은 걸음이 드물다. 위층이 간 양을 말하게 하지 않았으면 비어 있다."""
+    said = steps.look.said
+    twins = [i for i, e in enumerate(steps.episodes) if e.meta.get("source") == "sim"]
+    if said is None or ACROSS_CELL not in said.cells or not twins:
+        return {}
+    push = np.concatenate([np.full(len(steps.episodes[i]), i) for i in twins])
+    step = np.concatenate([np.arange(len(steps.episodes[i])) for i in twins])
+    seen = np.concatenate([steps.seen[i] for i in twins]).astype(np.float64)
+    col = STATE.index
+    kind = np.nan_to_num(seen[:, col("layer")] * 10 + seen[:, col("index")], nan=-1.0).round()
+    got = partners(push, kind, seen[:, col("at_mm")], seen[:, col(ACROSS_CELL)])
+    return {
+        (int(push[n]), int(step[n])): (int(push[m]), int(step[m]))
+        for n, m in enumerate(got)
+        if m >= 0
+    }
+
+
 def table_of(policy: SmolVLAPolicy, steps: Steps) -> list[dict[str, Any]]:
     """걸음마다 예측과 실제. swapped는 같은 밀기의 다른 걸음(차례를 뒤집은) 그림을 넣었을 때다: 그림을 보는지 잰다.
 
     본 것을 말하게 했으면 칸마다 그 걸음의 참값(seen: 트윈은 참값, 실물은 눈의 읽기)과 말한 값(say: 뽑은 것과 묶음의 줄 모두의
-    평균), 그림을 바꿨을 때의 것(swapped_*: 그 그림의 참값과 그때 말한 값)을 같이 적는다 (`vla_marks.said_score`가 읽는다)."""
+    평균), 그림을 바꿨을 때의 것(swapped_*: 그 그림의 참값과 그때 말한 값)을 같이 적는다 (`vla_marks.said_score`가 읽는다).
+    상태를 가려 줬으면(`Look.keep`) 모델이 받은 상태 칸도 적는다.
+    across_*는 다른 밀기의 깊이가 같은 걸음 그림으로 바꿨을 때다 (`across_of`. 짝이 없는 걸음은 빈 칸): 같은 밀기의 걸음끼리
+    바꾸면 상태의 깊이와 그림이 어긋나므로, 그림을 따라가는지는 이쪽으로 본다."""
     rows = []
     said = steps.look.said
+    across = across_of(steps)
     for n, (i, t) in enumerate(steps.at):
         e = steps.episodes[i]
         other = len(e) - 1 - t
@@ -350,6 +387,9 @@ def table_of(policy: SmolVLAPolicy, steps: Steps) -> list[dict[str, Any]]:
             "swapped_mm": round(float(s[:, 0, 0].mean()), 2),
             "swapped_stop_share": round(float((s[:, 0, 1] > 0.5).mean()), 2),
         }
+        # 모델이 받은 상태 숫자 (가린 칸은 빼고): 그림 없이 이 숫자만으로 낼 수 있는 답과 견주는 데 쓴다 (`vla_marks.ByState`)
+        for c in steps.look.keep or ():
+            row.setdefault(c, round(float(e.state[t, STATE.index(c)]), 3))
         if said is not None:
             seen = said.seen(steps.seen[i])
             row["swapped_k"] = other + 1
@@ -358,6 +398,21 @@ def table_of(policy: SmolVLAPolicy, steps: Steps) -> list[dict[str, Any]]:
                 row[f"say_{cell}"] = round(float(g[:, :, len(ACTION) + c].mean()), 2)
                 row[f"swapped_seen_{cell}"] = round(float(seen[other, c]), 2)
                 row[f"swapped_say_{cell}"] = round(float(s[:, :, len(ACTION) + c].mean()), 2)
+            # 줄마다 칸이 같아야 한다 (`write_table`): 짝이 없으면 빈 칸으로 적는다
+            names = ("across_data", "across_push", "across_k", "across_at_mm")
+            row |= dict.fromkeys(names, "")
+            row |= {f"across_{kind}_{cell}": "" for cell in said.cells for kind in ("seen", "say")}
+            if (i, t) in across:
+                j, u = across[i, t]
+                far = steps.episodes[j]
+                x = guess(policy, steps, n, u, of=j)
+                far_seen = said.seen(steps.seen[j])
+                row["across_data"], row["across_push"] = far.folder.parent.name, far.folder.name
+                row["across_k"] = u + 1
+                row["across_at_mm"] = round(float(far.state[u, 0]), 2)
+                for c, cell in enumerate(said.cells):
+                    row[f"across_seen_{cell}"] = round(float(far_seen[u, c]), 2)
+                    row[f"across_say_{cell}"] = round(float(x[:, :, len(ACTION) + c].mean()), 2)
         rows.append(row)
     return rows
 
@@ -375,12 +430,14 @@ def score(
     said: Said | None = None,
     by_depth: Mapping[str, ByDepth] | None = None,
     whole: bool = True,
+    by_state: Mapping[str, ByState] | None = None,
+    state_cells: Sequence[str] = (),
 ) -> dict[str, Any]:
     """표 하나의 요약. usual은 늘 배운 밀기의 평균만큼 가고 그만두지 않는 셈이다 (이보다 못하면 배운 것이 없다).
 
-    said를 주면 본 것을 말한 점수를 칸마다 붙인다 (`vla_marks.said_score`: 늘 평균을 말하기·깊이만 알고 말하기(by_depth)와 견준
-    틀림, 그림을 바꿨을 때 따라간 몫). whole이 아니면 밀기마다 그만둔 걸음을 적지 않는다 (걸음을 뽑아 잰 표에는 밀기가 통째로
-    들어 있지 않다)."""
+    said를 주면 본 것을 말한 점수를 칸마다 붙인다 (`vla_marks.said_score`: 늘 평균을 말하기·깊이만 알고 말하기(by_depth)·모델이
+    받는 상태 숫자만 알고 말하기(by_state, 그 숫자가 적힌 표의 칸 state_cells)와 견준 틀림, 그림을 바꿨을 때 따라간 몫). whole이
+    아니면 밀기마다 그만둔 걸음을 적지 않는다 (걸음을 뽑아 잰 표에는 밀기가 통째로 들어 있지 않다)."""
     real = np.array([r["real_mm"] for r in rows])
     mm = np.array([r["guess_mm"] for r in rows])
     go = np.array([r["real_stop"] == 0 for r in rows])
@@ -389,7 +446,14 @@ def score(
     seen: dict[str, Any] = {}
     if said is not None:
         for c, cell in enumerate(said.cells):
-            seen[cell] = said_score(rows, cell, float(said.mean[c]), (by_depth or {}).get(cell))
+            seen[cell] = said_score(
+                rows,
+                cell,
+                float(said.mean[c]),
+                (by_depth or {}).get(cell),
+                by_state=(by_state or {}).get(cell),
+                state_cells=state_cells,
+            )
     return {
         **({"said": seen} if said else {}),
         "steps": len(rows),
@@ -551,6 +615,97 @@ def warm_then_cosine(warm: int, steps: int) -> Callable[[int], float]:
     return rate
 
 
+def twin(e: Episode) -> bool:
+    return e.meta.get("source") == "sim"
+
+
+def parted(
+    episodes: Sequence[Episode], hold: Sequence[str], hold_sim: int
+) -> tuple[list[Episode], list[Episode], list[Episode]]:
+    """밀기를 배우는 것, 빼 둔 것(이름이 hold에 있다), 빼 둔 트윈 것으로 가른다. 빼 두는 트윈 밀기는 탑마다 가른다
+    (`vla_marks.kept_out`: 탑 hold_sim개에 하나): 가르칠 때 본 적 없는 탑에서 잰다."""
+
+    def kept(e: Episode) -> bool:
+        return twin(e) and kept_out(e.folder.name, hold_sim)
+
+    learn = [e for e in episodes if e.folder.name not in hold and not kept(e)]
+    held = [e for e in episodes if e.folder.name in hold]
+    held_sim = [e for e in episodes if kept(e) and e.folder.name not in hold]
+    return learn, held, held_sim
+
+
+def by_depth_of(seen: Sequence[np.ndarray], cells: Sequence[str]) -> dict[str, ByDepth]:
+    """그림 없이 낼 수 있는 답(밀대가 간 깊이만 알고 말하기)을 칸마다. seen은 본 것을 가르치는 밀기들의 걸음마다 상태(참값)다."""
+    at = np.concatenate([s[:, STATE.index("at_mm")] for s in seen])
+    return {c: ByDepth.of(at, np.concatenate([s[:, STATE.index(c)] for s in seen])) for c in cells}
+
+
+def by_state_of(
+    episodes: Sequence[Episode], cells: Sequence[str], keep: Sequence[str]
+) -> dict[str, ByState]:
+    """그림 없이 낼 수 있는 가장 센 답(모델이 받는 상태 칸 keep만 알고 말하기)을 칸마다. episodes는 본 것을 가르치는 밀기들이다."""
+    state = np.concatenate([e.state[:, [STATE.index(c) for c in keep]] for e in episodes])
+    seen = np.concatenate([seen_truly(e) for e in episodes])
+    return {c: ByState.of(state, seen[:, STATE.index(c)]) for c in cells}
+
+
+def again(a: argparse.Namespace) -> None:
+    """이미 가르친 가중치(`--weights`: `fit --save`가 쓴 폴더)로, 가르칠 때 빼 둔 걸음의 표를 다시 낸다. 가르치지 않는다.
+
+    잣대를 고쳤을 때 앞서 가르친 모델을 같은 걸음에서 다시 잰다 (12-25: 그림을 따라가는지를 다른 밀기의 그림으로 재게 고쳤다).
+    가르칠 때와 같은 데이터셋(result.json의 data), 같은 빼 둔 밀기, 같은 뽑기다. `--data`로 다른 데이터셋을 주면 거기서 잰다
+    (그림을 다시 그린 데이터셋에서 옛 모델을 재 볼 때: 밀기와 걸음은 같아야 한다). held.csv, held_sim.csv, again.json을 쓴다."""
+    started = time.perf_counter()
+    done = json.loads((a.weights / "result.json").read_text(encoding="utf-8"))
+    spec = json.loads((a.weights / "spec.json").read_text(encoding="utf-8"))
+    stats, look = Stats.from_json(spec["stats"]), Look.from_json(spec)
+    data = a.data or [Path(d) for d in done["data"]]
+    episodes = [e for folder in data for e in read_dataset(folder)]
+    if lacking := [e.folder.name for e in episodes if look.view not in e.meta["views"]]:
+        raise SystemExit(f"{look.view} 그림이 없는 밀기가 {len(lacking)}개 있다: {lacking[:3]}")
+    learn, held, held_sim = parted(episodes, done["hold"], int(done.get("hold_sim", 0)))
+    if (n := sum(len(e) for e in learn)) != done["learn_steps"]:
+        raise SystemExit(f"배우는 걸음이 가르칠 때({done['learn_steps']})와 다르다: {n}")
+    policy = policy_of(bool(done.get("half")), look)
+    missing = policy.load_state_dict(
+        load_file(a.weights / "expert.safetensors", device=DEVICE), strict=False
+    )
+    if missing.unexpected_keys:
+        raise SystemExit(f"가중치에 모르는 칸이 있다: {missing.unexpected_keys[:3]}")
+    policy.eval()
+    tokens = tokens_of([e.task for e in episodes], policy.config)
+
+    def steps_of(some_episodes: Sequence[Episode]) -> Steps:
+        return Steps(some_episodes, stats, tokens, bool(done.get("no_state")), look)
+
+    usual = float(np.concatenate([e.action[:-1, 0] for e in learn]).mean())
+    by_depth: dict[str, ByDepth] = {}
+    by_state: dict[str, ByState] = {}
+    keep = look.keep or ()
+    if look.said is not None:
+        taught = [e for e in learn if look.say_real or twin(e)]
+        by_depth = by_depth_of([seen_truly(e) for e in taught], look.said.cells)
+        by_state = by_state_of(taught, look.said.cells, keep) if keep else {}
+    held_rows = table_of(policy, steps_of(held))
+    sim_rows = table_of(policy, some(steps_of(held_sim), a.most_held)) if held_sim else []
+    write_table(a.out / "held.csv", held_rows)
+    if sim_rows:
+        write_table(a.out / "held_sim.csv", sim_rows)
+    out = {
+        "weights": a.weights.name,
+        "data": [str(d) for d in data],
+        "held": score(held_rows, usual, look.said, by_depth, True, by_state, keep),
+        "held_sim": score(sim_rows, usual, look.said, by_depth, False, by_state, keep)
+        if sim_rows
+        else None,
+        "total_s": round(time.perf_counter() - started, 1),
+    }
+    (a.out / "again.json").write_text(
+        json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8"
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+
 def some(steps: Steps, most: int, seed: int = 0) -> Steps:
     """걸음이 많으면 고르게 뽑은 most개만 남긴 것 (loss와 표를 재는 데 쓴다)."""
     if len(steps) <= most:
@@ -578,30 +733,23 @@ def fit(a: argparse.Namespace) -> None:
     if lacking := [e.folder.name for e in episodes if a.view not in e.meta["views"]]:
         raise SystemExit(f"{a.view} 그림이 없는 밀기가 {len(lacking)}개 있다: {lacking[:3]}")
 
-    def twin(e: Episode) -> bool:
-        return e.meta.get("source") == "sim"
-
-    def kept(e: Episode) -> bool:
-        # 빼 두는 트윈 밀기: 탑마다 가른다 (`vla_marks.kept_out`). 가르칠 때 본 적 없는 탑에서 잰다
-        return twin(e) and kept_out(e.folder.name, a.hold_sim)
-
-    learn = [e for e in episodes if e.folder.name not in a.hold and not kept(e)]
-    held = [e for e in episodes if e.folder.name in a.hold]
-    held_sim = [e for e in episodes if kept(e) and e.folder.name not in a.hold]
+    learn, held, held_sim = parted(episodes, a.hold, a.hold_sim)
     stats = Stats.of(learn)
     look = Look(a.view, tuple(a.keep) if a.keep else None, None, a.say_real)
     by_depth: dict[str, ByDepth] = {}
+    by_state: dict[str, ByState] = {}
+    keep = look.keep or ()
     if a.say is not None:
-        # 본 것을 말하게 한다: 고르게 맞추는 값과, 그림 없이 낼 수 있는 답(깊이만 알고 말하기)은 본 것을 가르치는 걸음만으로 낸다
+        # 본 것을 말하게 한다: 고르게 맞추는 값과, 그림 없이 낼 수 있는 답(깊이만 알고 말하기, 받는 상태 숫자만 알고 말하기)은 본
+        # 것을 가르치는 걸음만으로 낸다
         cells = a.say or list(TRUTH)
-        seen = [seen_truly(e) for e in learn if a.say_real or twin(e)]
+        taught = [e for e in learn if a.say_real or twin(e)]
+        seen = [seen_truly(e) for e in taught]
         if not seen:
             raise SystemExit("본 것을 가르칠 밀기가 없다 (트윈 밀기가 없으면 --say-real을 준다)")
         look = replace(look, said=Said.of(cells, seen))
-        at = np.concatenate([s[:, STATE.index("at_mm")] for s in seen])
-        by_depth = {
-            c: ByDepth.of(at, np.concatenate([s[:, STATE.index(c)] for s in seen])) for c in cells
-        }
+        by_depth = by_depth_of(seen, cells)
+        by_state = by_state_of(taught, cells, keep) if keep else {}
     policy = policy_of(a.half, look)
     tokens = tokens_of([e.task for e in episodes], policy.config)
 
@@ -734,10 +882,12 @@ def fit(a: argparse.Namespace) -> None:
         "peak_GB": peak,
         "load_and_train_s": round(trained, 1),
         "usual_mm": round(usual, 3),
-        "held": score(held_rows, usual, look.said, by_depth),
+        "held": score(held_rows, usual, look.said, by_depth, True, by_state, keep),
         # 빼 둔 트윈 탑의 걸음 (뽑은 것): 참값이 있어, 본 것을 맞게 말하는지와 그림을 따라가는지는 여기서 잰다
-        "held_sim": score(sim_rows, usual, look.said, by_depth, whole=False) if sim_rows else None,
-        "learn": score(learn_rows, usual, look.said, by_depth),
+        "held_sim": score(sim_rows, usual, look.said, by_depth, False, by_state, keep)
+        if sim_rows
+        else None,
+        "learn": score(learn_rows, usual, look.said, by_depth, True, by_state, keep),
     }
     if a.before:
         # 가르치기 전의 가중치가 새 실물 판의 걸음(그 가중치가 배운 적 없는 그림)에서 낸 점수 (`marks`의 fresh): 같은 실행에 남긴다
@@ -780,7 +930,7 @@ def fit(a: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="SmolVLA를 우리 밀기 그림으로 돌린다")
     sub = ap.add_subparsers(dest="do", required=True)
-    for name, run in (("infer", infer), ("fit", fit), ("marks", marks)):
+    for name, run in (("infer", infer), ("fit", fit), ("marks", marks), ("again", again)):
         p = sub.add_parser(name)
         p.set_defaults(run=run)
         p.add_argument("--out", type=Path, required=True)
@@ -791,6 +941,14 @@ def main() -> None:
             p.add_argument("--weights", type=Path, required=True, help="가르친 가중치의 폴더")
             p.add_argument(
                 "--fresh", action="store_true", help="그 가중치가 배운 적 없는 판의 걸음만 본다"
+            )
+        if name == "again":
+            p.add_argument("--weights", type=Path, required=True, help="가르친 가중치의 폴더")
+            p.add_argument(
+                "--data", type=Path, nargs="*", help="잴 데이터셋들 (안 주면 가르칠 때의 것)"
+            )
+            p.add_argument(
+                "--most-held", type=int, default=300, help="빼 둔 트윈 걸음 가운데 재는 걸음 수"
             )
         if name == "fit":
             p.add_argument(

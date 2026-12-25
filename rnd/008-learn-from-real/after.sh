@@ -12,6 +12,9 @@
 #      트윈과도 견준다 (vision_seen.py: 정답을 그린 장은 그 장의 깊이에 맞춘 트윈과 견주고, 낸 블록으로 푼 탑 자리의 차도
 #      잰다): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다 (바꾸기는 vision.sh use,
 #      되돌리기는 back). 바꾼 뒤에는 앞서 쓰던 모델(previous.txt)도 같이 재서, 바꾼 것이 맞았는지가 판마다 남는다
+#      끝으로 판의 눈이 밀기마다 읽은 위층의 간 양을 층의 꼴마다 다시 낸다 (eye_layers.py: 끝면이 보이는 층만 / 그 가운데
+#      서로 맞게 읽힌 층만 / 긴 옆면이 보이는 층만). 긴 옆면은 무늬가 없어 깊이가 틀리게 읽힌다 (log 12-25 저녁 "판의 눈"):
+#      판의 눈을 끝면 층만 읽게 바꿀지는 판마다 남는 이 표로 정한다
 #   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
@@ -111,6 +114,10 @@ fi
 PYTHONPATH="$PP" $RP -X utf8 $W/vision_seen.py "$RUN" $MODELS --params $WT/params --bundles "$VIS" --out "$BUNDLE/seen.json" >"$VIS/seen.log" 2>&1
 SEEN=$(grep "블록 .*개를 냄\|같은 트윈 블록끼리" "$VIS/seen.log" | grep -v "^판 1개 모두")
 if [ -n "$SEEN" ]; then echo "$SEEN"; else echo "판 중 인식을 다시 돌리지 못했다 (온전한 탑의 먼 보기가 없으면 그렇다): $VIS/seen.log"; fi
+# 판의 눈이 밀기마다 읽은 위층의 간 양을 층의 꼴마다 다시 낸다. 판 기록(걸음마다 블록별로 읽은 간 양)을 읽기만 한다
+PYTHONPATH="$PP" $RP -X utf8 $W/eye_layers.py "$RUN" >"$VIS/eye.log" 2>&1
+EYE=$(grep '^|' "$VIS/eye.log")
+if [ "$(echo "$EYE" | wc -l)" -gt 2 ]; then echo "$EYE"; else echo "밀기의 눈 기록이 없다 (밀기까지 가지 않은 판이면 그렇다): $VIS/eye.log"; fi
 
 if [ "${NO_FIT:-0}" = 1 ] || [ -n "${FOLDER:-}" ]; then
   echo "$(date +%H:%M:%S) 다시 배우기는 건너뛴다"
