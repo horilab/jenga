@@ -8,7 +8,8 @@
 #   3. 인식: 앞 판 뒤에 넣은 다시 가르치기가 끝났으면 그 모델을 받아 견준다 (vision.sh take). 그 판의 먼 보기 장에 그때의 탑
 #      트윈으로 정답을 그리고(vision_again.py labels: 인식 모델을 다시 가르칠 재료다), 판에 쓰는 인식 모델이 그 정답 면을 몇 개
 #      찾나 잰다 (score). 다시 가르친 인식 모델이 있으면 (build/008/vision-real/candidate.txt에 그 폴더) 같은 장에서 같이 재서
-#      나란히 찍는다: 둘 다 그 판의 장을 본 적이 없다
+#      나란히 찍는다: 둘 다 그 판의 장을 본 적이 없다. 그 판의 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을
+#      트윈과도 견준다 (vision_seen.py): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다
 #   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
@@ -91,14 +92,20 @@ echo "$(date +%H:%M:%S) 3. 인식: 이 판의 먼 보기 장에 탑 트윈으로
 PYTHONPATH="$PP" $RP -X utf8 $W/vision_again.py labels "$RUN" --out "$VIS" >"$VIS/after.log" 2>&1
 grep -v "$F" "$VIS/after.log" | sed 's/ → .*//'
 BUNDLE=$VIS/$(basename "$RUN")
+MODELS="--model $ROOT/models/far-view"
+[ -s "$B/vision-real/candidate.txt" ] && MODELS="$MODELS --model $(cat "$B/vision-real/candidate.txt")"
 if [ -f "$BUNDLE/index.json" ] && grep -q '"name"' "$BUNDLE/index.json"; then
-  MODELS="--model $ROOT/models/far-view"
-  [ -s "$B/vision-real/candidate.txt" ] && MODELS="$MODELS --model $(cat "$B/vision-real/candidate.txt")"
   # shellcheck disable=SC2086
   PYTHONPATH="$PP" $RP -X utf8 $W/vision_again.py score "$BUNDLE" $MODELS >"$VIS/score.log" 2>&1
   FOUND=$(grep "정답 면\|같은 면끼리" "$VIS/score.log")
   if [ -n "$FOUND" ]; then echo "$FOUND"; else echo "인식 모델을 재지 못했다: $VIS/score.log"; fi
 fi
+# 같은 판의 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을 그때의 탑 트윈과 견준다 (vision_seen.py). 인식 모델을
+# 바꿔도 되는지는 이 줄로 본다: 조각을 더 찾아도 블록 꼴의 상자가 안 되면 판에는 없는 것과 같고, 없는 블록을 내면 판을 막는다
+# shellcheck disable=SC2086
+PYTHONPATH="$PP" $RP -X utf8 $W/vision_seen.py "$RUN" $MODELS --params $WT/params --out "$BUNDLE/seen.json" >"$VIS/seen.log" 2>&1
+SEEN=$(grep "블록 .*개를 냄\|같은 트윈 블록끼리" "$VIS/seen.log" | grep -v "^판 1개 모두")
+if [ -n "$SEEN" ]; then echo "$SEEN"; else echo "판 중 인식을 다시 돌리지 못했다 (온전한 탑의 먼 보기가 없으면 그렇다): $VIS/seen.log"; fi
 
 if [ "${NO_FIT:-0}" = 1 ] || [ -n "${FOLDER:-}" ]; then
   echo "$(date +%H:%M:%S) 다시 배우기는 건너뛴다"

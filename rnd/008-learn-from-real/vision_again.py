@@ -130,6 +130,10 @@ class Look:
     """트윈: 이름 → 자세와 크기 (`SceneSet`의 boxes)"""
     twin: str
     """트윈을 어디서 가져왔나: after(보기 뒤에 다시 잰 것), before(보기 앞의 것)"""
+    frames: tuple[int, ...] = ()
+    """쓴 장들의 번호 (판 중 인식이 조각을 묶고 깊이를 겹친 장들)"""
+    ask: dict[str, Any] | None = None
+    """보기의 물음 (`jenga_msgs.Look`의 꼴): 판 중 인식을 그대로 다시 돌릴 때 쓴다 (`vision_seen.py`)"""
 
 
 def matrix_of(pose: dict[str, Any]) -> np.ndarray:
@@ -219,6 +223,8 @@ def looks_of(game: Path) -> tuple[list[Look], list[str]]:
                 model=str(body.get("model") or ""),
                 boxes=twin[0],
                 twin=twin[1],
+                frames=tuple(frames),
+                ask=dict(moves[asks[m["n"]]]["body"]),
             )
         )
     return out, left

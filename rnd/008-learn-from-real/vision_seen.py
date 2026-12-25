@@ -1,0 +1,361 @@
+"""기록된 먼 보기를 판 중 인식 그대로 다시 돌려, 인식 모델마다 낸 블록을 그때의 탑 트윈과 견준다.
+
+    python -X utf8 vision_seen.py <판 폴더…> --model <모델 폴더> [--model <모델 폴더>] [--split <split.json>] [--out <파일>]
+
+`vision_again.py score`는 모델이 낸 조각을 정답 면과 견준다 (모델만의 몫). 이것은 그 조각이 판 중 인식의 나머지(장 사이 묶기, 깊이
+평면, 블록 상자, 블록 꼴 검사, 믿음: `jenga_perception.far.see_far`)를 지나 판 프로그램이 받는 블록이 되었을 때를 잰다. 판에 쓰는
+모델을 바꿔도 되는지는 이 숫자로 본다: 조각을 더 내도 블록 꼴의 상자가 안 되면 판에는 없는 것과 같고, 없는 블록을 내면 판을
+막는다 (12-12 판: 위팔을 블록으로 내, 팔이 설 자리가 막혔다).
+
+판 폴더에 남은 것만 쓴다: 보기의 물음(`Look`)과 답(`Seen`: 쓴 장들, 책상 평면으로 고친 카메라 자세), 그 장들, 그 판의 값 파일
+(`settings/params/jenga.toml`). 인식 모듈의 `Looker`에 기록된 버티기를 꽂아 물음마다 답을 다시 낸다: 볼 곳, 자름, 점수 문턱,
+조각을 묶는 장들이 판과 같다. 판에 쓴 모델로 다시 돌린 블록 수가 기록의 블록 수와 같은지도 찍는다 (다시 돌리기가 판과 같은지).
+
+보기마다, 모델마다 세는 것:
+- 낸 블록 수와 그 가운데 믿음이 `SURE`를 넘는 수.
+- 트윈과 짝지은 수: 낸 블록의 가운데가 트윈의 선 블록 가운데와 `NEAR_M` 안이면 그 블록을 본 것이다 (가까운 짝부터 하나씩).
+  짝이 없는 블록은 "트윈에 없는 블록"으로 센다. 판 프로그램이 답에 적은 카메라 자세는 장마다 몇 mm, 1도쯤 틀려 있어 (log 12-25)
+  진짜 블록도 짝을 못 찾을 수 있다: 그 틀림은 두 모델에 똑같이 든다.
+- 보이는 트윈 블록 수 (그 카메라 자세로 그렸을 때 면이 정답 그리기의 잣대만큼 보이는 블록): 견줄 때의 바탕이다.
+모델이 둘이면 같은 보기의 같은 트윈 블록끼리 짝지어 한쪽만 본 블록을 센다 (`pairs.sign_p`).
+
+트윈에 "떨어진" 블록이 있던 때의 보기는 견주지 않는다 (트윈이 그 장의 탑과 어긋나 있다: `vision_again.py`의 머리말).
+`--split`을 주면 판을 무리로 나눠 찍는다: 가르칠 때 넣지 않은 판(test), 가르치는 동안 재는 데만 쓴 판(hold), 가르친 판. 새
+모델은 가르친 판의 장을 이미 봤으므로, 그 무리의 숫자는 견줌으로 치지 않는다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import cv2
+import numpy as np
+from vision_again import FALLEN, Look, frame_rows, lens_of, looks_of, matrix_of
+
+from jenga_learn.render import MIN_PIXELS, MIN_VISIBLE, Block, Camera, render
+
+SURE = 0.3
+"""판 프로그램이 첫 보기에서 노출을 고를 때 세는 믿음의 문턱 (갈래 007 `push_tower.SURE`)"""
+NEAR_M = 0.012
+"""낸 블록의 가운데와 트윈 블록의 가운데가 이 안이면 같은 블록으로 본다: 한 층에서 이웃한 블록 사이(25 mm)의 반보다 작다"""
+GROUPS = {"test": "넣지 않은 판", "hold": "재는 데만 쓴 판", "train": "가르친 판"}
+
+Predict = Callable[[np.ndarray, float], list[Any]]
+"""자른 장(BGR), 점수 문턱 → 조각들 (`horilab_vision.models.Piece`)"""
+
+
+@dataclass(frozen=True)
+class Twin:
+    """보기 하나의 탑 트윈: 선 블록의 이름과 가운데, 그 카메라에서 보이는 블록."""
+
+    names: list[str]
+    centers: np.ndarray
+    """(블록 수, 3) m, 셀 좌표"""
+    visible: set[str]
+
+
+def twin_of(look: Look, K: np.ndarray, shape: tuple[int, int]) -> Twin | None:
+    """보기의 트윈에서 선 블록들. 블록 크기가 하나가 아니면 None이다."""
+    stands = {k: v for k, v in look.boxes.items() if FALLEN not in k}
+    sizes = {tuple(v["size_mm"]) for v in stands.values()}
+    if len(sizes) != 1:
+        return None
+    half = np.array(sizes.pop(), float) / 2000.0
+    names = list(stands)
+    poses = [matrix_of(v["pose"]) for v in stands.values()]
+    drawn = render([Block(T[:3, 3], T[:3, :3]) for T in poses], half, Camera(look.camera, K), shape)
+    visible = {
+        names[face["block"]]
+        for n, face in enumerate(drawn.faces, start=1)
+        if (count := int((drawn.ids == n).sum())) >= MIN_PIXELS
+        and count >= MIN_VISIBLE * face["area"]
+    }
+    return Twin(names, np.array([T[:3, 3] for T in poses]).reshape(-1, 3), visible)
+
+
+def match(
+    found: np.ndarray, twin: np.ndarray, near: float = NEAR_M
+) -> dict[int, tuple[int, float]]:
+    """낸 블록 → (트윈 블록, 가운데 사이 거리 m). 가까운 짝부터 하나씩 잇고, `near`보다 먼 짝은 잇지 않는다."""
+    if not len(found) or not len(twin):
+        return {}
+    gaps = np.linalg.norm(found[:, None, :] - twin[None, :, :], axis=2)
+    out: dict[int, tuple[int, float]] = {}
+    used: set[int] = set()
+    for flat in np.argsort(gaps, axis=None):
+        i, j = divmod(int(flat), gaps.shape[1])
+        if gaps[i, j] > near:
+            break
+        if i in out or j in used:
+            continue
+        out[i] = (j, float(gaps[i, j]))
+        used.add(j)
+    return out
+
+
+def hold_of(game: Path, look: Look, rows: dict[int, dict[str, str]], scale: float) -> Any | None:
+    """보기 하나가 쓴 장들로 버티기를 다시 만든다 (`jenga_perception.hold.Hold`). 장이 기록에 없으면 None이다."""
+    from jenga_perception.hold import Hold
+
+    folder = game / "camera/wrist"
+    images, depths = [], []
+    for frame in look.frames:
+        row = rows.get(frame)
+        if row is None:
+            return None
+        image = cv2.imread(str(folder / row["infrared"]), cv2.IMREAD_COLOR)
+        raw = cv2.imread(str(folder / row["depth"]), cv2.IMREAD_UNCHANGED)
+        if image is None or raw is None:
+            return None
+        images.append(image)
+        depths.append(raw.astype(np.float32) * np.float32(scale))
+    if not images:
+        return None
+    middle = rows[look.frame]
+    return Hold(
+        images=tuple(images),
+        depths=tuple(depths),
+        K=lens_of(game, middle["mode"]),
+        T_cam=look.camera,
+        t_ms=round(float(middle.get("captured_ms") or 0.0)),
+        frames=tuple(str(f) for f in look.frames),
+    )
+
+
+def replay(
+    game: Path, models: Sequence[tuple[str, Predict]], params: Path
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """판 하나의 먼 보기마다 모델마다 판 중 인식의 답을 다시 내어 트윈과 견준다. (보기마다의 기록, 견주지 않은 보기의 까닭)."""
+    from jenga_msgs import Look as Ask
+    from jenga_perception.module import Held, Looker
+    from jenga_tower import load_params
+
+    looks, left = looks_of(game)
+    rows = frame_rows(game)
+    meta = json.loads((game / "camera/wrist/meta.json").read_text(encoding="utf-8"))
+    scale = float(meta["depth_scale"])
+    own = game / "settings/params/jenga.toml"
+    p = load_params(own if own.exists() else params / "jenga.toml")
+    out: list[dict[str, Any]] = []
+    for look in looks:
+        fallen = sum(FALLEN in k for k in look.boxes)
+        if fallen:
+            left.append(f"{look.view} (장 {look.frame}): 트윈에 떨어진 블록 {fallen}개가 있던 때다")
+            continue
+        hold = hold_of(game, look, rows, scale) if look.ask is not None else None
+        if hold is None:
+            left.append(f"{look.view} (장 {look.frame}): 물음이나 쓴 장이 기록에 없다")
+            continue
+        twin = twin_of(look, hold.K, hold.depths[0].shape)
+        if twin is None:
+            left.append(f"{look.view} (장 {look.frame}): 트윈의 블록 크기가 하나가 아니다")
+            continue
+        ask = Ask.model_validate(look.ask)
+        record: dict[str, Any] = {
+            "game": game.name,
+            "view": look.view,
+            "frame": look.frame,
+            "twin": len(twin.names),
+            "visible": sorted(twin.visible),
+            "recorded": look.seen,
+            "recorded_model": look.model,
+            "models": {},
+        }
+        for version, predict in models:
+
+            def segment(image: np.ndarray, predict: Predict = predict) -> list[Any]:
+                return predict(image, p.look.min_score)
+
+            def taker(tag: str, count: int, hold: Any = hold) -> Any:
+                return Held(hold, False)
+
+            seen = Looker(p, taker, segment, cast(Any, None), model=version).answer(ask)
+            centers = np.array([b.pose.xyz_mm for b in seen.blocks], float).reshape(-1, 3) / 1e3
+            pairs = match(centers, twin.centers)
+            sure = [i for i, b in enumerate(seen.blocks) if b.confidence > SURE]
+            record["models"][version] = {
+                "blocks": len(seen.blocks),
+                "sure": len(sure),
+                "matched": sorted(twin.names[j] for j, _ in pairs.values()),
+                "matched_sure": sorted(twin.names[pairs[i][0]] for i in sure if i in pairs),
+                "alone": len(seen.blocks) - len(pairs),
+                "alone_sure": sum(i not in pairs for i in sure),
+                "gap_mm": [round(gap * 1e3, 1) for _, gap in pairs.values()],
+                "warnings": list(seen.warnings),
+                "washed": None if seen.quality is None else round(seen.quality.washed, 3),
+            }
+        out.append(record)
+    return out, left
+
+
+def total_of(records: Sequence[dict[str, Any]], version: str) -> dict[str, Any]:
+    """보기마다의 기록을 모델 하나에 대해 더한다."""
+    rows = [r["models"][version] for r in records]
+    gaps = [g for row in rows for g in row["gap_mm"]]
+    same = [r for r in records if r["recorded_model"] == version]
+    return {
+        "looks": len(records),
+        "visible": sum(len(r["visible"]) for r in records),
+        "blocks": sum(row["blocks"] for row in rows),
+        "sure": sum(row["sure"] for row in rows),
+        "matched": sum(len(row["matched"]) for row in rows),
+        "matched_sure": sum(len(row["matched_sure"]) for row in rows),
+        "alone": sum(row["alone"] for row in rows),
+        "alone_sure": sum(row["alone_sure"] for row in rows),
+        "gap_mm_median": round(float(np.median(gaps)), 1) if gaps else None,
+        "replayed": len(same),
+        "replayed_same": sum(r["models"][version]["blocks"] == r["recorded"] for r in same),
+        "recorded": sum(r["recorded"] for r in same),
+        "replayed_blocks": sum(r["models"][version]["blocks"] for r in same),
+    }
+
+
+def told(name: str, version: str, total: dict[str, Any]) -> str:
+    again = ""
+    if total["replayed"]:
+        again = (
+            f" | 판의 기록과 견줌: 보기 {total['replayed']}개 가운데 블록 수가 같은 것 {total['replayed_same']}"
+            f" (기록 {total['recorded']}개, 다시 돌린 것 {total['replayed_blocks']}개)"
+        )
+    gap = (
+        ""
+        if total["gap_mm_median"] is None
+        else f", 가운데 사이 거리의 가운데 값 {total['gap_mm_median']} mm"
+    )
+    return (
+        f"{name}: {version}이 먼 보기 {total['looks']}개에서 블록 {total['blocks']}개를 냄"
+        f" (믿음 {SURE} 넘는 것 {total['sure']}). 트윈과 짝지은 것 {total['matched']}"
+        f" (믿음 넘는 것 {total['matched_sure']}) / 보이는 트윈 블록 {total['visible']},"
+        f" 트윈에 없는 블록 {total['alone']} (믿음 넘는 것 {total['alone_sure']}){gap}{again}"
+    )
+
+
+def paired(records: Sequence[dict[str, Any]], one: str, other: str) -> tuple[int, int, float]:
+    """같은 보기의 같은 트윈 블록끼리: 한쪽 모델만 본 블록의 수 둘과 우연히 그만큼 갈릴 확률."""
+    from pairs import sign_p
+
+    only_one = only_other = 0
+    for r in records:
+        a, b = set(r["models"][one]["matched"]), set(r["models"][other]["matched"])
+        only_one += len(a - b)
+        only_other += len(b - a)
+    return only_one, only_other, sign_p(only_one, only_other)
+
+
+def group_of(game: str, split: dict[str, list[str]]) -> str:
+    return (
+        "test"
+        if game in split.get("test", [])
+        else "hold"
+        if game in split.get("hold", [])
+        else "train"
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="기록된 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을 탑 트윈과 견준다"
+    )
+    parser.add_argument("games", nargs="+", type=Path, help="판 폴더")
+    parser.add_argument(
+        "--model", action="append", type=Path, required=True, help="모델 폴더 (둘까지)"
+    )
+    parser.add_argument(
+        "--split", type=Path, help="판을 무리로 나눈 파일 (`vision_again.py train`의 split.json)"
+    )
+    parser.add_argument(
+        "--params", type=Path, default=Path("params"), help="판 폴더에 값 파일이 없을 때 쓸 폴더"
+    )
+    parser.add_argument("--out", type=Path, help="보기마다의 기록을 쓸 파일 (json)")
+    a = parser.parse_args()
+
+    from horilab_vision.models import load_seg
+
+    split = json.loads(a.split.read_text(encoding="utf-8")) if a.split else {}
+    models: list[tuple[str, Predict]] = []
+    for folder in a.model:
+        spec, model = load_seg(folder)
+
+        def predict(image: np.ndarray, floor: float, model: Any = model) -> list[Any]:
+            return list(model.predict(image, threshold=floor))
+
+        models.append((spec.version, predict))
+    records: list[dict[str, Any]] = []
+    for game in a.games:
+        if not (game / "moves.jsonl").exists():
+            print(f"{game.name}: 판 폴더가 아니다 (moves.jsonl이 없다)")
+            continue
+        done, left = replay(game, models, a.params)
+        for r in done:
+            r["group"] = group_of(game.name, split)
+        records += done
+        for version, _ in models:
+            if done:
+                print(told(game.name, version, total_of(done, version)))
+        print(f"{game.name}: 견준 보기 {len(done)}개, 견주지 않은 보기 {len(left)}개")
+        sys.stdout.flush()
+    totals: dict[str, Any] = {}
+    for group, word in GROUPS.items():
+        part = [r for r in records if r["group"] == group]
+        if not part or not a.split:
+            continue
+        totals[group] = {version: total_of(part, version) for version, _ in models}
+        for version, _ in models:
+            print(
+                told(
+                    f"{word} ({len({r['game'] for r in part})}판)", version, totals[group][version]
+                )
+            )
+        if len(models) == 2:
+            (one, _), (other, _) = models
+            only_one, only_other, p = paired(part, one, other)
+            totals[group]["paired"] = {
+                "only_first": only_one,
+                "only_second": only_other,
+                "p": round(p, 4),
+            }
+            print(
+                f"{word}, 같은 트윈 블록끼리: {one}만 본 블록 {only_one}, {other}만 본 블록 {only_other}"
+                f" | 우연히 이만큼 갈릴 확률 {p:.3f}"
+            )
+    if not a.split and records:
+        for version, _ in models:
+            print(
+                told(
+                    f"판 {len({r['game'] for r in records})}개 모두",
+                    version,
+                    total_of(records, version),
+                )
+            )
+        if len(models) == 2:
+            (one, _), (other, _) = models
+            only_one, only_other, p = paired(records, one, other)
+            print(
+                f"같은 트윈 블록끼리: {one}만 본 블록 {only_one}, {other}만 본 블록 {only_other}"
+                f" | 우연히 이만큼 갈릴 확률 {p:.3f}"
+            )
+    if a.out:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_bytes(
+            json.dumps(
+                {
+                    "models": [v for v, _ in models],
+                    "sure": SURE,
+                    "near_m": NEAR_M,
+                    "totals": totals,
+                    "looks": records,
+                },
+                ensure_ascii=False,
+                indent=1,
+            ).encode("utf-8")
+        )
+
+
+if __name__ == "__main__":
+    main()
