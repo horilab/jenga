@@ -10,6 +10,10 @@ VLA는 그림을 보고 움직임을 낸다. 트윈에서 배운 정책이 한 �
 - dark: 실물 장들에서 늘 어두운 화소를 찾는다: 카메라와 같이 가는 까만 그리퍼다. 그림에 그대로 덮는다.
 - write: 빼기 환경 기록(`extract.py run`)의 밀기 구간을 걸음마다 그려 `vla_data.write_episode` 꼴로 쓴다. `--tint`면 깊이를 색으로
   입힌 그림(`vla_data.tinted`)도 같이 쓴다: 그릴 때 나온 깊이를 실물 D405처럼 망친 뒤(`like_d405`) 실물 장과 같은 코드로 입힌다.
+  `--see`면 본 것 연습을 쓴다: 위층이 안 끌려온 밀기만 골라, 위층과 옆 블록을 걸음마다 지어낸 양만큼 옮겨 그린다 (`see_plan`).
+  트윈의 가운데 블록 밀기에서는 위층이 끌려오면 거의 블록과 같이 가서(깊이 14 ~ 26 mm에서 위층/블록의 가운데 값 0.75배),
+  그림에서 양을 읽지 않고 깊이로 짐작해도 맞는다. 그렇게 배운 모델은 조금만 끌려온 실물 그림에서 두 배 넘게 말했다 (log
+  12-25 밤). 이 밀기들은 끌려온 양이 깊이와 따로 놀아 그림에서 읽어야만 맞는다. 물리로 나온 것이 아니라 그린 것이다 (meta의 made).
 
 실물 사진에는 방이 찍혀 있다. 그림의 뒤 배경은 방을 흉내 내지 않고 판마다 다른 흐린 면으로 둔다 (실물과 트윈의 그림을 섞어 가르칠
 때 카메라 자리와 일의 꼴이 맞는 것이 겉모습보다 먼저다: Maddukuri 2025, sim-and-real co-training).
@@ -530,6 +534,50 @@ def check(o: argparse.Namespace) -> None:
 
 PUSH_MM = vd.PUSH_MM
 TRUTH = ("block", "above", "beside", "below")
+ORDER = [(layer, i) for layer in range(1, 14) for i in (-1, 0, 1)]
+"""기록의 블록 자세 39칸의 차례 (`extract.ORDER`)"""
+SEE_STILL_MM = 0.5
+"""본 것 연습(`--see`)에 쓰는 밀기: 기록에서 위층도 옆 블록도 이만큼 안 간 밀기"""
+SEE_RATIO = (0.05, 1.0)
+"""지어내는 끌림: 위층이 간 양은 미는 블록이 (시작 깊이 뒤로) 간 양의 이 몫이다. 밀기마다 고르게 하나 뽑는다"""
+SEE_ONSET_MM = (0.0, 12.0)
+"""지어내는 끌림이 시작되는 깊이 (미는 블록이 간 양)"""
+SEE_BESIDE = (0.4, 0.3, 1.0)
+"""옆 블록도 같이 끌려오는 밀기의 몫과, 그때 옆 블록이 간 양이 위층의 몇 배인가의 폭"""
+
+
+def see_plan(rng: np.random.Generator) -> tuple[float, float, float]:
+    """본 것 연습의 밀기 하나에 지어낼 끌림: (위층의 몫, 시작 깊이 mm, 옆 블록이 위층의 몇 배인가. 안 끌려오면 0)."""
+    ratio = float(rng.uniform(*SEE_RATIO))
+    onset = float(rng.uniform(*SEE_ONSET_MM))
+    share, low, high = SEE_BESIDE
+    beside = float(rng.uniform(low, high)) if rng.random() < share else 0.0
+    return ratio, onset, beside
+
+
+def see_gone(block_mm: float, plan: tuple[float, float, float]) -> tuple[float, float]:
+    """미는 블록이 block_mm 갔을 때 지어낸 끌림: (위층이 간 양, 옆 블록이 간 양) [mm]."""
+    ratio, onset, beside = plan
+    above = ratio * max(0.0, block_mm - onset)
+    return above, beside * above
+
+
+def shifted(
+    poses: NDArray[Any], u: F, layer: int, place: int, above_m: float, beside_m: float
+) -> NDArray[Any]:
+    """블록 자세들(39 × 7)에서 미는 층보다 위의 블록을 모두 미는 쪽(u)으로 above_m, 미는 층의 옆 블록을 beside_m 옮긴 것.
+    없는 블록(0으로 적힌 칸)과 미는 블록, 아래층은 그대로다."""
+    new = np.array(poses, copy=True)
+    for j, (at, i) in enumerate(ORDER):
+        if np.abs(new[j, 3:]).sum() <= 0.5:
+            continue
+        if at > layer:
+            new[j, :3] += (u * above_m).astype(new.dtype)
+        elif at == layer and i != place:
+            new[j, :3] += (u * beside_m).astype(new.dtype)
+    return new
+
+
 """기록의 참값 칸 (`extract.COLS`) 가운데 데이터셋에 같이 적는 것: `vla_data.TRUTH`의 차례"""
 """빼기 환경의 손짓 → 더 갈 양 (`extract.PUSH1`, `PUSH4`). 물기(2)와 그만(3)은 밀기를 끝낸다"""
 
@@ -695,6 +743,17 @@ def write(o: argparse.Namespace) -> None:
                 push, acts = push[:-1], acts[:-1]
             if len(push) < 2:
                 continue
+            plan = None
+            if o.see:
+                # 본 것 연습: 위층도 옆 블록도 안 끌려온 밀기만 쓴다 (나눠 그릴 때도 같은 밀기를 세도록 몫을 가르기 전에 거른다)
+                if (
+                    max(abs(float(rows[t, c(k)])) for t in push for k in ("above", "beside"))
+                    >= SEE_STILL_MM
+                ):
+                    continue
+                plan = see_plan(
+                    np.random.default_rng([o.seed, 4, int(m["seed"]), int(m["attempt"])])
+                )
             if o.shard:
                 # 여러 프로세스가 나눠 그린다: 밀기마다 제 난수를 써서, 몇으로 나누든 같은 밀기는 같은 그림과 답이 나온다
                 nth += 1
@@ -707,12 +766,21 @@ def write(o: argparse.Namespace) -> None:
                     continue
                 rng = np.random.default_rng([o.seed, 2, nth])
                 flaws = np.random.default_rng([o.seed, 3, nth])
+            seen = reads[a:b]
+            gone = {t: (0.0, 0.0) for t in push}
+            if plan is not None:
+                # 지어낸 끌림을 정책이 읽은 숫자에도 더한다 (읽기의 잡음은 그대로 남는다. 못 읽은 칸은 못 읽은 채다)
+                seen = np.array(seen, copy=True)
+                for t in push:
+                    gone[t] = see_gone(float(rows[t, c("block")]), plan)
+                    seen[t - a, sn.READ.index("above")] += gone[t][0]
+                    seen[t - a, sn.READ.index("beside")] += gone[t][1]
             if teacher is not None:
                 told = []
                 for t in push:
                     bits = int(rows[t, c("mask")])
                     mask = np.array([bool(bits >> k & 1) for k in range(len(teacher.b[0][-1]))])
-                    x = sn.features(reads[a : t + 1], m["layer"], m["place"])
+                    x = sn.features(seen[: t - a + 1], m["layer"], m["place"])
                     told.append(teacher.pick(x, mask, rng))
                 changed += sum(
                     PUSH_MM.get(x, 0.0) != PUSH_MM.get(y or 0, 0.0)
@@ -723,18 +791,30 @@ def write(o: argparse.Namespace) -> None:
             pictures: dict[str, list[NDArray[np.uint8]]] = {"wrist": []}
             states, moves, truth = [], [], []
             start: vd.Face | None = None
+            way = np.asarray(m["u"], np.float64) if plan is not None else np.zeros(3)
             for t, act in zip(push, acts, strict=True):
                 flex = float(rows[t, c("flex")])
+                blocks = poses[t]
+                if plan is not None:
+                    blocks = shifted(
+                        blocks, way, m["layer"], m["place"], gone[t][0] * 1e-3, gone[t][1] * 1e-3
+                    )
                 if o.tint:
-                    views, start = shot.pictures(hands[t], flex, poses[t], flaws, start)
+                    views, start = shot.pictures(hands[t], flex, blocks, flaws, start)
                     for view, image in views.items():
                         pictures.setdefault(view, []).append(image)
                 else:
-                    pictures["wrist"].append(shot.picture(hands[t], flex, poses[t]))
-                truth.append([float(rows[t, c(k)]) for k in TRUTH])
+                    pictures["wrist"].append(shot.picture(hands[t], flex, blocks))
+                truth.append(
+                    [
+                        float(rows[t, c(k)])
+                        + {"above": gone[t][0], "beside": gone[t][1]}.get(k, 0.0)
+                        for k in TRUTH
+                    ]
+                )
                 states.append(
                     shot.state(
-                        dict(zip(sn.READ, (float(v) for v in reads[t]), strict=True)),
+                        dict(zip(sn.READ, (float(v) for v in seen[t - a]), strict=True)),
                         m["layer"],
                         m["place"],
                     )
@@ -761,6 +841,11 @@ def write(o: argparse.Namespace) -> None:
                     "view": shot.name,
                     "stopped": {2: "grip", 3: "leave"}.get(acts[-1] or 0, "pushing"),
                     "block_mm": m["block_mm"],
+                    **(
+                        {}
+                        if plan is None
+                        else {"made": dict(zip(("ratio", "onset_mm", "beside"), plan, strict=True))}
+                    ),
                 },
             )
             done += 1
@@ -809,6 +894,11 @@ def main() -> None:
         "--relabel", default="", help="움직임을 이 값 망(q.npz)이 골랐을 손짓으로 바꿔 적는다"
     )
     w.add_argument("--tint", action="store_true", help="깊이를 색으로 입힌 그림(tint)도 같이 쓴다")
+    w.add_argument(
+        "--see",
+        action="store_true",
+        help="본 것 연습: 위층이 안 끌려온 밀기만 골라, 위층과 옆 블록을 지어낸 양만큼 옮겨 그린다",
+    )
     w.add_argument(
         "--shard",
         default="",

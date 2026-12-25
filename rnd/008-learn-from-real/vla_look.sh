@@ -13,7 +13,8 @@
 #   (끝면이 보이는 층 가운데 블록들이 서로 맞게 읽힌 층: `vla_data.sure_of`. 실물 재료의 meta에 sure가 있을 때. 없는 걸음은 안 가르친다)
 #
 # 재료: 실물 build/008/vla-real/$REAL (기본 tint-v4: 12-23의 여섯 밀기에 v4의 답) + 트윈 build/008/vla-twin/$TWIN-* (기본 t1:
-# `vla_tint.sh`가 그린 것). 실물 run2-10과 트윈의 탑 다섯에 하나를 빼 둔다. 결과는 build/008/vla-look/hold-run2-10-<이름 머리>-<후보>/
+# `vla_tint.sh`가 그린 것. 머리를 여럿 적으면 다 넣는다: TWIN="t2 see2"는 물리로 나온 밀기와 본 것 연습을 같이 가르친다).
+# 실물 run2-10과 트윈의 탑 다섯에 하나를 빼 둔다. 결과는 build/008/vla-look/hold-run2-10-<이름 머리>-<후보>/
 # (끝나면 `vla_fit.py`가 스스로 MLflow에 올린다). 이미 끝난 후보(result.json이 있다)는 건너뛴다. 끝에 후보를 둘씩 짝지어 견준 것을
 # build/008/vla-look/<이름 머리>.compare.json에 쓴다.
 # MORE에 `vla_fit.py fit`에 더 줄 인자를 적는다 (예: MORE="--real-share 0.1").
@@ -29,8 +30,10 @@ shift 2
 OUT=$BW/vla-look
 mkdir -p "$OUT"
 SETS="$BW/vla-real/${REAL:-tint-v4}"
-for d in "$BW"/vla-twin/"${TWIN:-t1}"-*/; do
-  [ -f "$d/dataset.json" ] && SETS="$SETS ${d%/}"
+for t in ${TWIN:-t1}; do
+  for d in "$BW"/vla-twin/"$t"-*/; do
+    [ -f "$d/dataset.json" ] && SETS="$SETS ${d%/}"
+  done
 done
 echo "$(date +%H:%M:%S) 재료: $SETS" | tee -a "$OUT/$HEAD.log"
 

@@ -142,7 +142,8 @@ class Steps(Dataset[Batch]):
 
     action은 고르게 맞춘 움직임 (CHUNK, 2)이고, 본 것을 말하게 할 때는 그 뒤에 본 것이 줄마다 붙는다 (`Said.joined`).
     action_known은 칸마다 답을 아는가다: 움직임은 `chunk_of`가 모른다고 한 줄이 아니면 알고, 본 것은 그 걸음에서 읽었고 가르치는
-    걸음(`Look.say_real`)이면 묶음의 줄 모두에서 안다 (본 것은 지금 걸음의 값이라 다음 움직임을 몰라도 안다)."""
+    걸음(`Look.say_real`)이면 묶음의 줄 모두에서 안다 (본 것은 지금 걸음의 값이라 다음 움직임을 몰라도 안다). 본 것 연습으로
+    그린 밀기(`made`)는 움직임의 답을 모른다: 그린 끌림 앞에서 무엇을 해야 하는지는 물리로 나온 것이 아니라 가르치지 않는다."""
 
     def __init__(
         self,
@@ -175,6 +176,8 @@ class Steps(Dataset[Batch]):
         action, pad = chunk_of(e.action, t, CHUNK, alone=bool(e.meta.get("labels")))
         z = self.stats.action_in(action)
         known = np.repeat(~pad[:, None], z.shape[1], axis=1)
+        if made(e):
+            known[:] = False
         if look.said is not None:
             seen = self.seen[i][t]
             z = look.said.joined(z, seen)
@@ -619,19 +622,26 @@ def twin(e: Episode) -> bool:
     return e.meta.get("source") == "sim"
 
 
+def made(e: Episode) -> bool:
+    """본 것 연습으로 그린 밀기인가 (`vla_twin.py write --see`: 위층과 옆 블록을 지어낸 양만큼 옮겨 그렸다)."""
+    return bool(e.meta.get("made"))
+
+
 def parted(
     episodes: Sequence[Episode], hold: Sequence[str], hold_sim: int
-) -> tuple[list[Episode], list[Episode], list[Episode]]:
-    """밀기를 배우는 것, 빼 둔 것(이름이 hold에 있다), 빼 둔 트윈 것으로 가른다. 빼 두는 트윈 밀기는 탑마다 가른다
-    (`vla_marks.kept_out`: 탑 hold_sim개에 하나): 가르칠 때 본 적 없는 탑에서 잰다."""
+) -> tuple[list[Episode], list[Episode], list[Episode], list[Episode]]:
+    """밀기를 배우는 것, 빼 둔 것(이름이 hold에 있다), 빼 둔 트윈 것, 빼 둔 본 것 연습으로 가른다. 빼 두는 트윈 밀기는 탑마다
+    가른다 (`vla_marks.kept_out`: 탑 hold_sim개에 하나): 가르칠 때 본 적 없는 탑에서 잰다. 그린 밀기(`made`)의 빼 둔 것은 따로
+    낸다: 움직임의 답이 없어 본 것만 재고, 빼 둔 트윈 것은 그린 밀기를 넣기 전과 같은 걸음으로 남는다."""
 
     def kept(e: Episode) -> bool:
         return twin(e) and kept_out(e.folder.name, hold_sim)
 
     learn = [e for e in episodes if e.folder.name not in hold and not kept(e)]
     held = [e for e in episodes if e.folder.name in hold]
-    held_sim = [e for e in episodes if kept(e) and e.folder.name not in hold]
-    return learn, held, held_sim
+    held_sim = [e for e in episodes if kept(e) and e.folder.name not in hold and not made(e)]
+    held_see = [e for e in episodes if kept(e) and e.folder.name not in hold and made(e)]
+    return learn, held, held_sim, held_see
 
 
 def by_depth_of(seen: Sequence[np.ndarray], cells: Sequence[str]) -> dict[str, ByDepth]:
@@ -663,7 +673,7 @@ def again(a: argparse.Namespace) -> None:
     episodes = [e for folder in data for e in read_dataset(folder)]
     if lacking := [e.folder.name for e in episodes if look.view not in e.meta["views"]]:
         raise SystemExit(f"{look.view} 그림이 없는 밀기가 {len(lacking)}개 있다: {lacking[:3]}")
-    learn, held, held_sim = parted(episodes, done["hold"], int(done.get("hold_sim", 0)))
+    learn, held, held_sim, _ = parted(episodes, done["hold"], int(done.get("hold_sim", 0)))
     if (n := sum(len(e) for e in learn)) != done["learn_steps"]:
         raise SystemExit(f"배우는 걸음이 가르칠 때({done['learn_steps']})와 다르다: {n}")
     policy = policy_of(bool(done.get("half")), look)
@@ -733,7 +743,7 @@ def fit(a: argparse.Namespace) -> None:
     if lacking := [e.folder.name for e in episodes if a.view not in e.meta["views"]]:
         raise SystemExit(f"{a.view} 그림이 없는 밀기가 {len(lacking)}개 있다: {lacking[:3]}")
 
-    learn, held, held_sim = parted(episodes, a.hold, a.hold_sim)
+    learn, held, held_sim, held_see = parted(episodes, a.hold, a.hold_sim)
     stats = Stats.of(learn)
     look = Look(a.view, tuple(a.keep) if a.keep else None, None, a.say_real)
     by_depth: dict[str, ByDepth] = {}
@@ -759,7 +769,8 @@ def fit(a: argparse.Namespace) -> None:
     inside = steps_of(learn)
     outside = steps_of(held)
     outside_sim = some(steps_of(held_sim), a.most_held)
-    usual = float(np.concatenate([e.action[:-1, 0] for e in learn]).mean())
+    outside_see = some(steps_of(held_see), a.most_held)
+    usual = float(np.concatenate([e.action[:-1, 0] for e in learn if not made(e)]).mean())
     # 재는 데 쓰는 걸음: 배운 쪽은 실물 모두와 트윈에서 뽑은 것. 트윈이 수천 걸음이라 다 재면 학습보다 오래 걸린다
     real_in = steps_of([e for e in learn if not twin(e)])
     sim_in = some(steps_of([e for e in learn if twin(e)]), 160)
@@ -768,6 +779,13 @@ def fit(a: argparse.Namespace) -> None:
     if is_real.any() and (~is_real).any() and a.real_share > 0:
         weight[is_real] = a.real_share / is_real.sum()
         weight[~is_real] = (1 - a.real_share) / (~is_real).sum()
+    is_made = np.array([made(inside.episodes[i]) for i, _ in inside.at])
+    physics = ~is_real & ~is_made
+    if is_made.any() and physics.any() and a.see_share > 0:
+        # 트윈 쪽 몫 가운데 이만큼을 본 것 연습(그린 밀기)에서 뽑는다: 그린 걸음이 적어도 정한 몫만큼 본다
+        side = float(weight[~is_real].sum())
+        weight[is_made] = side * a.see_share / is_made.sum()
+        weight[physics] = side * (1 - a.see_share) / physics.sum()
 
     weights = {n: p for n, p in policy.named_parameters() if p.requires_grad}
     cfg = policy.config
@@ -797,7 +815,13 @@ def fit(a: argparse.Namespace) -> None:
         log.flush()
         print(json.dumps(row, ensure_ascii=False), flush=True)
 
-    sides = {"held": outside, "held_sim": outside_sim, "real": real_in, "sim": sim_in}
+    sides = {
+        "held": outside,
+        "held_sim": outside_sim,
+        "held_see": outside_see,
+        "real": real_in,
+        "sim": sim_in,
+    }
 
     def losses_now() -> dict[str, float]:
         # 쪽마다 <쪽>_loss (아는 칸 모두), 본 것을 말하게 할 때는 <쪽>_move_loss와 <쪽>_say_loss도
@@ -841,10 +865,13 @@ def fit(a: argparse.Namespace) -> None:
 
     held_rows = table_of(policy, outside)
     sim_rows = table_of(policy, outside_sim) if len(outside_sim) else []
+    see_rows = table_of(policy, outside_see) if len(outside_see) else []
     learn_rows = table_of(policy, real_in if len(real_in) else some(inside, 120))
     write_table(out / "held.csv", held_rows)
     if sim_rows:
         write_table(out / "held_sim.csv", sim_rows)
+    if see_rows:
+        write_table(out / "held_see.csv", see_rows)
     write_table(out / "learn.csv", learn_rows)
     done = {
         "hold": a.hold,
@@ -855,6 +882,9 @@ def fit(a: argparse.Namespace) -> None:
         "say_real": look.say_real,
         "hold_sim": a.hold_sim,
         "held_sim_pushes": len(held_sim),
+        # 본 것 연습으로 그린 밀기 (`made`): 배운 걸음 수와 빼 둔 밀기 수
+        "learn_see_steps": sum(len(e) for e in learn if made(e)),
+        "held_see_pushes": len(held_see),
         "data": [str(d) for d in a.data],
         # 배운 실물 판과, 실물 걸음의 답을 붙인 값 망 (판 뒤의 `marks`가 "배운 적 없는 판"을 가르는 데 쓴다)
         "real_games": sorted(
@@ -873,6 +903,7 @@ def fit(a: argparse.Namespace) -> None:
         "learn_real_steps": int(is_real.sum()),
         "learn_sim_steps": int((~is_real).sum()),
         "real_share": a.real_share,
+        "see_share": a.see_share,
         "trained_M": round(sum(p.numel() for p in weights.values()) / 1e6, 1),
         "steps": a.steps,
         "batch": a.batch,
@@ -889,6 +920,10 @@ def fit(a: argparse.Namespace) -> None:
         else None,
         "learn": score(learn_rows, usual, look.said, by_depth, True, by_state, keep),
     }
+    if see_rows:
+        # 빼 둔 본 것 연습의 걸음 (뽑은 것): 끌려온 양이 깊이와 따로 놀아, 그림에서 읽어야만 맞는다. 움직임의 답이 없어 본 것만 남긴다
+        seen_only = score(see_rows, usual, look.said, by_depth, False, by_state, keep)
+        done["held_see"] = {"steps": seen_only["steps"], "said": seen_only.get("said", {})}
     if a.before:
         # 가르치기 전의 가중치가 새 실물 판의 걸음(그 가중치가 배운 적 없는 그림)에서 낸 점수 (`marks`의 fresh): 같은 실행에 남긴다
         done["before"] = json.loads(a.before.read_text(encoding="utf-8"))
@@ -958,6 +993,12 @@ def main() -> None:
             p.add_argument("--hold", nargs="+", required=True, help="빼 두는 밀기 이름들")
             p.add_argument("--name", default="", help="결과 폴더 이름에 붙일 말")
             p.add_argument("--real-share", type=float, default=0.3, help="배치에서 실물 걸음의 몫")
+            p.add_argument(
+                "--see-share",
+                type=float,
+                default=0.0,
+                help="트윈 걸음 가운데 본 것 연습(그린 밀기)의 몫 (0이면 걸음 수대로)",
+            )
             p.add_argument("--most-sim", type=int, default=0, help="쓸 트윈 밀기 수 (0이면 모두)")
             p.add_argument("--steps", type=int, default=600)
             p.add_argument("--batch", type=int, default=16)
