@@ -9,7 +9,8 @@
 #      트윈으로 정답을 그리고(vision_again.py labels: 인식 모델을 다시 가르칠 재료다), 판에 쓰는 인식 모델이 그 정답 면을 몇 개
 #      찾나 잰다 (score). 다시 가르친 인식 모델이 있으면 (build/008/vision-real/candidate.txt에 그 폴더) 같은 장에서 같이 재서
 #      나란히 찍는다: 둘 다 그 판의 장을 본 적이 없다. 그 판의 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을
-#      트윈과도 견준다 (vision_seen.py): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다 (바꾸기는 vision.sh use,
+#      트윈과도 견준다 (vision_seen.py: 정답을 그린 장은 그 장의 깊이에 맞춘 트윈과 견주고, 낸 블록으로 푼 탑 자리의 차도
+#      잰다): 판에 쓰는 인식 모델을 바꿀지는 이 줄을 보고 사람이 정한다 (바꾸기는 vision.sh use,
 #      되돌리기는 back). 바꾼 뒤에는 앞서 쓰던 모델(previous.txt)도 같이 재서, 바꾼 것이 맞았는지가 판마다 남는다
 #   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
@@ -104,9 +105,10 @@ if [ -f "$BUNDLE/index.json" ] && grep -q '"name"' "$BUNDLE/index.json"; then
   if [ -n "$FOUND" ]; then echo "$FOUND"; else echo "인식 모델을 재지 못했다: $VIS/score.log"; fi
 fi
 # 같은 판의 먼 보기를 판 중 인식 그대로 다시 돌려, 모델마다 낸 블록을 그때의 탑 트윈과 견준다 (vision_seen.py). 인식 모델을
-# 바꿔도 되는지는 이 줄로 본다: 조각을 더 찾아도 블록 꼴의 상자가 안 되면 판에는 없는 것과 같고, 없는 블록을 내면 판을 막는다
+# 바꿔도 되는지는 이 줄로 본다: 조각을 더 찾아도 블록 꼴의 상자가 안 되면 판에는 없는 것과 같고, 없는 블록을 내면 판을 막는다.
+# 방금 그린 정답 묶음(--bundles)을 줘서, 정답을 그린 장은 그 장의 깊이에 맞춘 트윈과 견주고 블록으로 푼 탑 자리의 차도 잰다
 # shellcheck disable=SC2086
-PYTHONPATH="$PP" $RP -X utf8 $W/vision_seen.py "$RUN" $MODELS --params $WT/params --out "$BUNDLE/seen.json" >"$VIS/seen.log" 2>&1
+PYTHONPATH="$PP" $RP -X utf8 $W/vision_seen.py "$RUN" $MODELS --params $WT/params --bundles "$VIS" --out "$BUNDLE/seen.json" >"$VIS/seen.log" 2>&1
 SEEN=$(grep "블록 .*개를 냄\|같은 트윈 블록끼리" "$VIS/seen.log" | grep -v "^판 1개 모두")
 if [ -n "$SEEN" ]; then echo "$SEEN"; else echo "판 중 인식을 다시 돌리지 못했다 (온전한 탑의 먼 보기가 없으면 그렇다): $VIS/seen.log"; fi
 

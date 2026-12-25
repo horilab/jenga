@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import vision_again as va
 import vision_seen as vs
-from test_vision_again import SHAPE, TRUE, tower, truth, write_game
+from test_vision_again import SHAPE, TRUE, WRONG, tower, truth, write_game
 
 from horilab_vision.models import Piece
 
@@ -128,6 +128,52 @@ def test_a_block_the_twin_does_not_have_is_counted_alone(tmp_path: Path) -> None
     row = done[0]["models"]["seg@abc"]
     assert done[0]["twin"] == 12
     assert row["alone"] >= 1 and row["blocks"] == len(row["matched"]) + row["alone"]
+
+
+def test_blocks_are_measured_against_the_twin_settled_on_the_depth(tmp_path: Path) -> None:
+    """답에 적힌 카메라 자세가 틀리면 낸 블록도 그만큼 옮겨져 있다. 정답 그리기가 그 장의 깊이에 맞춰 고친 양을 알면, 그만큼
+    움직인 트윈과 견준다: 남는 거리가 인식의 틀림이다."""
+    game = game_at(tmp_path / "2026-12-25_09-10-14_real-d", [{"twin": tower(), "said": WRONG}])
+    bundles = tmp_path / "labels"
+    assert va.label_game(game, bundles / game.name)["images"] == 1
+    plain, _ = vs.replay(game, [("seg@abc", sees_all)], PARAMS)
+    settled, _ = vs.replay(game, [("seg@abc", sees_all)], PARAMS, bundles / game.name)
+    assert plain[0]["settled"] is False and settled[0]["settled"] is True
+    far = float(np.median(plain[0]["models"]["seg@abc"]["gap_mm"]))
+    near = float(np.median(settled[0]["models"]["seg@abc"]["gap_mm"]))
+    assert (
+        far > 3.0 and near < 2.0
+    )  # 틀린 자세는 3 mm 넘게 옮겨져 있고, 깊이에 맞춘 트윈과는 2 mm 안이다
+    total = vs.total_of(settled, "seg@abc")
+    assert total["settled_looks"] == 1 and total["gap_settled_mm_median"] == pytest.approx(
+        near, abs=0.06
+    )
+    assert vs.total_of(plain, "seg@abc")["gap_settled_mm_median"] is None
+    assert "깊이로 맞춘 트윈" in vs.told("판", "seg@abc", total)
+
+
+def test_the_tower_place_solved_from_the_blocks_is_measured(tmp_path: Path) -> None:
+    """판은 본 블록으로 탑 자리를 푼다 (`jenga_tower.locate.locate_tower`). 모델이 낸 블록으로 푼 자리가 깊이로 맞춘 트윈의
+    자리와 얼마나 다른지, 자리를 풀지 못한 보기가 몇인지를 센다."""
+    game = game_at(tmp_path / "2026-12-25_09-10-15_real-e", [{"twin": tower(), "said": WRONG}])
+    bundles = tmp_path / "labels"
+    assert va.label_game(game, bundles / game.name)["images"] == 1
+    models = [("seg@abc", sees_all), ("seg@none", sees_nothing)]
+    done, _ = vs.replay(game, models, PARAMS, bundles / game.name)
+    good, none = done[0]["models"]["seg@abc"], done[0]["models"]["seg@none"]
+    assert none["place"] is None  # 블록이 없으면 자리를 풀지 못한다
+    assert good["place"]["used"] >= 3
+    assert good["place"]["off_mm"] < 3.0 and good["place"]["off_deg"] < 1.0
+    total = vs.total_of(done, "seg@abc")
+    assert total["placed"] == 1 and total["place_off_mm_median"] == good["place"]["off_mm"]
+    assert total["place_off_deg_median"] == good["place"]["off_deg"]
+    empty = vs.total_of(done, "seg@none")
+    assert empty["placed"] == 0 and empty["place_off_mm_median"] is None
+    assert "탑 자리를 푼 보기 1" in vs.told("판", "seg@abc", total)
+    # 깊이로 맞춘 것이 없으면 자리는 풀되 견주지 않는다 (판의 트윈은 그 판이 쓴 모델의 블록으로 푼 것이라 그쪽에 치우친다)
+    plain, _ = vs.replay(game, models[:1], PARAMS)
+    assert plain[0]["models"]["seg@abc"]["place"] == {"used": good["place"]["used"]}
+    assert vs.total_of(plain, "seg@abc")["place_off_mm_median"] is None
 
 
 def test_a_look_without_its_frames_is_left_out(tmp_path: Path) -> None:

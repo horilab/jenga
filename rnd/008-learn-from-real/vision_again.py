@@ -271,13 +271,26 @@ def tower_outline(
     return (z > 0.05) & (cell[..., 2] > lo[2] + 0.006) & (cell[..., 2] < hi[2] + 0.01) & inside
 
 
-def moved_camera(camera: Camera, about: np.ndarray, x: np.ndarray) -> Camera:
-    """탑을 x만큼 움직인 것과 같게 카메라를 거꾸로 움직인다. x는 (옮김 셋 m, 돌림 벡터 셋 rad)이고 돌림은 about 둘레다."""
+def twin_box(poses: Sequence[np.ndarray], half: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """트윈 블록들의 모서리를 다 싸는 상자의 두 끝 (셀 좌표, m)."""
+    corners = np.concatenate(
+        [T[:3, 3] + (T[:3, :3] * half) @ np.array(s) for T in poses for s in SIGNS]
+    ).reshape(-1, 3)
+    return corners.min(axis=0), corners.max(axis=0)
+
+
+def shift_of(about: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """탑을 x만큼 움직이는 변환 (4 × 4, 셀 → 셀). x는 (옮김 셋 m, 돌림 벡터 셋 rad)이고 돌림은 about 둘레다."""
     R = cv2.Rodrigues(np.asarray(x[3:], float))[0]
     M = np.eye(4)
     M[:3, :3] = R
     M[:3, 3] = about - R @ about + x[:3]
-    return Camera(np.linalg.inv(M) @ camera.pose, camera.K)
+    return M
+
+
+def moved_camera(camera: Camera, about: np.ndarray, x: np.ndarray) -> Camera:
+    """탑을 x만큼 움직인 것(`shift_of`)과 같게 카메라를 거꾸로 움직인다."""
+    return Camera(np.linalg.inv(shift_of(about, x)) @ camera.pose, camera.K)
 
 
 def agreement(
@@ -427,10 +440,7 @@ def label_look(
     half = np.array(sizes.pop(), float) / 2000.0
     poses = [matrix_of(v["pose"]) for v in stands.values()]
     blocks = [Block(T[:3, 3], T[:3, :3]) for T in poses]
-    corners = np.concatenate(
-        [T[:3, 3] + (T[:3, :3] * half) @ np.array(s) for T in poses for s in SIGNS]
-    ).reshape(-1, 3)
-    lo, hi = corners.min(axis=0), corners.max(axis=0)
+    lo, hi = twin_box(poses, half)
     name = f"g{short(game.name)}_{view_code(look.view)}_{look.frame:06d}"
 
     def drawn_by(camera: Camera) -> tuple[Any, tuple[int, int, int, int], list[str]] | None:

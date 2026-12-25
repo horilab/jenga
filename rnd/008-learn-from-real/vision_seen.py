@@ -1,6 +1,7 @@
 """기록된 먼 보기를 판 중 인식 그대로 다시 돌려, 인식 모델마다 낸 블록을 그때의 탑 트윈과 견준다.
 
-    python -X utf8 vision_seen.py <판 폴더…> --model <모델 폴더> [--model <모델 폴더> …] [--split <split.json>] [--out <파일>]
+    python -X utf8 vision_seen.py <판 폴더…> --model <모델 폴더> [--model <모델 폴더> …] [--bundles <정답 묶음들의 폴더>]
+        [--split <split.json>] [--out <파일>]
 
 `vision_again.py score`는 모델이 낸 조각을 정답 면과 견준다 (모델만의 몫). 이것은 그 조각이 판 중 인식의 나머지(장 사이 묶기, 깊이
 평면, 블록 상자, 블록 꼴 검사, 믿음: `jenga_perception.far.see_far`)를 지나 판 프로그램이 받는 블록이 되었을 때를 잰다. 판에 쓰는
@@ -17,6 +18,14 @@
   짝이 없는 블록은 "트윈에 없는 블록"으로 센다. 판 프로그램이 답에 적은 카메라 자세는 장마다 몇 mm, 1도쯤 틀려 있어 (log 12-25)
   진짜 블록도 짝을 못 찾을 수 있다: 그 틀림은 두 모델에 똑같이 든다.
 - 보이는 트윈 블록 수 (그 카메라 자세로 그렸을 때 면이 정답 그리기의 잣대만큼 보이는 블록): 견줄 때의 바탕이다.
+- 낸 블록으로 푼 탑 자리 (`jenga_tower.locate.locate_tower`: 판이 첫 보기에서 하는 일이다). 풀었는지와 쓴 블록 수.
+
+`--bundles`(판마다의 정답 묶음이 든 폴더)를 주면 견줄 트윈을 그 장의 깊이에 맞춘다. 정답 그리기(`vision_again.py labels`)가 장마다
+트윈을 깊이에 맞춰 움직인 양(`settle_mm`, `settle_deg`)이 정답 묶음에 있다. 답에 적힌 카메라 자세가 틀린 만큼 낸 블록도 옮겨져
+있으므로, 그만큼 움직인 트윈과 견줘야 남는 거리가 인식의 틀림이다. 판의 트윈은 그 판이 쓴 모델의 블록으로 푼 것이라 그 모델에
+치우쳐 있기도 하다 (12-23 두 판: 판에 쓴 모델의 블록으로 푼 자리가 판의 트윈과 0.0 mm로 같았다). 깊이에 맞춘 장에서는 낸 블록으로
+푼 탑 자리가 깊이로 맞춘 트윈의 자리와 얼마나 다른지도 잰다 (가운데 mm, 방향 도). 정답 묶음에 없는 장(옆면이 안 보이는 장, 깊이가
+덜 맞은 장)은 판의 트윈 그대로 견주고 자리의 차는 재지 않는다.
 모델이 여럿이면 준 차례로 이웃한 둘마다, 같은 보기의 같은 트윈 블록끼리 짝지어 한쪽만 본 블록을 센다 (`pairs.sign_p`).
 
 트윈에 "떨어진" 블록이 있던 때의 보기는 견주지 않는다 (트윈이 그 장의 탑과 어긋나 있다: `vision_again.py`의 머리말).
@@ -29,6 +38,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -37,7 +47,16 @@ from typing import Any, cast
 
 import cv2
 import numpy as np
-from vision_again import FALLEN, Look, frame_rows, lens_of, looks_of, matrix_of
+from vision_again import (
+    FALLEN,
+    Look,
+    frame_rows,
+    lens_of,
+    looks_of,
+    matrix_of,
+    shift_of,
+    twin_box,
+)
 
 from jenga_learn.render import MIN_PIXELS, MIN_VISIBLE, Block, Camera, render
 
@@ -59,10 +78,30 @@ class Twin:
     centers: np.ndarray
     """(블록 수, 3) m, 셀 좌표"""
     visible: set[str]
+    poses: list[np.ndarray]
+    """블록마다의 자세 (4 × 4, m)"""
 
 
-def twin_of(look: Look, K: np.ndarray, shape: tuple[int, int]) -> Twin | None:
-    """보기의 트윈에서 선 블록들. 블록 크기가 하나가 아니면 None이다."""
+def settles_of(bundle: Path | None) -> dict[tuple[str, int], np.ndarray]:
+    """정답 묶음의 장마다 정답 그리기가 그 장의 깊이에 맞춰 트윈을 움직인 양. (보기, 장 번호) → (옮김 셋 m, 돌림 벡터 셋 rad)."""
+    if bundle is None or not (bundle / "index.json").exists():
+        return {}
+    out: dict[tuple[str, int], np.ndarray] = {}
+    for item in json.loads((bundle / "index.json").read_text(encoding="utf-8"))["images"]:
+        if item.get("settle_mm") is None or item.get("settle_deg") is None:
+            continue
+        frame = int(str(item["name"]).rsplit("_", 1)[1])
+        out[(str(item["view"]), frame)] = np.concatenate(
+            [np.array(item["settle_mm"], float) / 1e3, np.radians(item["settle_deg"])]
+        )
+    return out
+
+
+def twin_of(
+    look: Look, K: np.ndarray, shape: tuple[int, int], moved: np.ndarray | None = None
+) -> Twin | None:
+    """보기의 트윈에서 선 블록들. moved를 주면 그만큼 움직인 트윈이다 (`vision_again.settle`이 그 장의 깊이에 맞춘 양: 돌림은
+    트윈 상자의 가운데 둘레). 블록 크기가 하나가 아니면 None이다."""
     stands = {k: v for k, v in look.boxes.items() if FALLEN not in k}
     sizes = {tuple(v["size_mm"]) for v in stands.values()}
     if len(sizes) != 1:
@@ -70,6 +109,10 @@ def twin_of(look: Look, K: np.ndarray, shape: tuple[int, int]) -> Twin | None:
     half = np.array(sizes.pop(), float) / 2000.0
     names = list(stands)
     poses = [matrix_of(v["pose"]) for v in stands.values()]
+    if moved is not None:
+        lo, hi = twin_box(poses, half)
+        shift = shift_of((lo + hi) / 2, moved)
+        poses = [shift @ T for T in poses]
     drawn = render([Block(T[:3, 3], T[:3, :3]) for T in poses], half, Camera(look.camera, K), shape)
     visible = {
         names[face["block"]]
@@ -77,7 +120,7 @@ def twin_of(look: Look, K: np.ndarray, shape: tuple[int, int]) -> Twin | None:
         if (count := int((drawn.ids == n).sum())) >= MIN_PIXELS
         and count >= MIN_VISIBLE * face["area"]
     }
-    return Twin(names, np.array([T[:3, 3] for T in poses]).reshape(-1, 3), visible)
+    return Twin(names, np.array([T[:3, 3] for T in poses]).reshape(-1, 3), visible, poses)
 
 
 def match(
@@ -130,14 +173,20 @@ def hold_of(game: Path, look: Look, rows: dict[int, dict[str, str]], scale: floa
 
 
 def replay(
-    game: Path, models: Sequence[tuple[str, Predict]], params: Path
+    game: Path, models: Sequence[tuple[str, Predict]], params: Path, bundle: Path | None = None
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """판 하나의 먼 보기마다 모델마다 판 중 인식의 답을 다시 내어 트윈과 견준다. (보기마다의 기록, 견주지 않은 보기의 까닭)."""
+    """판 하나의 먼 보기마다 모델마다 판 중 인식의 답을 다시 내어 트윈과 견준다. (보기마다의 기록, 견주지 않은 보기의 까닭).
+
+    bundle은 그 판의 정답 묶음이다: 거기에 있는 장은 트윈을 그 장의 깊이에 맞춰 움직여 견준다 (머리말)."""
+    from horilab_msgs import Pose
+    from jenga_msgs import Block as Stone
     from jenga_msgs import Look as Ask
     from jenga_perception.module import Held, Looker
     from jenga_tower import load_params
+    from jenga_tower.locate import locate_tower, moved_by
 
     looks, left = looks_of(game)
+    settles = settles_of(bundle)
     rows = frame_rows(game)
     meta = json.loads((game / "camera/wrist/meta.json").read_text(encoding="utf-8"))
     scale = float(meta["depth_scale"])
@@ -153,15 +202,22 @@ def replay(
         if hold is None:
             left.append(f"{look.view} (장 {look.frame}): 물음이나 쓴 장이 기록에 없다")
             continue
-        twin = twin_of(look, hold.K, hold.depths[0].shape)
+        moved = settles.get((look.view, look.frame))
+        twin = twin_of(look, hold.K, hold.depths[0].shape, moved)
         if twin is None:
             left.append(f"{look.view} (장 {look.frame}): 트윈의 블록 크기가 하나가 아니다")
             continue
         ask = Ask.model_validate(look.ask)
+        truth = (
+            None
+            if moved is None
+            else locate_tower(p, [Stone(pose=Pose.from_matrix(T)) for T in twin.poses])
+        )
         record: dict[str, Any] = {
             "game": game.name,
             "view": look.view,
             "frame": look.frame,
+            "settled": moved is not None,
             "twin": len(twin.names),
             "visible": sorted(twin.visible),
             "recorded": look.seen,
@@ -180,6 +236,11 @@ def replay(
             centers = np.array([b.pose.xyz_mm for b in seen.blocks], float).reshape(-1, 3) / 1e3
             pairs = match(centers, twin.centers)
             sure = [i for i, b in enumerate(seen.blocks) if b.confidence > SURE]
+            found = locate_tower(p, list(seen.blocks))
+            place: dict[str, Any] | None = None if found is None else {"used": found.used}
+            if place is not None and found is not None and truth is not None:
+                off, turn = moved_by(truth.place, found.place)
+                place |= {"off_mm": round(off * 1e3, 1), "off_deg": round(math.degrees(turn), 2)}
             record["models"][version] = {
                 "blocks": len(seen.blocks),
                 "sure": len(sure),
@@ -188,6 +249,7 @@ def replay(
                 "alone": len(seen.blocks) - len(pairs),
                 "alone_sure": sum(i not in pairs for i in sure),
                 "gap_mm": [round(gap * 1e3, 1) for _, gap in pairs.values()],
+                "place": place,
                 "warnings": list(seen.warnings),
                 "washed": None if seen.quality is None else round(seen.quality.washed, 3),
             }
@@ -200,6 +262,9 @@ def total_of(records: Sequence[dict[str, Any]], version: str) -> dict[str, Any]:
     rows = [r["models"][version] for r in records]
     gaps = [g for row in rows for g in row["gap_mm"]]
     same = [r for r in records if r["recorded_model"] == version]
+    settled = [r["models"][version] for r in records if r["settled"]]
+    near = [g for row in settled for g in row["gap_mm"]]
+    offs = [row["place"] for row in settled if row["place"] and "off_mm" in row["place"]]
     return {
         "looks": len(records),
         "visible": sum(len(r["visible"]) for r in records),
@@ -210,6 +275,16 @@ def total_of(records: Sequence[dict[str, Any]], version: str) -> dict[str, Any]:
         "alone": sum(row["alone"] for row in rows),
         "alone_sure": sum(row["alone_sure"] for row in rows),
         "gap_mm_median": round(float(np.median(gaps)), 1) if gaps else None,
+        "settled_looks": len(settled),
+        "gap_settled_mm_median": round(float(np.median(near)), 1) if near else None,
+        "placed": sum(row["place"] is not None for row in rows),
+        "placed_settled": len(offs),
+        "place_off_mm_median": (
+            round(float(np.median([o["off_mm"] for o in offs])), 1) if offs else None
+        ),
+        "place_off_deg_median": (
+            round(float(np.median([o["off_deg"] for o in offs])), 2) if offs else None
+        ),
         "replayed": len(same),
         "replayed_same": sum(r["models"][version]["blocks"] == r["recorded"] for r in same),
         "recorded": sum(r["recorded"] for r in same),
@@ -229,11 +304,27 @@ def told(name: str, version: str, total: dict[str, Any]) -> str:
         if total["gap_mm_median"] is None
         else f", 가운데 사이 거리의 가운데 값 {total['gap_mm_median']} mm"
     )
+    place = f" | 탑 자리를 푼 보기 {total['placed']}"
+    if total["settled_looks"]:
+        near = (
+            ""
+            if total["gap_settled_mm_median"] is None
+            else f": 가운데 사이 거리의 가운데 값 {total['gap_settled_mm_median']} mm"
+        )
+        off = (
+            ""
+            if total["place_off_mm_median"] is None
+            else (
+                f", 푼 탑 자리의 차는 보기 {total['placed_settled']}개의 가운데 값"
+                f" {total['place_off_mm_median']} mm·{total['place_off_deg_median']}도"
+            )
+        )
+        place += f" | 깊이로 맞춘 트윈과 견준 보기 {total['settled_looks']}개{near}{off}"
     return (
         f"{name}: {version}이 먼 보기 {total['looks']}개에서 블록 {total['blocks']}개를 냄"
         f" (믿음 {SURE} 넘는 것 {total['sure']}). 트윈과 짝지은 것 {total['matched']}"
         f" (믿음 넘는 것 {total['matched_sure']}) / 보이는 트윈 블록 {total['visible']},"
-        f" 트윈에 없는 블록 {total['alone']} (믿음 넘는 것 {total['alone_sure']}){gap}{again}"
+        f" 트윈에 없는 블록 {total['alone']} (믿음 넘는 것 {total['alone_sure']}){gap}{place}{again}"
     )
 
 
@@ -275,6 +366,11 @@ def main() -> None:
         "--split", type=Path, help="판을 무리로 나눈 파일 (`vision_again.py train`의 split.json)"
     )
     parser.add_argument(
+        "--bundles",
+        type=Path,
+        help="판마다의 정답 묶음이 든 폴더 (<폴더>/<판 이름>): 있는 장은 깊이로 맞춘 트윈과 견준다",
+    )
+    parser.add_argument(
         "--params", type=Path, default=Path("params"), help="판 폴더에 값 파일이 없을 때 쓸 폴더"
     )
     parser.add_argument("--out", type=Path, help="보기마다의 기록을 쓸 파일 (json)")
@@ -296,7 +392,7 @@ def main() -> None:
         if not (game / "moves.jsonl").exists():
             print(f"{game.name}: 판 폴더가 아니다 (moves.jsonl이 없다)")
             continue
-        done, left = replay(game, models, a.params)
+        done, left = replay(game, models, a.params, a.bundles / game.name if a.bundles else None)
         for r in done:
             r["group"] = group_of(game.name, split)
         records += done
