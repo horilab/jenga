@@ -11,7 +11,7 @@ import psycopg
 import pytest
 
 from horilab_archive.db import Conn
-from horilab_pipeline.gpu import Arbiter
+from horilab_pipeline.gpu import Arbiter, holds_dir
 from horilab_pipeline.jobs import enqueue
 from horilab_pipeline.steps import jobs_dir
 from horilab_pipeline.worker import (
@@ -110,6 +110,18 @@ def test_a_waiting_step_goes_back_to_the_table_without_using_an_attempt(db: Data
     # 기다리는 동안은 다시 내주지 않는다
     run_worker(db.connect, config(), once=True, log=quiet)
     assert job_row(db, job_id)["attempts"] == 0
+
+
+def test_the_tests_keep_their_job_folders_away_from_this_pcs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """시험의 일꾼과 단계는 이 PC의 진짜 작업 폴더 자리를 쓰지 않는다 (conftest.py의 own_job_folders).
+
+    일꾼은 뜰 때 표에 없는 일의 작업 폴더를 지운다 (`sweep_folders`). 시험의 표에는 이 PC의 진짜 일이 없어서, 시험이 진짜
+    자리를 쓰면 도는 일의 폴더가 지워진다 (2026-12-25: 시험을 돌리는 사이에 학습 일이 받던 장이 사라져 실패했다)."""
+    base = tmp_path_factory.getbasetemp()
+    assert base in jobs_dir().parents
+    assert base in holds_dir().parents
 
 
 @pytest.fixture
