@@ -3,8 +3,10 @@
 판이 하나 끝날 때마다 앞 판들과 함께 다시 옮겨져야 하고, 배운 값 망이 민 판은 따로 세어져야 한다 (`asks.py`의 순환 검사가 읽는다)."""
 
 import json
+import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -179,8 +181,6 @@ def test_a_fall_while_pulling_is_read_from_the_run_itself(tmp_path: Path) -> Non
 
 def test_a_pull_without_an_end_is_not_guessed(tmp_path: Path) -> None:
     """당기다 끊겼는데 무너졌는지 기록에 없으면 올리지 않고 묻는다: 조용히 "놓았다"(let-go)로 옮기면 무너진 판을 괜찮았던 판으로 배운다."""
-    import pytest
-
     out = tmp_path / "008"
     out.mkdir()
     run = game(
@@ -206,12 +206,63 @@ def test_the_chosen_value_net_is_the_one_asked_about(tmp_path: Path) -> None:
         (tmp_path / "extract-fit" / name / "fit.json").write_text("{}", encoding="utf-8")
         (tmp_path / "extract-eval" / name).mkdir(parents=True)
         (tmp_path / "extract-eval" / name / "summary.json").write_text("{}", encoding="utf-8")
-    import os
-
     os.utime(tmp_path / "extract-fit" / "v4" / "fit.json", (1, 1))
     assert cycle.newest_fit(tmp_path) == "v4-f20"
     (tmp_path / "chosen-fit.txt").write_text("v4\n", encoding="utf-8")
     assert cycle.newest_fit(tmp_path) == "v4"
+
+
+@pytest.mark.parametrize("folders", [["tap6-v7-push-sr", "blind-v7"], ["v7"]])
+def test_next_wants_are_computed_on_the_games_the_chosen_net_played(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folders: list[str]
+) -> None:
+    """견줌 폴더의 이름은 값 망의 이름과 다르다 (`tap6-v7-push-sr`): 그 판으로 셈한다. 휨이 안 읽히게 한 판(`blind-`)은 실물의 보통
+    걸음과 견줄 것이 아니다. 12-27: 고른 값 망이 v7이 되자 없는 폴더(`extract-eval/v7`)를 읽어 판 뒤 명령이 첫 단계에서 멈췄다."""
+    out = tmp_path / "008"
+    (out / "extract-fit" / "v7").mkdir(parents=True)
+    (out / "extract-fit" / "v7" / "fit.json").write_text("{}", encoding="utf-8")
+    (out / "chosen-fit.txt").write_text("v7\n", encoding="utf-8")
+    for at, name in enumerate(folders):
+        (out / "extract-eval" / name).mkdir(parents=True)
+        note = out / "extract-eval" / name / "summary.json"
+        note.write_text("{}", encoding="utf-8")
+        os.utime(note, (100 + at, 100 + at))
+    run = game(
+        tmp_path / "2026-12-27_08-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": ["9층 +0"], "placed": ["9층 +0"], "fell": []},
+    )
+    cycle.add(out, run, cut=True, fell=[])
+    asked: list[str] = []
+
+    def compute(fit: str, real: str, twin: str, *_: object, **__: object) -> dict[str, object]:
+        asked.append(twin)
+        return {}
+
+    monkeypatch.setitem(
+        sys.modules, "wants", SimpleNamespace(compute=compute, told=lambda note: "다음")
+    )
+    cycle.refresh(out, 1)
+    assert [Path(a).name for a in asked] == folders[:1]
+
+
+def test_a_net_that_played_no_games_does_not_stop_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "008"
+    (out / "extract-fit" / "v7").mkdir(parents=True)
+    (out / "extract-fit" / "v7" / "fit.json").write_text("{}", encoding="utf-8")
+    (out / "chosen-fit.txt").write_text("v7\n", encoding="utf-8")
+    run = game(
+        tmp_path / "2026-12-27_08-00-00_real-push-tower",
+        [{"layer": 9, "index": 0, "steps": LONG, "verdict": "out", "picks": [1] * len(LONG)}],
+        {"extracted": ["9층 +0"], "placed": ["9층 +0"], "fell": []},
+    )
+    cycle.add(out, run, cut=True, fell=[])
+    monkeypatch.setitem(sys.modules, "wants", SimpleNamespace())
+    cycle.refresh(out, 1)
+    told = capsys.readouterr().out
+    assert "v7이 둔 트윈의 판이 없어" in told and "다음: 이 기록을 넣어 값 망 v8" in told
 
 
 def test_the_book_keeps_what_each_real_run_reached(tmp_path: Path) -> None:

@@ -162,6 +162,13 @@ def newest_fit(folder: Path) -> str:
     return asks.chosen_fit(folder)
 
 
+def games_played(folder: Path, fit: str) -> Path | None:
+    """그 값 망이 둔 트윈의 견줄 판 가운데 가장 새것의 폴더 (`asks.judged`). 휨이 안 읽히게 한 판(`blind-`)은 뺀다: 실물의 보통 걸음과
+    견줄 것이 아니다."""
+    names = [n for n in asks.judged(fit, folder) if not n.startswith("blind-")]
+    return folder / "extract-eval" / names[0] if names else None
+
+
 def next_round(folder: Path) -> int:
     done = [
         int(m.group(1))
@@ -197,13 +204,16 @@ def refresh(folder: Path, jobs: int) -> None:
     for line in done["unread"][:5]:
         print(f"  못 읽음: {line[:160]}")
     fit = newest_fit(folder)
-    if fit and done["tries"]:
+    twin = games_played(folder, fit)
+    if fit and twin is None:
+        print(f"{fit}이 둔 트윈의 판이 없어 다음 실물 판에서 얻을 것은 셈하지 않았다")
+    if twin is not None and done["tries"]:
         import wants  # 값 망 학습 쪽 꾸러미(torch)를 읽는다: 장부만 고칠 때는 읽지 않는다
 
         note = wants.compute(
             str(folder / "extract-fit" / fit),
             str(folder / "real_tries.json"),
-            str(folder / "extract-eval" / fit),
+            str(twin),
             str(folder / "real-wants.json"),
             jobs,
             # 바로 문 판: 이 PC의 버릇·값 망(`straight.sh`)과 노트북이 실물 눈으로 읽으며 둔 것(`loop.sh`가 가져온다)

@@ -35,21 +35,14 @@ def metas(pattern: str) -> Iterator[dict[str, Any]]:
 
 def chosen_fit(folder: Path) -> str:
     """실물 판에 쓰려고 고른 값 망의 이름 (`chosen-fit.txt`). 적어 둔 것이 없으면 가장 새로 배운 값 망 가운데 견준 판이 있는 것
-    (없으면 빈 글)."""
+    (`judged`. 없으면 빈 글)."""
     chosen = folder / "chosen-fit.txt"
     if chosen.exists() and (name := chosen.read_text(encoding="utf-8").strip()):
         return name
     fits = sorted(
         folder.glob("extract-fit/*/fit.json"), key=lambda f: f.stat().st_mtime, reverse=True
     )
-    return next(
-        (
-            f.parent.name
-            for f in fits
-            if (folder / "extract-eval" / f.parent.name / "summary.json").exists()
-        ),
-        "",
-    )
+    return next((f.parent.name for f in fits if judged(f.parent.name, folder)), "")
 
 
 def real_runs(folder: Path, old: Path) -> list[dict[str, Any]]:
@@ -77,12 +70,13 @@ def summary(name: str) -> dict[str, Any] | None:
     return json.loads(file.read_text(encoding="utf-8")) if file.exists() else None
 
 
-def judged(name: str) -> list[str]:
+def judged(name: str, base: Path | None = None) -> list[str]:
     """값 망 name을 견준 폴더들, 새것이 앞. 폴더의 이름에는 값 망의 이름 앞뒤로 판의 꼴이 붙는다 (`tap6-<값 망>-push-sr`): 이름이 여럿
-    맞으면 가장 긴 것이 그 값 망이다."""
-    names = [f.parent.name for f in B.glob("extract-fit/*/fit.json")]
+    맞으면 가장 긴 것이 그 값 망이다. base는 값 망과 견줌이 든 폴더다 (없으면 B)."""
+    base = base or B
+    names = [f.parent.name for f in base.glob("extract-fit/*/fit.json")]
     out = []
-    files = B.glob("extract-eval/*/summary.json")
+    files = base.glob("extract-eval/*/summary.json")
     for file in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True):
         folder = file.parent.name
         of = [n for n in names if f"-{n}-" in f"-{folder}-"]
