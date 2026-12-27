@@ -716,6 +716,49 @@ def test_vision_is_done_only_after_a_game_with_the_retrained_model(
     assert asks.vision()[0] is False
 
 
+def test_vision_counts_the_model_in_use_on_the_games_after_it_was_put_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """12-27: 판에 넣은 모델을 또 다시 가르친 후보와 견준 기록이 `take.json`을 덮어, 실물 장으로 가르친 덕에 14 → 59개를 찾게 된 것이
+    목록에서 "안 됨"이 됐다. 넣은 뒤에 둔 실물 판의 장(가르칠 때 없던 것)에서 넣기 전 모델과 견준 것도 본다."""
+    import asks
+
+    monkeypatch.setattr(asks, "B", tmp_path)
+    folder = tmp_path / "vision-real"
+
+    def game(name: str, model: str, old: list[int], new: list[int]) -> None:
+        (folder / name).mkdir(parents=True)
+        body = {"images": [{"model": model}], "summary": {"images": 1, "faces": len(old)}}
+        (folder / name / "index.json").write_text(json.dumps(body), encoding="utf-8")
+        for sha, hits in (("aaa", old), ("bbb", new)):
+            met = {"images": {"one": {"hits": hits}}}
+            (folder / name / f"score-{sha}.json").write_text(json.dumps(met), encoding="utf-8")
+
+    taken = {"mlflow_run": "r" * 32, "tests": ["a"], "images": 2, "faces": 56, "dataset": "d"}
+    taken |= {"hit_base": 48, "hit_new": 49, "only_base": 1, "only_new": 2, "p": 1.0}
+    used = [
+        {
+            "at": "2026-12-25 13:37:54",
+            "from": "seg@aaa",
+            "to": "seg@bbb",
+            "experiment": "far-view-games",
+        }
+    ]
+    # 넣기 전의 판은 가르칠 때 쓴 장일 수 있어 세지 않는다
+    game("2026-12-23_21-13-38_real-a", "seg@aaa", [0] * 20, [1] * 20)
+    (folder / "take.json").write_text(json.dumps(taken), encoding="utf-8")
+    (folder / "used.json").write_text(json.dumps(used), encoding="utf-8")
+    assert asks.since_used(folder, used) == {}
+    assert asks.vision()[0] is False
+    # 넣은 뒤의 판에서 거의 같으면 됨이 아니다
+    game("2026-12-27_15-47-36_real-b", "seg@bbb", [1] * 9 + [0], [1] * 10)
+    assert asks.vision()[0] is False
+    game("2026-12-27_22-48-10_real-c", "seg@bbb", [1] * 5 + [0] * 15, [1] * 18 + [0] * 2)
+    done, text = asks.vision()
+    assert done is True
+    assert "실물 판 2개" in text and "14, 이 모델이 찾은 것 28" in text
+
+
 @pytest.mark.skipif(
     not (REAL / "moves.jsonl").exists(), reason="12-23 실물 판의 기록이 이 PC에 없다"
 )

@@ -197,12 +197,53 @@ def cycle() -> Found:
     )
 
 
+def since_used(folder: Path, used: list[dict[str, Any]]) -> dict[str, Any]:
+    """실물 판의 장으로 다시 가르쳐 판에 넣은 마지막 모델을, 넣기 전에 쓰던 모델과 그 뒤의 실물 판에서 견준다. 그 판들의 장은 가르칠 때
+    아직 없던 것이다. 판마다의 장과 면은 `vision_again.py score`가 묶음에 남긴 것(`score-<모델>.json`)을 같은 면끼리 짝짓는다."""
+    import vision_again as va
+
+    put = [u for u in used if u.get("experiment") == "far-view-games" and u.get("at")]
+    if not put:
+        return {}
+    last = put[-1]
+    old, new = (str(last[k]).split("@")[-1] for k in ("from", "to"))
+    when = str(last["at"]).replace(" ", "_").replace(":", "-")
+    one: dict[str, dict[str, Any]] = {}
+    other: dict[str, dict[str, Any]] = {}
+    games = 0
+    for bundle in sorted(p.parent for p in folder.glob("*/index.json")):
+        files = [bundle / f"score-{sha}.json" for sha in (old, new)]
+        if bundle.name <= when or not all(f.exists() for f in files):
+            continue
+        a, b = (json.loads(f.read_text(encoding="utf-8"))["images"] for f in files)
+        if not a:
+            continue
+        games += 1
+        one |= {f"{bundle.name}/{k}": v for k, v in a.items()}
+        other |= {f"{bundle.name}/{k}": v for k, v in b.items()}
+    if not games:
+        return {}
+    only_old, only_new, p = va.paired(one, other)
+    hits = [sum(sum(map(bool, v["hits"])) for v in s.values()) for s in (one, other)]
+    return {
+        "games": games,
+        "images": len(one),
+        "faces": sum(len(v["hits"]) for v in one.values()),
+        "hit_old": hits[0],
+        "hit_new": hits[1],
+        "only_old": only_old,
+        "only_new": only_new,
+        "p": p,
+    }
+
+
 def vision() -> Found:
     """넷이 다 있어야 됨이다: (1) 실물 판의 먼 보기 장에 그린 정답 묶음 (`vision_again.py labels`) (2) 그 정답을 더해 다시 가르친 인식
-    모델을 받아 견준 기록 (`take`가 쓰는 `take.json`: MLflow 실행 id가 든다) (3) 가르칠 때 넣지 않은 실물 판의 장에서 그 모델이 판에
-    쓰는 모델보다 정답 면을 우연 넘게(같은 면끼리 짝지은 검정 0.05 밑) 더 찾았다 (4) 실물 판의 장으로 다시 가르친 모델을 판에
-    넣고(`vision_again.py use`가 쓰는 `used.json`) 둔 실물 판이 있다 (그 판의 정답 묶음에 그 판이 쓴 모델이 적힌다). 정답만 그려 둔
-    것, 일을 넣기만 한 것, 기록된 장에서 더 찾기만 한 것은 됨이 아니다: 판에서 써야 로봇의 눈이 좋아진 것이다."""
+    모델을 받아 견준 기록 (`take`가 쓰는 `take.json`: MLflow 실행 id가 든다) (3) 실물 판의 장으로 다시 가르친 모델이, 가르칠 때 넣지
+    않은 실물 판의 장에서 그 앞에 쓰던 모델보다 정답 면을 우연 넘게(같은 면끼리 짝지은 검정 0.05 밑) 더 찾았다: 아직 판에 안 넣은
+    후보는 `take.json`, 판에 넣은 모델은 넣은 뒤에 둔 판들(`since_used`)로 본다 (4) 그런 모델을 판에 넣고(`vision_again.py use`가
+    쓰는 `used.json`) 둔 실물 판이 있다 (그 판의 정답 묶음에 그 판이 쓴 모델이 적힌다). 정답만 그려 둔 것, 일을 넣기만 한 것, 기록된
+    장에서 더 찾기만 한 것은 됨이 아니다: 판에서 써야 로봇의 눈이 좋아진 것이다."""
     folder = B / "vision-real"
     games = images = faces = 0
     for file in sorted(folder.glob("*/index.json")):
@@ -235,6 +276,14 @@ def vision() -> Found:
     more = taken.get("only_new", 0) > taken.get("only_base", 0) and taken.get("p", 1.0) < 0.05
     file = folder / "used.json"
     used = json.loads(file.read_text(encoding="utf-8")) if file.exists() else []
+    later = since_used(folder, used)
+    if later:
+        more |= later["only_new"] > later["only_old"] and later["p"] < 0.05
+        got += (
+            f" | 판에 넣은 다시 가르친 모델: 넣은 뒤의 실물 판 {later['games']}개(가르칠 때 없던 장 {later['images']}장)의 정답 면"
+            f" {later['faces']}개 가운데 넣기 전 모델이 찾은 것 {later['hit_old']}, 이 모델이 찾은 것 {later['hit_new']}"
+            f" (한쪽만 찾은 면 {later['only_old']} 대 {later['only_new']}, 우연히 이만큼 갈릴 확률 {later['p']:.3f})"
+        )
     learned = {u["to"] for u in used if u.get("experiment") == "far-view-games"}
     played = 0
     for file in sorted(folder.glob("*/index.json")):
