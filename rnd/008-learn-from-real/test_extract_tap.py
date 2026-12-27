@@ -41,7 +41,7 @@ def bare(
     taps.seen, taps.done, taps.again = dict(seen), set(done), again
     taps.most, taps.dice = most, np.random.default_rng([seed, 11])
     taps.turns, taps.outs, taps.pair, taps.stop = False, 0, False, {}
-    taps.middle = False
+    taps.middle, taps.prior = False, False
     return taps
 
 
@@ -133,6 +133,35 @@ def test_blocks_are_tapped_in_the_order_the_run_program_taps_them() -> None:
     assert not bare({}, set(), False, most=6).full(spots)
 
 
+def test_the_learned_value_can_say_what_to_tap_first() -> None:
+    """칠 차례를 손으로 적지 않고, 아무것도 안 건드린 블록에 값 망이 매기는 값이 높은 것부터 친다 (`tap|<값 망>|6|middle|prior`). 값이 같으면 실물 판
+    프로그램의 차례다. 언제 그치는지는 그대로다."""
+    spots: list[ex.Slot] = [(k, i) for k in range(4, 13) for i in (-1, 0, 1)]
+    taps = bare({}, set(), False, most=6)
+    taps.middle = taps.prior = True
+
+    class Low:
+        """아래층일수록, 그 층에서는 가장자리일수록 높게 본다."""
+
+        def values(self, x: Any) -> Any:
+            layer, side = x[LAYER_AT] * 13.0, 1.0 - x[MIDDLE_AT]
+            q = np.full((1, 9), -9.0)
+            q[0, ex.PUSH4] = 1.0 - 0.1 * layer + 0.01 * side
+            return q
+
+    base = sn.features(np.zeros((1, len(sn.READ))), 0, 0)
+    LAYER_AT = int(np.flatnonzero(sn.features(np.zeros((1, len(sn.READ))), 13, 0) != base)[0])
+    MIDDLE_AT = int(np.flatnonzero(sn.features(np.zeros((1, len(sn.READ))), 0, 1) != base)[0])
+    taps.policy = Low()  # type: ignore[assignment]
+    order = taps.todo(spots)
+    assert order[:6] == [(4, -1), (4, 1), (4, 0), (5, -1), (5, 1), (5, 0)] and len(order) == 27
+    for slot in order[:6]:
+        assert not taps.full(spots)
+        taps.seen[slot], taps.stop[slot] = (0.4, 1.0), -0.2
+    assert taps.full(spots)
+    assert ex.reach_of("tap|D:/v7/q.npz|6|push|middle|prior|program") == ex.RUN_LAYERS
+
+
 def test_the_run_program_reaches_one_layer_lower_than_the_practice_games() -> None:
     """실물 판 프로그램은 4층도 민다 (12-27 리허설의 첫 밀기). 트윈의 연습 판은 5층부터라, 그 차례로 두는 판은 4층도 후보에 넣는다."""
     t = tw.draw_real(np.random.default_rng(0), rl.WORLDS["shape"][0])
@@ -140,6 +169,8 @@ def test_the_run_program_reaches_one_layer_lower_than_the_practice_games() -> No
     assert min(k for k, _ in ex.candidates(t, layers=ex.RUN_LAYERS)) == 4
     assert ex.reach_of("tap|D:/v7/q.npz|6|push|middle|program") == ex.RUN_LAYERS
     assert ex.reach_of("tap|D:/v7/q.npz|6|push|program") == ex.LAYERS
+    # 돌림판이 로봇에 가까이 놓이면 팔이 아래층을 밀 자세가 없다 (12-28의 자리에서는 6층부터): 견줌도 그 층부터 둔다
+    assert ex.reach_of("tap|D:/v7/q.npz|6|push|middle|from=6|program") == (6, ex.RUN_LAYERS[1])
 
 
 def test_the_rule_can_take_blocks_in_the_run_programs_order_too() -> None:

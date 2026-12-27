@@ -1209,7 +1209,7 @@ def pull_of(
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|pull=<당기기를 배운 npz>][|way=<`pull_ways`의 법>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|prior][|from=<층>][|level][|program][|pull=<당기기를 배운 npz>][|way=<`pull_ways`의 법>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
     단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
     level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
     (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|<당기는 법> (톡 없이 같은 차례로 규칙이
@@ -1228,7 +1228,7 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
             elif kind == "parts":
                 _CHOOSERS[spec] = Parts(path, rest[0])
             elif kind == "tap":
-                words = ("again", "turns", "pair", "middle", "level", "program")
+                words = ("again", "turns", "pair", "middle", "prior", "level", "program")
                 eps = next((float(r[4:]) for r in rest if r.startswith("eps=")), 0.0)
                 phases = next(
                     (r for r in rest if r not in words and not r.isdigit() and "=" not in r), ""
@@ -1254,7 +1254,8 @@ def tapped(reads: Any) -> bool:
 
 
 RUN_LAYERS = (4, 12)
-"""실물 판 프로그램이 손대는 층 (12-27 리허설 e1의 후보. 3층은 팔이 닿지 않는다)"""
+"""실물 판 프로그램이 손대는 층 (12-27 리허설 e1의 후보. 3층은 팔이 닿지 않는다). 아래 끝은 돌림판이 놓인 자리에 달렸다: 갈래 007의
+`table_poses.json`에서 미는 자세가 있는 층이 축 (200, 192)에서는 3층, (168, 192)에서는 5층, (146, 187)에서는 6층부터다 (`from=6`)"""
 PRESSED = 4
 """실물 판 프로그램이 먼저 치는 층: 위에 이만큼 넘게 얹힌 층 (갈래 007 `push_tower.py`의 같은 이름)"""
 PER_TOOL = 2
@@ -1271,8 +1272,10 @@ def run_order(spots: Collection[Slot]) -> list[Slot]:
 
 
 def reach_of(who: str) -> tuple[int, int]:
-    """고르는 쪽의 이름마다 손댈 층 (아래, 위)."""
-    return RUN_LAYERS if "middle" in who.split("|") else LAYERS
+    """고르는 쪽의 이름마다 손댈 층 (아래, 위). `from=<층>`을 적으면 그 층부터다."""
+    words = who.split("|")
+    low, high = RUN_LAYERS if "middle" in words else LAYERS
+    return next((int(w[5:]) for w in words if w.startswith("from=")), low), high
 
 
 def untapped(
@@ -1294,7 +1297,8 @@ class Taps:
     채우고, `PER_TOOL`개가 나오거나 쳐 본 것이 떨어질 때까지 그 안에서 값이 높은 차례로 민다. pair를 더 적으면 시도마다 바로 빼지 않고
     `PER_TOOL`개를 밀어 놓은 뒤에 차례로 뺀다 (도구를 한 번 끼워 둘을 미는 판: 갈래 007의 --per-tool 2). middle을 더 적으면 칠 블록을 아무거나
     뽑지 않고 실물 판 프로그램의 차례로 친다 (`push_tower.py`의 candidates와 tap_some): 가운데 블록부터, 위에 `PRESSED`층 넘게 얹힌 층의
-    위층부터. 그만큼 쳤어도 밀 만한 것이 하나도 없으면 더 친다."""
+    위층부터. 그만큼 쳤어도 밀 만한 것이 하나도 없으면 더 친다. 거기에 prior를 더 적으면 그 차례 대신 배운 차례로 친다: 아무것도 안 건드린
+    블록에 값 망이 매기는 값(층과 자리만 안다)이 높은 것부터."""
 
     def __init__(self, spec: str, seed: int = 0) -> None:
         _, path, *rest = spec.split("|")
@@ -1317,6 +1321,8 @@ class Taps:
         """PER_TOOL개를 밀어 놓은 뒤에 뺀다"""
         self.middle = "middle" in rest
         """실물 판 프로그램의 차례로 친다"""
+        self.prior = "prior" in rest
+        """middle일 때, 배운 차례로 친다"""
 
     def ended(self, result: str) -> None:
         """고른 블록의 시도가 이렇게 끝났다."""
@@ -1332,9 +1338,16 @@ class Taps:
             self.outs = 0
         fresh = [s for s in spots if s not in self.done and s not in self.seen]
         if self.middle:
-            return run_order(fresh)
+            fresh = run_order(fresh)
+            return sorted(fresh, key=self.hope, reverse=True) if self.prior else fresh
         order = self.dice.permutation(len(fresh))[: max(self.most - have, 0)]
         return [fresh[i] for i in sorted(order)]
+
+    def hope(self, slot: Slot) -> float:
+        """아직 안 쳐 본 블록에 값 망이 매기는 값: 탑의 어느 자리인지만 안다."""
+        none = sn.features(np.zeros((1, len(sn.READ))), *slot)
+        q = self.policy.values(none).mean(axis=0)
+        return round(float(max(q[PUSH1], q[PUSH4])), 3)
 
     def full(self, spots: list[Slot]) -> bool:
         """실물 판 프로그램의 차례로 칠 때, 이제 그만 쳐도 되나: 쳐 보고 손대지 않은 것이 수를 채웠고 그 가운데 밀 만한 것이 있다."""
