@@ -2,8 +2,10 @@
 
 import json
 import sys
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -113,8 +115,12 @@ def bitten(record: pw.Record, high_mm: float) -> ex.Attempt:
     return at
 
 
-def test_the_run_program_lowers_a_lifted_block_before_it_pulls(record: pw.Record) -> None:
-    """실물 판 프로그램(갈래 007의 `tower_grip.pull_out`)은 물 때 블록이 0.4 mm 넘게 떴으면 당기기 전에 내려놓는다. 안 떴으면 그대로 당긴다."""
+def test_the_run_program_lowers_a_lifted_block_before_it_pulls(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실물 판 프로그램(갈래 007의 `tower_grip.pull_out`)은 물 때 블록이 0.4 mm 넘게 떴으면 당기기 전에 내려놓는다. 안 떴으면 그대로 당긴다.
+    둘레는 안 따라온다고 읽혔을 때다."""
+    monkeypatch.setattr(ex.Around, "said", lambda *_: "")
     dice = np.random.default_rng(0)
     high = bitten(record, 1.5)
     lift = ex.lift_mm(high.reads)
@@ -131,7 +137,7 @@ def test_the_run_program_puts_the_block_back_when_the_tower_follows(
     record: pw.Record, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """위층이 따라오면 도로 넣고 낮춰 다시 당긴다. 세 번 그래도 따라오면 놓는다."""
-    monkeypatch.setattr(ex.Program, "follows", lambda *_: True)
+    monkeypatch.setattr(ex.Around, "said", lambda *_: "all")
     at, way, dice = bitten(record, 0.0), pw.WAYS["program"](), np.random.default_rng(0)
     lows = []
     for _ in range(3):
@@ -141,6 +147,132 @@ def test_the_run_program_puts_the_block_back_when_the_tower_follows(
     assert lows[0] <= -0.5 and lows == sorted(lows, reverse=True)
     way(at, dice)
     assert at.done and at.result == "let-go"
+
+
+def test_the_run_program_pulls_on_when_one_block_still_rides(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """위층의 블록 하나만 따라오면 똑같이 세 번 낮춰 다시 당기고, 그래도 따라오면 놓지 않고 그냥 뺀다. 그 뒤로는 더 보지 않는다
+    (갈래 007 `tower_grip.pull_out`의 enough)."""
+    said = iter(["one", "one", "one", "one"])
+    monkeypatch.setattr(ex.Around, "said", lambda *_: next(said, "all"))
+    at, way, dice = bitten(record, 0.0), pw.WAYS["program"](), np.random.default_rng(0)
+    for _ in range(3):
+        way(at, dice)
+        assert not at.done and at.sent == 0.0
+    low = at.nudge
+    while not at.done:
+        way(at, dice)
+    assert at.result != "let-go" and at.nudge == low
+
+
+def test_a_hand_that_quits_lets_go_when_one_block_still_rides(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """견줄 후보: 세 번 낮춰도 한 블록이 따라오면 그냥 빼지 않고 놓는다."""
+    monkeypatch.setattr(ex.Around, "said", lambda *_: "one")
+    at, way, dice = bitten(record, 0.0), pw.WAYS["program-quit"](), np.random.default_rng(0)
+    for _ in range(3):
+        way(at, dice)
+        assert not at.done
+    way(at, dice)
+    assert at.done and at.result == "let-go"
+
+
+def test_a_shaking_hand_shakes_only_after_something_followed(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """견줄 후보: 둘레가 따라온 뒤부터는 옆으로 흔들며 당긴다."""
+    said = iter(["", "one"])
+    monkeypatch.setattr(ex.Around, "said", lambda *_: next(said, ""))
+    at, way, dice = bitten(record, 0.0), pw.WAYS["program-shake"](), np.random.default_rng(0)
+    sides: list[float] = []
+    plain = at.w.move_base
+
+    def watched(to: np.ndarray, speed: float) -> None:
+        sides.append(float((np.asarray(to) - at.grip_at) @ at.grip_side) * 1e3)
+        plain(to, speed)
+
+    at.w.move_base = watched  # type: ignore[method-assign]
+    way(at, dice)
+    assert at.sent == 3.0 and np.ptp(sides) < 1.0
+    way(at, dice)  # 따라왔다: 도로 넣고 낮춘다
+    sides.clear()
+    way(at, dice)
+    assert at.sent > 0.0 and np.ptp(sides) > 3.0
+
+
+def two_frames(shift: dict[tuple[int, int], float]) -> SimpleNamespace:
+    """5층에서 +x로 당기는 시도의 앞뒤 두 걸음. shift의 블록만 그만큼(mm) 당기는 쪽으로 갔다. 손은 -y 쪽에서 들어온다."""
+    first = np.zeros((len(ex.ORDER), 7), np.float32)
+    start = {}
+    for i, (layer, place) in enumerate(ex.ORDER):
+        along = 0.0 if layer % 2 else place * 0.025  # 홀수 층은 당기는 쪽으로 놓였다
+        first[i, :3] = (along, place * 0.025 if layer % 2 else 0.0, (layer - 0.5) * tw.THICK)
+        first[i, 3] = 1.0
+        start[(layer, place)] = np.eye(4)
+        start[(layer, place)][:3, 3] = first[i, :3]
+    second = first.copy()
+    for slot, mm in shift.items():
+        second[ex.ORDER.index(slot), 0] += mm * 1e-3
+    return SimpleNamespace(
+        layer=5,
+        slot=(5, 0),
+        out=np.array([1.0, 0.0, 0.0]),
+        approach=np.array([0.0, 1.0, 0.0]),
+        start=start,
+        poses=[first, second],
+    )
+
+
+def told(shift: dict[tuple[int, int], float], run: float = 4.0, times: int = 200) -> Counter[str]:
+    """같은 걸음을 여러 번 읽었을 때 나오는 말의 수."""
+    at, out = two_frames(shift), Counter[str]()
+    for i in range(times):
+        around = ex.Around(np.random.default_rng(i))
+        around.said(at, run)  # type: ignore[arg-type]
+        out[around.said(at, run)] += 1  # type: ignore[arg-type]
+    return out
+
+
+def test_eyes_tell_one_rider_from_the_whole_tower() -> None:
+    """실물 당기기 넷에서 본 대로 읽는다: 나가는 쪽 위 블록은 거의 늘, 반대쪽 끝은 한 번도 안 읽혔다. 한 블록만 얹혀 오면 따라온다고 하고, 위층이
+    다 오면 "all"이다. 아무것도 안 따라오면 잠잠하다."""
+    still = told({})
+    assert still[""] >= 190
+    rider = told({(6, 1): 4.0})  # 위층이 둘만 읽히면 가운데 값이 반이라 "all"이라고도 한다
+    assert rider["one"] + rider["all"] >= 150 and rider["one"] >= 40
+    far = told({(6, -1): 4.0})  # 카메라가 못 보는 자리
+    assert far[""] >= 190
+    every = told({(n, i): 4.0 for n in range(6, 14) for i in (-1, 0, 1)})
+    assert every["all"] >= 190
+
+
+def test_eyes_do_not_read_a_long_step() -> None:
+    """끝면의 홈 무늬가 되풀이되어 6.5 mm보다 긴 걸음은 읽지 못한다."""
+    around = ex.Around(np.random.default_rng(0))
+    assert around.said(two_frames({(6, 1): 9.0}), 9.0) == ""  # type: ignore[arg-type]
+
+
+def test_a_pulled_block_goes_well_clear_before_it_goes_up(record: pw.Record) -> None:
+    """12-27 실물 판에서 팔은 다 뺀 블록을 든 채 탑에서 60 mm 더 물러난 뒤에 올랐다: 뒤끝이 탑 면에서 70 mm 떨어진 데다. 그보다 가까이서 들면
+    위층에서 나와 있는 블록을 블록의 뒤끝이 들어 올린다 (12-27까지의 트윈은 16 mm에서 들어 탑을 무너뜨렸다)."""
+    at = bitten(record, 0.0)
+    moves: list[np.ndarray] = []
+    plain = at.w.move_base
+
+    def watched(to: np.ndarray, speed: float) -> None:
+        moves.append(np.asarray(to) - at.w.where)
+        plain(to, speed)
+
+    at.w.move_base = watched  # type: ignore[method-assign]
+    way, dice = pw.WAYS["program"](), np.random.default_rng(0)
+    while not at.done:
+        way(at, dice)
+    assert at.result == "out"
+    out, up = moves[-2] * 1e3, moves[-1] * 1e3
+    assert float(out @ at.out) + ex.FREE_MM - tw.LENGTH * 1e3 >= 70.0 and abs(out[2]) < 1e-6
+    assert up[2] >= 30.0
 
 
 def test_a_soft_hand_gives_only_up_and_down(record: pw.Record) -> None:

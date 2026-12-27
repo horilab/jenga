@@ -79,7 +79,10 @@ NUDGE_MOST_MM = 2.0
 """당기며 낮추거나 높인 양의 합은 이 안에 둔다: 12-23 실물에서 손이 뜬 양이 0.3 ~ 2.6 mm였다"""
 FREE_MM = 70.0
 """블록이 처음 자리에서 이만큼 나가면 다 나온 것이다 (길이 75 mm). 거기서 든 채 더 빼고 들어 올린다"""
-AWAY_MM = (20.0, 30.0)
+AWAY_MM = (75.0, 30.0)
+"""다 뺀 블록을 든 채 더 물러나는 양과 그 뒤에 오르는 양. 12-27 실물 판의 팔은 블록 뒤끝이 탑 면에서 10 mm 나온 데서 60 mm를 더 곧게 물러난
+뒤에 올랐다 (돌림판을 돌리려고 비킨 것이다). 12-27까지는 20 mm였다: 위층에서 나와 있는 블록을 뒤끝이 들어 올려 탑이 무너졌고, 실물에는 없는
+일이었다"""
 AWAY_SPEED = 0.02
 BITE_MM, PAST_MM, TOWARD_DEG, OPEN_MM = 9.5, 3.0, 10.0, 30.0
 """손이 무는 자리 (chain.py와 같다: 12-23 실물 손끝 자세)"""
@@ -883,15 +886,86 @@ DID = -1
 """고르는 쪽이 손짓을 고르지 않고 스스로 움직였다 (`Program`)"""
 
 
+ONE_MM = 2.0
+"""위층에서 한 블록만 따라온 합이 이만큼이면 낮춰서 다시 당긴다"""
+SEEN = {(1, "out"): 0.83, (1, "mid"): 0.67, (-1, "out"): 0.83, (-1, "mid"): 0.75}
+"""당기며 선 걸음에서 바로 위아래층의 끝면이 읽히는 몫 (점수 0.9 넘게). 실물 당기기 넷(12-23의 셋, 12-27의 하나)의 걸음 12개에서 셌다. 나가는
+쪽 블록은 손 바로 앞이라 거의 늘 보이고, 반대쪽 끝은 한 번도 안 읽혔다"""
+SEEN_NEXT = {2: 0.6, -2: 0.55}
+"""두 층 떨어진 층은 카메라 쪽 블록의 긴 옆면 하나가 보인다"""
+ARM_SHORT_MM, FACE_MM = (0.4, 0.6), 0.25
+"""읽기의 틀림: 팔이 셈한 만큼 가지 않아 모든 면이 같이 간 것처럼 보이는 양(평균, 흩어짐)과, 면마다의 흩어짐"""
+
+
+class Around:
+    """당기며 선 걸음마다 앞 걸음과 견줘 둘레 블록이 따라온 양을 읽는다 (갈래 007 `tower_grip`의 `Around.step`과 `Following`)."""
+
+    def __init__(self, rng: np.random.Generator) -> None:
+        self.rng = rng
+        self.all, self.one = 0.0, 0.0
+        """위층이, 그리고 위층에서 가장 많이 온 블록이 아래층보다 더 따라온 합 [mm]"""
+
+    def faces(self, at: Attempt) -> tuple[list[float], list[float]]:
+        """이번 걸음에 읽힌 (위 두 층, 아래 두 층)의 면마다 당기는 쪽으로 따라온 양."""
+        a, b = at.poses[-2], at.poses[-1]
+        middle = np.mean([T[:3, 3] for T in at.start.values()], axis=0)
+        short = float(self.rng.normal(*ARM_SHORT_MM))
+        near: dict[int, tuple[float, float]] = {}
+        got: tuple[list[float], list[float]] = ([], [])
+
+        def read(dn: int, went: float, share: float) -> None:
+            luck, off = float(self.rng.random()), float(self.rng.normal(0.0, FACE_MM))
+            if luck < share:
+                got[0 if dn > 0 else 1].append(went + short + off)
+
+        for i, slot in enumerate(ORDER):
+            dn = slot[0] - at.layer
+            if dn == 0 or abs(dn) > 2 or slot not in at.start or not a[i, 3:].any():
+                continue
+            went = float((b[i, :3] - a[i, :3]) @ at.out) * 1e3
+            if abs(dn) == 2:
+                far = float((a[i, :3] - middle) @ at.approach)
+                if dn not in near or far < near[dn][0]:
+                    near[dn] = (far, went)
+                continue
+            along = float((at.start[slot][:3, 3] - middle) @ at.out) * 1e3
+            side = "out" if along > 12.5 else "mid" if along > -12.5 else ""
+            if side:
+                read(dn, went, SEEN[dn, side])
+        for dn, (_, went) in near.items():
+            read(dn, went, SEEN_NEXT[dn])
+        return got
+
+    def said(self, at: Attempt, run: float) -> str:
+        """이번 걸음까지 보고: "all"(위층이 끌려온다), "one"(한 블록만), "". 긴 걸음은 읽히지 않는다."""
+        if run > CLEAR_RUN_MM:
+            return ""
+        upper, lower = self.faces(at)
+        if not upper:
+            return ""
+        base = float(np.median(lower)) if lower else 0.0
+        lead, most = float(np.median(upper)) - base, max(upper) - base
+        self.all += lead
+        self.one += most
+        if lead >= FOLLOW_SHARE * run and self.all >= FOLLOW_MM:
+            return "all"
+        if run >= WITH_RUN_MM and lead + base >= WITH_SHARE * run:
+            return "all"
+        return "one" if most >= FOLLOW_SHARE * run and self.one >= ONE_MM else ""
+
+
 class Program:
-    """갈래 007의 실물 판 프로그램이 당기는 법 (`tower_grip.pull_out`)을 시도 하나 동안. 블록이 떠 있으면 손을 낮추고, 서서 볼 때마다 위층이
-    아래층보다 얼마나 따라왔는지 봐서, 따라오면 도로 넣고 낮춰 다시 당긴다 (세 번까지). 그래도 따라오면 놓는다. 물기 전에 옆면을 읽어 손을
-    맞추는 것은 여기에 없다: 기록의 손 높이가 맞춘 뒤에 남은 어긋남이다."""
+    """갈래 007의 실물 판 프로그램이 당기는 법 (`tower_grip.pull_out`)을 시도 하나 동안. 블록이 떠 있으면 손을 낮추고, 서서 볼 때마다 둘레
+    블록이 얼마나 따라왔는지 봐서(`Around`), 따라오면 도로 넣고 낮춰 다시 당긴다 (세 번까지). 그래도 위층이 다 따라오면 놓고, 한 블록만 따라오면
+    그냥 뺀다. 물기 전에 옆면을 읽어 손을 맞추는 것은 여기에 없다: 기록의 손 높이가 맞춘 뒤에 남은 어긋남이다."""
 
     def __init__(self) -> None:
-        self.tries, self.low, self.along = 0, 0.0, 0.0
+        self.tries, self.low = 0, 0.0
         self.total = 0.0
         """처음 문 자리에서 다 나올 때까지 당길 길이 [mm]"""
+        self.around: Around | None = None
+        self.enough = False
+        """세 번 낮춰도 한 블록이 따라왔다: 더 보지 않고 뺀다"""
 
     def lower(self, at: Attempt, mm: float) -> None:
         before, self.low = self.low, min(self.low + mm, DEEPEST_MM)
@@ -910,20 +984,10 @@ class Program:
             return LAST_STOP_MM
         return left if left <= HALF_WAY_MM / 2 else left / 2
 
-    def follows(self, at: Attempt, run: float) -> bool:
-        """이번 걸음에 위층이 끌려왔나 (`Following.add`의 "all"). 긴 걸음은 읽히지 않는다."""
-        if run > CLEAR_RUN_MM:
-            return False
-        a, r = np.nan_to_num(np.asarray(at.reads[-2:]), nan=0.0), sn.READ.index
-        upper, lower = (float(a[1, r(c)] - a[0, r(c)]) for c in ("above", "below"))
-        self.along += upper - lower
-        if upper - lower >= FOLLOW_SHARE * run and self.along >= FOLLOW_MM:
-            return True
-        return run >= WITH_RUN_MM and upper >= WITH_SHARE * run
-
     def __call__(self, at: Attempt, dice: np.random.Generator) -> None:
-        if not self.total:
+        if self.around is None:
             self.total = max(FREE_MM - at.value("block") + 1.0, PULL_MM)
+            self.around = Around(at.rng.spawn(1)[0])
         at.k += 1
         lift = lift_mm(at.reads)
         if lift > RISE_MM:
@@ -934,10 +998,12 @@ class Program:
         run = run if run > 0.5 else PULL_MM  # 셈한 만큼 당겼는데 덜 나왔다
         at._pull(run, 0.0)
         at.after(PULL if run <= CLEAR_RUN_MM else PULL_FAR)
-        if at.done or not self.follows(at, run):
+        if at.done or self.enough or not (what := self.around.said(at, run)):
             return
         if self.tries == RETRIES:
-            at.step(RELEASE)
+            if what == "all":
+                at.step(RELEASE)
+            self.enough = True
             return
         self.tries += 1
         if at.sent <= BACK_FROM_MM:
@@ -945,7 +1011,7 @@ class Program:
         self.lower(at, max(DOWN_MM, min(lift_mm(at.reads), 1.5) + LOW_MM))
         at._pull(0.0, 0.0)
         at.after(PULL_DOWN)
-        self.along = 0.0
+        self.around.all, self.around.one = 0.0, 0.0
 
 
 class Learned:

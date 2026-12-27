@@ -330,11 +330,45 @@ def softly(way: Way, share: float) -> Way:
     return soft
 
 
+class Quit(ex.Program):
+    """세 번 낮춰도 위층의 한 블록이 따라오면 놓는다 (실물 판 프로그램은 그냥 뺀다)."""
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        super().__call__(at, dice)
+        if self.enough and not at.done:
+            at.step(ex.RELEASE)
+
+
+class Shake(ex.Program):
+    """둘레가 따라온 뒤부터는 옆으로 2 mm씩 흔들며 당긴다: 옆으로 미끄러지는 동안은 당기는 쪽의 마찰이 줄어, 얹힌 블록이 남을 수 있다."""
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        if not self.tries:
+            super().__call__(at, dice)
+            return
+        plain = at._pull
+
+        def shaken(mm: float, dz: float) -> None:
+            if mm <= 0.0:
+                plain(mm, dz)
+                return
+            at.nudge += dz
+            pull_by(at, mm, 2.0)
+
+        at._pull = shaken  # type: ignore[method-assign]
+        try:
+            super().__call__(at, dice)
+        finally:
+            del at._pull
+
+
 WAYS: dict[str, Callable[[], Way]] = {
     "rule": lambda: rule,
     "always": lambda: always,
     "level": lambda: level,
     "program": lambda: ex.Program(),
+    "program-quit": lambda: Quit(),
+    "program-shake": lambda: Shake(),
     "swing1": lambda: swing(1.0),
     "swing2": lambda: swing(2.0),
     "regrip": lambda: regrip,
