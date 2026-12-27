@@ -43,6 +43,7 @@ import relive as rl
 import senses as sn
 import tower_world as tw
 from numpy.typing import NDArray
+from pull_cells import Following
 from tower_world import F, Slot
 
 HERE = Path(__file__).parent
@@ -944,14 +945,11 @@ class Level(Rule):
 RISE_MM, LOW_MM, DOWN_MM, DEEPEST_MM = 0.4, 0.2, 0.5, 3.0
 STOPS_MM, LAST_STOP_MM = (3.0, 4.0, 4.0, 4.0), 5.0
 HALF_WAY_MM, BACK_FROM_MM, RETRIES = 25.0, 9.0, 3
-FOLLOW_SHARE, FOLLOW_MM, WITH_SHARE, WITH_RUN_MM = 0.35, 0.8, 0.85, 2.0
 CLEAR_RUN_MM = 6.5
 DID = -1
 """고르는 쪽이 손짓을 고르지 않고 스스로 움직였다 (`Program`)"""
 
 
-ONE_MM = 2.0
-"""위층에서 한 블록만 따라온 합이 이만큼이면 낮춰서 다시 당긴다"""
 SEEN = {"+1 out": 0.97, "+1 mid": 0.88, "-1 out": 0.97, "-1 mid": 0.97}
 """당기며 선 걸음에서 둘레 블록의 면이 읽히는 몫: 바로 위(+1)아래(-1)층의 끝면 가운데 나가는 쪽(out) 블록과 가운데(mid) 블록. 실물 당기기 다섯(12-23의
 셋, 12-27의 둘)의 짧은 걸음 26개를 갈래 007의 눈(`tower_follow`)으로 다시 읽어 셌다: 셋은 26번 모두, 위층의 가운데 블록은 23번 (문 뒤의 첫 장에서
@@ -970,17 +968,12 @@ class Tilt:
         return at.pitch + self.off + float(self.rng.normal(0.0, TILT_READ_DEG[1]))
 
 
-class Around:
-    """당기며 선 걸음마다 앞 걸음과 견줘 둘레 블록이 따라온 양을 읽는다 (갈래 007 `tower_grip`의 `Around.step`과 `Following`)."""
+class Around(Following):
+    """당기며 선 걸음마다 앞 걸음과 견줘 둘레 블록이 따라온 양을 읽는다 (갈래 007 `tower_grip.Around.step`)."""
 
     def __init__(self, rng: np.random.Generator) -> None:
+        super().__init__()
         self.rng = rng
-        self.all, self.one = 0.0, 0.0
-        """위층이, 그리고 위층에서 가장 많이 온 블록이 아래층보다 더 따라온 합 [mm]"""
-
-    def reset(self) -> None:
-        """도로 넣고 다시 당긴다: 따라온 합을 처음부터 센다."""
-        self.all, self.one = 0.0, 0.0
 
     def faces(self, at: Attempt) -> dict[str, float]:
         """이번 걸음에 읽힌 면마다 당기는 쪽으로 따라온 양 [mm] (`SEEN`의 이름)."""
@@ -1007,23 +1000,6 @@ class Around:
             if name in went and luck < share:
                 got[name] = went[name] + short + off
         return got
-
-    def judge(self, got: dict[str, float], run: float) -> str:
-        """읽힌 것으로 보고: "all"(위층이 끌려온다), "one"(한 블록만), ""."""
-        upper = [v for name, v in got.items() if name[0] == "+"]
-        lower = [v for name, v in got.items() if name[0] == "-"]
-        if not upper:
-            return ""
-        base = float(np.median(lower)) if lower else 0.0
-        # 둘만 읽히면 덜 온 쪽이다: 한 블록만 얹혀 온 것은 위층이 끌려온 것이 아니다 (갈래 007 `tower_grip.middle`)
-        lead, most = sorted(upper)[(len(upper) - 1) // 2] - base, max(upper) - base
-        self.all += lead
-        self.one += most
-        if lead >= FOLLOW_SHARE * run and self.all >= FOLLOW_MM:
-            return "all"
-        if run >= WITH_RUN_MM and lead + base >= WITH_SHARE * run:
-            return "all"
-        return "one" if most >= FOLLOW_SHARE * run and self.one >= ONE_MM else ""
 
     def said(self, at: Attempt, run: float) -> str:
         """이번 걸음까지 보고. 긴 걸음은 읽히지 않는다."""

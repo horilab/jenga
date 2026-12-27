@@ -31,14 +31,13 @@ import relive as rl
 import senses as sn
 import tower_world as tw
 from numpy.typing import NDArray
+from pull_cells import UNROLL_FROM_DEG
 from tower_world import F, Slot
 
 SWING_SPEED = 0.02
 FAST_SPEED = 0.04
 REGRIP_MM = 9.0
 """`regrip`: 이만큼 당길 때마다 손을 벌렸다 다시 쥔다"""
-UNROLL_FROM_DEG = 0.2
-"""`Unroll`: 읽은 각이 이보다 작으면 손을 그대로 둔다"""
 
 
 @dataclass

@@ -38,10 +38,13 @@ from pull_cells import (
     LET_GO,
     LOWER,
     REST,
+    RULED,
     SQUARE,
     STRAIGHT,
     Order,
     Pull,
+    chosen,
+    gain_over,
 )
 
 MOST_STOPS = 40
@@ -79,13 +82,15 @@ class Puller:
         self.pull.saw(faces, rise, tilt)
 
     def choose(self) -> int:
-        """선 자리에서 고른 손짓."""
-        x, mask = self.pull.cells(), self.pull.mask()
-        q = self.policy.values(x[None]).mean(axis=0)[0]
-        self.values = [
-            round(float(v), 3) if ok else math.nan for v, ok in zip(q, mask, strict=True)
-        ]
-        return LET_GO if self.pull.stops >= MOST_STOPS else self.policy.pick(x, mask, self.dice)
+        """선 자리에서 고른 손짓. 규칙에서 벗어날 이득을 배운 망이면 값은 그 이득에서 여유를 뺀 것이다 (규칙의 손짓은 0)."""
+        pull = self.pull
+        if self.policy.base:
+            q = gain_over(self.policy, pull, pull.ruled())
+        else:
+            q = self.policy.values(pull.cells()).mean(axis=0)
+        can = pull.mask() & np.isfinite(q)
+        self.values = [round(float(v), 3) if ok else math.nan for v, ok in zip(q, can, strict=True)]
+        return LET_GO if pull.stops >= MOST_STOPS else chosen(self.policy, pull, self.dice)
 
     def next(self) -> tuple[str, Order]:
         act = self.choose()
@@ -100,7 +105,7 @@ def puller(policy: Path | str, ends: bool = False) -> Make:
     net = sn.QPolicy(str(policy))
     with np.load(policy) as z:
         taught = json.loads(str(z["cells"])) if "cells" in z else []
-    if tuple(taught) != CELLS:
+    if tuple(taught) != ((*CELLS, *RULED) if net.base else CELLS):
         raise ValueError(f"지금 칸으로 배운 당기기의 값 망이 아니다: {policy}")
 
     def make(layer: int, side: float, bitten: float, steps: Sequence[Any]) -> Puller:
@@ -155,8 +160,7 @@ def follow(pull: Pull, rows: Sequence[Row]) -> Iterable[tuple[NDArray[np.float32
     for k, (act, r) in enumerate(moves(rows)):
         at = float(r["at"])
         if act in (BACK_LOW, BACK_HIGH, BACK_SQUARE):
-            pull.tries, pull.run = pull.tries + 1, 0.0
-            pull.got, pull.sum = {}, dict.fromkeys(pull.sum, 0.0)
+            pull.put_back()
         elif r["what"] == "step":
             pull.run = at - pull.sent
         pull.sent, pull.nudge, pull.stops = at, -float(r["low"]), k

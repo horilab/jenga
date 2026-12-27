@@ -553,7 +553,7 @@ CLIP = 5.0
 class QPolicy:
     """배운 값 망으로 손짓을 고른다: 고를 수 있는 것 가운데 값이 가장 큰 것. 망 여럿이면 값의 평균에서 흩어짐의 몇 배를 뺀다."""
 
-    def __init__(self, path: str | Path, eps: float = 0.0, doubt: float = 0.0) -> None:
+    def __init__(self, path: str | Path, eps: float = 0.0, doubt: float | None = None) -> None:
         z = np.load(path)
         self.nets = int(z["nets"])
         self.layers = int(z["layers"])
@@ -563,6 +563,11 @@ class QPolicy:
         self.clip = float(z["clip"]) if "clip" in z else np.inf
         self.ends = bool(z["ends"]) if "ends" in z else False
         """위층 칸을 끝면이 보이는 층만의 읽기로 배웠는가 (`Ends`, `extract_fit.py fit --ends`): 쓰는 쪽이 같은 읽기를 넣어야 한다"""
+        self.base = str(z["base"]) if "base" in z else ""
+        """규칙에서 벗어날 이득을 배운 망이면 그 규칙 (`pull_cells.chosen`)"""
+        self.margin = float(z["margin"]) if "margin" in z else 0.0
+        if doubt is None:
+            doubt = float(z["doubt"]) if "doubt" in z else 0.0
         self.eps, self.doubt = eps, doubt
 
     def values(self, x: NDArray[np.float32]) -> F:

@@ -1,5 +1,6 @@
 """당기기의 칸과 손짓 (`pull_cells.py`)의 시험: 물리 없이, 손짓마다 시키는 움직임과 적어 두는 것이 맞는지."""
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ sys.path.insert(0, str(HERE))
 
 import extract as ex  # noqa: E402
 import pull_cells as pc  # noqa: E402
+import senses as sn  # noqa: E402
 
 CELL = pc.CELLS.index
 
@@ -118,3 +120,88 @@ def test_the_rest_goes_in_one_run() -> None:
     assert pull.order(pc.REST) == pc.Order(run=pytest.approx(32.3))  # type: ignore[arg-type]
     assert pull.sent == pytest.approx(pull.total)
     assert pull.order(pc.STRAIGHT).run == 3.0  # 셈한 만큼 당겼는데 덜 나왔다
+
+
+ALL = {"+1 out": 2.9, "+1 mid": 2.8, "-1 out": 0.1, "-1 mid": 0.0}
+"""3 mm를 당겼더니 위층이 다 따라왔다"""
+ONE = {"+1 out": 2.9, "+1 mid": 0.1, "-1 out": 0.1, "-1 mid": 0.0}
+"""한 블록만 따라왔다"""
+
+
+def test_the_rule_is_told_by_what_the_cells_have_seen() -> None:
+    """되돌리기 규칙(`pull_ways.Unroll`)은 물리를 모르고 본 것만으로 고른다: 트윈과 실물 판이 같은 규칙을 쓴다. 각을 한 번 되돌리고, 위층이 따라오면
+    도로 넣고 낮춘 뒤 다시 한 번 되돌리고, 세 번 낮춰도 다 따라오면 놓고 한 블록만 따라오면 그냥 뺀다."""
+    pull = bitten(tilt=-1.2)
+    assert pull.ruled() == pc.SQUARE
+    pull.order(pc.SQUARE)
+    pull.saw(None, 0.0, -0.6)  # 덜 되돌아갔어도 두 번 되돌리지는 않는다
+    assert pull.ruled() == pc.STRAIGHT
+    pull.saw(None, 0.8, -0.6)
+    assert pull.ruled() == pc.LEVEL
+    pull.order(pc.STRAIGHT)
+    pull.saw(ALL, 0.0, 0.0)
+    assert pull.said == "all" and pull.ruled() == pc.BACK_LOW
+    pull.order(pc.BACK_LOW)
+    pull.saw(None, 0.0, -1.0)
+    assert pull.said == "" and pull.ruled() == pc.SQUARE
+    pull.order(pc.STRAIGHT)
+    pull.saw({n: 0.1 for n in ALL}, 0.0, 0.0)
+    assert pull.said == "" and pull.ruled() == pc.STRAIGHT
+    pull.tries = pc.TRIES_MOST
+    for faces, act in ((ALL, pc.LET_GO), (ONE, pc.STRAIGHT)):
+        pull.order(pc.STRAIGHT)
+        pull.saw(faces, 0.0, 0.0)
+        assert pull.said and pull.ruled() == act
+
+
+def test_what_followed_is_forgotten_once_it_is_put_back() -> None:
+    """조금씩 따라온 것은 합쳐서 본다. 도로 넣으면 처음부터 센다."""
+    little = {"+1 out": 1.2, "+1 mid": 0.0, "-1 out": 0.0, "-1 mid": 0.0}
+    pull = bitten()
+    pull.order(pc.STRAIGHT)
+    pull.saw(little, 0.0, 0.0)
+    assert pull.said == ""
+    pull.order(pc.BACK_SQUARE)
+    pull.saw(None, 0.0, 0.0)
+    pull.order(pc.STRAIGHT)
+    pull.saw(little, 0.0, 0.0)
+    assert pull.said == ""
+    pull.order(pc.STRAIGHT)
+    pull.saw(little | {"+1 out": 1.6}, 0.0, 0.0)
+    assert pull.said == "one"
+
+
+def gains(folder: Path, margin: float = 0.15, spread: float = 0.0, **gain: float) -> Path:
+    """늘 같은 이득을 말하는 망 둘 (손짓의 이름 → 이득)."""
+    n = len(pc.CELLS) + len(pc.ACTS)
+    kept: dict[str, object] = {"nets": 2, "layers": 1, "mean": np.zeros(n), "scale": np.ones(n)}
+    for k in range(2):
+        b = np.array([gain.get(str(i), -1.0) for i in range(len(pc.ACTS))])
+        kept |= {f"w{k}_0": np.zeros((len(pc.ACTS), n)), f"b{k}_0": b + (spread if k else -spread)}
+    kept |= {"base": "unroll", "margin": margin, "doubt": 1.0}
+    kept["cells"] = json.dumps([*pc.CELLS, *pc.RULED])
+    np.savez(folder / "q.npz", **kept)  # type: ignore[arg-type]
+    return folder / "q.npz"
+
+
+def test_it_leaves_the_rule_only_for_a_gain_beyond_the_margin(tmp_path: Path) -> None:
+    """규칙에서 벗어날 이득을 배운 망(`pull_fork.py`): 이득이 여유를 넘을 때만, 할 수 있는 손짓으로만 벗어난다. 망들이 갈리면 그만큼 낮춰 본다."""
+    rng = np.random.default_rng(0)
+    low, back = str(pc.LOWER), str(pc.BACK_LOW)
+
+    def act(pull: pc.Pull, **told: float) -> int:
+        return pc.chosen(sn.QPolicy(gains(tmp_path, **told)), pull, rng)
+
+    assert act(bitten(), **{low: 0.2}) == pc.LOWER
+    assert act(bitten(), **{low: 0.1}) == pc.STRAIGHT
+    assert act(bitten(tilt=-1.2), **{low: 0.1}) == pc.SQUARE
+    assert act(bitten(), **{back: 0.9}) == pc.STRAIGHT  # 아직 도로 넣을 것이 없다
+    assert act(bitten(), spread=0.1, **{low: 0.2}) == pc.STRAIGHT
+
+
+def test_the_gain_net_knows_what_the_rule_would_do() -> None:
+    """규칙에 견준 이득이니, 망은 규칙이 고를 손짓도 본다."""
+    x = bitten(tilt=-1.2).cells()
+    seen = pc.with_rule(x, pc.SQUARE)
+    assert seen.shape == (len(pc.CELLS) + len(pc.ACTS),) and (seen[: len(x)] == x).all()
+    assert np.flatnonzero(seen[len(x) :]).tolist() == [pc.SQUARE]

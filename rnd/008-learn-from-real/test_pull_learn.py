@@ -98,37 +98,28 @@ def test_letting_go_is_an_end_too(record: pw.Record) -> None:  # noqa: F811
 
 
 def test_the_rule_is_played_with_the_same_moves(record: pw.Record) -> None:  # noqa: F811
-    """되돌리기 규칙(`pull_ways.Unroll`)을 연습의 손짓으로 둔다: 각을 한 번 되돌리고, 위층이 따라오면 도로 넣고 낮춘 뒤 다시 한 번 되돌리고, 세 번 낮춰도
-    따라오면 놓는다."""
+    """되돌리기 규칙(`Pull.ruled`)을 트윈에서 연습의 손짓으로 둔다: 도로 넣은 것과 되돌린 것이 물리와 칸에 같이 남는다."""
     hand = pl.Hand(held(record, -1.4))
     hand.pull.tilt = -1.2
-    assert hand.by_unroll() == pc.SQUARE
+    assert hand.pull.ruled() == pc.SQUARE
     hand.do(pc.SQUARE)
     hand.pull.tilt = -0.6  # 덜 되돌아갔어도 두 번 되돌리지는 않는다
-    assert hand.by_unroll() != pc.SQUARE
-    hand.pull.rise = 0.0
-    assert hand.by_unroll() == pc.STRAIGHT
-    hand.pull.rise = 0.8
-    assert hand.by_unroll() == pc.LEVEL
+    assert hand.pull.ruled() != pc.SQUARE
     hand.do(pc.STRAIGHT)
-    hand.said = "all"
-    assert hand.by_unroll() == pc.BACK_LOW
+    hand.pull.said = "all"
+    assert hand.pull.ruled() == pc.BACK_LOW
     hand.do(pc.BACK_LOW)
     hand.pull.tilt = -1.0
-    assert hand.said == "" and hand.by_unroll() == pc.SQUARE
-    hand.pull.tries, hand.said = pc.TRIES_MOST, "all"
-    assert hand.by_unroll() == pc.LET_GO
-    hand.said = "one"
-    assert hand.by_unroll() == pc.STRAIGHT
+    assert hand.pull.said == "" and hand.pull.ruled() == pc.SQUARE
 
 
 def test_practice_strays_from_a_good_way_now_and_then() -> None:
     """바탕(규칙이나 배운 망)을 따르다 걸음의 몫(eps)만큼만 다른 손짓을 해 본다. 놓기는 드물게 해 본다."""
     mask = np.ones(len(pc.ACTS), dtype=np.bool_)
     mask[pc.NOSE_UP] = False
-    hand = SimpleNamespace(by_unroll=lambda: pc.STRAIGHT)
+    pull = SimpleNamespace(ruled=lambda: pc.STRAIGHT, mask=lambda: mask)
     rng = np.random.default_rng(0)
-    acts = [pl.choose("unroll", 0.12, hand, None, mask, rng) for _ in range(6000)]  # type: ignore[arg-type]
+    acts = [pl.choose("unroll", 0.12, pull, rng) for _ in range(6000)]  # type: ignore[arg-type]
     count = Counter(acts)
     strayed = 1.0 - count[pc.STRAIGHT] / len(acts)
     assert 0.09 < strayed < 0.13 and count[pc.NOSE_UP] == 0

@@ -6,7 +6,7 @@
     pull = Pull(layer, side, bitten, above, flex)      # 막 물었다
     pull.saw(None, rise, tilt)                         # 오므린 뒤 처음 본 것
     while not done:
-        act = policy.pick(pull.cells(), pull.mask(), rng)
+        act = chosen(policy, pull, rng)                # 규칙은 pull.ruled()
         order = pull.order(act)                        # 이대로 움직이고
         pull.saw(faces, rise, tilt)                    # 다시 본 것을 넣는다
 """
@@ -14,6 +14,7 @@
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -78,6 +79,42 @@ RISE_MOST_MM, LOW_MM = 1.5, 0.2
 """뜬 만큼 맞추는 한 번의 끝과, 낮출 때 더 낮추는 양 (갈래 007과 같다)"""
 NOSE_DEG, SQUARE_MOST_DEG, ROLLED_MOST_DEG = 0.5, 2.0, 4.0
 """손을 돌려 끝을 들거나 숙이는 한 번의 각, 한 번에 되돌리는 각의 끝, 손을 돌린 합의 끝 [°]"""
+RISE_MM, UNROLL_FROM_DEG = 0.4, 0.2
+"""규칙은 뜬 양이 이보다 크면 손을 맞추고, 읽은 각이 이보다 작으면 손을 그대로 둔다"""
+FOLLOW_SHARE, FOLLOW_MM, WITH_SHARE, WITH_RUN_MM = 0.35, 0.8, 0.85, 2.0
+"""위층이 끌려온다고 보는 것 (갈래 007 `tower_grip`의 같은 이름): 아래층보다 걸음의 이 몫 넘게, 합쳐 이만큼 따라왔거나, 2 mm 넘는 걸음의 85 %를
+같이 왔다"""
+ONE_MM = 2.0
+"""위층에서 한 블록만 따라온 합이 이만큼이면 낮춰서 다시 당긴다"""
+
+
+class Following:
+    """선 걸음마다 읽힌 면에서, 둘레 블록이 따라오는지 (갈래 007 `tower_grip.Following`)."""
+
+    def __init__(self) -> None:
+        self.all, self.one = 0.0, 0.0
+        """위층이, 그리고 위층에서 가장 많이 온 블록이 아래층보다 더 따라온 합 [mm]"""
+
+    def reset(self) -> None:
+        """도로 넣고 다시 당긴다: 따라온 합을 처음부터 센다."""
+        self.all, self.one = 0.0, 0.0
+
+    def judge(self, got: Mapping[str, float], run: float) -> str:
+        """읽힌 것으로 보고: "all"(위층이 끌려온다), "one"(한 블록만), ""."""
+        upper = [v for name, v in got.items() if name[0] == "+"]
+        lower = [v for name, v in got.items() if name[0] == "-"]
+        if not upper:
+            return ""
+        base = float(np.median(lower)) if lower else 0.0
+        # 둘만 읽히면 덜 온 쪽이다: 한 블록만 얹혀 온 것은 위층이 끌려온 것이 아니다 (갈래 007 `tower_grip.middle`)
+        lead, most = sorted(upper)[(len(upper) - 1) // 2] - base, max(upper) - base
+        self.all += lead
+        self.one += most
+        if lead >= FOLLOW_SHARE * run and self.all >= FOLLOW_MM:
+            return "all"
+        if run >= WITH_RUN_MM and lead + base >= WITH_SHARE * run:
+            return "all"
+        return "one" if most >= FOLLOW_SHARE * run and self.one >= ONE_MM else ""
 
 
 def next_step(sent: float, total: float) -> float:
@@ -127,6 +164,10 @@ class Pull:
         self.rise, self.tilt = 0.0, 0.0
         self.got: dict[str, float] = {}
         self.sum = dict.fromkeys(FACES, 0.0)
+        self.following, self.said = Following(), ""
+        """둘레가 따라오는지의 판정: 도로 넣을 때까지 남는다"""
+        self.squared = False
+        """물고 나서, 또는 도로 넣고 나서 각을 한 번 되돌렸다"""
 
     def saw(self, faces: Mapping[str, float] | None, rise: float, tilt: float) -> None:
         """선 자리에서 본 것: 면마다 이번 걸음에 따라온 양(안 읽힌 면은 없다. 당기지 않았으면 None), 블록의 나온 끝이 물기 전보다 뜬 양과 들린 각."""
@@ -136,6 +177,14 @@ class Pull:
         self.got = {n: v for n, v in faces.items() if n in self.sum}
         for name, went in self.got.items():
             self.sum[name] += went
+        self.said = self.following.judge(self.got, self.run)
+
+    def put_back(self) -> None:
+        """처음 문 자리로 도로 넣었다: 당긴 길이와 따라온 양을 처음부터 센다."""
+        self.sent, self.run, self.tries = 0.0, 0.0, self.tries + 1
+        self.got, self.sum = {}, dict.fromkeys(FACES, 0.0)
+        self.following.reset()
+        self.said, self.squared = "", False
 
     def cells(self) -> NDArray[np.float32]:
         flex = not math.isnan(self.flex)
@@ -177,6 +226,19 @@ class Pull:
         m[REST] = self.total - self.sent > next_step(self.sent, self.total) + STEP_MM
         return m
 
+    def ruled(self) -> int:
+        """되돌리기 규칙이 고를 손짓 (실물 판 프로그램이 당기는 법, 트윈의 `pull_ways.Unroll`): 당기기 전에 돈 각을 한 번 되돌리고, 위층이 따라오면
+        도로 넣고 낮춘 뒤 다시 한 번 되돌린다. 세 번 그러고도 위층이 다 따라오면 놓고, 한 블록만 따라오면 그냥 뺀다."""
+        m = self.mask()
+        if self.said and self.tries >= TRIES_MOST:
+            return LET_GO if self.said == "all" else STRAIGHT
+        if self.said:
+            return BACK_LOW if m[BACK_LOW] else LOWER if m[LOWER] else STRAIGHT
+        turned = abs(self.tilt) > UNROLL_FROM_DEG
+        if self.sent == 0.0 and not self.squared and turned and m[SQUARE]:
+            return SQUARE
+        return LEVEL if self.rise > RISE_MM else STRAIGHT
+
     def square(self) -> float:
         """읽은 만큼 각을 되돌리려면 손을 돌릴 각 [°]."""
         back = float(np.clip(-self.tilt, -SQUARE_MOST_DEG, SQUARE_MOST_DEG))
@@ -192,15 +254,14 @@ class Pull:
         if act == LET_GO:
             return Order(let_go=True)
         if act == SQUARE:
-            o = Order(roll=self.square())
+            o, self.squared = Order(roll=self.square()), True
         elif act in (BACK_LOW, BACK_HIGH, BACK_SQUARE):
             low = -max(STEP_MM, min(self.rise, RISE_MOST_MM) + LOW_MM)
             if act == BACK_SQUARE:
                 o = Order(back=True, roll=self.square())
             else:
                 o = Order(back=True, lift=self.within(low if act == BACK_LOW else STEP_MM))
-            self.sent, self.run, self.tries = 0.0, 0.0, self.tries + 1
-            self.got, self.sum = {}, dict.fromkeys(FACES, 0.0)
+            self.put_back()
         else:
             dz = {
                 LEVEL: -float(np.clip(self.rise, -RISE_MOST_MM, RISE_MOST_MM)),
@@ -222,3 +283,43 @@ class Pull:
         self.nudge += o.lift + o.climb
         self.rolled += o.roll
         return o
+
+
+RULED: tuple[str, ...] = tuple(f"rule {name}" for name in ACTS)
+"""규칙에서 벗어날 이득을 배운 망이 `CELLS`에 더해 보는 칸: 규칙이 고를 손짓"""
+
+
+class Policy(Protocol):
+    """배운 값 망 (`senses.QPolicy`)."""
+
+    base: str
+    margin: float
+    doubt: float
+
+    def values(self, x: NDArray[np.float32]) -> NDArray[Any]: ...
+
+    def pick(
+        self, x: NDArray[np.float32], mask: NDArray[np.bool_], rng: np.random.Generator
+    ) -> int: ...
+
+
+def with_rule(x: NDArray[np.float32], rule: int) -> NDArray[np.float32]:
+    """규칙이 고를 손짓을 붙인 칸."""
+    told = np.zeros(len(ACTS), np.float32)
+    told[rule] = 1.0
+    return np.concatenate([x, told])
+
+
+def gain_over(policy: Policy, pull: Pull, rule: int) -> NDArray[np.float64]:
+    """손짓마다, 규칙 대신 그 손짓을 할 때의 이득에서 여유를 뺀 것. 규칙의 손짓은 0이고, 망들이 갈리면 그만큼 낮춘다."""
+    q = policy.values(with_rule(pull.cells(), rule))
+    gain = q.mean(axis=0) - policy.doubt * q.std(axis=0) - policy.margin
+    gain[rule] = 0.0
+    return np.where(pull.mask() | (np.arange(len(ACTS)) == rule), gain, -np.inf)
+
+
+def chosen(policy: Policy, pull: Pull, rng: np.random.Generator) -> int:
+    """배운 망이 고르는 손짓. 망이 규칙에서 벗어날 이득을 배운 것이면 (`pull_fork.py`) 이득이 여유를 넘을 때만 규칙을 벗어난다."""
+    if policy.base == "unroll":
+        return int(np.argmax(gain_over(policy, pull, pull.ruled())))
+    return policy.pick(pull.cells(), pull.mask(), rng)
