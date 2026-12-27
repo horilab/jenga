@@ -33,6 +33,7 @@
 import argparse
 import itertools
 import json
+import re
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -179,13 +180,58 @@ def told(policy: sn.QPolicy, part: Sequence[Mapping[str, Any]]) -> list[int]:
     return picks
 
 
-def grasps_of(game: Path) -> list[dict[str, Any]]:
-    """그 판에서 블록을 문 것들 (숫자 기록이 없는 판은 빈 목록: 당기기는 옮기지 않는다)."""
-    return rn.read_pulls(game) or []
+def fell_at(part: Sequence[Mapping[str, Any]], layer: int) -> int | None:
+    """밀다가 탑이 무너진 밀기의 걸음 줄들에서, 무너진 뒤의 첫 줄 번호: 둘 넘게 읽히던 위층의 면이 그때부터 끝까지 하나 넘게 읽히지 않는다.
+    12-27 실물 11층이 그랬다 (3개씩 읽히다 31걸음째부터 0, 0, 0, 1, 1). 무너지지 않은 밀기 20번에는 그런 줄이 없었다. 블록마다의
+    읽기가 없는 앞 판이거나 위층이 끝까지 읽혔으면 None이다."""
+    up = [
+        sum(
+            v is not None and int(k.split("/")[0]) > layer
+            for k, v in (row.get("faces") or {}).items()
+        )
+        for row in part
+    ]
+    last = next((i for i in range(len(up) - 1, -1, -1) if up[i] >= 2), None)
+    return None if last is None or last + 1 >= len(up) else last + 1
+
+
+FLEX_PUSH = re.compile(r"^\d+-(?P<layer>\d+)(?P<index>[+-]\d+)")
+"""다시 읽은 휨에 적힌 밀기 이름: <번호>-<층><자리> (판 프로그램이 걸음 장에 붙이는 꼬리표 `tool/<밀기>/<걸음>`에서 온다)"""
+
+
+def put_flex(rows: Sequence[Mapping[str, Any]], again: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """걸음 줄들의 휨을 판 뒤에 기록 장에서 다시 읽은 것(갈래 007 `flex_again.py`가 쓴 꼴)으로 바꾼 새 줄들.
+
+    밀기는 차례와 층, 자리, 걸음 번호로 맞춘다. 다시 읽은 것에 없는 밀기는 판 중에 읽은 대로 두고, 있는데 안 읽힌 걸음은 모르는
+    것(None)으로 둔다: 한 밀기 안에서 두 읽개의 값을 섞지 않는다. 판에 없는 밀기나 어긋난 차례가 적혀 있으면 멈춘다."""
+    out = [dict(row) for row in rows]
+    first = [i for i, row in enumerate(rows) if row["k"] == 1] + [len(rows)]
+    spans = iter(itertools.pairwise(first))
+    for push in again["pushes"]:
+        name = FLEX_PUSH.match(push["push"])
+        if name is None:
+            raise ValueError(f"다시 읽은 휨의 밀기 이름을 모른다: {push['push']}")
+        key = (int(name["layer"]), int(name["index"]))
+        flex = {int(step["k"]): step["flex_mm"] for step in push["steps"]}
+        for a, b in spans:
+            if (rows[a]["layer"], rows[a]["index"]) == key and set(flex) <= {
+                row["k"] for row in rows[a:b]
+            }:
+                for row in out[a:b]:
+                    row["flex_mm"] = flex.get(row["k"])
+                break
+        else:
+            raise ValueError(
+                f"다시 읽은 휨이 판의 걸음 기록과 안 맞는다: {push['push']} (걸음 {len(flex)}개)에 맞는 밀기가 그 차례에 없다"
+            )
+    return out
 
 
 def tries_of(
-    game: Path, fell: Collection[tuple[int, int]] = (), cut: bool = False
+    game: Path,
+    fell: Collection[tuple[int, int]] = (),
+    cut: bool = False,
+    flex: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """실물 판 하나의 밀기들을 값 망이 배우는 꼴의 시도로 바꾼다 (바꾼 시도들, 뺀 밀기와 그 까닭).
 
@@ -193,7 +239,10 @@ def tries_of(
       위층 값(위층 모두에서 가장 큰 것) 그대로이고, `reads_ends`는 위층을 끝면이 보이는 층만으로 읽은 것이다 (`push_read`의 ends.
       당기기 줄은 저마다 제 밀기 끝의 값에서 이어 간다). 값 망은 배운 눈의 줄을 쓴다 (`extract_fit.py fit --ends`).
     - 손짓: 다음 걸음의 폭이 1 mm 밀기나 4 mm 밀기이고, 마지막은 실물의 판정이다 (끝까지 밀림 → 물기, 끌림 → 그만두기).
+    - flex를 주면 휨은 판 뒤에 기록 장에서 다시 읽은 것을 쓴다 (`put_flex`): 판 중에 휨을 못 읽은 밀기도 무엇을 읽을 수 있었는지로
+      배운다 (12-27 판의 둘째 도구 차례는 한 걸음도 못 읽었다).
     - 끝: 그만두기는 "left". 물기는 그 블록이 빼낸 목록에 있으면 "out", fell(층, 자리)에 적어 주면 "fell", 둘 다 아니면 "let-go"다.
+      끝까지 밀어 놓고 물러 가 보지 못한 블록(빼러 가기 전에 판이 끝났다)은 끝을 모른다 ("cut". 당기기를 숫자로 남기는 판에서만 안다).
       당기다가 탑이 무너진 것은 판 기록에 없어 사람이 적어 준다 (기록의 fell은 탑 위에 놓았다가 떨어진 블록이다).
       물기 뒤(당기기)는 실물에서 판 프로그램이 했다: 물기에서 시도가 끝난 것으로 치고 그 끝만 가져온다.
     - cut이면 물기에서 자른다 ("cut"): 물기 뒤의 끝은 그때의 당기기 프로그램이 낸 것이라, 그 프로그램이 바뀐 뒤에는 밀기 걸음만 쓴다
@@ -201,8 +250,8 @@ def tries_of(
     - 규칙이 위험이나 눈 때문에 끝낸 밀기(탑이 통째로 밀림, 안 닿음, 안 보임)는 고른 것이 아니라서 뺀다.
     - 톡 쳐 본 것("tapped"로 끝난 밀기)은 짧은 시도로 옮긴다: 밀기 걸음들 뒤에 그만두기, 끝은 "left", 누가는 "real-tap"이다.
       그만둔 것은 정책이 고른 것이 아니라 톡의 차례라서 따로 적는다 (`tap`).
-    - 밀다가 탑이 무너진 밀기(fell에 있는데 물기나 그만두기로 끝나지 않았다)는 마지막 밀기 걸음이 끝이다 ("fell"): 마지막 줄은
-      무너진 뒤에 읽은 것이라 버리고, 그 앞 걸음의 밀기가 무너뜨린 손짓이다.
+    - 밀다가 탑이 무너진 밀기(fell에 있는데 물기나 그만두기로 끝나지 않았다)는 무너뜨린 걸음이 끝이다 ("fell"): 무너진 뒤에 읽은 줄들
+      (`fell_at`. 블록마다의 읽기로 가를 수 없으면 마지막 줄)은 버리고, 그 앞 걸음의 밀기가 무너뜨린 손짓이다.
     - 당기기: 판 프로그램이 당기는 걸음을 숫자로 남긴 판(12-25부터, `tool/pulls.jsonl`)은 물기 뒤에 당기기 단계가 붙는다
       (`pull_part`. 옆에서 보는 걸음은 실물 프로그램에 없어 물기에서 바로 당기기로 간다). 그 블록을 마지막으로 문 것만 쓴다.
       끝을 맺는 손짓은 실물의 끝에 맞춘다: 다 빼낸 것과 당기다 탑이 무너진 것은 마지막 당긴 걸음이 끝이고, 풀어 놓은 것은 놓기,
@@ -213,10 +262,12 @@ def tries_of(
         for s in (game / "tool/steps.jsonl").read_text(encoding="utf-8").splitlines()
         if s.strip()
     ]
+    rows = rows if flex is None else put_flex(rows, flex)
     result = json.loads((game / "tool/summary.json").read_text(encoding="utf-8")).get("result", {})
     r = sn.READ.index
     first = [i for i, row in enumerate(rows) if row["k"] == 1] + [len(rows)]
-    grasps = [] if cut else grasps_of(game)
+    written = rn.read_pulls(game)
+    grasps = [] if cut or written is None else written
     tries: list[dict[str, Any]] = []
     skipped: list[str] = []
     for a, b in itertools.pairwise(first):
@@ -241,6 +292,8 @@ def tries_of(
         if verdict not in ("out", "dragged", "tapped") and not toppled:
             skipped.append(f"{game.name} {name}: {verdict}")
             continue
+        if toppled:
+            part = part[: (fell_at(part, layer) or len(part) - 1) + 1]
         reads, seen, actions, masks = [], [], [], []
         for i, row in enumerate(part):
             reads.append(push_read(row))
@@ -257,7 +310,12 @@ def tries_of(
             reads, seen, actions, masks = reads[:-1], seen[:-1], actions[:-1], masks[:-1]
         elif verdict in ("dragged", "tapped"):
             end = "left"
-        elif cut:
+        elif cut or (
+            written is not None
+            and not mine
+            and (layer, index) not in fell
+            and name not in result.get("extracted", [])
+        ):
             end = "cut"
             actions.pop()
             if not actions:
@@ -267,7 +325,7 @@ def tries_of(
             end = "fell"
         else:
             end = "out" if name in result.get("extracted", []) else "let-go"
-        above = part[-1].get("above_mm")
+        above = part[-2 if toppled else -1].get("above_mm")
         over = 0.0 if above is None else max(float(above), 0.0)
         pull: dict[str, Any] | None = None
         held = [g for g in mine if g["gripped"]]
@@ -322,6 +380,14 @@ def tries_of(
     return tries, skipped
 
 
+def flex_again(folder: str | Path, game: str) -> dict[str, Any] | None:
+    """그 판의 휨을 다시 읽어 둔 것 (`<folder>/<판 이름>.json`). 없으면 None이다."""
+    file = Path(folder) / f"{game}.json"
+    if not str(folder) or not file.exists():
+        return None
+    return json.loads(file.read_text(encoding="utf-8"))
+
+
 def tries(o: argparse.Namespace) -> None:
     """판 폴더들의 밀기를 한 파일로: `extract_fit.py fit --real <파일>`이 읽는다."""
     fell: dict[str, set[tuple[int, int]]] = {}
@@ -332,7 +398,8 @@ def tries(o: argparse.Namespace) -> None:
     left_out: list[str] = []
     for folder in o.games:
         mine = {k for g, marks in fell.items() if g in Path(folder).name for k in marks}
-        got, skipped = tries_of(Path(folder), mine, any(c in Path(folder).name for c in o.cut))
+        cut = any(c in Path(folder).name for c in o.cut)
+        got, skipped = tries_of(Path(folder), mine, cut, flex_again(o.flex, Path(folder).name))
         found += got
         left_out += skipped
     ends: dict[str, int] = {}
@@ -721,6 +788,11 @@ def main() -> None:
         action="append",
         default=[],
         help="물기에서 자를 판 (이름에 든 글): 그 판의 당기기 프로그램이 지금 것과 다를 때",
+    )
+    t.add_argument(
+        "--flex",
+        default="",
+        help="판 뒤에 기록 장에서 다시 읽은 휨의 폴더 (갈래 007 flex_again.py의 --out). 있는 판은 그 휨을 쓴다",
     )
     p = sub.add_parser("pulls")
     p.add_argument("policy")

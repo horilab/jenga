@@ -26,8 +26,10 @@ F = NDArray[np.float64]
 ABOVE = sn.READ.index("above")
 LAYER = 7
 PUSHES = 6
-ENDS_CELLS = [11, 12, 13, 14, 33, 34, 35]
-"""값 망의 칸 가운데 위층 읽기에서 나오는 것: 밀기의 넷(지금, 끝 셋, 처음 셋, 기울기)과 당기기의 셋"""
+ENDS_CELLS = [11, 12, 13, 14, 33, 34, 35] + [
+    sn.EYE[sn.EYE_CELLS.index(name)] for name in ("above_unread", "above_slope")
+]
+"""값 망의 칸 가운데 위층 읽기에서 나오는 것: 밀기의 넷(지금, 끝 셋, 처음 셋, 기울기)과 당기기의 셋, 휨 없이 낸 칸의 둘"""
 REST = [i for i in range(sn.SIZE) if i not in ENDS_CELLS]
 
 

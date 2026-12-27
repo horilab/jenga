@@ -77,6 +77,32 @@ def summary(name: str) -> dict[str, Any] | None:
     return json.loads(file.read_text(encoding="utf-8")) if file.exists() else None
 
 
+def judged(name: str) -> list[str]:
+    """값 망 name을 견준 폴더들, 새것이 앞. 폴더의 이름에는 값 망의 이름 앞뒤로 판의 꼴이 붙는다 (`tap6-<값 망>-push-sr`): 이름이 여럿
+    맞으면 가장 긴 것이 그 값 망이다."""
+    names = [f.parent.name for f in B.glob("extract-fit/*/fit.json")]
+    out = []
+    files = B.glob("extract-eval/*/summary.json")
+    for file in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True):
+        folder = file.parent.name
+        of = [n for n in names if f"-{n}-" in f"-{folder}-"]
+        if of and max(of, key=len) == name:
+            out.append(folder)
+    return out
+
+
+def with_rule(name: str) -> tuple[str, str] | None:
+    """값 망 name의 견줌과, 같은 탑을 같은 눈과 미는 길로 규칙이 둔 견줌 (폴더 이름). 휨이 안 읽히게 한 판(`blind-`)은 규칙이 둔 것이
+    없다."""
+    for folder in judged(name):
+        mine = summary(folder) or {}
+        rule = "rule-sr" if "-sr" in folder else "rule-t" if "turns" in mine else "rule"
+        same = (summary(rule) or {}).get("games") == mine["games"]
+        if same and not folder.startswith("blind-"):
+            return folder, rule
+    return None
+
+
 def trainings() -> list[Path]:
     """학습 결과가 든 폴더들: 값 망(fit.json + q.npz), SmolVLA(result.json + loss.jsonl), 밀기 교사(policy.npz + log.jsonl)."""
     out = [f.parent for f in B.rglob("fit.json") if (f.parent / "q.npz").exists()]
@@ -162,7 +188,7 @@ def cycle() -> Found:
         f.parent.name: json.loads(f.read_text(encoding="utf-8"))
         for f in B.glob("extract-fit/*/fit.json")
     }
-    rounds = sorted(name for name in fits if summary(name))
+    rounds = sorted(name for name in fits if judged(name))
     file = B / "real-learned-runs.json"
     real = len(json.loads(file.read_text(encoding="utf-8"))) if file.exists() else 0
     with_real = sorted(n for n, note in fits.items() if note.get("real_tries", 0) > 0)
@@ -350,12 +376,14 @@ def better() -> Found:
     """둘이 다 있어야 됨이다: (1) 트윈의 처음 보는 탑에서 고른 값 망이 규칙보다 더 빼고 더 떨어뜨리지 않는다 (2) 실물에서 배운 값
     망이 둔 판이 규칙 프로그램의 가장 잘한 판보다 더 놓았다. 잣대는 실물 성공률이다 (큰 방향 1): 트윈만으로는 절반이다."""
     name = chosen_fit(B)
-    mine = summary(name) if name else None
-    if not mine:
+    if not judged(name):
         return False, "견준 값 망이 없다"
-    rule = summary("rule-t" if "turns" in mine else "rule")
-    if not rule:
+    both = with_rule(name)
+    if both is None:
         return False, f"{name}을 견줄 규칙의 판이 같은 환경에 없다"
+    mine, rule = (
+        json.loads((B / "extract-eval" / f / "summary.json").read_text("utf-8")) for f in both
+    )
     g, fell = mine["goal_games"], mine["fell_games"]
     runs = real_runs(B, HERE / "real_results.json")
     ours = [r["placed"] for r in runs if r["by"] == "q"]

@@ -104,9 +104,11 @@ def one(job: tuple[Any, ...]) -> dict[str, Any]:
     """시도 하나에서 걸음들을 뽑는다: 읽기를 draws번 새로 뽑아 칸을 만든다.
 
     job은 (참값 줄들, 적어 둔 것, 칸 이름, draws, 씨앗, 점수)이고, 일곱째로 블록마다 간 양(`read_seen`)을 주면 위층을 끝면이 보이는
-    층만으로 읽는다 (`senses.Ends`. 다른 칸의 읽기는 한 숫자도 달라지지 않는다)."""
+    층만으로 읽는다 (`senses.Ends`. 다른 칸의 읽기는 한 숫자도 달라지지 않는다). 여덟째는 휨이 안 읽히는 읽기로 뽑는 몫이다: 그 읽기는
+    시도 내내 휨이 비고, 다른 숫자는 그대로다."""
     rows, meta, cols, draws, seed, reward, *more = job
     gone: F | None = more[0] if more else None
+    share = float(more[1]) if len(more) > 1 else 0.0
     c = cols.index
     steps = len(rows) - 1
     acts = rows[1:, c("action")].astype(np.int64)
@@ -123,7 +125,10 @@ def one(job: tuple[Any, ...]) -> dict[str, Any]:
                 np.random.default_rng([seed, d, 1]), sn.ORDER, ~np.isnan(gone[0]), meta["layer"]
             )
         reads = sn.Senses(
-            np.random.default_rng([seed, d]), eyes=meta.get("read_eyes", "twin"), ends=ends
+            np.random.default_rng([seed, d]),
+            eyes=meta.get("read_eyes", "twin"),
+            ends=ends,
+            blind=bool(np.random.default_rng([seed, d, 2]).random() < share),
         ).read(rows, cols, gone)
         f = np.stack(
             [sn.features(reads[: t + 1], meta["layer"], meta["place"]) for t in range(steps + 1)]
@@ -214,20 +219,22 @@ def dataset(
     times: int = 0,
     eyes: str = "twin",
     ends: bool = False,
+    blind: float = 0.0,
 ) -> dict[str, Any]:
     """eyes가 "real"이면 옆에서 보지 않고 바로 문 시도(실물 판 프로그램의 차례, 적어 둔 것의 `straight`)의 당기기 단계를 실물 판
     프로그램의 눈으로 읽는다 (`senses.Senses`): 실물 당기기 걸음(`real_judge.pull_part`)과 같은 짜임의 칸이 된다. 옆에서 본
     시도는 그대로 읽는다 (그 걸음은 트윈에만 있다).
 
-    ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서."""
+    ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서.
+    blind는 트윈의 읽기 가운데 휨이 안 읽히는 것으로 뽑는 몫이다 (실물 시도는 읽힌 그대로다)."""
     rows, meta, cols = read_parts(folders)
     keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
     if eyes == "real":
         meta = [{**m, "read_eyes": "real"} if m.get("straight") else m for m in meta]
     work: list[tuple[Any, ...]] = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
-    if ends:
-        seen = read_seen(folders)
-        work = [(*job, seen[i]) for job, i in zip(work, keep, strict=True)]
+    if ends or blind > 0.0:
+        seen: list[F] | list[None] = read_seen(folders) if ends else [None] * len(rows)
+        work = [(*job, seen[i], blind) for job, i in zip(work, keep, strict=True)]
     with ProcessPoolExecutor(jobs) as pool:
         got = list(pool.map(one, work, chunksize=64))
     kept = [meta[i] for i in keep]
@@ -520,7 +527,7 @@ def fit(o: argparse.Namespace) -> None:
         import hashlib
 
         digest = hashlib.sha256(digest.encode() + Path(o.real).read_bytes()).hexdigest()
-    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes, o.ends)
+    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes, o.ends, o.blind)
     meta = d["meta"]
     n_try = len(meta)
     ends: dict[str, int] = {}
@@ -622,6 +629,7 @@ def fit(o: argparse.Namespace) -> None:
         "scale": scale,
         "clip": sn.CLIP,
         "ends": bool(o.ends),
+        "blind": float(o.blind),
     }
     for k, given in enumerate(layers):
         for i, (w, b) in enumerate(given):
@@ -659,6 +667,7 @@ def fit(o: argparse.Namespace) -> None:
         "straight_tries": sum(1 for m in meta if m.get("straight")),
         "real_eyes_tries": sum(1 for m in meta if m.get("read_eyes") == "real"),
         "end_eyes": bool(o.ends),
+        "blind_share": float(o.blind),
         "data": o.data,
         "tries": n_try,
         "steps": len(d["a"]) // o.draws,
@@ -803,6 +812,12 @@ def main() -> None:
         "--ends",
         action="store_true",
         help="위층이 간 양을 끝면이 보이는 층만으로 읽은 값으로 배운다 (senses.Ends): 쓰는 쪽도 같은 읽기를 넣는다",
+    )
+    f.add_argument(
+        "--blind",
+        type=float,
+        default=0.0,
+        help="트윈의 읽기 가운데 휨이 끝까지 안 읽히는 것으로 뽑는 몫 (12-23과 12-27 실물 판을 합쳐 밀기와 톡 21번 가운데 7번)",
     )
     r = sub.add_parser("real")
     r.add_argument("policy")

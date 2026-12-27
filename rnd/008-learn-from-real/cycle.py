@@ -32,6 +32,8 @@ import real_judge as rj
 import real_notes as rn
 
 BOOK = "real-runs.json"
+FLEX = "real-flex"
+"""판 뒤에 기록 장에서 다시 읽은 휨을 두는 폴더 (갈래 007 `flex_again.py --out`): 있는 판은 그 휨으로 배운다"""
 
 
 def read_book(folder: Path) -> list[dict[str, Any]]:
@@ -103,9 +105,12 @@ def convert(folder: Path) -> dict[str, Any]:
     pulls: list[dict[str, Any]] = []
     places: list[dict[str, Any]] = []
     unread: list[str] = []
+    again: list[str] = []
     for run in read_book(folder):
         game = Path(run["game"])
-        got, skipped = rj.tries_of(game, {(a, b) for a, b in run["fell"]}, run["cut"])
+        flex = rj.flex_again(folder / FLEX, game.name)
+        again += [game.name] if flex is not None else []
+        got, skipped = rj.tries_of(game, {(a, b) for a, b in run["fell"]}, run["cut"], flex)
         found += got
         left_out += skipped
         notes = rn.read_game(game)
@@ -148,6 +153,7 @@ def convert(folder: Path) -> dict[str, Any]:
         "pull_tries": sum("pull" in t for t in found),
         "places": len(places),
         "unread": unread,
+        "flex_again": again,
     }
 
 

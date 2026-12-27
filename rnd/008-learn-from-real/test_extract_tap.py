@@ -5,8 +5,10 @@
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +38,7 @@ def bare(
     taps = ex.Taps.__new__(ex.Taps)
     taps.seen, taps.done, taps.again = dict(seen), set(done), again
     taps.most, taps.dice = most, np.random.default_rng([seed, 11])
+    taps.turns, taps.outs, taps.pair, taps.stop = False, 0, False, {}
     return taps
 
 
@@ -103,6 +106,97 @@ def test_with_a_cap_only_that_many_untried_blocks_are_kept_tapped() -> None:
     assert len(bare({}, set(), False, most=6).todo(spots[:2])) == 2
 
 
+def test_tool_turns_do_not_fill_up_the_tapped_blocks_until_the_tool_is_given_back() -> None:
+    """12-27까지의 실물 판 프로그램은 도구를 받을 때 한 번만 쳐 보고, 둘이 나오거나 쳐 본 것이 떨어질 때까지 그 안에서 차례대로 밀었다
+    (`tap|<값 망>|6|push|turns`). 밀기 앞마다 채우는 차례가 얼마나 나은지 같은 탑에서 견주려고 그 차례도 둘 수 있어야 한다."""
+    spots: list[ex.Slot] = [(k, 0) for k in range(5, 13)]
+    taps = bare({}, set(), False, most=3, seed=7)
+    taps.turns = True
+    first = taps.todo(spots)
+    assert len(first) == 3
+    for k, slot in enumerate(first):
+        taps.seen[slot] = (0.1 * k, 1.0)
+    # 하나를 밀었어도 쳐 본 것이 남아 있으면 더 치지 않는다
+    assert taps.best(spots) == (first[2], 1.0)
+    taps.ended("left")
+    assert taps.todo(spots) == []
+    # 둘이 나오면 도구를 돌려준다: 다음에 받을 때 모자란 만큼 채운다
+    taps.best(spots)
+    taps.ended("out")
+    assert taps.todo(spots) == []
+    taps.ended("let-go")  # 끝까지 밀려 나왔지만 빼다 놓친 것도 밀기로는 나온 것이다
+    assert len(taps.todo(spots)) == 2
+    # 쳐 본 것이 다 떨어져도 새 도구 차례다
+    empty = bare({(9, 0): (0.4, 1.0)}, {(9, 0)}, False, most=3)
+    empty.turns = True
+    assert len(empty.todo(spots)) == 3
+
+
+def test_a_block_beside_one_that_came_out_waits_its_turn() -> None:
+    """둘을 밀어 놓고 빼는 차례(`pair`, 갈래 007의 --per-tool 2)에서는, 나와 있는 블록의 바로 위아래층을 뒤로 미루고 같은 층은 그 블록이 빠진
+    것으로 보고 고른다. 남은 것이 다 그만두는 쪽이 나으면 더 밀지 않고 뺀다."""
+    seen = {(9, 0): (0.2, 1.0), (8, 0): (0.7, 1.0), (6, 0): (0.4, -1.0), (11, 0): (-0.5, 1.0)}
+    taps = bare(seen, set(), False)
+    taps.stop = {(9, 0): -0.2, (8, 0): -0.2, (6, 0): -0.2, (11, 0): -0.3}
+    spots: list[ex.Slot] = [(9, 0), (8, 0), (6, 0), (11, 0)]
+    out: list[ex.Slot] = [(7, 1)]
+    assert taps.best(spots, out) == ((9, 0), 1.0)
+    # 떨어진 층에 밀 만한 것이 없으면 그만 밀고 뺀다: 손댄 것으로 치지 않아, 빼고 나면 바로 위아래층도 다시 후보다
+    assert taps.best(spots, out) is None and taps.done == {(9, 0)}
+    assert taps.best(spots) == ((8, 0), 1.0)
+
+
+def test_a_layer_with_a_block_out_is_judged_without_it() -> None:
+    poses = {(9, i): np.eye(4) for i in (-1, 0, 1)}
+
+    class Tower:
+        pass
+
+    t: Any = Tower()
+    t.poses = poses
+    assert set(ex.candidates(t)) == {(9, -1), (9, 0), (9, 1)}
+    # 가운데가 나와 있으면 양옆은 남겨야 하고, 옆이 나와 있으면 다른 옆만 뺄 수 있다
+    assert ex.candidates(t, out=[(9, 0)]) == []
+    assert ex.candidates(t, out=[(9, 1)]) == [(9, -1)]
+
+
+def test_a_block_left_out_is_gripped_later_from_where_the_tower_stands_then() -> None:
+    """밀어 놓은 블록은 다른 블록을 민 뒤에 문다: 그동안 딴 시도가 옮겨 놓은 양은 이 블록이 끈 것으로 세지 않는다."""
+    at = object.__new__(ex.Attempt)
+    poses = {(9, 0): np.eye(4), (10, 0): np.eye(4), (6, 0): np.eye(4)}
+
+    class Tower:
+        pass
+
+    class World:
+        def __init__(self, t: Any, **_: Any) -> None:
+            self.poses = {s: T.copy() for s, T in t.poses.items()}
+            self.free = list(self.poses)
+
+        def run(self, seconds: float) -> None:
+            pass
+
+        def snapshot(self) -> dict[ex.Slot, NDArray[np.float64]]:
+            return {s: T.copy() for s, T in self.poses.items()}
+
+    t: Any = Tower()
+    t.poses = poses
+    at.t, at.slot, at.frozen, at.contact_s = t, (9, 0), [(6, 0)], 0.01
+    at.start = {s: T.copy() for s, T in poses.items()}
+    at.w = w = World(t)  # type: ignore[assignment]
+    w.poses[(9, 0)][0, 3] = 0.035  # 밀려 나왔고, 위 블록을 2 mm 끌었다
+    w.poses[(10, 0)][0, 3] = 0.002
+    at.park()
+    assert t.poses[(9, 0)][0, 3] == 0.035 and t.poses[(10, 0)][0, 3] == 0.002
+    t.poses[(10, 0)][0, 3] += 0.005  # 다른 시도가 위 블록을 5 mm 더 옮기고 제 블록을 뺐다
+    del t.poses[(6, 0)]
+    at.resume(World)  # type: ignore[arg-type]
+    assert set(at.start) == set(at.w.free) == {(9, 0), (10, 0)} and at.frozen == []
+    now = at.w.snapshot()
+    assert now[(10, 0)][0, 3] - at.start[(10, 0)][0, 3] == pytest.approx(0.002)
+    assert now[(9, 0)][0, 3] - at.start[(9, 0)][0, 3] == pytest.approx(0.035)
+
+
 def test_a_tap_spec_can_leave_the_other_phases_to_the_rule(tmp_path: Path) -> None:
     """실물 판 프로그램은 밀기만 값 망이 고르고 보기와 당기기는 규칙이 한다: 트윈에서도 그 조합으로 견줄 수 있어야 한다."""
     path = tmp_path / "q.npz"
@@ -121,7 +215,15 @@ def test_a_tap_spec_can_leave_the_other_phases_to_the_rule(tmp_path: Path) -> No
     part = ex.chooser(f"tap|{path}|6|push", rng)
     assert isinstance(part, ex.Parts) and part.mine == {ex.PUSHING}
     taps = ex.Taps(f"tap|{path}|6|push")
-    assert taps.most == 6 and not taps.again
+    assert taps.most == 6 and not taps.again and not taps.turns
+    turns = f"tap|{path}|6|push|turns"
+    assert ex.Taps(turns).turns
+    part = ex.chooser(turns, rng)
+    assert isinstance(part, ex.Parts) and part.mine == {ex.PUSHING}
+    pair = f"tap|{path}|6|push|pair"
+    assert ex.Taps(pair).pair and not taps.pair
+    part = ex.chooser(pair, rng)
+    assert isinstance(part, ex.Parts) and part.mine == {ex.PUSHING}
 
 
 # ---- 옆에서 보지 않고 바로 물기 (실물 판 프로그램의 차례) ----

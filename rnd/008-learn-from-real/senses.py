@@ -220,9 +220,13 @@ class Senses:
         noise: Noise = Noise(),
         eyes: str = "twin",
         ends: Ends | None = None,
+        blind: bool = False,
     ) -> None:
         self.rng, self.noise = rng, noise
         self.eyes = eyes
+        self.blind = blind
+        """도구의 표식이 안 읽히는 시도다: 휨이 끝까지 빈다. 12-27 실물 판에서 두 번째로 문 도구가 그랬다 (12-23과 합쳐 밀기와 톡 21번 가운데 7번).
+        다른 읽기는 한 숫자도 달라지지 않는다"""
         self.ends = ends
         """위층이 간 양을 끝면이 보이는 층만으로 읽는 눈. 없으면 판의 눈이 내던 값(위층 모두에서 가장 큰 것)의 틀림으로 읽는다.
         이 눈으로 읽을 때는 `read`에 블록마다의 간 양을 같이 준다. 제 난수를 따로 가져 다른 읽기의 난수 차례를 건드리지 않는다"""
@@ -314,6 +318,8 @@ class Senses:
         out[:, r("end_up")] = a[:, c("end_up")] + rng.normal(0.0, n.end_up, steps)
         out[:, r("width")] = np.where(pull, a[:, c("width")] + rng.normal(0.0, n.width, steps), 0.0)
         out[:, r("nudge")] = a[:, c("nudge")]
+        if self.blind:
+            out[a[:, c("phase")] == PUSHING, r("flex")] = np.nan
         if self.eyes == "real":
             self._as_real(a, cols, out)
         return out
@@ -364,9 +370,53 @@ def _mid(v: F, default: float = 0.0) -> float:
     return float(np.median(ok)) if len(ok) else default
 
 
-SIZE = 44
+EYE_CELLS = (
+    "flex_unread",
+    "above_unread",
+    "touched",
+    "gone",
+    "above_slope",
+    "beside_slope",
+    "below_slope",
+)
+"""휨 없이 카메라만으로 낸 칸들 (`eye_cells`)"""
+SIZE = 44 + len(EYE_CELLS)
 LOOK = tuple(range(23, 29))
 """칸 가운데 돌림판을 돌려 옆에서 본 것의 자리 (12-24 저녁에 넣었다: 그 전의 망은 이 여섯 칸 없이 38칸을 받는다)"""
+EYE = tuple(range(44, SIZE))
+"""`EYE_CELLS`의 자리 (12-27에 넣었다: 그 전의 망은 이 칸 없이 44칸을 받는다)"""
+SEEN_MM = 1.0
+"""카메라로 본 블록이 이만큼 넘게 간 것이 두 걸음 이어지면(가운데 값) 닿은 것이다. 블록 읽기의 흔들림은 0.3 ~ 0.8 mm다"""
+
+
+def eye_cells(push: F) -> list[float]:
+    """밀기의 읽기들 → 휨을 쓰지 않는 칸들 (`EYE_CELLS`의 차례).
+
+    앞의 칸들은 닿은 자리와 민 양을 휨으로만 안다: 휨이 안 읽히면 끝까지 "아직 안 닿았다"이고 기울기도 모두 0이다. 12-27 실물 판은
+    그래서 위층이 블록과 1:1로 27 mm를 끌려가는데도 계속 밀어 탑을 무너뜨렸다. 여기서는 카메라가 본 블록으로 닿은 걸음을 찾고, 민 양은
+    팔이 그 뒤로 간 양으로 센다 (블록은 나올수록 덜 읽힌다). 휨과 위층을 못 읽은 몫도 따로 둔다: 0과 "못 읽음"은 다르다."""
+    r = READ.index
+    at, block, above = push[:, r("at")], push[:, r("block")], push[:, r("above")]
+    first = -1
+    for i in range(len(push)):
+        two = block[i : i + 2]
+        two = two[~np.isnan(two)]
+        if len(two) and float(np.median(two)) > SEEN_MM and not np.isnan(block[i]):
+            first = i
+            break
+    gone = np.zeros(len(push))
+    if first >= 0:
+        gone[first:] = np.maximum(at[first:] - (at[first] - block[first]), 0.0)
+    near = gone >= gone[-1] - 10.0
+    return [
+        float(np.isnan(push[-4:, r("flex")]).mean()),
+        float(np.isnan(above[-3:]).mean()),
+        1.0 if first >= 0 else 0.0,
+        float(gone[-1]) / 40.0,
+        _slope(gone[near], above[near]),
+        _slope(gone[near], push[near, r("beside")]),
+        _slope(gone[near], push[near, r("below")]),
+    ]
 
 
 def features(reads: F, layer: int, place: int) -> NDArray[np.float32]:
@@ -434,8 +484,9 @@ def features(reads: F, layer: int, place: int) -> NDArray[np.float32]:
         ]
     else:
         out += [0.0] * 6
+    seen = eye_cells(push)
     if not len(pull):
-        return np.asarray(out + [0.0] * (SIZE - len(out)), dtype=np.float32)
+        return np.asarray(out + [0.0] * (SIZE - len(EYE) - len(out)) + seen, dtype=np.float32)
     sent = pull[:, r("sent")]
     close = sent >= sent[-1] - 10.0
     held = last(push, "block")
@@ -462,6 +513,7 @@ def features(reads: F, layer: int, place: int) -> NDArray[np.float32]:
         _slope(sent[close], pull[close, r("end_up")]),
         float(pull[0, r("width")]) - 16.6,
         float(pull[-1, r("nudge")]) / 2.0,
+        *seen,
     ]
     assert len(out) == SIZE, len(out)
     return np.asarray(out, dtype=np.float32)
@@ -511,9 +563,10 @@ class QPolicy:
     def values(self, x: NDArray[np.float32]) -> F:
         """손짓마다의 값 (망, 손짓)."""
         v = np.asarray(x, dtype=np.float64)
-        if v.shape[-1] == SIZE and len(self.mean) == SIZE - len(LOOK):
-            # 돌림판을 넣기 전에 배운 망: 옆에서 본 칸을 모른다. 그 칸을 빼고 넣는다
-            v = np.delete(v, LOOK, axis=-1)
+        if v.shape[-1] == SIZE and len(self.mean) < SIZE:
+            # 앞서 배운 망은 뒤에 넣은 칸을 모른다: 휨 없이 낸 칸(12-27), 그 앞의 망은 옆에서 본 칸(12-24)도. 그 칸을 빼고 넣는다
+            late = EYE if len(self.mean) == SIZE - len(EYE) else (*LOOK, *EYE)
+            v = np.delete(v, late, axis=-1)
         h0 = np.clip((v - self.mean) / self.scale, -self.clip, self.clip)
         out = []
         for w, b in zip(self.w, self.b, strict=True):
