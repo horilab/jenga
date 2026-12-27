@@ -15,20 +15,23 @@
 - 좌표: 도구 끝점의 좌표다. x는 손가락이 벌어지는 쪽(위아래), y는 블록의 길이를 따라 탑 쪽, z는 도구가 나아가는 쪽이다.
 - `read_side`: 장에서 블록 옆면의 위아래 모서리 짝을 찾아 자리와 기울기를 낸다. 두 모서리의 사이가 블록 두께라 거리도 나온다. 그 거리에서 깊이는
   읽히지 않아(92 mm보다 가깝다) 적외선 장만 쓴다. 손가락의 모서리는 까만 것(손가락)이 바깥에 있어 가른다.
-- `shifted`: 앞 장에서 오린 끝면을 뒤 장에서 찾아, 탑이 가만히 있었다면 보였을 자리와 견준다.
+- `shifted`: 앞 장에서 오린 끝면을 뒤 장에서 찾아, 탑이 가만히 있었다면 보였을 자리와 견준다. 오므리는 동안의 움직임을 이렇게 잰다.
+- 당기는 동안은 문 뒤의 첫 장에서 얼마나 벗어나 있는지를 장마다 곧바로 읽는다 (`tower_follow.Follow`): 걸음을 더하면 도로 넣을 때처럼 긴 걸음에서
+  틀린 것이 끝까지 남는다.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Protocol
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+from tower_follow import Follow, Off  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 
 from horilab_msgs import Pose, Steps, ask
 from horilab_robot import (
@@ -69,9 +72,9 @@ NARROW_PX = ((350, 392), (330, 372), (310, 352))
 그림자에 모서리가 묻힌다"""
 SAME_MM = 0.4
 """좁은 띠 둘이 이 안에서 같은 높이를 내야 믿는다: 끌려 나온 위 블록에 가린 실물 장은 띠마다 1.1 mm까지 다르다"""
-LEAST_PX, WIDE_PX = 36, 60
-"""옆 블록까지 앞의 것만큼은 보여야 읽고, 뒤의 것만큼 보여야 기울기와 돈 각까지 믿는다: 실물 장 10장을 좁혀 보니 30 ~ 50줄로는 높이만 0.35 mm 안이고
-돈 각은 15°까지 틀렸다"""
+LEAST_PX, ROLL_PX, WIDE_PX = 36, 46, 60
+"""옆 블록까지 앞의 것만큼은 보여야 읽고, 둘째 것만큼 보여야 기울기를, 셋째 것만큼 보여야 돈 각까지 믿는다: 실물 장 10장을 좁혀 보니 30 ~ 50줄로는 높이만
+0.35 mm 안이고 돈 각은 15°까지 틀렸다. 기울기는 장 27장을 46줄로 좁혀 읽어도 넓게 읽은 것과 0.2° 안이다 (흩어짐 0.05°)"""
 UP_PX = 50
 """믿는 자리에서 위아래로 이만큼 안에서 찾는다 (6.7 mm)"""
 SLOPE = 0.10
@@ -114,6 +117,8 @@ class Side:
     """장에서 두 모서리의 양 끝 (u, v, u, v)"""
     end_mm: float | None = None
     """도구 축 자리에서 길이축을 따라 먼 끝까지 (먼 끝이 보이는 장에서만)"""
+    level_only: bool = False
+    """높이만 읽었다: 기울기도 잰 것이 아니라 믿는 값이다 (`trusted`)"""
 
 
 def steep(image: NDArray[np.uint8]) -> NDArray[np.float32]:
@@ -683,10 +688,12 @@ def supposed(believed: F, opened: bool) -> tuple[float, float, float]:
 
 
 def trusted(side: Side, believed: F, until_px: float, opened: bool) -> Side | None:
-    """읽은 옆면에서 믿을 만한 것만: 좁게 보였으면 높이만 쓴다. believed는 도구에서 본 믿는 블록이다."""
+    """읽은 옆면에서 믿을 만한 것만: 좁게 보였으면 높이와 기울기만, 더 좁으면 높이만 쓴다. believed는 도구에서 본 믿는 블록이다."""
+    _, roll, turn = supposed(believed, opened)
     if until_px - FROM_PX < WIDE_PX:
-        _, roll, turn = supposed(believed, opened)
-        side = replace(side, turn_deg=turn, roll_deg=roll)
+        side = replace(side, turn_deg=turn)
+    if until_px - FROM_PX < ROLL_PX:
+        side = replace(side, roll_deg=roll, level_only=True)
     return side if sure(side, believed) else None
 
 
@@ -780,6 +787,28 @@ FACE_SCORE = 0.9
 """끝면이 이만큼은 맞아야 그 움직임을 쓴다: 12-23 실물 영상에서 가려진 면은 0.8 밑이었다"""
 
 
+FACES: tuple[str, ...] = ("+1 out", "+1 mid", "-1 out", "-1 mid")
+"""따라온 양을 하나하나 남기는 면 (갈래 008 `pull_cells.FACES`와 같은 이름): 바로 위(+1)·아래(-1)층의 끝면 가운데 당기는 쪽(out) 블록과 가운데(mid)
+블록. 두 층 떨어진 층은 실물 장에서 거의 안 읽혔고, 읽힌 것도 대개 가려진 블록의 헛것이었다"""
+HALF_WIDE_MM = 12.5
+
+
+def face_names(at: Mapping[Key, F], layer: int, out: F) -> dict[Key, str]:
+    """둘레 블록마다 `FACES`의 이름 (없는 블록은 남기지 않는 면이다). out은 당기는 쪽 (셀)."""
+    names: dict[Key, str] = {}
+    middle = np.mean([T[:3, 3] for T in at.values()], axis=0) if at else np.zeros(3)
+    for key, T in at.items():
+        n, along = key[0] - layer, float((T[:3, 3] - middle) @ out) / MM
+        if abs(n) == 1 and along > -HALF_WIDE_MM:
+            names[key] = f"{n:+d} {'out' if along > HALF_WIDE_MM else 'mid'}"
+    return names
+
+
+def middle(values: Sequence[float]) -> float | None:
+    """가운데 값. 짝수 개면 가운데 둘 가운데 작은 쪽이다."""
+    return sorted(values)[(len(values) - 1) // 2] if values else None
+
+
 @dataclass(frozen=True)
 class Step:
     """두 장 사이에 일어난 일 [mm]."""
@@ -787,15 +816,17 @@ class Step:
     run: float
     """팔이 당기는 쪽으로 간 길이"""
     upper: float | None
-    """위 두 층이 따라온 길이 (잘 읽힌 끝면들의 가운데 값)"""
+    """위층이 따라온 길이: 잘 읽힌 끝면들의 가운데 값, 둘뿐이면 덜 온 쪽 (한 블록만 얹혀 온 것은 위층이 끌려온 것이 아니다)"""
     lower: float | None
-    """아래 두 층이 따라온 길이: 톱니의 놀음만큼 팔이 덜 갔으면 여기에도 나온다"""
+    """아래층이 따라온 길이: 톱니의 놀음만큼 팔이 덜 갔으면 여기에도 나온다"""
     most: float
     """위층에서 가장 많이 따라온 블록"""
     seen: int
     """잘 읽힌 위층 끝면의 수"""
     raised: float
     """손이 탑에 견주어 올라간 양"""
+    faces: dict[str, float] = field(default_factory=dict)
+    """읽힌 면마다(`FACES`) 당기는 쪽으로 따라온 길이"""
 
     @property
     def lead(self) -> float:
@@ -812,8 +843,57 @@ class Around:
     half: F
     out: F
     """당기는 쪽 (단위, 셀)"""
+    names: dict[Key, str] = field(default_factory=dict)
+    """`FACES`의 이름: 처음 견줄 때 정해 둔다 (움직인 뒤에도 같은 블록이다)"""
+    trail: Follow | None = None
+    """문 뒤의 첫 장부터 바로 위아래층을 따라가는 눈 (`start`)"""
+    offs: dict[Key, Off] = field(default_factory=dict)
+    """블록마다 마지막으로 읽힌, 그 장에서 벗어난 양"""
+    begun_mm: float = 0.0
+    """그 장에서 손의 높이 (셀)"""
+    up_mm: float = 0.0
+    """그 뒤로 손이 탑에 견주어 올라간 양"""
+
+    def start(self, frame: Frame) -> None:
+        """이제부터는 이 장에서 얼마나 벗어나 있는지를 읽는다."""
+        self.trail = Follow(self.at, self.layer, self.half, self.out)
+        self.trail.start(frame)
+        self.offs = {k: Off(0.0, 0.0, 1.0) for k in self.trail.faces}
+        self.begun_mm, self.up_mm = float(frame.tcp[2, 3]) / MM, 0.0
 
     def step(self, before: Frame, after: Frame) -> Step:
+        """앞 장(before)에 선 뒤로 일어난 일."""
+        self.names = self.names or face_names(self.at, self.layer, self.out)
+        if self.trail is not None and self.trail.faces:
+            return self._followed(self.trail, before, after)
+        return self._compared(before, after)
+
+    def _followed(self, trail: Follow, before: Frame, after: Frame) -> Step:
+        """첫 장에서 벗어난 양의 차로 낸다: 앞에서 안 읽힌 블록은 마지막으로 읽힌 때부터의 것이다."""
+        v = (after.tcp[:3, 3] - before.tcp[:3, 3]) / MM
+        now = trail.read(after)
+        went = {k: off.out_mm - self.offs[k].out_mm for k, off in now.items()}
+        for key, mm in went.items():
+            self.at[key][:3, 3] += trail.faces[key].along * mm * MM
+        self.offs |= now
+        lows = [off.up_mm for k, off in now.items() if k[0] < self.layer]
+        was, high = self.up_mm, float(after.tcp[2, 3]) / MM - self.begun_mm
+        # 아래층이 안 읽혔으면 앞에서 읽은 팔의 틀림이 그대로라고 본다
+        self.up_mm = high - float(np.median(lows)) if lows else self.up_mm + float(v[2])
+        above = [mm for k, mm in went.items() if k[0] > self.layer]
+        below = [mm for k, mm in went.items() if k[0] < self.layer]
+        return Step(
+            run=float(v @ self.out),
+            upper=middle(above),
+            lower=float(np.median(below)) if below else None,
+            most=max(above, default=0.0),
+            seen=len(above),
+            raised=self.up_mm - was,
+            faces={self.names[k]: round(mm, 3) for k, mm in went.items() if k in self.names},
+        )
+
+    def _compared(self, before: Frame, after: Frame) -> Step:
+        """두 장을 바로 견준다."""
         v = after.tcp[:3, 3] - before.tcp[:3, 3]
         level = np.array([v[0], v[1], 0.0])
         length = float(np.linalg.norm(level))
@@ -838,11 +918,16 @@ class Around:
         ups = ups or [s.up_mm for k, s in found.items() if k[0] < self.layer]
         return Step(
             run=run,
-            upper=float(np.median(above)) if above else None,
+            upper=middle(above),
             lower=float(np.median(below)) if below else None,
             most=max(above, default=0.0),
             seen=len(above),
             raised=float(v[2]) / MM - (float(np.median(ups)) if ups else 0.0),
+            faces={
+                self.names[k]: round(s.along_mm * way, 3)
+                for k, s in found.items()
+                if k in self.names
+            },
         )
 
 
@@ -895,6 +980,9 @@ DOWN_MM = 0.5
 """위층이 따라오는데 뜬 것이 안 보이면 이만큼 낮춘다"""
 DEEPEST_MM = 3.0
 """오므린 자리에서 낮추는 양의 끝. 너무 누르면 블록의 안쪽 끝이 들려 위층을 민다"""
+SQUARE_FROM_DEG, SQUARE_MOST_DEG = 0.2, 2.0
+"""손가락은 블록을 제 각도로 돌려 문다: 돈 각이 앞의 것을 넘게 읽히면 손을 그만큼 되돌린다, 한 번에 뒤의 것까지. 12-27 실물에서 나온 끝이 1.2° 숙은 채
+당겨 위층이 딸려 왔다 (맞춘 뒤 남은 차 0.7°는 `CLOSE_DEG` 안이라 그대로 물었다). 앞의 것은 옆면을 읽는 흔들림(0.1°)의 두 배"""
 OWN_DEG = (4.0, 35.0)
 """블록이 탑의 축에서 이 사이로 돌아 있으면 블록의 길이 방향으로 당긴다: 그 쪽이 옆 블록과 위층을 가장 덜 쓸고 간다. 12-23 실물 9층은 21° 돌아
 있었는데 탑의 축으로 당겼다"""
@@ -920,6 +1008,17 @@ def next_stop(at: float, total: float, inside: float) -> float:
     return total if left <= HALF_WAY_MM / 2 else at + left / 2
 
 
+def about_z(angle: float) -> F:
+    """도구 축 둘레로 angle [rad] 도는 3 × 3."""
+    c, s = math.cos(angle), math.sin(angle)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def lifting(tcp: F, out: F) -> float:
+    """옆면의 기울기(`Side.roll_deg`)가 커지면 블록의 나온 끝이 들리는가 (1), 숙는가 (-1): 도구 x가 위인가, 도구 y가 나온 쪽인가에 달렸다."""
+    return math.copysign(1.0, float(tcp[2, 0])) * math.copysign(1.0, float(tcp[:3, 1] @ out))
+
+
 @dataclass
 class Grasp:
     """블록 하나를 물어 빼는 동안의 것."""
@@ -939,6 +1038,32 @@ class Grasp:
     following: Following = field(default_factory=Following)
     low: float = 0.0
     """오므린 자리에서 낮춘 양 [mm] (올렸으면 음수)"""
+    held: F | None = None
+    """문 블록 (도구 좌표, m)"""
+    turned: float | None = None
+    """오므리며 블록의 나온 끝이 손 안에서 들린 각 [°] (숙었으면 음수). 잰 적이 없으면 없다"""
+    rolled: float = 0.0
+    """오므린 뒤 손을 돌려 나온 끝을 든 각 [°] (숙였으면 음수)"""
+
+    @property
+    def tilt(self) -> float | None:
+        """문 블록의 나온 끝이 물기 전보다 들린 각 [°]: 손 안에서 돈 것과 손을 돌린 것의 합. 팔이 휘어 돈 만큼은 여기에 없다 (실물 다섯 번에서 0.3°까지)."""
+        return None if self.turned is None else self.turned + self.rolled
+
+    def feel(self, side: Side | None, tcp: F) -> None:
+        """오므린 뒤에 읽은 옆면으로 블록이 손 안에서 돈 각을 고친다. 높이만 읽은 옆면의 기울기는 잰 것이 아니라 쓰지 않는다."""
+        if side is None or self.was is None or side.level_only or self.was.level_only:
+            return
+        self.turned = (side.roll_deg - self.was.roll_deg) * lifting(tcp, self.around.out)
+
+    def side_in(self, frame: Frame) -> Side | None:
+        """문 블록의 옆면을 그 장에서 읽는다 (더 찍지 않는다). 손과 같이 가므로 자리는 손 안의 것이고, 둘레는 따라온 만큼 옮겨 둔 것이다."""
+        if self.held is None:
+            return None
+        layer = self.key[0]
+        others = {k: T for k, T in self.others.items() if k[0] == layer}
+        others |= {k: T for k, T in self.around.at.items() if abs(k[0] - layer) == 1}
+        return frame.side(frame.tcp @ self.held, others, self.half, opened=False)
 
     def read(self, tag: str, opened: bool, out: bool = False) -> Side | None:
         """옆면을 읽는다. 안 읽히면 노출을 바꿔 더 찍는다. out은 블록이 탑에서 다 나와 있어 먼 끝까지 보이는지다."""
@@ -967,6 +1092,7 @@ class Grasp:
         self.rise += step.raised
         if lowered >= DOWN_MM and step.raised > -lowered / 2:
             self.rise = min(self.rise, 0.0)
+        self.feel(self.side_in(after), after.tcp)
         return step
 
     def lower(self, mm: float) -> float:
@@ -1095,6 +1221,49 @@ class Taken(Pull):
     """두고 물러났다: 위층이 끌려왔거나 곁이 두라고 했다. 더 안쪽을 물어도 같다"""
 
 
+class Order(Protocol):
+    """손짓 하나가 시키는 움직임 (갈래 008 `pull_cells.Order`). 적힌 차례로 한다: 도로 넣고, 손을 돌리고, 제자리에서 높이고, 당긴다."""
+
+    @property
+    def let_go(self) -> bool: ...
+    @property
+    def back(self) -> bool: ...
+    @property
+    def roll(self) -> float: ...
+    @property
+    def lift(self) -> float: ...
+    @property
+    def run(self) -> float: ...
+    @property
+    def climb(self) -> float: ...
+    @property
+    def shake(self) -> float: ...
+
+
+class Puller(Protocol):
+    """문 블록 하나를 어떻게 당길지 고르는 쪽 (갈래 008 `real_pull.Puller`: 트윈에서 배운 값 망)."""
+
+    @property
+    def total(self) -> float:
+        """처음 문 자리에서 블록이 탑을 다 빠져나올 때까지 당길 길이 [mm]"""
+        ...
+
+    def saw(self, faces: Mapping[str, float] | None, rise: float, tilt: float) -> None:
+        """선 자리에서 본 것: 면마다 따라온 양 (`FACES`. 당기지 않았으면 None), 블록의 나온 끝이 뜬 양 [mm]과 들린 각 [°]."""
+        ...
+
+    def next(self) -> tuple[str, Order]:
+        """고른 손짓의 이름과 시키는 움직임."""
+        ...
+
+
+def place_of(block: F, others: Mapping[Key, F], approach: F) -> float:
+    """물 블록의 자리: 손 쪽 가장자리 -1, 가운데 0, 먼 가장자리 +1."""
+    middle = np.mean([block[:3, 3], *(T[:3, 3] for T in others.values())], axis=0)
+    off = float((block[:3, 3] - middle) @ approach) / MM
+    return 0.0 if abs(off) < HALF_WIDE_MM else math.copysign(1.0, off)
+
+
 def own_way(block: F, out: F) -> F:
     """당길 쪽 (수평 단위 벡터): block은 문 블록의 자세(셀), out은 탑의 축에서 나온 쪽이다."""
     axis = block[:3, 0] * math.copysign(1.0, float(block[:3, 0] @ out)) * (1.0, 1.0, 0.0)
@@ -1115,10 +1284,11 @@ def pull_out(
     others: Mapping[Key, F],
     inside_mm: float,
     eyes: Eyes,
+    puller: Callable[[Key, float, float], Puller] | None = None,
 ) -> Steps[Taken]:
     """sign 쪽으로 나온 블록(믿는 자세 T_block, 장면의 name)을 보며 물어 뺀다 (`jenga_skills.pull_out`과 같은 길). neighbours는 빼는 동안 쥔
     블록이 닿아도 되는 블록의 장면 이름, others는 믿는 탑의 다른 블록들, inside_mm는 탑 안에 있는 길이다. 위층이 끌려와 도로 놓았으면
-    "stuck"이다."""
+    "stuck"이다. puller는 문 뒤에 어떻게 당길지 고르는 쪽을 만드는 것이다 (블록, 자리, 나와 있던 양 [mm]). 없으면 여기 적힌 규칙대로 당긴다."""
     e = params.extract
     layer, index = key
     out = push_frame(geom, layer, sign, T_block)[:3, 0]
@@ -1133,7 +1303,7 @@ def pull_out(
     where = f"{layer}층 {index:+d}"
     at, tries, enough = 0.0, 0, False
 
-    def tell(what: str, step: Step | None = None, **more: object) -> None:
+    def tell(what: str, step: Step | None = None, **more: Any) -> None:
         """숫자 기록 한 줄: 지금까지 당긴 양, 뜬 양, 낮춘 양과, 장을 견줬으면 그 걸음에 일어난 일 (`Step`. 못 견줬으면 빈 채로)."""
         seen = asdict(Step(0.0, None, None, 0.0, 0, 0.0)) if step is None else asdict(step)
         if step is None:
@@ -1148,6 +1318,8 @@ def pull_out(
                 **seen,
                 "rise": g.rise,
                 "low": g.low,
+                "tilt": g.tilt,
+                "rolled_all": g.rolled,
                 **more,
             }
         )
@@ -1181,7 +1353,8 @@ def pull_out(
 
     before, was = g.last, g.was
     side = g.read(f"{layer:02d}{index:+d}-뒤", opened=False)
-    B = in_hand(side, np.linalg.inv(T) @ T_block, half)
+    g.held = B = in_hand(side, np.linalg.inv(T) @ T_block, half)
+    g.feel(side, T)
     relation = np.linalg.inv(B)
     box = Box(pose=Pose.from_matrix(T @ B), size_mm=[2 * v / MM for v in half])
     yield from ask(Attach(name=name, box=box, mass_g=params.block.mass * 1e3), Done)
@@ -1190,7 +1363,8 @@ def pull_out(
         if side is not None and was is not None:
             up = math.copysign(1.0, float(T[2, 0]))
             g.rise = (side.x_mm - was.x_mm) * up + moved_up
-            eyes.note(f"{where}: 오므리며 블록이 {g.rise:+.1f} mm 떴다")
+            told = "기운 것은 안 읽혔다" if g.tilt is None else f"나온 끝이 {g.tilt:+.1f}° 들렸다"
+            eyes.note(f"{where}: 오므리며 블록이 {g.rise:+.1f} mm 떴고 {told}")
 
     total = e.pull / MM
     way = own_way(T @ B, out) if side is not None else out
@@ -1199,16 +1373,27 @@ def pull_out(
         eyes.note(
             f"{where}: 블록이 {math.degrees(math.acos(float(way @ out))):.0f}° 돌아 있어 그 길이 방향으로 당긴다"
         )
+    if g.last is not None and g.last is not before:
+        g.around.start(g.last)
     turned = math.degrees(math.acos(float(np.clip(way @ out, -1.0, 1.0))))
     tell("grip", width_mm=got.width_mm, inside_mm=inside_mm, total_mm=total, turned_deg=turned)
+    from_end = float(half[0] + (T_block[:3, 3] - T[:3, 3]) @ out) / MM
+    """문 자리에서 블록의 나온 끝까지 [mm]"""
 
-    def go(to_mm: float) -> GuardedLine:
+    def hand(to_mm: float, aside: float = 0.0) -> F:
+        """처음 문 자리에서 to_mm 당기고 aside만큼 옆으로 간 손: 낮추고 돌린 것까지."""
+        turn = np.eye(4)
+        turn[:3, :3] = about_z(-lifting(T, out) * math.radians(g.rolled))
+        v = way * to_mm + np.cross(UP, way) * aside - UP * g.low
+        return moved(T @ turn, v * MM)
+
+    def go(to_mm: float, aside: float = 0.0) -> GuardedLine:
         return GuardedLine(
-            to=Pose.from_matrix(moved(T, way * to_mm * MM - UP * g.low * MM)),
+            to=Pose.from_matrix(hand(to_mm, aside)),
             speed_mm_s=speed,
             load_change_percent=e.guard_load_change_percent,
             allowed=held,
-            exit_to=Pose.from_matrix(moved(T, way * e.pull)),
+            exit_to=Pose.from_matrix(moved(hand(total), UP * g.low * MM)),
         )
 
     def let_go(tcp: Pose, holding: bool) -> Steps[None]:
@@ -1218,6 +1403,88 @@ def pull_out(
         back = Pose.from_matrix(moved(tcp.to_matrix(), -T[:3, 2] * e.approach))
         yield from ask(Line(to=back, speed_mm_s=speed, allowed=fingers, exit_to=back), Moved)
 
+    def reach(to: float, aside: float = 0.0, **more: Any) -> Steps[Taken | None]:
+        """거기까지 간다. 지킴이에 섰거나 블록을 놓쳤으면 풀어 놓고 물러난 답이다."""
+        moved_to = yield from ask(go(to, aside), Guarded)
+        state = yield from ask(ReadState(), RobotState)
+        if not moved_to.tripped and state.holding:
+            return None
+        reached = float((moved_to.tcp.to_matrix()[:3, 3] - T[:3, 3]) @ way) / MM
+        end = "stuck" if state.holding else "missed"
+        tell("end", end=end, tripped=moved_to.tripped, reached=reached, to=to, **more)
+        yield from let_go(moved_to.tcp, state.holding)
+        return Taken(end, relation)
+
+    def leave(**more: Any) -> Steps[Taken]:
+        """그 자리에 풀어 놓고 물러난다."""
+        tell("end", end="left", **more)
+        state = yield from ask(ReadState(), RobotState)
+        assert state.tcp is not None
+        yield from let_go(state.tcp, state.holding)
+        return Taken("stuck", relation, left=True)
+
+    def square() -> Steps[None]:
+        """오므리며 (또 도로 넣으며) 돌아간 블록을 읽은 만큼 되돌린다: 숙은 끝은 위층을 민다."""
+        if g.tilt is None or abs(g.tilt) <= SQUARE_FROM_DEG:
+            return
+        was_at, by = g.tilt, float(np.clip(-g.tilt, -SQUARE_MOST_DEG, SQUARE_MOST_DEG))
+        g.rolled += by
+        yield from ask(go(at), Guarded)
+        tell("square", g.look(f"{layer:02d}{index:+d}-돌림{tries}"), rolled=by)
+        eyes.note(
+            f"{where}: 나온 끝이 {was_at:+.1f}° 들려 있어 손을 {by:+.1f}° 돌렸다: 이제 {g.tilt:+.1f}°"
+        )
+
+    def by_orders(p: Puller) -> Steps[Taken | None]:
+        """고르는 쪽(p)이 시키는 대로, 블록이 탑을 다 빠져나올 때까지. 도중에 끝났으면 그 답이다."""
+        nonlocal at, tries
+
+        def end_up() -> tuple[float, float]:
+            """블록의 나온 끝이 뜬 양 [mm]과 들린 각 [°] (각을 못 읽었으면 손을 돌린 만큼만 안다)."""
+            tilt = g.rolled if g.tilt is None else g.tilt
+            return g.rise + from_end * math.sin(math.radians(tilt)), tilt
+
+        p.saw(None, *end_up())
+        while at < p.total - 0.1:
+            act, o = p.next()
+            if o.let_go:
+                eyes.note(f"{where}: {act}: 풀어 놓고 물러난다")
+                return (yield from leave(act=act))
+            tries += int(o.back)
+            if o.back:
+                at = 0.0
+                if (lost := (yield from reach(at, act=act))) is not None:
+                    return lost
+            for roll, lift in ((o.roll, 0.0), (0.0, o.lift)):
+                g.rolled, g.low = g.rolled + roll, g.low - lift
+                if (roll or lift) and (lost := (yield from reach(at, act=act))) is not None:
+                    return lost
+            asides = (o.shake, -o.shake, 0.0) if o.shake else (0.0,)
+            begun, g.low = at, g.low - o.climb
+            for k, aside in enumerate(asides if o.run else (), start=1):
+                to = begun + o.run * k / len(asides)
+                if (lost := (yield from reach(to, aside, act=act))) is not None:
+                    return lost
+                at = to
+            step = g.look(f"{layer:02d}{index:+d}-{'당김' if o.run else '맞춤'}{at:02.0f}")
+            faces = {} if step is None else step.faces
+            p.saw(faces if o.run else None, *end_up())
+            tell("step" if o.run else "back" if o.back else "square", step, act=act)
+            came = " ".join(f"{k} {v:+.1f}" for k, v in faces.items()) or "없음"
+            rise, tilt = end_up()
+            eyes.note(
+                f"{where}: {act} → {at:.0f} mm (낮춘 양 {g.low:+.1f}, 돌린 각 {g.rolled:+.1f}°): 따라온 면 {came},"
+                f" 나온 끝이 뜬 양 {rise:+.1f} mm, 들린 각 {tilt:+.1f}°"
+            )
+        return (yield from reach(total)) if at < total - 0.1 else None
+
+    if puller is not None:
+        p = puller(key, place_of(T_block, others, T[:3, 2]), b.length / MM - inside_mm)
+        if (lost := (yield from by_orders(p))) is not None:
+            return lost
+        at = total
+    else:
+        yield from square()
     while at < total - 0.1:
         if g.rise > RISE_MM:
             lowered = g.lower(min(g.rise, 1.0) + LOW_MM)
@@ -1229,20 +1496,15 @@ def pull_out(
                 tell("lower", settled, by=lowered, why="rise")
         to = next_stop(at, total, inside_mm)
         try:
-            moved_to = yield from ask(go(to), Guarded)
+            lost = yield from reach(to)
         except Blocked:
             if way is out or at > 0.0:
                 raise
             eyes.note(f"{where}: 블록의 길이 방향으로는 길이 막혀 탑의 축으로 당긴다")
             g.around.out = way = out
             continue
-        state = yield from ask(ReadState(), RobotState)
-        if moved_to.tripped or not state.holding:
-            reached = float((moved_to.tcp.to_matrix()[:3, 3] - T[:3, 3]) @ way) / MM
-            end = "stuck" if state.holding else "missed"
-            tell("end", end=end, tripped=moved_to.tripped, reached=reached, to=to)
-            yield from let_go(moved_to.tcp, state.holding)
-            return Taken(end, relation)
+        if lost is not None:
+            return lost
         at = to
         step = g.look(f"{layer:02d}{index:+d}-당김{at:02.0f}")
         if step is None:
@@ -1260,18 +1522,20 @@ def pull_out(
             continue
         if tries < RETRIES:
             tries += 1
+            risen = g.rise  # 따라온 그때 뜬 양: 도로 넣으면 손도 제 높이로 돌아와 0으로 읽힌다
             if at <= BACK_FROM_MM:
                 yield from ask(go(0.0), Guarded)
                 at = 0.0
                 if (step := g.look(f"{layer:02d}{index:+d}-도로{tries}")) is not None:
                     g.following.add(step)
                 tell("back", step)
-            lowered = g.lower(max(DOWN_MM, min(g.rise, 1.5) + LOW_MM))
+            lowered = g.lower(max(DOWN_MM, min(risen, 1.5) + LOW_MM))
             yield from ask(go(at), Guarded)
             tell("lower", g.look(f"{layer:02d}{index:+d}-낮춤{tries}"), by=lowered, why=what)
             eyes.note(
                 f"{where}: 손을 {g.low:.1f} mm 낮춘 데서 다시 당긴다 ({tries}번째, 뜬 양 {g.rise:+.1f})"
             )
+            yield from square()
             g.following = Following()
             continue
         if what == "all":
@@ -1279,11 +1543,7 @@ def pull_out(
             asked = f"{where}: {tries}번 낮춰도 위층이 끌려온다 (이번에 {step.lead:+.1f} mm)"
             word, _ = eyes.choose(asked, words, "leave")
             if word == "leave":
-                tell("end", end="left")
-                state = yield from ask(ReadState(), RobotState)
-                assert state.tcp is not None
-                yield from let_go(state.tcp, state.holding)
-                return Taken("stuck", relation, left=True)
+                return (yield from leave())
         enough = True  # 더 묻지도 도로 넣지도 않는다
 
     tell("end", end="held")

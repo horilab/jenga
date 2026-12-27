@@ -10,6 +10,7 @@ import math
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -578,6 +579,24 @@ def test_push_judge_is_the_rule_unless_a_learned_one_is_plugged_in(tmp_path: Pat
     arm.judge = lambda limits, layer, index: made.append((limits.goal_mm, layer, index)) or judge
     assert arm.judge(tf.PushLimits(goal_mm=30.0), 7, -1) is judge
     assert made == [(30.0, 7, -1)]
+
+
+def test_the_pull_is_told_of_the_push_that_brought_the_block_out(tmp_path, monkeypatch) -> None:
+    """배운 당기기(갈래 008 `real_pull.py`)는 그 블록을 민 걸음들도 본다. 앞 판에서 밀어 둔 블록이면 없다."""
+    code = tmp_path / "code"
+    code.mkdir()
+    (code / "real_pull.py").write_text(
+        "def puller(policy, ends):\n    return lambda *told: (policy, ends, *told)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "real_pull", raising=False)
+    pushes: dict[tuple[int, int], list[tf.PushStep]] = {}
+    make: Any = pt.learned_puller(code, tmp_path / "q.npz", pushes, True)
+    pushes[7, 0] = [tf.PushStep(4.0, 0.2), tf.PushStep(8.0, 0.3)]
+    assert make((7, 0), 1.0, 38.0) == (tmp_path / "q.npz", True, 7, 1.0, 38.0, pushes[7, 0])
+    assert make((10, 0), 0.0, 35.0)[-1] == ()
+    del sys.modules["real_pull"]
 
 
 def test_a_step_carries_what_each_block_was_read_to_have_gone() -> None:

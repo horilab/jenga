@@ -193,6 +193,7 @@ def test_the_run_asks_and_ends_when_the_top_is_gone(answer: str) -> None:
     said: list[str] = []
     play.tool.desk = Desk(script=[answer] if answer else [], say=said.append)
     play.new_turn = lambda: None  # type: ignore[method-assign]
+    play.cool = lambda: None  # type: ignore[method-assign]
     play.look = lambda: play.log.append("둘러봄")  # type: ignore[method-assign]
     play.ready = lambda: []  # type: ignore[method-assign]
     play.run = lambda steps: None if getattr(steps, "__name__", "") == "start" else run_all(steps)

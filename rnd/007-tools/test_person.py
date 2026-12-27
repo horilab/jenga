@@ -63,6 +63,8 @@ class Match(pt.Play):
         """그림에 그린 수 (뺀 자리, 새 블록)"""
         tool.show_move = lambda g, now: self.shown.append((now.gone, now.laid))
         tool.waiting = lambda: True
+        self.leaned = 0
+        tool.lean = self.lean
         tool.stopping = lambda: self.quits
         super().__init__(g, tool, self.go)
         self.person.on = True
@@ -82,6 +84,9 @@ class Match(pt.Play):
 
     def look(self) -> None:
         self.clean = True
+
+    def lean(self) -> None:
+        self.leaned += 1
 
     def new_turn(self) -> None:
         pass
@@ -115,6 +120,7 @@ def test_turns_alternate_after_two_blocks_by_the_tool() -> None:
     assert play.said.count(CALL) == 3
     assert play.result.theirs == ["9층 +1"] * 3
     assert play.sides == [("옆/탑", [0.0])]
+    assert play.leaned == 3  # 사람이 두는 동안 오래 선다: 덜 힘든 쪽으로 다시 선다
 
 
 def test_turn_goes_on_when_the_side_views_cannot_be_found() -> None:

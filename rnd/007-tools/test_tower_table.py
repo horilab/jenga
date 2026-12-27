@@ -827,7 +827,11 @@ def test_every_new_slot_has_a_way_from_both_sides() -> None:
     """로봇이 놓은 블록은 끝이 탑 밖으로 나온다: 한쪽이 막히면 다른 쪽에서 들어가 놓는다 (12-24 리허설 i1 ~ i3)."""
     rows = json.loads((Path(__file__).parent / "table_poses.json").read_text(encoding="utf-8"))
     places = {tuple(r["at"]) for r in rows["poses"]["jenga/보기/위/14"]}
-    assert len(places) == 2
+    assert places == {
+        (200.0, 192.0),
+        (168.0, 192.0),
+        (146.4, 187.2),
+    }  # 끝의 것이 12-27 실물의 자리다
     for layer in range(14, 18):
         for index in ("-1", "0", "+1"):
             for way in ("+/+", "+/-", "-/+", "-/-"):

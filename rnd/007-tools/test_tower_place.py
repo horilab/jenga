@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
+import tower_grip as tg  # pyright: ignore[reportMissingImports]
 import tower_near as tn  # pyright: ignore[reportMissingImports]
 import tower_place as tp  # pyright: ignore[reportMissingImports]
 from desk import Desk, Skip  # pyright: ignore[reportMissingImports]
@@ -1236,6 +1237,29 @@ def test_block_is_pulled_all_the_way_out_however_far_it_was_pushed(out_mm: float
     end = [q for q in arm.log if isinstance(q, GuardedLine)][-1].to
     moved_mm = np.linalg.norm(np.subtract(end.xyz_mm, grab.xyz_mm))
     assert moved_mm - (75.0 - out_mm) == pytest.approx(10.0, abs=0.1)
+
+
+def test_the_pull_is_done_the_way_the_game_was_given(monkeypatch) -> None:
+    """배운 당기기를 끼우면 무는 데까지 넘어간다. 끼우지 않으면 규칙이다."""
+    given: list[Any] = []
+
+    def seeing(*told: Any) -> Steps[tg.Taken]:
+        given.append(told[-1])
+        yield from ()
+        return tg.Taken("held", np.eye(4))
+
+    monkeypatch.setattr(tp, "pull_seeing", seeing)
+    way: Any = object()
+    for puller in (None, way):
+        g = Down(P, RULES, Reach.from_names([*PLACES, *GRABS]))
+        g.state = g.leveled(g.state)
+        eyes: Any = object()
+        g.eyes, g.pending = eyes, (11, 0, 1)
+        g.engine.touch(g.turn, (11, 0), g.state)
+        if puller is not None:
+            g.puller = puller
+        run(g.extract(), Arm().answer)
+    assert given == [None, way]
 
 
 def test_block_pushed_out_but_missed_is_pulled_once_more_without_the_tool() -> None:

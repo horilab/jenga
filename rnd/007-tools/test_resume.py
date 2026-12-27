@@ -182,6 +182,15 @@ def test_old_or_broken_leftovers_are_not_carried_on(tmp_path: Path) -> None:
     assert resume.latest(here, 1500.0) is None
 
 
+def test_block_the_robot_pushed_yesterday_is_still_the_robots(tmp_path: Path) -> None:
+    """탑을 그대로 두고 다음 날 다시 띄우면 (12-28): 탑은 새로 보지만, 나와 있는 블록은 사람이 밀어 준 것으로 세지 않는다."""
+    leave(tmp_path, RUN.format(1))
+    here = tmp_path / RUN.format(8)
+    assert resume.latest(here, 1000.0 + 24 * 3600) is None
+    assert resume.mine_before(here) == {(9, 1)}
+    assert resume.mine_before(tmp_path / "2026-12-24_19-00-00_다른-묶음") == set()
+
+
 def test_run_goes_on_when_the_file_cannot_be_written(tmp_path: Path) -> None:
     g, play, tool = played(tmp_path / "a")
     keeper = resume.Keeper(tmp_path / "a" / "없는 폴더", g, play, tool)

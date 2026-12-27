@@ -125,6 +125,7 @@ class Person:
         play, g, tool = self.play, self.play.g, self.play.tool
         if self.step == "due":
             play.run(go_wait())
+            tool.lean()
             tool.note(CALL)
             g.give_turn()
             play.run(g.hand_over())

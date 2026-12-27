@@ -55,7 +55,7 @@ stack)
     ;;
 watch)
     # 끝에 cut이나 head를 붙이지 않는다: 줄을 쥐고 있어 물음이 제때 오지 않는다 (12-23 총연습 D1은 물음 넷을 다 놓쳤다)
-    tail -n +1 -F "${3:-build/evening/$2.log}" 2>/dev/null | grep -E --line-buffered 'push-tower\].*(정해 주세요|앞에 섰다|모르는 답|준비됐다|사람 차례다|사람이 둔 수|무너졌다|도구를 기다린다|못 물었다|다시 문다|도구를 돌려준다|손가락을 모았다|건넨다|잠금을 풀기|손을 치우기|팔을 움직일 수 없다|팔이 선|뺐다|못 뺐다|놓았다|떨어졌|접는다|다 둘러본다|더 밀 수 있는|놓을 자리가 없다|나온 블록이 없다|결과|Traceback|Error)|보호 정지|과열|수동 모드|launcher exit|\[띄우개\].*끝났다'
+    tail -n +1 -F "${3:-build/evening/$2.log}" 2>/dev/null | grep -E --line-buffered 'push-tower\].*(정해 주세요|앞에 섰다|모르는 답|준비됐다|사람 차례다|사람이 둔 수|무너졌다|도구를 기다린다|못 물었다|다시 문다|도구를 돌려준다|손가락을 모았다|건넨다|잠금을 풀기|손을 치우기|팔을 움직일 수 없다|팔이 선|뺐다|못 뺐다|놓았다|떨어졌|접는다|다 둘러본다|더 밀 수 있는|놓을 자리가 없다|나온 블록이 없다|뜨거워진다|뜨겁다|식었다|결과|Traceback|Error)|보호 정지|과열|수동 모드|launcher exit|\[띄우개\].*끝났다'
     ;;
 state)
     timeout 20 ../horibot/target/release/horibot-remote.exe --url ws://hori1.local:5700/api state

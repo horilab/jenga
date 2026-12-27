@@ -55,7 +55,8 @@ from numpy.typing import NDArray
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import arm_heat as ah  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import flex_read as fr  # pyright: ignore[reportMissingImports]
 import overlay  # pyright: ignore[reportMissingImports]
 import resume  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
@@ -149,6 +150,8 @@ from horilab_robot import (
     Unlocked,
     WaitUnlock,
     Wake,
+    heat_gate,
+    hottest,
 )
 from horilab_robot.bus import BusRobot, to_bus_pose
 from horilab_runtime import Executor, Interrupted, Module, keys, repo_commit
@@ -241,6 +244,8 @@ J6_OK_DEG = 12.0
 SETTLE_S = 0.3
 STILL_DEG = 0.10
 STILL_LIMIT_S = 3.0
+LOAD_S = 0.35
+"""선 팔의 부하는 이만큼의 평균으로 읽는다 (`arm_heat.ease`)"""
 CREEP_S = 1.0
 """실물 팔은 관절이 선 뒤에도 1초쯤 2 mm까지 더 올라간다 (12-23 물기 앞 영상): 손을 맞추려고 재는 장은 그만큼 더 기다려 찍는다"""
 """선 자리에서는 관절마다 SETTLE_S 동안 STILL_DEG 안에 머물 때까지 기다린다 (horibot 0053의 3과 같은 창). 12-13 실물 기록에서
@@ -576,6 +581,8 @@ class ToolArm:
         (`learned_judges`)"""
         self.tap_judge: Callable[[tf.PushLimits, int, int], tf.Judge] | None = None
         """톡 쳐 보기 하나의 판단을 만든다 (--tap, `learned_judges`의 tap): 닿은 뒤 두 걸음에서 그치고 배운 값을 남긴다"""
+        self.pushes: dict[tuple[int, int], list[tf.PushStep]] = {}
+        """블록마다 이 판에서 마지막으로 민 걸음들: 배운 당기기가 밀 때 본 것을 같이 본다 (`learned_puller`)"""
         self.tower_off: F = np.zeros(3)
         """선 자리에서 본 탑이 믿는 자리에서 벗어난 양 [m] (셀, 팔 셈의 좌표)"""
         self.tool_off: F = np.zeros(3)
@@ -689,6 +696,7 @@ class ToolArm:
         q = self.hand_joints()
         self.ask(Grip(action="move", width_mm=INSERT_MM))
         self.ask(PathTo(to=Joints(q_deg=q)))
+        self.lean()
         words = {
             "go": "그대로 민다 (휨은 깊이로만 본다)",
             "again": "사람이 도구를 잡으면 손가락을 모으고 다시 문다",
@@ -816,6 +824,31 @@ class ToolArm:
             time.sleep(poll_s)
         return False
 
+    def load(self) -> list[float] | None:
+        """선 팔의 관절마다의 부하 [%]. 못 읽으면 None이다."""
+        self.settle()
+        until, rows = time.monotonic() + LOAD_S, []
+        while not rows or time.monotonic() < until:
+            now = getattr(self.robot.state.controller, "load_percent", None)
+            if now is None or any(v is None for v in now):
+                return None
+            rows.append(now)
+            time.sleep(0.02)
+        return [float(v) for v in np.mean(rows, axis=0)]
+
+    def lean(self) -> None:
+        """사람을 기다리기 앞에, 덜 힘들게 버티는 쪽으로 다시 선다 (`arm_heat.ease`): 기다리는 시간이 팔을 가장 많이 달군다. 못 움직이거나 못
+        읽으면 선 대로 기다린다."""
+        controller = self.robot.state.controller
+        q = getattr(controller, "target_deg", None) or controller.q_deg
+        try:
+            told = ah.ease(q, self.load, lambda to: self.ask(PathTo(to=Joints(q_deg=to))))
+        except (Blocked, Refused) as error:
+            self.note(f"덜 힘든 쪽으로 못 섰다: {error}")
+            return
+        if told is not None:
+            self.note(f"덜 힘든 쪽으로 다시 섰다: {told}")
+
     def path_to(self, q_deg: list[float]) -> None:
         """길을 찾아 그 관절 각으로 간다. 선 자리가 이미 막혀 있으면 도구 축 뒤로 곧게 물러나 다시 찾는다."""
         for k in range(BACKS + 1):
@@ -838,6 +871,7 @@ class ToolArm:
     def give_back(self) -> None:
         """건네받는 자리로 가서 도구를 돌려준다."""
         self.path_to(self.hand_joints())
+        self.lean()
         self.hand_over()
 
     def hand_over(self) -> None:
@@ -1695,6 +1729,8 @@ class ToolArm:
                 getattr(judge, "stop_value", None),
             )
         a.touch_mm = None if judge.touch_mm is None else round(judge.touch_mm, 2)
+        if judge.steps and not a.tap:
+            self.pushes[a.layer, a.index] = list(judge.steps)
         if judge.steps and not gone:
             last = judge.steps[-1]
             where = judge.block_at(last)
@@ -2270,6 +2306,23 @@ class Play:
                 self.clean = False  # 탑이 밀렸을 수 있다
                 time.sleep(STOP_S)
 
+    def cool(self) -> None:
+        """일 사이에 (손이 비었을 때) 팔이 뜨거우면 쉬는 자세에서 토크를 끄고 식힌 뒤 대기 자세로 돌아온다 (0002의 3): 다음 일을 하다 과열 보호
+        정지에 닿으면 판이 거기서 끝난다 (12-27 밤)."""
+        tool = self.tool
+
+        def steps() -> Steps[None]:
+            state = yield from ask(ReadState(), RobotState)
+            if state.holding or not any(c is not None for c in state.temp_c):
+                return
+            if self.g.gate.ok(state):
+                return
+            tool.note(f"팔이 뜨겁다 ({hottest(state):.0f}°C): 쉬는 자세에서 식힌다")
+            yield from heat_gate(self.g.gate, Named(name=WAIT))
+            tool.note("식었다: 이어 간다")
+
+        self.one("식히기", lambda: self.run(steps()))
+
     def nothing_left(self) -> str:
         """더 둘 것이 없는 까닭."""
         room = any(next(iter(self.g.place_options(None, eta)), None) for eta in (1, -1))
@@ -2335,6 +2388,7 @@ class Play:
             if self.last():
                 self.tool.note("하던 블록까지만 하고 끝낸다")
                 return
+            self.cool()
             if self.person.due():
                 if not self.person.turn():
                     return
@@ -3168,6 +3222,22 @@ def learned_judges(
     return lambda limits, layer, index: make(tf, net, limits, layer, index)
 
 
+def learned_puller(
+    code: Path,
+    policy: Path,
+    pushes: Mapping[tuple[int, int], Sequence[tf.PushStep]],
+    ends: bool,
+) -> Callable[[tuple[int, int], float, float], tg.Puller]:
+    """문 블록을 어떻게 당길지 배운 값 망이 고르게 하는 것 (갈래 008의 `real_pull.py`: code는 그 폴더, policy는 당기기의 값 망). 물 때마다 그 블록을
+    민 걸음들(pushes)을 같이 준다. ends는 밀기의 값 망이 위층을 끝면이 보이는 층만으로 읽는가다."""
+    if str(code) not in sys.path:
+        sys.path.insert(0, str(code))
+    import real_pull  # pyright: ignore[reportMissingImports]
+
+    make = real_pull.puller(policy, ends)
+    return lambda key, side, out_mm: make(key[0], side, out_mm, pushes.get(key, ()))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--params", type=Path, default=Path("params"))
@@ -3235,6 +3305,13 @@ def main() -> int:
         metavar=("CODE", "POLICY"),
         default=None,
         help="밀기의 판단을 배운 값 망이 한다: 갈래 008의 폴더와 값 망 파일 (없으면 규칙 tower_feel.Judge)",
+    )
+    ap.add_argument(
+        "--learned-pull",
+        type=Path,
+        metavar="POLICY",
+        default=None,
+        help="문 블록을 어떻게 당길지도 배운 값 망이 고른다: 당기기의 값 망 파일. --learned와 같이 쓴다 (없으면 규칙 tower_grip.pull_out)",
     )
     ap.add_argument(
         "--tap",
@@ -3315,6 +3392,8 @@ def main() -> int:
         ap.error("돌림판 리허설은 --errors와 같이 쓴다: 축을 틀리게 아는 것까지 넣는다")
     if args.tap and args.learned is None:
         ap.error("--tap은 --learned와 같이 쓴다: 톡의 값은 배운 값 망이 매긴다")
+    if args.learned_pull is not None and args.learned is None:
+        ap.error("--learned-pull은 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
     params: JengaParams = grip_at(
         real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
     )
@@ -3493,6 +3572,15 @@ def main() -> int:
                 g.see, g.say, g.cloud = tool.see, tool.note, tool.cloud
                 if args.rehearse is None or args.errors is not None:
                     g.eyes = tool  # 틀림 없는 리허설의 장에는 손이 그려지지 않는다
+                if args.learned is not None and args.learned_pull is not None:
+                    code, policy = args.learned
+                    with np.load(policy) as z:
+                        ends = "ends" in z and bool(z["ends"])
+                    g.puller = learned_puller(code, args.learned_pull, tool.pushes, ends)
+                    for path in (code / "real_pull.py", code / "pull_cells.py"):
+                        shutil.copy2(path, out / "code" / path.name)
+                    shutil.copy2(args.learned_pull, out / "code" / "pull-q.npz")
+                    tool.note(f"당기기의 판단: 배운 값 망 {args.learned_pull}")
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 g.forms = getattr(real, "forms", None)
                 g.nearly = not args.far
@@ -3538,13 +3626,16 @@ def main() -> int:
                     if saved is not None and (up or not fresh):
                         resume.carry_on(saved, g, play, tool)
                         say(f"이어서 한다: {saved.told()}")
+                    elif not fresh and (args.gate or args.resume):
+                        play.mine = resume.mine_before(run_dir)
                     keeper.save()
                     if fresh and up:
                         # 새로 쌓은 탑이지만 팔이 서 있다: 앞 판이 본 탑을 피해 치우기만 한다
                         say("팔이 서 있어 먼저 치운다: 다시 띄우면 처음부터 한다")
                         ended = resume.CLEARED
                     else:
-                        play.go_on(args.tries, args.blocks)
+                        with ah.Watch(partial(warmth, robot), tool.note):
+                            play.go_on(args.tries, args.blocks)
                         ended = "played"
                     m.stop_reason = (
                         f"끝: 시도 {play.result.tries}번, 밀어 냄 {play.result.pushed},"
@@ -3579,6 +3670,18 @@ def main() -> int:
                         if drive is not None:
                             drive.close()
     return 0
+
+
+def warmth(robot: Any) -> tuple[tuple[int, float], str]:
+    """가장 뜨거운 관절의 번호(그리퍼는 7)와 온도, 보호 정지의 까닭 (`arm_heat.Watch`가 본다)."""
+    c = robot.state.controller
+    temps = [*c.temp_c, None if c.gripper is None else c.gripper.temp_c]
+    hot, joint = max(
+        ((float(t), k + 1) for k, t in enumerate(temps) if t is not None), default=(0.0, 0)
+    )
+    if c.safety == bus.Safety.normal:
+        return (joint, hot), ""
+    return (joint, hot), c.safety.value if c.reason is None else c.reason.detail
 
 
 def put_away(tool: ToolArm, bot: BusRobot, play: Play) -> None:

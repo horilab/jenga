@@ -161,6 +161,14 @@ def test_play_of_the_gears_is_not_following(run, upper, lower) -> None:
     assert tg.Following().add(step_of(run, upper, lower)) == ""
 
 
+def test_one_rider_of_two_is_not_the_whole_layer() -> None:
+    """위층에서 두 블록만 읽히는데 하나만 얹혀 왔다: 젠가에서 흔한 일이고, 위층이 끌려온 것이 아니다 (사용자, 12-23)."""
+    assert tg.middle([4.0, 0.1]) == 0.1 and tg.middle([3.0, 4.0, 0.0]) == 3.0
+    assert tg.middle([2.0]) == 2.0 and tg.middle([]) is None
+    rider = tg.Step(4.0, tg.middle([4.0, 0.1]), 0.0, 4.0, 2, 0.0)
+    assert tg.Following().add(rider) == "one"
+
+
 # ---- 가짜 탑: 그 실패를 똑같이 낸다 ----
 
 
@@ -347,10 +355,12 @@ def rising_bench() -> Bench:
 
 
 def test_height_that_changes_after_the_grip_is_caught_while_pulling() -> None:
-    """맞춘 뒤에도 팔이 당기며 떠오르면(12-23 실물 12층: 처음 5 mm에 1.4 mm) 장마다 잰 뜬 양으로 낮춘다."""
+    """맞춘 뒤에도 팔이 당기며 떠오르면(12-23 실물 12층: 처음 5 mm에 1.4 mm) 장마다 잰 뜬 양으로 낮춘다. 위층은 5.7 mm 밀린다. 첫 장에서 벗어난 양을
+    읽기 전(12-28)에는 1.7 mm였는데, 도로 넣은 뒤에도 0.5 mm 떠 있다고 틀리게 읽어 걸음마다 더 누른 덕이었다. 앞질러 낮추는 것은 실물 팔의
+    움직임이 든 트윈에서 나은 것이 없었다 (같은 물기 100개에서 67 : 72)."""
     b = rising_bench()
     assert b.pull() == "held"
-    assert not b.truth.falls and b.moved() < 4.0, b.said
+    assert not b.truth.falls and b.moved() < 7.0, b.said
 
 
 STEP_KEYS = {

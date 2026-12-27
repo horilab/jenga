@@ -219,9 +219,9 @@ class Keeper:
         return respond
 
 
-def latest(run_dir: Path, now: float) -> tuple[Path, Saved] | None:
-    """이어받을 것과 그 판 폴더: 같은 묶음(폴더 이름의 날짜·시각 뒤)의 가장 새 판이 남긴 것이다. 그 판이 탑을 못 봤거나 너무 오래됐거나 읽을
-    수 없으면 없다: 더 옛 판으로 거슬러 가지 않는다."""
+def newest(run_dir: Path) -> tuple[Path, Saved] | None:
+    """같은 묶음(폴더 이름의 날짜·시각 뒤)의 가장 새 판의 폴더와, 그 판이 남긴 것. 그 판이 탑을 못 봤거나 읽을 수 없으면 없다: 더 옛 판으로
+    거슬러 가지 않는다."""
     kind = run_dir.name.split("_", 2)[-1]
     runs = [d for d in run_dir.parent.glob(f"*_{kind}") if (d / FILE).is_file()]
     if not runs:
@@ -231,6 +231,17 @@ def latest(run_dir: Path, now: float) -> tuple[Path, Saved] | None:
         saved = Saved.model_validate_json((run / FILE).read_text(encoding="utf-8"))
     except (OSError, ValidationError):
         return None
-    if saved.known is None or now - saved.at > MAX_AGE_S:
-        return None
-    return run, saved
+    return None if saved.known is None else (run, saved)
+
+
+def latest(run_dir: Path, now: float) -> tuple[Path, Saved] | None:
+    """이어받을 것과 그 판 폴더. 너무 오래된 것은 잇지 않는다."""
+    found = newest(run_dir)
+    return None if found is None or now - found[1].at > MAX_AGE_S else found
+
+
+def mine_before(run_dir: Path) -> set[Key]:
+    """앞 판에서 로봇이 건드린 블록. 오래돼 잇지 않는 판이라도 탑을 새로 쌓지 않았으면, 나와 있는 그 블록은 사람이 밀어 준 것이 아니다."""
+    found = newest(run_dir)
+    known = None if found is None else found[1].known
+    return set() if known is None else set(known.mine)

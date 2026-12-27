@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 from real_hand import GRIPPED, PERSON, RealHand  # pyright: ignore[reportMissingImports]
+from test_arm_heat import Arm as Body  # pyright: ignore[reportMissingImports]
 from test_tower_place import game  # pyright: ignore[reportMissingImports]
 from tool_sight import ToolWorld  # pyright: ignore[reportMissingImports]
 
@@ -28,6 +29,7 @@ from horilab_robot import (
     Done,
     Grip,
     Gripped,
+    Joints,
     Line,
     Lock,
     Moved,
@@ -86,8 +88,9 @@ class Rig:
         forgets: tuple[int, ...] = (),
         doubts: tuple[int, ...] = (),
         covered: int = 0,
+        bot: Any = None,
     ) -> None:
-        self.bot: Any = Arm()
+        self.bot: Any = Arm() if bot is None else bot
         self.stop_after: int | None = None
         """이만큼 누르면 끄기 신호가 와 있다"""
         self.looks: list[bool] = []
@@ -133,6 +136,66 @@ def test_tool_in_the_fingers_is_seen_as_held(tmp_path: Path, monkeypatch) -> Non
     assert rig.arm.holding and rig.arm.on and rig.hand.tool == GRIPPED
     assert [q.action for q in rig.asks(Grip)].count("expand") == 1
     assert rig.looks == [True] and not rig.hand.drops
+
+
+class Heavy(Arm):
+    """무게를 버티는 팔: 마지막에 간 쪽이 선 부하를 정한다. 건네받는 자리에는 늘 되밀려 선다 (12-27 밤 판)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.body = Body((-9.0, 10.0))
+        self.locked_at: list[float] = []
+        """잠금을 걸고 사람을 기다리기 시작할 때마다의 부하 (J2, J3 가운데 큰 것) [%]"""
+
+    @property
+    def state(self):
+        c = super().state.controller
+        c.q_deg, c.load_percent = list(self.body.q), self.body.read()
+        return Space(controller=c)
+
+    def answer(self, q):
+        out = super().answer(q)
+        if isinstance(q, PathTo) and isinstance(q.to, Joints):
+            to = list(q.to.q_deg)
+            if max(abs(a - b) for a, b in zip(to, self.body.q, strict=True)) > 2.0:
+                self.body = Body((-9.0, 10.0))  # 먼 길 끝에서는 지나쳤다가 되밀려 선다
+                self.body.q = to
+            else:
+                self.body.go(to)
+        if isinstance(q, Lock):
+            self.locked_at.append(max(abs(v) for v in self.body.load[1:3]))
+        return out
+
+
+def test_the_arm_stands_easy_while_it_waits_for_the_person(tmp_path: Path, monkeypatch) -> None:
+    """12-27 실물: 도구를 주고받는 자리에서 사람을 기다린 22분이 팔을 달군 열의 77 %였고 판은 과열로 끝났다."""
+    monkeypatch.setattr(pt, "LOAD_S", 0.0)
+    rig = Rig(tmp_path, monkeypatch, bot=Heavy())
+    monkeypatch.setattr(rig.arm, "hand_joints", lambda: [-64.0, 32.0, 64.0, 176.0, 89.0, 0.0])
+    monkeypatch.setattr(rig.arm, "settle", lambda *a, **k: True)
+    rig.arm.take()
+    assert rig.arm.holding and rig.bot.locked_at == [5.0]
+    rig.bot.body = Body((-9.0, 10.0))  # 밀고 왔다
+    rig.arm.give_back()
+    assert rig.bot.locked_at == [5.0, 5.0, 5.0] and not rig.hand.drops
+    assert sum("다시 섰다" in line for line in rig.arm.notes) == 2
+
+
+def test_the_person_is_called_even_if_the_arm_cannot_lean(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(pt, "LOAD_S", 0.0)
+    rig = Rig(tmp_path, monkeypatch, bot=Heavy())
+    monkeypatch.setattr(rig.arm, "settle", lambda *a, **k: True)
+    answer, far = rig.bot.answer, [True]
+
+    def stuck(q):
+        if isinstance(q, PathTo) and not far[0]:
+            raise Blocked(q, "막힘")
+        far[0] = far[0] and not isinstance(q, PathTo)
+        return answer(q)
+
+    rig.bot.answer = stuck
+    rig.arm.take()
+    assert rig.arm.holding and not rig.hand.drops
 
 
 def test_rehearsal_sees_the_tool_as_soon_as_it_is_gripped(tmp_path: Path, monkeypatch) -> None:

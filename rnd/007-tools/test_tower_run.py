@@ -28,7 +28,7 @@ from test_tower_look import (  # pyright: ignore[reportMissingImports]
 from test_tower_place import RULES, P  # pyright: ignore[reportMissingImports]
 from tower_look import QuickGame  # pyright: ignore[reportMissingImports]
 
-from horilab_msgs import Pose, run
+from horilab_msgs import Pose, Wait, Waited, run
 from horilab_robot import (
     Blocked,
     Checked,
@@ -36,6 +36,7 @@ from horilab_robot import (
     Done,
     Grip,
     Gripped,
+    HeatGate,
     Line,
     Lock,
     Locked,
@@ -295,6 +296,71 @@ def test_known_blocks_are_not_forgotten_and_two_places_are_looked_at_only_when_n
     play.play(tries=5, blocks=2)
     assert play.pulled == [a, b, hidden]
     assert play.looks == [True, False, True, True]
+
+
+class Warm(Palm):
+    """달아오른 팔: 토크를 끄고 쉬면 기다릴 때마다 식는다."""
+
+    def __init__(self, temp_c: float) -> None:
+        super().__init__()
+        self.temp_c = temp_c
+
+    def answer(self, q) -> Any:
+        if isinstance(q, Wait):
+            assert self.phase == "off", "힘을 준 채 식히려 한다"
+            self.asked.append(q)
+            self.temp_c -= 1.0
+            return Waited()
+        if isinstance(q, Wake):
+            self.asked.append(q)
+            self.phase = "ready"
+            return Done()
+        out = super().answer(q)
+        if isinstance(q, ReadState):
+            temps = [None, 31.0, self.temp_c, 30.0, 30.0, 29.0, None]
+            return out.model_copy(update={"temp_c": temps})
+        return out
+
+
+@pytest.mark.parametrize("temp_c, rests", [(40.0, 0), (43.0, 1)])
+def test_hot_arm_rests_between_two_jobs(temp_c: float, rests: int) -> None:
+    """12-27 실물: 38°C에서 시작한 둘째 도구 차례가 45°C까지 가고 과열 보호 정지로 끝났다. 45°C(알림)에 닿을 일은 식힌 뒤에 한다."""
+    bot: Any = Warm(temp_c)
+    play = Hunt([[]])
+    g: Any = play.g
+    g.gate = HeatGate(delta_c=4.0, cool_margin_c=3.0, check_s=60.0)
+    play.run = lambda steps: run(steps, bot.answer)
+    play.cool()
+    names = [type(q).__name__ for q in bot.asked]
+    assert names.count("Rest") == names.count("Wake") == rests
+    assert bot.phase == "ready"
+    if rests:
+        assert bot.temp_c < 38.0
+
+
+def test_arm_whose_heat_cannot_be_read_goes_on() -> None:
+    bot: Any = Warm(43.0)
+    answer = bot.answer
+
+    def blind(q):
+        out = answer(q)
+        return out.model_copy(update={"temp_c": [None] * 7})
+
+    play = Hunt([[]])
+    play.run = lambda steps: run(steps, blind)
+    play.cool()
+    assert [type(q) for q in bot.asked] == [ReadState]
+
+
+def test_play_cools_before_each_job() -> None:
+    """식히는 때는 일 사이뿐이다: 손에 든 것이 없다."""
+    play = Hunt([[(11, 0, 1), (10, 0, 1)], [], []])
+    did: list[str] = []
+    pull = play.pull_left
+    play.cool = lambda: did.append("식히기")  # type: ignore[method-assign]
+    play.pull_left = lambda block: did.append("빼기") or pull(block)  # type: ignore[method-assign]
+    play.play(tries=5, blocks=2)
+    assert did[:4] == ["식히기", "빼기", "식히기", "빼기"]
 
 
 class Collapse(Hunt):
