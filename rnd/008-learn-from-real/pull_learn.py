@@ -5,8 +5,8 @@
 언제 낮추고 높이고 흔들고 도로 넣고 놓을지를 규칙으로 적지 않고, 연습에서 배운다.
 
 기록에서 물기를 고른 순간을 되살려 물고(`pull_ways.restored`), 설 때마다 손짓 아홉 가운데 하나를 골라 끝까지 당긴다. 고르는 버릇은 시도마다 새로
-뽑아 골고루 해 본다 (`Habit`). 값 망이 보는 것은 실물 판이 당기다 서서 재는 것뿐이다 (`CELLS`): 위아래 두 층의 면마다 따라온 양과 읽혔는지,
-블록이 뜬 양, 손을 낮춘 양, 당긴 길이. 배우는 법은 밀기의 값 망과 같다 (IQL, `extract_fit.learn`).
+뽑아 골고루 해 본다 (`Habit`). 값 망이 보는 것은 실물 판이 당기다 서서 재는 것뿐이다 (`pull_cells.CELLS`): 위아래 두 층의 면마다 따라온 양과
+읽혔는지, 블록이 뜬 양과 돈 각, 손을 낮추고 돌린 양, 당긴 길이. 배우는 법은 밀기의 값 망과 같다 (IQL, `extract_fit.learn`).
 
     python pull_learn.py play <물기 기록 폴더>... --out <연습 폴더> [--who mix|<q.npz>] [--eps 0.2] [--each 2] --jobs 12
     python pull_learn.py show <연습 폴더>...
@@ -33,53 +33,21 @@ import senses as sn
 import tower_world as tw
 import track
 from numpy.typing import NDArray
+from pull_cells import (
+    ACTS,
+    BACK_LOW,
+    BACK_SQUARE,
+    CELLS,
+    CLEAR_RUN_MM,
+    LET_GO,
+    LEVEL,
+    LOWER,
+    SQUARE,
+    STRAIGHT,
+    TRIES_MOST,
+    Pull,
+)
 
-ACTS = (
-    "곧게",
-    "맞추고",
-    "낮추며",
-    "높이며",
-    "흔들며",
-    "도로 넣고 낮추기",
-    "도로 넣고 높이기",
-    "끝까지 한 번에",
-    "놓기",
-    "각 되돌리기",
-    "끝을 들며",
-    "끝을 숙이며",
-    "도로 넣고 각 되돌리기",
-)
-STRAIGHT, LEVEL, LOWER, HIGHER, SHAKE, BACK_LOW, BACK_HIGH, REST, LET_GO = range(9)
-SQUARE, NOSE_UP, NOSE_DOWN, BACK_SQUARE = range(9, 13)
-CELLS = (
-    "sent",
-    "left",
-    "rise",
-    "nudge",
-    "tries",
-    "run",
-    *(f"now {n}" for n in ex.SEEN),
-    *(f"saw {n}" for n in ex.SEEN),
-    *(f"sum {n}" for n in ex.SEEN),
-    "layer",
-    "side",
-    "bitten",
-    "above",
-    "flex",
-    "saw flex",
-    "stops",
-    "tilt",
-    "rolled",
-)
-"""값 망이 보는 칸 [mm]: 당긴 길이, 남은 길이, 블록의 나온 끝이 뜬 양, 손을 높인 양(낮추면 음수), 도로 넣은 횟수, 이번 걸음, 면마다 이번에 따라온
-양·읽혔는지·도로 넣은 뒤로 따라온 합, 층, 자리(손 쪽 가장자리 −1, 가운데 0, 먼 가장자리 +1), 물 때 나와 있던 양, 밀며 위층이 간 양과 끝의 휨, 선 횟수, 블록의
-나온 끝이 물기 전보다 들린 각과 손을 돌려 든 각 [°]. 면마다의 양에는 손이 셈한 만큼 가지 못한 양이 같이 들어 있다: 당기는 힘을 눈으로 재는 셈이다"""
-STEP_MM, SHAKE_MM = 0.5, 2.0
-NOSE_DEG, SQUARE_MOST_DEG, ROLLED_MOST_DEG = 0.5, 2.0, 4.0
-"""손을 돌려 끝을 들거나 숙이는 한 번의 각, 한 번에 되돌리는 각의 끝, 손을 돌린 합의 끝 [°]"""
-RISE_MOST_MM = 1.5
-"""한 번에 맞추는 양의 끝 [mm] (실물 판 프로그램과 같다)"""
-TRIES_MOST = 3
 MOST_STEPS = 40
 STEP_COST = 0.01
 """서서 보는 데 드는 값: 실물에서 한 번에 2 ~ 3초다"""
@@ -88,28 +56,27 @@ EXPERIMENT = "pull-value"
 
 
 class Hand:
-    """문 블록 하나를 끝까지 당기는 손: 설 때마다 본 것을 칸으로 내고(`look`), 고른 손짓을 한다(`do`)."""
+    """문 블록 하나를 트윈에서 끝까지 당기는 손: 설 때마다 본 것을 칸으로 내고(`look`), 고른 손짓을 한다(`do`). 칸과 손짓은 실물 판과 같이 쓰는
+    `pull_cells.Pull`의 것이고, 여기서는 그것을 물리에서 하고 실물만큼 틀리게 읽는다."""
 
     def __init__(self, at: ex.Attempt) -> None:
         self.at = at
         self.eyes = ex.Around(at.rng.spawn(1)[0])
-        self.level, self.rolled = ex.Tilt(at.rng.spawn(1)[0]), 0.0
-        self.tilt = self.level(at)
-        self.bitten = at.value("block")
-        self.way = ex.Program()
-        self.way.total = self.total = max(ex.FREE_MM - self.bitten + 1.0, ex.PULL_MM)
-        self.tries, self.stops, self.run = 0, 0, 0.0
-        self.got: dict[str, float] = {}
-        self.sum = dict.fromkeys(ex.SEEN, 0.0)
+        self.level = ex.Tilt(at.rng.spawn(1)[0])
         self.said = ""
         push = np.asarray(at.reads)
         push = push[push[:, sn.READ.index("phase")] == ex.PUSHING]
         above, flex = (push[-3:, sn.READ.index(c)] for c in ("above", "flex"))
-        self.above = float(np.nanmedian(above)) if not np.isnan(above).all() else 0.0
-        self.flex = float(np.nanmedian(flex)) if not np.isnan(flex).all() else math.nan
-        ways = np.array([T[:3, 3] for T in at.start.values()]).mean(axis=0)
-        off = float((at.start[at.slot][:3, 3] - ways) @ at.approach) * 1e3
-        self.side = 0.0 if abs(off) < 12.5 else math.copysign(1.0, off)
+        middle = np.array([T[:3, 3] for T in at.start.values()]).mean(axis=0)
+        off = float((at.start[at.slot][:3, 3] - middle) @ at.approach) * 1e3
+        self.pull = Pull(
+            at.layer,
+            0.0 if abs(off) < 12.5 else math.copysign(1.0, off),
+            at.value("block"),
+            float(np.nanmedian(above)) if not np.isnan(above).all() else 0.0,
+            float(np.nanmedian(flex)) if not np.isnan(flex).all() else math.nan,
+        )
+        self.pull.saw(None, ex.lift_mm(at.reads), self.level(at))
 
     @property
     def result(self) -> str:
@@ -119,133 +86,65 @@ class Hand:
             return "fell"
         return at.result
 
+    @property
+    def stops(self) -> int:
+        return self.pull.stops
+
     def look(self) -> NDArray[np.float32]:
-        at = self.at
-        return np.array(
-            [
-                at.sent,
-                self.total - at.sent,
-                ex.lift_mm(at.reads),
-                at.nudge,
-                self.tries,
-                self.run,
-                *(self.got.get(n, 0.0) for n in ex.SEEN),
-                *(float(n in self.got) for n in ex.SEEN),
-                *(self.sum[n] for n in ex.SEEN),
-                at.layer,
-                self.side,
-                self.bitten,
-                self.above,
-                0.0 if math.isnan(self.flex) else self.flex,
-                float(not math.isnan(self.flex)),
-                self.stops,
-                self.tilt,
-                self.rolled,
-            ],
-            np.float32,
-        )
+        return self.pull.cells()
 
     def mask(self) -> NDArray[np.bool_]:
-        """할 수 있는 손짓. 도로 넣기는 9 mm 안에서 세 번까지, 낮추기와 높이기는 손이 견디는 데까지다."""
-        at, m = self.at, np.ones(len(ACTS), dtype=np.bool_)
-        m[LOWER] = at.nudge - STEP_MM >= -ex.DEEPEST_MM - 1e-9
-        m[HIGHER] = at.nudge + STEP_MM <= ex.NUDGE_MOST_MM + 1e-9
-        back = 0.0 < at.sent <= ex.BACK_FROM_MM and self.tries < TRIES_MOST
-        m[BACK_LOW], m[BACK_HIGH] = back and m[LOWER], back and m[HIGHER]
-        m[BACK_SQUARE] = back
-        m[SQUARE] = abs(self.square()) > NOSE_DEG / 5
-        m[NOSE_UP] = self.rolled + NOSE_DEG <= ROLLED_MOST_DEG + 1e-9
-        m[NOSE_DOWN] = self.rolled - NOSE_DEG >= -ROLLED_MOST_DEG - 1e-9
-        m[REST] = self.total - at.sent > self.way.step_mm(at.sent) + STEP_MM
-        return m
-
-    def within(self, dz: float) -> float:
-        """손이 견디는 데까지만 높이거나 낮춘다."""
-        return float(np.clip(self.at.nudge + dz, -ex.DEEPEST_MM, ex.NUDGE_MOST_MM)) - self.at.nudge
-
-    def square(self) -> float:
-        """읽은 만큼 각을 되돌리려면 손을 돌릴 각 [°]."""
-        back = float(np.clip(-self.tilt, -SQUARE_MOST_DEG, SQUARE_MOST_DEG))
-        return float(np.clip(self.rolled + back, -ROLLED_MOST_DEG, ROLLED_MOST_DEG)) - self.rolled
-
-    def turn(self, deg: float) -> None:
-        self.at.roll(deg)
-        self.rolled += deg
+        return self.pull.mask()
 
     def do(self, act: int) -> None:
-        self.stops += 1
-        if act == LET_GO:
-            self.at.step(ex.RELEASE)
+        at, o = self.at, self.pull.order(act)
+        if o.let_go:
+            at.step(ex.RELEASE)
             return
-        self.move(act)
-        if not self.at.done:
-            self.tilt = self.level(self.at)
-
-    def move(self, act: int) -> None:
-        at = self.at
         at.k += 1
-        rise = ex.lift_mm(at.reads)
-        if act == SQUARE:  # 당기지 않고 각만 되돌린 뒤 다시 본다
-            self.turn(self.square())
-            at.after(ex.PULL)
-            return
-        if act in (BACK_LOW, BACK_HIGH, BACK_SQUARE):
-            low = -max(STEP_MM, min(rise, RISE_MOST_MM) + ex.LOW_MM)
+        if o.back:
             at._pull(-at.sent, 0.0)
-            if act == BACK_SQUARE:
-                self.turn(self.square())
-            else:
-                at._pull(0.0, self.within(low if act == BACK_LOW else STEP_MM))
-            at.after(ex.PULL_DOWN if act == BACK_LOW else ex.PULL_UP)
-            self.tries, self.run, self.got = self.tries + 1, 0.0, {}
-            self.sum = dict.fromkeys(ex.SEEN, 0.0)
             self.eyes.reset()
             self.said = ""
-            return
-        dz = {
-            LEVEL: -float(np.clip(rise, -RISE_MOST_MM, RISE_MOST_MM)),
-            LOWER: -STEP_MM,
-            HIGHER: STEP_MM,
-        }.get(act, 0.0)
-        dz = self.within(dz)
-        if act in (NOSE_UP, NOSE_DOWN):
-            self.turn(NOSE_DEG if act == NOSE_UP else -NOSE_DEG)
-        if dz and at.sent == 0.0:
-            at._pull(0.0, dz)  # 당기기 전에는 제자리에서 맞춘다
-            dz = 0.0
-        run = self.total - at.sent if act == REST else self.way.step_mm(at.sent)
-        run = run if run > STEP_MM else ex.PULL_MM  # 셈한 만큼 당겼는데 덜 나왔다
-        if act == SHAKE:
-            at.nudge += dz
-            pw.pull_by(at, run, SHAKE_MM)
+        if o.roll:
+            at.roll(o.roll)
+        if o.lift:
+            at._pull(0.0, o.lift)
+        if o.run and o.shake:
+            at.nudge += o.climb
+            pw.pull_by(at, o.run, o.shake)
+        elif o.run:
+            at._pull(o.run, o.climb)
+        clear = o.run <= CLEAR_RUN_MM
+        if o.back:
+            at.after(ex.PULL_DOWN if o.lift < 0.0 else ex.PULL_UP)
         else:
-            at._pull(run, dz)
-        at.after(ex.PULL if run <= ex.CLEAR_RUN_MM else ex.PULL_FAR)
+            at.after(ex.PULL if clear else ex.PULL_FAR)
         if at.done:
             return
-        self.run, self.got, self.said = run, {}, ""
-        if run <= ex.CLEAR_RUN_MM:
-            self.got = self.eyes.faces(at)
-            self.said = self.eyes.judge(self.got, run)
-        for name, went in self.got.items():
-            self.sum[name] += went
+        faces: dict[str, float] | None = None
+        if o.run:  # 긴 걸음은 읽히지 않는다
+            faces = self.eyes.faces(at) if clear else {}
+            self.said = self.eyes.judge(faces, o.run)
+        self.pull.saw(faces, ex.lift_mm(at.reads), self.level(at))
 
     def by_program(self) -> int:
-        """실물 판 프로그램이라면 고를 손짓 (그 규칙에 가장 가까운 것): 연습의 절반은 이것을 바탕으로 흔든다."""
-        if self.said and self.tries >= TRIES_MOST:
+        """실물 판 프로그램이라면 고를 손짓 (그 규칙에 가장 가까운 것): 연습의 바탕 하나다."""
+        if self.said and self.pull.tries >= TRIES_MOST:
             return LET_GO if self.said == "all" else STRAIGHT
         if self.said:
             return BACK_LOW if self.mask()[BACK_LOW] else LOWER
-        return LEVEL if ex.lift_mm(self.at.reads) > ex.RISE_MM else STRAIGHT
+        return LEVEL if self.pull.rise > ex.RISE_MM else STRAIGHT
 
     def by_square(self) -> int:
-        """오므리며 돈 각을 먼저 되돌리고, 위층이 따라오면 도로 넣고 되돌리는 법 (`pull_ways.Unroll`에 가깝다): 연습의 셋째 바탕이다."""
+        """오므리며 돈 각을 먼저 되돌리고, 위층이 따라오면 도로 넣고 되돌리는 법 (`pull_ways.Unroll`에 가깝다): 연습의 다른 바탕이다."""
         m = self.mask()
-        if self.said and self.tries >= TRIES_MOST:
+        if self.said and self.pull.tries >= TRIES_MOST:
             return LET_GO if self.said == "all" else STRAIGHT
         if self.said and m[BACK_SQUARE]:
             return BACK_SQUARE
-        return SQUARE if abs(self.tilt) > pw.UNROLL_FROM_DEG and m[SQUARE] else STRAIGHT
+        turned = abs(self.pull.tilt) > pw.UNROLL_FROM_DEG
+        return SQUARE if turned and m[SQUARE] else STRAIGHT
 
 
 @dataclass(frozen=True)
