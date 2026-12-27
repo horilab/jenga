@@ -8,10 +8,11 @@
 뽑아 골고루 해 본다 (`Habit`). 값 망이 보는 것은 실물 판이 당기다 서서 재는 것뿐이다 (`pull_cells.CELLS`): 위아래 두 층의 면마다 따라온 양과
 읽혔는지, 블록이 뜬 양과 돈 각, 손을 낮추고 돌린 양, 당긴 길이. 배우는 법은 밀기의 값 망과 같다 (IQL, `extract_fit.learn`).
 
-    python pull_learn.py play <물기 기록 폴더>... --out <연습 폴더> [--who mix|<q.npz>] [--eps 0.2] [--each 2] --jobs 12
+    python pull_learn.py play <물기 기록 폴더>... --out <연습 폴더> [--who mix|unroll,<q.npz>] [--eps 0.12] [--each 3] --jobs 12
     python pull_learn.py show <연습 폴더>...
     python pull_learn.py fit <연습 폴더>... --out <학습 폴더> --name pull-1     # 끝나면 MLflow에 올린다
     python pull_ways.py run <물기 기록 폴더> --ways "program,pull=<학습 폴더>/q.npz" ...   # 같은 물기에서 짝으로 견준다
+    python pull_learn.py judged <학습 폴더> <견줌 폴더>   # 견준 결과를 그 학습의 실행에 덧붙인다
 """
 
 import argparse
@@ -65,6 +66,8 @@ class Hand:
         self.eyes = ex.Around(at.rng.spawn(1)[0])
         self.level = ex.Tilt(at.rng.spawn(1)[0])
         self.said = ""
+        self.squared = False
+        """물고 나서, 또는 도로 넣고 나서 각을 한 번 되돌렸다"""
         push = np.asarray(at.reads)
         push = push[push[:, sn.READ.index("phase")] == ex.PUSHING]
         above, flex = (push[-3:, sn.READ.index(c)] for c in ("above", "flex"))
@@ -103,6 +106,7 @@ class Hand:
             at.step(ex.RELEASE)
             return
         at.k += 1
+        self.squared = not o.back and (self.squared or act == SQUARE)
         if o.back:
             at._pull(-at.sent, 0.0)
             self.eyes.reset()
@@ -146,6 +150,19 @@ class Hand:
             return BACK_SQUARE
         turned = abs(self.pull.tilt) > pw.UNROLL_FROM_DEG
         return SQUARE if turned and m[SQUARE] else STRAIGHT
+
+    def by_unroll(self) -> int:
+        """`pull_ways.Unroll`(실물 판의 규칙)을 이 손짓들로 둔 것: 당기기 전에 돈 각을 한 번 되돌리고, 위층이 따라오면 도로 넣고 낮춘 뒤 다시 한 번
+        되돌린다. 둘째 바퀴부터 연습의 바탕이다."""
+        m, p = self.mask(), self.pull
+        if self.said and p.tries >= TRIES_MOST:
+            return LET_GO if self.said == "all" else STRAIGHT
+        if self.said:
+            return BACK_LOW if m[BACK_LOW] else LOWER if m[LOWER] else STRAIGHT
+        turned = p.sent == 0.0 and not self.squared and abs(p.tilt) > pw.UNROLL_FROM_DEG
+        if turned and m[SQUARE]:
+            return SQUARE
+        return LEVEL if p.rise > ex.RISE_MM else STRAIGHT
 
 
 @dataclass(frozen=True)
@@ -196,17 +213,51 @@ class Taught:
         hand.do(self.policy.pick(hand.look(), mask, dice))
 
 
+class Ruled:
+    """되돌리기 규칙을 연습의 손짓으로 두는 법 (`Hand.by_unroll`): 손짓이 규칙만큼 되는지 `pull_ways`에서 견준다."""
+
+    def __init__(self) -> None:
+        self.hand: Hand | None = None
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        self.hand = self.hand or Hand(at)
+        self.hand.do(LET_GO if self.hand.stops >= MOST_STEPS else self.hand.by_unroll())
+
+
 _POLICY: dict[str, sn.QPolicy] = {}
 
 
-def policy_of(path: str) -> sn.QPolicy:
-    """파일은 프로세스마다 한 번만 읽는다."""
-    if path not in _POLICY:
-        _POLICY[path] = sn.QPolicy(path)
-    return _POLICY[path]
+def policy_of(name: str) -> sn.QPolicy:
+    """값 망 파일의 길, 또는 `길#의심`: 망들이 갈리는 손짓의 값을 흩어짐의 이 배만큼 낮춰 고른다. 파일은 프로세스마다 한 번만 읽는다."""
+    if name not in _POLICY:
+        path, _, doubt = name.partition("#")
+        _POLICY[name] = sn.QPolicy(path, doubt=float(doubt or 0.0))
+    return _POLICY[name]
 
 
 # ---- 연습 ----
+
+STRAY_LET_GO = 0.25
+"""벗어나 볼 때 놓기를 고를 몫 (다른 손짓 하나를 1로): 놓으면 거기서 끝난다"""
+
+
+def choose(
+    base: str,
+    eps: float,
+    hand: Hand,
+    x: NDArray[np.float32] | None,
+    mask: NDArray[np.bool_],
+    dice: np.random.Generator,
+) -> int:
+    """바탕(unroll이나 배운 값 망의 q.npz)이 고를 손짓. 걸음의 몫(eps)만큼은 할 수 있는 다른 손짓 가운데 아무거나 해 본다."""
+    if dice.random() < eps:
+        share = mask.astype(np.float64)
+        share[LET_GO] *= STRAY_LET_GO
+        return int(dice.choice(len(ACTS), p=share / share.sum()))
+    if base == "unroll":
+        return hand.by_unroll()
+    assert x is not None
+    return policy_of(base).pick(x, mask, dice)
 
 
 def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]]:
@@ -231,16 +282,14 @@ def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]
         if at.done or at.value("down") > 0:
             continue
         hand = Hand(at)
-        habit = Habit.draw(dice)
+        habit, base_way = Habit.draw(dice), str(dice.choice(who.split(",")))
         xs, acts, masks = [], [], []
         while not at.done and hand.stops < MOST_STEPS:
             x, mask = hand.look(), hand.mask()
-            if who == "mix":
+            if base_way == "mix":
                 act = habit.pick(hand, mask, dice)
-            elif dice.random() < eps:
-                act = int(dice.choice(np.flatnonzero(mask)))
             else:
-                act = policy_of(who).pick(x, mask, dice)
+                act = choose(base_way, eps, hand, x, mask, dice)
             xs.append(x)
             acts.append(act)
             masks.append(sum(1 << i for i, ok in enumerate(mask) if ok))
@@ -257,7 +306,8 @@ def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]
             "result": hand.result,
             "over_mm": round(at.value("over") - at.over_at_grip, 2),
             "most_mm": round(at.value("most"), 2),
-            "who": who if who == "mix" else Path(who).parent.name,
+            "who": base_way if base_way in ("mix", "unroll") else Path(base_way).parent.name,
+            "eps": 0.0 if base_way == "mix" else eps,
         }
         out.append({"x": np.stack(xs), "a": acts, "mask": masks, "meta": meta})
     return out
@@ -475,6 +525,19 @@ def put(folder: Path, note: dict[str, Any], name: str) -> None:
     print(f"{EXPERIMENT}: {name} → 실행 {run}")
 
 
+def judged(o: argparse.Namespace) -> None:
+    """같은 물기에서 견준 결과(`pull_ways.py run`의 폴더)를 그 학습의 MLflow 실행에 덧붙인다."""
+    folder = Path(o.folder)
+    was, told = pw.compared([o.ways])
+    mine, n = told[folder.name], sum(was.values())
+    c, run = track.client(), track.run_of(folder)
+    for key in ("out", "clean", "fell", "let-go"):
+        c.log_metric(run, f"bites_{key}", mine[key] / n)
+    c.log_metric(run, "bites_score", mine["score"])
+    c.log_artifact(run, str(Path(o.ways) / "rows.json"), "bites")
+    print(f"{folder.name}: 같은 물기 {n}개에서 견준 결과를 실행 {run}에 덧붙임")
+
+
 def show(o: argparse.Namespace) -> None:
     """손짓마다 몇 번 해 봤고, 그 뒤로 어떻게 끝났나."""
     d = dataset(o.folders)
@@ -500,8 +563,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("games", nargs="+", help="물기를 되살릴 기록의 폴더")
     p.add_argument("--out", required=True)
     p.add_argument("--tag", default="pc")
-    p.add_argument("--who", default="mix", help="mix(버릇) 또는 배운 값 망의 q.npz")
-    p.add_argument("--eps", type=float, default=0.2, help="값 망이 고를 때 아무거나 해 보는 몫")
+    p.add_argument(
+        "--who",
+        default="mix",
+        help="바탕: mix(버릇), unroll(되돌리기 규칙), 배운 값 망의 q.npz. 쉼표로 이으면 시도마다 하나를 뽑는다",
+    )
+    p.add_argument("--eps", type=float, default=0.2, help="바탕에서 벗어나 볼 걸음의 몫")
     p.add_argument("--each", type=int, default=2, help="물기 하나를 몇 번 다르게 당기나")
     p.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼마다 하나씩")
     p.add_argument("--at", type=int, default=0)
@@ -510,6 +577,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--jobs", type=int, default=6)
     s = sub.add_parser("show")
     s.add_argument("folders", nargs="+")
+    j = sub.add_parser("judged")
+    j.add_argument("folder", help="학습 폴더")
+    j.add_argument("ways", help="그 값 망이 든 견줌 폴더 (pull_ways.py run의 --out)")
     f = sub.add_parser("fit")
     f.add_argument("data", nargs="+")
     f.add_argument("--out", required=True)
@@ -533,7 +603,7 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--cuda", action="store_true")
     f.add_argument("--no-track", dest="track", action="store_false")
     o = a.parse_args(argv)
-    {"play": play, "show": show, "fit": fit}[o.what](o)
+    {"play": play, "show": show, "fit": fit, "judged": judged}[o.what](o)
 
 
 if __name__ == "__main__":

@@ -390,6 +390,15 @@ class Unroll(ex.Program):
             self.undo(at)
 
 
+class UnrollQuit(Unroll):
+    """되돌리기에, 세 번 낮춰도 위층의 한 블록이 따라오면 놓는 것을 더했다 (`Quit`)."""
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        super().__call__(at, dice)
+        if self.enough and not at.done:
+            at.step(ex.RELEASE)
+
+
 class Both(Unroll):
     """거기에 더해, 블록의 나온 끝이 눌려 있으면 손을 낮추지 않고 그만큼 높인다 (실물 판 프로그램은 위층이 따라오면 늘 낮춘다)."""
 
@@ -401,6 +410,13 @@ class Both(Unroll):
         super().lower(at, mm)
 
 
+def ruled() -> Way:
+    """되돌리기 규칙을 배운 당기기의 손짓들로 (`pull_learn.Ruled`)."""
+    import pull_learn as pl
+
+    return pl.Ruled()
+
+
 WAYS: dict[str, Callable[[], Way]] = {
     "rule": lambda: rule,
     "always": lambda: always,
@@ -409,6 +425,8 @@ WAYS: dict[str, Callable[[], Way]] = {
     "program-quit": lambda: Quit(),
     "program-shake": lambda: Shake(),
     "unroll": lambda: Unroll(),
+    "unroll-hand": lambda: ruled(),
+    "unroll-quit": lambda: UnrollQuit(),
     "unroll-up": lambda: Unroll(0.8),
     "unroll-ahead": lambda: Unroll(ahead=True),
     "unroll-more": lambda: Unroll(more=2.0),
@@ -429,7 +447,7 @@ _NETS: dict[str, ex.Learned] = {}
 
 
 def way_of(name: str) -> Way:
-    """이름의 법. `pull=<q.npz>`는 당기기를 배운 값 망(`pull_learn.py`)이다. `WAYS`에 없으면 값 망 파일(q.npz)의 길이다: 그 값 망이
+    """이름의 법. `pull=<q.npz>`나 `pull=<q.npz>#<의심>`은 당기기를 배운 값 망(`pull_learn.py`)이다. `WAYS`에 없으면 값 망 파일(q.npz)의 길이다: 그 값 망이
     손짓마다 고른다."""
     if name in WAYS:
         return WAYS[name]()
@@ -446,7 +464,8 @@ def way_of(name: str) -> Way:
 def label(name: str) -> str:
     """표에 적을 이름: 값 망은 그 폴더의 이름이다."""
     way, at, bite = name.partition("@")
-    return (way if way in WAYS else Path(way.removeprefix("pull=")).parent.name) + at + bite
+    path, sharp, doubt = way.removeprefix("pull=").partition("#")
+    return (way if way in WAYS else Path(path).parent.name + sharp + doubt) + at + bite
 
 
 def squaring(name: str) -> tuple[str, float, float]:
@@ -600,28 +619,63 @@ def paired(a: list[bool], b: list[bool]) -> tuple[int, int, float]:
     return only_a, only_b, p
 
 
+def compared(folders: list[str]) -> tuple[Counter[str], dict[str, dict[str, Any]]]:
+    """같은 물기(탑, 시도)에서 법마다의 끝. 여러 폴더의 같은 물기는 잇고, 모든 법이 해 본 물기만 센다. 점수는 배울 때의 것이고 (`senses.Reward`),
+    `better`는 첫 법보다 나은 점수의 95 % 폭이다 (물기를 다시 뽑아 잼)."""
+    by: dict[tuple[int, int], dict[str, Any]] = {}
+    for f in folders:
+        for r in json.loads((Path(f) / "rows.json").read_text(encoding="utf-8")):
+            if r["ways"]:
+                kept = by.setdefault((r["seed"], r["attempt"]), {"was": r["was"], "ways": {}})
+                kept["ways"] |= r["ways"]
+    names = list(dict.fromkeys(n for r in by.values() for n in r["ways"]))
+    good = [r for r in by.values() if len(r["ways"]) == len(names)]
+    assert good, "모든 법이 같이 해 본 물기가 없다"
+    dice = np.random.default_rng(0).integers(len(good), size=(4000, len(good)))
+    reward, first = sn.Reward(), names[0]
+    score = {
+        n: np.array([reward.end(r["ways"][n]["result"], r["ways"][n]["over"]) for r in good])
+        for n in names
+    }
+    pulled = {n: [r["ways"][n]["result"] == "out" for r in good] for n in names}
+    told = {}
+    for n in names:
+        got = [r["ways"][n] for r in good]
+        ends = Counter(g["result"] for g in got)
+        low, high = np.percentile((score[n] - score[first])[dice].mean(axis=1), [2.5, 97.5])
+        dragged = [g["most"] for g in got if g["result"] == "out"]
+        told[n] = {
+            **{k: ends[k] for k in ("out", "fell", "let-go")},
+            "rest": len(got) - ends["out"] - ends["fell"] - ends["let-go"],
+            "clean": sum(x < ex.CLEAN_MM for x in dragged),
+            "dragged": [float(x) for x in np.percentile(dragged or [0.0], [50, 90])],
+            "score": float(score[n].mean()),
+            "better": (float(low), float(high)),
+            "pair": paired(pulled[n], pulled[first]),
+            "s": float(np.median([g["s"] for g in got])),
+        }
+    return Counter(r["was"] for r in good), told
+
+
 def show(o: argparse.Namespace) -> None:
-    rows = [r for f in o.folders for r in json.loads((Path(f) / "rows.json").read_text("utf-8"))]
-    good = [r for r in rows if r["ways"]]
-    print(f"되살린 시도 {len(rows)}개, 견준 것 {len(good)}개")
-    was = Counter(r["was"] for r in good)
-    print("그 판에서의 끝:", ", ".join(f"{k} {n} ({n / len(good):.0%})" for k, n in was.items()))
-    names = list(good[0]["ways"])
-    base = [r["ways"]["rule"]["result"] == "out" for r in good] if "rule" in names else None
+    was, told = compared(o.folders)
+    n, first = sum(was.values()), next(iter(told))
+    print(f"같은 물기 {n}개. 그 판에서의 끝: ", end="")
+    print(", ".join(f"{k} {v} ({v / n:.0%})" for k, v in was.most_common()))
     print(
-        "| 법 | 빼냄 | 깨끗이 | 무너짐 | 놓음 | 그 밖 | 규칙과 짝 (이 법만 / 규칙만, 확률) | 초 |"
+        f"| 법 | 빼냄 | 깨끗이 | 무너짐 | 놓음 | 그 밖 | 뺄 때 끌린 위 블록 50·90 % [mm] | 점수 |"
+        f" {first}보다 [95 %] | 빼냄의 짝 (이 법만 / {first}만, 확률) | 초 |"
     )
-    print("|---|---|---|---|---|---|---|---|")
-    for name in names:
-        got = [r["ways"][name] for r in good]
-        n = Counter(g["result"] for g in got)
-        clean = sum(g["result"] == "out" and g["most"] < ex.CLEAN_MM for g in got)
-        out = [g["result"] == "out" for g in got]
-        pair = "" if base is None else "{} / {}, {:.2f}".format(*paired(out, base))
-        rest = len(got) - n["out"] - n["fell"] - n["let-go"]
-        share = [f"{v / len(got):.0%}" for v in (n["out"], clean, n["fell"], n["let-go"], rest)]
-        spent = float(np.median([g["s"] for g in got]))
-        print(f"| {name} | {' | '.join(share)} | {pair} | {spent:.1f} |")
+    print("|" + "---|" * 11)
+    for name, w in told.items():
+        share = [f"{w[k] / n:.0%}" for k in ("out", "clean", "fell", "let-go", "rest")]
+        mm, better, pair = "{:.1f} · {:.1f}".format(*w["dragged"]), "", ""
+        if name != first:
+            better = "{:+.2f} ~ {:+.2f}".format(*w["better"])
+            pair = "{} / {}, {:.3f}".format(*w["pair"])
+        print(
+            f"| {name} | {' | '.join(share)} | {mm} | {w['score']:+.3f} | {better} | {pair} | {w['s']:.1f} |"
+        )
 
 
 def main() -> None:

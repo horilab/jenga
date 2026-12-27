@@ -97,6 +97,47 @@ def test_letting_go_is_an_end_too(record: pw.Record) -> None:  # noqa: F811
     assert hand.at.done and hand.result in ("let-go", "fell")
 
 
+def test_the_rule_is_played_with_the_same_moves(record: pw.Record) -> None:  # noqa: F811
+    """되돌리기 규칙(`pull_ways.Unroll`)을 연습의 손짓으로 둔다: 각을 한 번 되돌리고, 위층이 따라오면 도로 넣고 낮춘 뒤 다시 한 번 되돌리고, 세 번 낮춰도
+    따라오면 놓는다."""
+    hand = pl.Hand(held(record, -1.4))
+    hand.pull.tilt = -1.2
+    assert hand.by_unroll() == pc.SQUARE
+    hand.do(pc.SQUARE)
+    hand.pull.tilt = -0.6  # 덜 되돌아갔어도 두 번 되돌리지는 않는다
+    assert hand.by_unroll() != pc.SQUARE
+    hand.pull.rise = 0.0
+    assert hand.by_unroll() == pc.STRAIGHT
+    hand.pull.rise = 0.8
+    assert hand.by_unroll() == pc.LEVEL
+    hand.do(pc.STRAIGHT)
+    hand.said = "all"
+    assert hand.by_unroll() == pc.BACK_LOW
+    hand.do(pc.BACK_LOW)
+    hand.pull.tilt = -1.0
+    assert hand.said == "" and hand.by_unroll() == pc.SQUARE
+    hand.pull.tries, hand.said = pc.TRIES_MOST, "all"
+    assert hand.by_unroll() == pc.LET_GO
+    hand.said = "one"
+    assert hand.by_unroll() == pc.STRAIGHT
+
+
+def test_practice_strays_from_a_good_way_now_and_then() -> None:
+    """바탕(규칙이나 배운 망)을 따르다 걸음의 몫(eps)만큼만 다른 손짓을 해 본다. 놓기는 드물게 해 본다."""
+    mask = np.ones(len(pc.ACTS), dtype=np.bool_)
+    mask[pc.NOSE_UP] = False
+    hand = SimpleNamespace(by_unroll=lambda: pc.STRAIGHT)
+    rng = np.random.default_rng(0)
+    acts = [pl.choose("unroll", 0.12, hand, None, mask, rng) for _ in range(6000)]  # type: ignore[arg-type]
+    count = Counter(acts)
+    strayed = 1.0 - count[pc.STRAIGHT] / len(acts)
+    assert 0.09 < strayed < 0.13 and count[pc.NOSE_UP] == 0
+    others = [
+        count[a] for a in range(len(pc.ACTS)) if a not in (pc.STRAIGHT, pc.NOSE_UP, pc.LET_GO)
+    ]
+    assert min(others) > 30 and count[pc.LET_GO] < 0.5 * min(others)
+
+
 def test_practice_tries_every_move() -> None:
     """버릇을 시도마다 새로 뽑으면 손짓마다 골고루 해 본다: 해 보지 않은 손짓의 값은 배울 수 없다. 놓기는 드물게 한다 (끝나 버린다)."""
     count: Counter[int] = Counter()
@@ -211,6 +252,24 @@ def test_a_taught_net_pulls_a_real_bite(tmp_path: Path, record: pw.Record) -> No
         steps += 1
     assert steps <= pl.MOST_STEPS and at.result
     assert pw.label(name) == "pull-x"
+
+
+def test_a_doubting_net_takes_the_move_its_nets_agree_on(tmp_path: Path) -> None:
+    """이름 뒤에 #의심을 붙이면 망들이 갈리는 손짓의 값을 그만큼 낮춰 고른다."""
+    n = len(pc.CELLS)
+    nets: dict[str, object] = {"nets": 2, "layers": 1, "mean": np.zeros(n), "scale": np.ones(n)}
+    for k, risky in enumerate((2.0, -1.0)):
+        b = np.full(len(pc.ACTS), -3.0)
+        b[pc.STRAIGHT], b[pc.LET_GO] = risky, 0.3
+        nets |= {f"w{k}_0": np.zeros((len(pc.ACTS), n)), f"b{k}_0": b}
+    folder = tmp_path / "pull-x"
+    folder.mkdir()
+    np.savez(folder / "q.npz", **nets)  # type: ignore[arg-type]
+    file, x, can = folder / "q.npz", np.zeros(n, np.float32), np.ones(len(pc.ACTS), np.bool_)
+    rng = np.random.default_rng(0)
+    assert pl.policy_of(f"{file}").pick(x, can, rng) == pc.STRAIGHT
+    assert pl.policy_of(f"{file}#1").pick(x, can, rng) == pc.LET_GO
+    assert pw.label(f"pull={file}#1") == "pull-x#1" and pw.label(f"pull={file}") == "pull-x"
 
 
 def test_the_fit_learns_to_avoid_the_move_that_drops_the_tower(tmp_path: Path) -> None:

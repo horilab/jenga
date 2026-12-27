@@ -79,6 +79,35 @@ def test_pairs_are_counted_with_the_chance_of_the_split() -> None:
     assert pw.paired(a, a) == (0, 0, 1.0)
 
 
+def end(result: str, over: float = 0.0, most: float = 0.0) -> dict[str, object]:
+    return {"result": result, "over": over, "most": most, "s": 1.0}
+
+
+def test_ways_are_scored_on_the_bites_they_share(tmp_path: Path) -> None:
+    """같은 물기를 따로 돌린 폴더 둘은 (탑, 시도)로 잇고, 모든 법이 해 본 물기에서만 견준다. 점수는 배울 때의 것이다."""
+    first = [
+        {"seed": k, "attempt": 0, "was": "out", "ways": {"program": end("fell" if k < 5 else "out", 1.0, 4.0)}}
+        for k in range(10)
+    ]  # fmt: skip
+    second = [
+        {"seed": k, "attempt": 0, "was": "out", "ways": {"net": end("out", 2.0, 20.0)}}
+        for k in range(8)
+    ]
+    for name, rows in (("a", first), ("b", second)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+    was, told = pw.compared([str(tmp_path / "a"), str(tmp_path / "b")])
+    assert was == {"out": 8} and list(told) == ["program", "net"]
+    program, net = told["program"], told["net"]
+    assert (program["out"], program["fell"], program["clean"]) == (3, 5, 3)
+    assert (net["out"], net["fell"], net["clean"]) == (8, 0, 0)
+    assert program["score"] == pytest.approx((5 * -5.0 + 3 * 0.9) / 8)
+    assert net["score"] == pytest.approx(0.8)
+    low, high = net["better"]
+    assert low < net["score"] - program["score"] < high and low > 0
+    assert net["pair"] == pw.paired([True] * 8, [False] * 5 + [True] * 3)
+
+
 def test_the_tower_is_the_one_in_the_record(record: pw.Record) -> None:
     at = pw.restored(record, ex.Traces.load())
     assert (3, 0) not in at.t.poses and (3, 0) not in at.t.thick
@@ -168,12 +197,13 @@ def test_the_run_program_pulls_on_when_one_block_still_rides(
     assert at.result != "let-go" and at.nudge == low
 
 
+@pytest.mark.parametrize("name", ["program-quit", "unroll-quit"])
 def test_a_hand_that_quits_lets_go_when_one_block_still_rides(
-    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """견줄 후보: 세 번 낮춰도 한 블록이 따라오면 그냥 빼지 않고 놓는다."""
     monkeypatch.setattr(ex.Around, "said", lambda *_: "one")
-    at, way, dice = bitten(record, 0.0), pw.WAYS["program-quit"](), np.random.default_rng(0)
+    at, way, dice = bitten(record, 0.0), pw.WAYS[name](), np.random.default_rng(0)
     for _ in range(3):
         way(at, dice)
         assert not at.done
