@@ -382,6 +382,8 @@ class ToolGame(_Game):
     """무는 동안 보는 눈 (`push_tower.ToolArm`). 없으면 전처럼 셈한 자리로 물어 뺀다"""
     puller: Callable[[tuple[int, int], float, float], Puller] | None = None
     """문 블록을 어떻게 당길지 고르는 쪽 (`push_tower.learned_puller`). 없으면 `tower_grip.pull_out`의 규칙이다"""
+    light: bool = False
+    """참이면 탑 속에서는 블록을 약하게 문다 (`tower_grip.nip`)"""
     tucks: bool = False
     """참이면 놓은 블록의 나온 끝을 밀어 넣는다 (`tower_tuck`)"""
     left_in: frozenset[tuple[int, int]] = frozenset()
@@ -454,6 +456,7 @@ class ToolGame(_Game):
                     inside,
                     self.eyes,
                     self.puller,
+                    light=self.light and not missed,  # 약하게 물다 놓친 블록은 꽉 문다
                 )
             except Blocked as error:
                 if (yield from self.still_holding()):

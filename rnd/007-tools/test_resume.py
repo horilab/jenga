@@ -353,7 +353,9 @@ class Body:
         lock = None if self.locked is None else Space(reason=self.locked)
         tcp = Space(xyz_mm=self.tcp.xyz_mm, quat_xyzw=self.tcp.quat_xyzw)
         c = Space(phase=self.phase, safety=self.safety, mode=self.mode, lock=lock, tcp=tcp)
-        c.gripper, c.reason, c.q_deg = Space(held=held), None, [0.0] * 6
+        width = 30.0 if held is None else held.width_mm
+        c.gripper = Space(held=held, width_mm=width, target_mm=width)
+        c.reason, c.q_deg = None, [0.0] * 6
         c.control = Space(kind="robot_module") if self.control else None
         return Space(connected=True, controller=c, lease=Space() if self.control else None)
 

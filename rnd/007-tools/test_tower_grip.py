@@ -187,9 +187,10 @@ class Bench:
         gone: tuple[tuple[int, int], ...] = (),
         blind: bool = False,
         outside: bool = False,
+        light: bool = False,
     ) -> None:
         self.key, self.sign, self.eta, self.blind = key, sign, eta, blind
-        self.outside = outside
+        self.outside, self.light = outside, light
         self.world = FakeWorld(P)
         self.geom = TowerGeometry(P)
         self.ids: dict[tuple[int, int], int] = {}
@@ -265,6 +266,9 @@ class Bench:
 
     # ---- 빼기 ----
 
+    def answer(self, q: Any) -> Any:
+        return self.robot.answer(q)
+
     def pull(self, old: bool = False) -> str:
         layer, index = self.key
         T = self.believed[self.key]
@@ -291,8 +295,9 @@ class Bench:
                 others,
                 inside,
                 self,
+                light=self.light,
             )
-        done = run(steps, self.robot.answer)
+        done = run(steps, self.answer)
         self.relation = done.held
         return done.outcome
 

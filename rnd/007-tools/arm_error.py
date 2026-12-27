@@ -23,7 +23,7 @@ from tower_grip import in_hand  # pyright: ignore[reportMissingImports] (같은 
 from tower_place import place_in  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
-from horilab_robot import Attach, GuardedLine, Line, PathTo
+from horilab_robot import Attach, Grip, GuardedLine, Line, PathTo
 from jenga_msgs import Seen
 from jenga_tower.top import Box3, box_of, clip, depth_inside, footprint, hull, overlap, top_face
 
@@ -72,6 +72,9 @@ FALL_MM = 10.0
 """위층이 이만큼 따라오면 무너진다 (블록 폭의 반쯤, 가정)"""
 LAG_MM = 1.0
 """당기는 쪽이 바뀌면 팔이 톱니의 놀음만큼 늦게 간다: 12-23 실물 두 번 모두 처음 2.5 mm에서 아래층까지 1.2 mm쯤 따라온 것으로 읽혔다"""
+FINGER_N_MM, SERVO_N_MM, STICK_N, FREE_MM = 7.0, 21.0, 3.0, 0.1
+"""오므린 손가락의 힘: 손가락이 휘는 단단함과 서보가 목표를 따라가려는 세기 [N/mm], 서보의 마찰, 빈손일 때 목표에 못 미쳐 서는 양. 12-27 실물에서 꽉
+문 기록으로 셈한 어림이다"""
 DRAG_STEP_MM = 1.0
 ALONE_MM = 25.0
 """탑 안에 이보다 짧게 남으면 위층에서 얹힌 것은 바깥 블록 하나다"""
@@ -281,6 +284,12 @@ class Truth:
         """빼다가 무너진 일"""
         self.lag = np.zeros(3)
         """팔이 셈보다 늦은 양 [m]"""
+        self.nipped = False
+        """문 블록을 약하게 물고 있다 (`tower_grip.nip`): 로봇은 쥔 것이 없다고 안다"""
+        self.slips_now: Callable[[], bool] = lambda: False
+        """약하게 문 블록이 이번 당기는 걸음에서 손가락을 빠진다 (`faults`의 slip)"""
+        self.moved_mm = self.open_mm = 0.0
+        """손가락을 마지막으로 옮긴 폭과, 오므리기 앞에 벌려 두었던 폭"""
         self.made = world.grasp, world.release, world.guard
         world.grasp, world.release, world.guard = self.grasp, self.release, self.guard
         world.topple = self.topple
@@ -301,14 +310,52 @@ class Truth:
 
     # ---- 물기와 놓기 ----
 
+    def feeling(
+        self, answer: Callable[[Any], Any], tcp: Callable[[], F | None]
+    ) -> Callable[[Any], Any]:
+        """손가락이 블록에 걸리는 것까지 답하는 로봇. 가짜 로봇은 폭을 옮기라면 늘 그 폭까지 간다: 실물 손가락은 블록보다 좁게 오므리면 블록에 걸려
+        덜 오므라지고, 그만큼 약하게 문 것이다."""
+
+        def respond(q: Any) -> Any:
+            r = answer(q)
+            if isinstance(q, Grip) and q.action == "move":
+                return r.model_copy(update={"width_mm": self.stopped(tcp(), q.width_mm)})
+            return r
+
+        return respond
+
+    def stopped(self, tcp: F | None, to_mm: float) -> float:
+        """손가락을 to_mm까지 옮기라고 했을 때 서는 폭 [mm]."""
+        w, thick = self.world, self.world.params.block.thickness / MM
+        if to_mm > self.moved_mm:
+            self.open_mm = to_mm
+        self.moved_mm = to_mm
+        if self.nipped and to_mm >= thick and tcp is not None:
+            self.release(tcp)
+        elif to_mm < thick and w.held is None and not w.slips and tcp is not None:
+            self.nipped = self.grasp(tcp, "close", to_mm * MM) is not None
+        if not self.nipped:
+            return to_mm + FREE_MM
+        return to_mm + (FINGER_N_MM * (thick - to_mm) + STICK_N) / (FINGER_N_MM + SERVO_N_MM)
+
+    def slip(self) -> None:
+        """약하게 문 블록이 손가락에서 빠진다: 블록은 그 자리에 남는다."""
+        w = self.world
+        w.held, w._tool_block = None, None
+        self.rest, self.lag, self.nipped = None, np.zeros(3), False
+        self.say("[참] 약하게 문 블록이 손가락에서 빠졌다")
+
     def grasp(self, tcp: F, action: str, width: float) -> float | None:
         w = self.world
+        if action == "close" and self.nipped:  # 약하게 문 것을 꽉 문다
+            self.nipped = False
+            return float(w.params.block.thickness)
         if action != "close" or w.held is not None or w.slips:
             return self.made[0](self.error.true(tcp), action, width)
         T = self.error.true(tcp)
         size = w.params.block
         half = np.array([size.length, size.width, size.thickness]) / 2
-        room = self.opened_mm() * MM / 2 - half[2]
+        room = max(self.opened_mm(), self.open_mm) * MM / 2 - half[2]
         best: tuple[float, int, F] | None = None
         for i, B in w.blocks.items():
             if abs(float(T[:3, 0] @ B[:3, 2])) < 0.98:
@@ -463,7 +510,7 @@ class Truth:
             return
         i, w.held, w._tool_block = w.held, None, None
         w.blocks[i] = B
-        self.rest, self.lag = None, np.zeros(3)
+        self.rest, self.lag, self.nipped = None, np.zeros(3), False
         if B[2, 3] < self.top_of_tower():
             return  # 탑 속에 도로 풀었다
         flat = B.copy()
@@ -501,6 +548,9 @@ class Truth:
 
     def guard(self, start: F, end: F, width: float, limit: float):
         move = end[:3, 3] - start[:3, 3]
+        if self.nipped and self.slips_now():
+            self.slip()
+            return None, None
         if self.world.held is not None and self.rest is not None:
             self.drag(start, end)  # 탑 속의 블록: 위아래 블록에 스치며 간다
             return None, None

@@ -1243,7 +1243,7 @@ def test_the_pull_is_done_the_way_the_game_was_given(monkeypatch) -> None:
     """배운 당기기를 끼우면 무는 데까지 넘어간다. 끼우지 않으면 규칙이다."""
     given: list[Any] = []
 
-    def seeing(*told: Any) -> Steps[tg.Taken]:
+    def seeing(*told: Any, **more: Any) -> Steps[tg.Taken]:
         given.append(told[-1])
         yield from ()
         return tg.Taken("held", np.eye(4))

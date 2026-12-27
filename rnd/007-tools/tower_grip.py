@@ -18,6 +18,7 @@
 - `shifted`: 앞 장에서 오린 끝면을 뒤 장에서 찾아, 탑이 가만히 있었다면 보였을 자리와 견준다. 오므리는 동안의 움직임을 이렇게 잰다.
 - 당기는 동안은 문 뒤의 첫 장에서 얼마나 벗어나 있는지를 장마다 곧바로 읽는다 (`tower_follow.Follow`): 걸음을 더하면 도로 넣을 때처럼 긴 걸음에서
   틀린 것이 끝까지 남는다.
+- `nip`: 탑 속에서는 약하게 문다 (켰을 때만). 컨트롤러의 잡기는 힘이 하나(10 N쯤)라, 폭을 조금씩 좁히다 손가락이 목표를 못 따라오는 데서 그친다.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import numpy as np
 from numpy.typing import NDArray
 from tower_follow import Follow, Off  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
 
-from horilab_msgs import Pose, Steps, ask
+from horilab_msgs import Pose, Steps, Wait, Waited, ask
 from horilab_robot import (
     Attach,
     Blocked,
@@ -51,6 +52,7 @@ from horilab_robot import (
     PathTo,
     ReadState,
     RobotState,
+    Stopped,
 )
 from jenga_skills import TOWER, grab_start
 from jenga_skills.pull import Pull, grab_tool
@@ -1008,6 +1010,75 @@ def next_stop(at: float, total: float, inside: float) -> float:
     return total if left <= HALF_WAY_MM / 2 else at + left / 2
 
 
+TOUCH_MM, CREEP_MM = 18.9, 0.1
+"""약하게 물 때 한 번에 오므리는 폭과, 그 뒤 한 번에 좁히는 양. 12-27 실물에서 손가락은 폭 18.3쯤에서 블록에 닿았다"""
+PUSH_MM = 0.3
+"""손가락이 목표보다 이만큼 덜 오므라졌으면 3 N쯤으로 누르는 것이다 (확인 필요: 12-27 꽉 문 기록에서 셈한 어림이고, 마찰 때문에 ±1.3 N쯤 모른다).
+빈손일 때는 목표에서 0.12 mm 안에 섰다"""
+LEAST_MM = 16.8
+"""목표가 여기까지 와도 안 걸리면 손가락 사이에 블록이 없는 것이다. 꽉 물면 16.2 ~ 16.5에서 선다"""
+STUCK_MM = 1.0
+"""컨트롤러는 폭이 목표에서 이보다 멀리 막히면 옮기기를 "길이 막혔다"로 끝낸다 (horibot robot.toml의 grasp_tolerance_mm)"""
+LOST_MM = 0.15
+"""약하게 문 뒤에 목표와의 차가 이보다 작아졌으면 블록이 빠진 것이다"""
+SETTLE_S, SETTLED_MM, SETTLES = 0.1, 0.06, 6
+"""폭을 옮긴 뒤 이만큼 쉬고 다시 읽어, 앞의 것과 이 안으로 같으면 다 선 것이다 (많아야 뒤의 수만큼)"""
+
+
+def settled(to_mm: float) -> Steps[float]:
+    """손가락을 to_mm까지 옮기고, 다 선 폭 [mm]을 낸다: 끝났다는 답은 목표를 다 쓴 때의 폭이라 손가락은 아직 가는 중이다."""
+    move = Grip(action="move", width_mm=to_mm)
+    width = (yield from ask(move, Gripped)).width_mm
+    for _ in range(SETTLES):
+        yield from ask(Wait(seconds=SETTLE_S), Waited)
+        before, width = width, (yield from ask(move, Gripped)).width_mm
+        if abs(width - before) < SETTLED_MM:
+            break
+    return width
+
+
+def nip() -> Steps[tuple[float | None, list[tuple[float, float]]]]:
+    """블록을 약하게 문다: 조금씩 오므리다 손가락이 목표를 `PUSH_MM` 못 따라오면 그 목표에 둔다. 문 폭 [mm](안 걸렸으면 None)과 걸음마다의
+    (목표, 선 폭)을 낸다. 블록보다 두꺼운 것이 끼어 막힌 것도 안 걸린 것이다: 약하게 물 자리가 아니다."""
+    to, felt = TOUCH_MM, list[tuple[float, float]]()
+    while to > LEAST_MM - CREEP_MM / 2:
+        try:
+            width = yield from settled(to)
+        except Stopped as error:
+            if error.cause != "stop" or "길이 막혀" not in (error.detail or ""):
+                raise
+            return None, [*felt, (to, to + STUCK_MM)]
+        felt.append((to, round(width, 3)))
+        if width - to >= PUSH_MM:
+            return width, felt
+        to = round(to - CREEP_MM, 3)
+    return None, felt
+
+
+def nipped(gripper: Any) -> bool:
+    """약하게 물고 있다 (gripper: 버스 상태의 그리퍼). 컨트롤러는 쥔 것이 없다고 안다. 프로그램이 죽었다 다시 떠도 알아보게, 기억이 아니라 손가락의
+    목표와 폭으로 안다: 이 사이의 폭을 목표로 두는 일은 이것뿐이다 (물기 앞 30, 도구를 벌려 물기 20, 오므리기 0)."""
+    if gripper is None or gripper.held is not None:
+        return False
+    if not LEAST_MM - CREEP_MM / 2 <= gripper.target_mm <= TOUCH_MM:
+        return False
+    return gripper.width_mm - gripper.target_mm >= LOST_MM
+
+
+def lightly(answer: Callable[[Any], Any], holds: Callable[[], bool]) -> Callable[[Any], Any]:
+    """약하게 문 것(holds)도 쥔 것으로 답하고, 풀라고 하면 폭을 벌려 놓는 로봇: 컨트롤러는 제가 잡은 것만 쥔 것으로 치고 그것만 풀어 준다."""
+
+    def respond(q: Any) -> Any:
+        if isinstance(q, Grip) and q.action == "release" and holds():
+            q = Grip(action="move", width_mm=q.width_mm)
+        r = answer(q)
+        if isinstance(r, RobotState) and not r.holding and holds():
+            return r.model_copy(update={"holding": True})
+        return r
+
+    return respond
+
+
 def about_z(angle: float) -> F:
     """도구 축 둘레로 angle [rad] 도는 3 × 3."""
     c, s = math.cos(angle), math.sin(angle)
@@ -1285,10 +1356,12 @@ def pull_out(
     inside_mm: float,
     eyes: Eyes,
     puller: Callable[[Key, float, float], Puller] | None = None,
+    light: bool = False,
 ) -> Steps[Taken]:
     """sign 쪽으로 나온 블록(믿는 자세 T_block, 장면의 name)을 보며 물어 뺀다 (`jenga_skills.pull_out`과 같은 길). neighbours는 빼는 동안 쥔
     블록이 닿아도 되는 블록의 장면 이름, others는 믿는 탑의 다른 블록들, inside_mm는 탑 안에 있는 길이다. 위층이 끌려와 도로 놓았으면
-    "stuck"이다. puller는 문 뒤에 어떻게 당길지 고르는 쪽을 만드는 것이다 (블록, 자리, 나와 있던 양 [mm]). 없으면 여기 적힌 규칙대로 당긴다."""
+    "stuck"이다. puller는 문 뒤에 어떻게 당길지 고르는 쪽을 만드는 것이다 (블록, 자리, 나와 있던 양 [mm]). 없으면 여기 적힌 규칙대로 당긴다.
+    light면 탑 속에서는 약하게 물고 (`nip`), 다 나온 뒤에 꽉 문다."""
     e = params.extract
     layer, index = key
     out = push_frame(geom, layer, sign, T_block)[:3, 0]
@@ -1342,9 +1415,19 @@ def pull_out(
         )
         return Taken("stuck", relation, left=True)
     T = squared
-    got = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
+    soft, felt = (yield from nip()) if light else (None, None)
+    if felt is not None and soft is None:
+        why = "두꺼운 것이 끼었다" if felt[-1][1] - felt[-1][0] >= STUCK_MM else "안 걸린다"
+        eyes.note(f"{where}: {felt[-1][0]:.1f} mm까지 조금씩 오므려 보니 {why}: 꽉 오므린다")
+    got = Gripped(holding=True, width_mm=soft or 0.0)
+    if soft is None:
+        got = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
+    elif felt is not None:
+        eyes.note(
+            f"{where}: 약하게 물었다: 목표 {felt[-1][0]:.1f} mm에서 손가락이 {soft:.2f} mm에 섰다 ({len(felt)}번에 나눠)"
+        )
     if not got.holding:
-        tell("end", end="missed", gripped=False)
+        tell("end", end="missed", gripped=False, felt=felt)
         yield from ask(Grip(action="move", width_mm=open_mm), Gripped)
         yield from ask(
             Line(to=approach, speed_mm_s=speed, allowed=fingers, exit_to=approach), Moved
@@ -1376,7 +1459,14 @@ def pull_out(
     if g.last is not None and g.last is not before:
         g.around.start(g.last)
     turned = math.degrees(math.acos(float(np.clip(way @ out, -1.0, 1.0))))
-    tell("grip", width_mm=got.width_mm, inside_mm=inside_mm, total_mm=total, turned_deg=turned)
+    tell(
+        "grip",
+        width_mm=got.width_mm,
+        felt=felt,
+        inside_mm=inside_mm,
+        total_mm=total,
+        turned_deg=turned,
+    )
     from_end = float(half[0] + (T_block[:3, 3] - T[:3, 3]) @ out) / MM
     """문 자리에서 블록의 나온 끝까지 [mm]"""
 
@@ -1546,6 +1636,16 @@ def pull_out(
                 return (yield from leave())
         enough = True  # 더 묻지도 도로 넣지도 않는다
 
+    if soft is not None:  # 탑에서 다 나왔다: 들고 가는 동안은 꽉 문다
+        state = yield from ask(ReadState(), RobotState)
+        assert state.tcp is not None
+        firm = yield from ask(Grip(action="close", width_mm=0.0), Gripped)
+        if not firm.holding:
+            tell("end", end="missed", firm_mm=firm.width_mm)
+            eyes.note(f"{where}: 다 나온 뒤 꽉 무니 빈손이다 (폭 {firm.width_mm:.1f} mm)")
+            yield from let_go(state.tcp, False)
+            return Taken("missed", relation)
+        eyes.note(f"{where}: 탑에서 나와 꽉 다시 물었다 (폭 {firm.width_mm:.1f} mm)")
     tell("end", end="held")
     # 탑에서 나온 뒤에는 옆면이 먼 끝까지 보인다
     if (side := g.read(f"{layer:02d}{index:+d}-든채", opened=False, out=True)) is not None:

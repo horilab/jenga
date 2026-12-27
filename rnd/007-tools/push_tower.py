@@ -671,12 +671,16 @@ class ToolArm:
         self.ask(WaitUnlock())
 
     def gripped(self) -> str | None:
-        """컨트롤러가 쥐고 있다고 아는 것: 벌려 문 것은 도구(TOOL), 오므려 문 것은 블록(TOWER)이다."""
+        """손에 있는 것: 컨트롤러가 벌려 문 것은 도구(TOOL), 오므려 문 것은 블록(TOWER)이다. 약하게 문 블록은 컨트롤러가 쥔 것으로 치지 않는다."""
         gripper = self.robot.state.controller.gripper
         held = None if gripper is None else gripper.held
         if held is None:
-            return None
+            return TOWER if self.nipped() else None
         return TOOL if held.outward else TOWER
+
+    def nipped(self) -> bool:
+        """블록을 약하게 물고 있다 (`tower_grip.nip`)."""
+        return tg.nipped(self.robot.state.controller.gripper)
 
     def careful(self, answer: Callable[[Any], Any]) -> Callable[[Any], Any]:
         """마지막 울타리: 어느 길로 왔든, 도구가 손가락에 있으면 사람에게 돌려준 뒤에만 손가락을 모으거나 쉬러 간다. 12-22 실물 판은 못
@@ -3222,6 +3226,20 @@ def learned_judges(
     return lambda limits, layer, index: make(tf, net, limits, layer, index)
 
 
+def wrong_grip(policy: Path, light: bool) -> str | None:
+    """배운 당기기(값 망 파일)를 배울 때와 다른 힘으로 문 블록에 쓰려는 것이면 그 말 (light: 약하게 문다). 맞으면 None."""
+    with np.load(policy) as z:
+        bite = str(z["bite"]) if "bite" in z else ""
+    if ("~" in bite) == light:
+        return None
+    said = (
+        "약하게 문 블록으로 배웠다: --light를 붙인다"
+        if "~" in bite
+        else "꽉 문 블록으로 배웠다: --light를 뺀다"
+    )
+    return f"{policy}는 {said}"
+
+
 def learned_puller(
     code: Path,
     policy: Path,
@@ -3314,6 +3332,11 @@ def main() -> int:
         help="문 블록을 어떻게 당길지도 배운 값 망이 고른다: 당기기의 값 망 파일. --learned와 같이 쓴다 (없으면 규칙 tower_grip.pull_out)",
     )
     ap.add_argument(
+        "--light",
+        action="store_true",
+        help="탑 속에서는 블록을 약하게 문다 (tower_grip.nip). 다 나온 뒤와, 놓쳐서 다시 물 때는 꽉 문다",
+    )
+    ap.add_argument(
         "--tap",
         type=int,
         default=0,
@@ -3394,6 +3417,8 @@ def main() -> int:
         ap.error("--tap은 --learned와 같이 쓴다: 톡의 값은 배운 값 망이 매긴다")
     if args.learned_pull is not None and args.learned is None:
         ap.error("--learned-pull은 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
+    if args.learned_pull is not None and (wrong := wrong_grip(args.learned_pull, args.light)):
+        ap.error(wrong)
     params: JengaParams = grip_at(
         real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
     )
@@ -3511,7 +3536,9 @@ def main() -> int:
             else:
                 assert hand is not None
                 before = (lambda f: outside.back(f, hand)) if outside and args.resume else None
-                respond, world, fakes = rehearsal(args, params, rule_sets, real, before, drive)
+                respond, world, fakes = rehearsal(
+                    args, params, rule_sets, real, before, drive, lambda: faults.due("slip")
+                )
                 hand.block = lambda: fakes.world.held is not None
 
                 def links() -> object:
@@ -3540,6 +3567,7 @@ def main() -> int:
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
             tool.one_side = drive is not None
+            respond = tg.lightly(respond, lambda: tool.nipped())
             if args.learned is not None:
                 code, policy = args.learned
                 tool.judge = learned_judges(code, policy)
@@ -3587,6 +3615,7 @@ def main() -> int:
                 if isinstance(real, TurnedAnswers) and not args.far:
                     real.stand = partial(tool.stand_for, g)
                 g.tucks = args.tuck
+                g.light = args.light
                 aim = ta.Aim(
                     pulling(respond, g, tool),
                     lambda: game_scene(g.state, g.p),
@@ -3727,6 +3756,9 @@ def pretend(
     def gripped() -> str | None:
         return TOOL if hand.sure else TOWER if fakes.world.held is not None else None
 
+    def nipped() -> bool:
+        return fakes.world.held is not None and not fakes.robot.holding
+
     note, waiting = tool.note, tool.waiting
     slow, until = max(faults.at.get("hands", {0})), [0.0]
 
@@ -3736,7 +3768,7 @@ def pretend(
         if "도구를 기다린다" in text:
             until[0] = time.monotonic() + slow
 
-    tool.gripped, tool.note = gripped, heard  # type: ignore[method-assign]
+    tool.gripped, tool.nipped, tool.note = gripped, nipped, heard  # type: ignore[method-assign]
     tool.waiting = lambda: time.monotonic() < until[0] or waiting()  # type: ignore[method-assign]
     faults.do |= {name: (run_dir / name).touch for name in (STOP_FILE, PAUSE_FILE, LAST_FILE)}
     faults.do["fall"] = lambda: fakes.world.topple()
@@ -3755,9 +3787,10 @@ def rehearsal(
     real: Any,
     before: Callable[[Any], bool] | None = None,
     drive: Any = None,
+    slips_now: Callable[[], bool] = lambda: False,
 ) -> tuple[Callable[[Ask], object], ToolWorld, Any]:
     """시뮬레이션 리허설: 로봇 물음은 시뮬레이션 로봇 모듈이, 블록이 어떻게 되는지는 가짜 세상이 답한다. before는 앞 판이 남긴 탑으로
-    되돌린다 (남긴 것이 없으면 거짓). 답하는 함수와 가짜 탑, 가짜 세상을 낸다."""
+    되돌린다 (남긴 것이 없으면 거짓). slips_now는 약하게 문 블록이 이번 걸음에서 빠지는지다. 답하는 함수와 가짜 탑, 가짜 세상을 낸다."""
     from jenga_game import TAKE_BLOCK
     from jenga_game.fake import GameFakes
     from jenga_game.game import HUMAN_TURN
@@ -3813,7 +3846,11 @@ def rehearsal(
             args.errors,
         )
         world.error, world.hand, world.bend = error, truth.hand, truth.bend
+        truth.slips_now = slips_now
     both = Rehearsal(real, fakes)
+    ask_both: Callable[[Ask], Any] = both.answer
+    if truth is not None:
+        ask_both = truth.feeling(both.answer, lambda: fakes.robot.tcp)
     rng = np.random.default_rng(args.errors or 0)
     if args.person:
         fakes.human.plan = args.person.split(",")
@@ -3855,7 +3892,7 @@ def rehearsal(
             return reply
         if isinstance(q, Lock) and q.reason == HAND_BLOCK:
             q = Lock(reason=TAKE_BLOCK)  # 가짜 사람은 게임의 말을 들어야 블록을 받는다
-        reply = both.answer(q)
+        reply = ask_both(q)
         if isinstance(q, ReadState):
             # 끝점은 시뮬레이션 로봇의 것이다: 가짜 로봇은 도구로 민 움직임과 보기 자세의 끝점을 모른다
             assert isinstance(reply, RobotState)
