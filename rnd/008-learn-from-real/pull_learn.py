@@ -39,6 +39,7 @@ from pull_cells import (
     BACK_SQUARE,
     CELLS,
     CLEAR_RUN_MM,
+    FROM_PUSH,
     LET_GO,
     LEVEL,
     LOWER,
@@ -311,8 +312,10 @@ def dataset(folders: list[str]) -> dict[str, Any]:
         if ".tmp" in file.name:
             continue
         with np.load(file) as z:
-            assert tuple(json.loads(str(z["cells"]))) == CELLS, f"칸이 다른 연습이다: {file}"
-            x, a, mask, first = z["x"], z["a"], z["mask"], z["first"]
+            names = json.loads(str(z["cells"]))
+            assert set(CELLS) <= set(names), f"칸이 다른 연습이다: {file}"
+            x = z["x"][:, [names.index(c) for c in CELLS]]  # 옛 연습에는 칸이 더 있다
+            a, mask, first = z["a"], z["mask"], z["first"]
             meta = json.loads(str(z["meta"]))
         for m, i, j in zip(meta, first[:-1], first[1:], strict=True):
             r = np.full(j - i, -STEP_COST)
@@ -341,11 +344,21 @@ def dataset(folders: list[str]) -> dict[str, Any]:
     return data
 
 
+def forget_push(d: dict[str, Any], share: float, rng: np.random.Generator) -> NDArray[np.bool_]:
+    """시도의 몫(share)만큼에서 밀 때 본 칸을 비운다: 앞 판에서 밀어 둔 블록을 뺄 때다. 비운 시도를 낸다."""
+    gone = rng.random(len(d["meta"])) < share
+    rows = np.flatnonzero(gone[d["try"]])
+    for name in FROM_PUSH:
+        d["x"][rows, CELLS.index(name)] = d["nx"][rows, CELLS.index(name)] = 0.0
+    return gone
+
+
 def fit(o: argparse.Namespace) -> dict[str, Any]:
     began = time.time()
     d, out = dataset(o.data), Path(o.out)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(o.seed)
+    forget_push(d, o.blind, rng)
     towers = np.unique(d["seed"])
     apart = towers[rng.random(len(towers)) < o.hold]  # 같은 탑은 서로 닮았다: 탑째로 떼어 둔다
     test = np.isin(d["seed"], apart)
@@ -383,7 +396,7 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     low, high = float(d["g"].min()), float(d["g"].max())
     got = ef.learn(o, steps, low, high, began, floor, len(ACTS))
     save: dict[str, Any] = {"nets": o.nets, "layers": len(got[0]["layers"]), "mean": mean}
-    save |= {"scale": scale, "clip": sn.CLIP}
+    save |= {"scale": scale, "clip": sn.CLIP, "cells": json.dumps(CELLS)}
     for g in got:
         for i, (w, b) in enumerate(g["layers"]):
             save[f"w{g['k']}_{i}"], save[f"b{g['k']}_{i}"] = w, b
@@ -511,6 +524,7 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--threads", type=int, default=1)
     f.add_argument("--procs", type=int, default=5)
     f.add_argument("--seed", type=int, default=0)
+    f.add_argument("--blind", type=float, default=0.33, help="밀 때 본 칸을 비울 시도의 몫")
     f.add_argument("--cuda", action="store_true")
     f.add_argument("--no-track", dest="track", action="store_false")
     o = a.parse_args(argv)

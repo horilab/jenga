@@ -35,9 +35,9 @@ ACTS = (
 )
 STRAIGHT, LEVEL, LOWER, HIGHER, SHAKE, BACK_LOW, BACK_HIGH, REST, LET_GO = range(9)
 SQUARE, NOSE_UP, NOSE_DOWN, BACK_SQUARE = range(9, 13)
-FACES: tuple[str, ...] = ("+1 out", "+1 mid", "+2", "-1 out", "-1 mid", "-2")
-"""따라온 양을 읽는 면: 바로 위(+1)·아래(-1)층의 끝면 가운데 당기는 쪽(out) 블록과 가운데(mid) 블록, 두 층 떨어진 층(+2, -2)은 카메라 쪽 블록의 긴
-옆면. 반대쪽 끝은 실물에서 한 번도 안 읽혔다"""
+FACES: tuple[str, ...] = ("+1 out", "+1 mid", "-1 out", "-1 mid")
+"""따라온 양을 읽는 면 (갈래 007 `tower_grip.FACES`): 바로 위(+1)·아래(-1)층의 끝면 가운데 당기는 쪽(out) 블록과 가운데(mid) 블록. 반대쪽 끝은
+안 보이고, 두 층 떨어진 층은 실물 장에서 거의 안 읽혔다"""
 CELLS = (
     "sent",
     "left",
@@ -61,6 +61,8 @@ CELLS = (
 """값 망이 보는 칸 [mm]: 당긴 길이, 남은 길이, 블록의 나온 끝이 뜬 양, 손을 높인 양(낮추면 음수), 도로 넣은 횟수, 이번 걸음, 면마다 이번에 따라온
 양·읽혔는지·도로 넣은 뒤로 따라온 합, 층, 자리(손 쪽 가장자리 -1, 가운데 0, 먼 가장자리 +1), 물 때 나와 있던 양, 밀며 위층이 간 양과 끝의 휨, 선 횟수, 블록의
 나온 끝이 물기 전보다 들린 각과 손을 돌려 든 각 [°]. 면마다의 양에는 손이 셈한 만큼 가지 못한 양이 같이 들어 있다: 당기는 힘을 눈으로 재는 셈이다"""
+FROM_PUSH = ("above", "flex", "saw flex")
+"""밀 때 본 칸. 앞 판에서 밀어 둔 블록을 빼면 비어 있다 (위층이 간 양 0, 휨은 안 읽힘)"""
 LENGTH_MM, FREE_MM = 75.0, 70.0
 """블록의 길이와, 처음 자리에서 이만큼 나오면 탑에서 다 빠진 것으로 본다"""
 STOPS_MM, LAST_STOP_MM, HALF_WAY_MM = (3.0, 4.0, 4.0, 4.0), 5.0, 25.0
@@ -131,8 +133,8 @@ class Pull:
         self.rise, self.tilt = rise, tilt
         if faces is None:
             return
-        self.got = dict(faces)
-        for name, went in faces.items():
+        self.got = {n: v for n, v in faces.items() if n in self.sum}
+        for name, went in self.got.items():
             self.sum[name] += went
 
     def cells(self) -> NDArray[np.float32]:

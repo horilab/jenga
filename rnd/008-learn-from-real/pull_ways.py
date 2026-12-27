@@ -369,8 +369,8 @@ class Shake(ex.Program):
 class Unroll(ex.Program):
     """오므리며 블록이 돈 각을 읽어 손을 그만큼 되돌리고 당긴다: 도로 넣고 다시 당길 때도 그렇게 한다. up이면 나온 끝이 그만큼 들린 데로 맞춘다."""
 
-    def __init__(self, up: float = 0.0) -> None:
-        super().__init__()
+    def __init__(self, up: float = 0.0, ahead: bool = False) -> None:
+        super().__init__(ahead)
         self.up = up
         self.eyes: ex.Tilt | None = None
 
@@ -410,6 +410,7 @@ WAYS: dict[str, Callable[[], Way]] = {
     "program-shake": lambda: Shake(),
     "unroll": lambda: Unroll(),
     "unroll-up": lambda: Unroll(0.8),
+    "unroll-ahead": lambda: Unroll(ahead=True),
     "both": lambda: Both(),
     "both-up": lambda: Both(0.8),
     "swing1": lambda: swing(1.0),

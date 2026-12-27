@@ -246,12 +246,12 @@ def told(shift: dict[tuple[int, int], float], run: float = 4.0, times: int = 200
 
 
 def test_eyes_tell_one_rider_from_the_whole_tower() -> None:
-    """실물 당기기 넷에서 본 대로 읽는다: 나가는 쪽 위 블록은 거의 늘, 반대쪽 끝은 한 번도 안 읽혔다. 한 블록만 얹혀 오면 따라온다고 하고, 위층이
+    """실물 당기기 다섯에서 본 대로 읽는다: 나가는 쪽과 가운데 블록은 거의 늘, 반대쪽 끝은 한 번도 안 읽혔다. 한 블록만 얹혀 오면 "one", 위층이
     다 오면 "all"이다. 아무것도 안 따라오면 잠잠하다."""
     still = told({})
     assert still[""] >= 190
-    rider = told({(6, 1): 4.0})  # 위층이 둘만 읽히면 가운데 값이 반이라 "all"이라고도 한다
-    assert rider["one"] + rider["all"] >= 150 and rider["one"] >= 40
+    rider = told({(6, 1): 4.0})  # 가운데 블록이 안 읽힌 걸음에서는 "all"이라고 한다
+    assert rider["one"] >= 150 and rider["one"] + rider["all"] >= 185
     far = told({(6, -1): 4.0})  # 카메라가 못 보는 자리
     assert far[""] >= 190
     every = told({(n, i): 4.0 for n in range(6, 14) for i in (-1, 0, 1)})

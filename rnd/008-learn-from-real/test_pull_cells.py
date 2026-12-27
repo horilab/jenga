@@ -52,6 +52,23 @@ def test_the_cells_hold_what_was_seen() -> None:
     assert bitten(flex=math.nan).cells()[CELL("saw flex")] == 0.0
 
 
+def test_only_the_end_faces_next_to_the_block_are_learned_from() -> None:
+    """두 층 떨어진 면은 실물 장에서 거의 안 읽힌다 (12-27): 읽혀 와도 칸에 넣지 않는다."""
+    assert pc.FACES == ("+1 out", "+1 mid", "-1 out", "-1 mid")
+    pull = bitten()
+    pull.order(pc.STRAIGHT)
+    pull.saw({"+2": 3.0, "+1 out": 1.0}, 0.0, 0.0)
+    assert pull.got == {"+1 out": 1.0} and pull.sum["+1 out"] == 1.0
+    assert not [c for c in pc.CELLS if "2" in c]
+
+
+def test_a_block_pushed_in_an_earlier_game_has_no_push_to_remember() -> None:
+    """앞 판에서 밀어 둔 블록은 밀 때 본 것이 없다: 그 칸 셋을 비운 것과 같다."""
+    x = pc.Pull(layer=7, side=0.0, bitten=42.0, above=0.0, flex=math.nan).cells()
+    assert [x[CELL(c)] for c in pc.FROM_PUSH] == [0.0, 0.0, 0.0]
+    assert pc.FROM_PUSH == ("above", "flex", "saw flex")
+
+
 def test_a_turned_block_is_turned_back_without_pulling() -> None:
     pull = bitten(tilt=-1.2)
     assert pull.mask()[pc.SQUARE]

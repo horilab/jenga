@@ -146,6 +146,35 @@ def test_scores_run_back_from_the_end(tmp_path: Path) -> None:
     assert (d["nx"][0] == d["x"][1]).all() and d["seed"].tolist() == [1] * 3 + [2] * 3 + [3] * 3
 
 
+def test_an_older_part_with_more_cells_is_read_by_name(tmp_path: Path) -> None:
+    """12-27의 연습에는 두 층 떨어진 면의 칸도 있다: 이름으로 골라 읽는다."""
+    played(tmp_path / "a")
+    file, n = tmp_path / "a" / "part-000.npz", len(pc.CELLS)
+    with np.load(file) as z:
+        kept = dict(z)
+    names = [*pc.CELLS[:7], "now +2", *pc.CELLS[7:]]
+    kept["x"] = np.insert(kept["x"], 7, 99.0, axis=1)
+    kept["cells"] = json.dumps(names)
+    np.savez_compressed(file, **kept)
+    d = pl.dataset([str(tmp_path / "a")])
+    assert d["x"].shape == (9, n) and not (d["x"] == 99.0).any()
+
+
+def test_some_tries_forget_the_push(tmp_path: Path) -> None:
+    """앞 판에서 밀어 둔 블록을 빼는 일도 있다: 시도의 몫만큼은 밀 때 본 것을 비우고 배운다. 시도 하나는 처음부터 끝까지 같다."""
+    played(tmp_path / "a")
+    d = pl.dataset([str(tmp_path / "a")])
+    blind = pl.forget_push(d, 0.5, np.random.default_rng(1))
+    cells = [pc.CELLS.index(c) for c in pc.FROM_PUSH]
+    assert 0 < blind.sum() < 3
+    for t, gone in enumerate(blind):
+        mine = d["try"] == t
+        assert (d["x"][mine][:, cells] == 0.0).all() == gone
+        assert (d["nx"][mine][:, cells] == 0.0).all() == gone or not gone
+    kept = [i for i in range(len(pc.CELLS)) if i not in cells]
+    assert (d["x"][:, kept] != 0.0).all()
+
+
 def test_a_part_with_other_cells_is_not_mixed_in(tmp_path: Path) -> None:
     """칸의 뜻이 바뀐 옛 연습은 섞지 않는다."""
     played(tmp_path / "a")
@@ -208,7 +237,7 @@ def test_the_fit_learns_to_avoid_the_move_that_drops_the_tower(tmp_path: Path) -
     )
     o = argparse.Namespace(
         data=[str(folder)], out=str(tmp_path / "fit"), name="t", how="iql", tau=0.8, nets=2, width=16, epochs=30,
-        patience=30, rounds=2, hold=0.2, decay=1e-4, batch=64, lr=1e-2, threads=1, procs=1, seed=0, cuda=False, track=False,
+        patience=30, rounds=2, hold=0.2, decay=1e-4, batch=64, lr=1e-2, threads=1, procs=1, seed=0, cuda=False, track=False, blind=0.3,
     )  # fmt: skip
     note = pl.fit(o)
     policy = sn.QPolicy(tmp_path / "fit" / "q.npz")

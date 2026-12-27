@@ -952,10 +952,10 @@ DID = -1
 
 ONE_MM = 2.0
 """위층에서 한 블록만 따라온 합이 이만큼이면 낮춰서 다시 당긴다"""
-SEEN = {"+1 out": 0.83, "+1 mid": 0.67, "+2": 0.6, "-1 out": 0.83, "-1 mid": 0.75, "-2": 0.55}
-"""당기며 선 걸음에서 둘레 블록의 면이 읽히는 몫 (점수 0.9 넘게): 바로 위(+1)아래(-1)층의 끝면 가운데 나가는 쪽(out) 블록과 가운데(mid) 블록,
-두 층 떨어진 층(+2, -2)은 카메라 쪽 블록의 긴 옆면. 실물 당기기 넷(12-23의 셋, 12-27의 하나)의 걸음 12개에서 셌다. 나가는 쪽 블록은 손 바로
-앞이라 거의 늘 보이고, 반대쪽 끝은 한 번도 안 읽혔다"""
+SEEN = {"+1 out": 0.97, "+1 mid": 0.88, "-1 out": 0.97, "-1 mid": 0.97}
+"""당기며 선 걸음에서 둘레 블록의 면이 읽히는 몫: 바로 위(+1)아래(-1)층의 끝면 가운데 나가는 쪽(out) 블록과 가운데(mid) 블록. 실물 당기기 다섯(12-23의
+셋, 12-27의 둘)의 짧은 걸음 26개를 갈래 007의 눈(`tower_follow`)으로 다시 읽어 셌다: 셋은 26번 모두, 위층의 가운데 블록은 23번 (문 뒤의 첫 장에서
+가려 있던 물기 하나). 12-27까지의 눈은 앞 장과만 견줘 67 ~ 83 %였고, 도로 넣은 뒤로는 위층을 읽지 못했다"""
 WENT_MM, FACE_MM = 0.2, 0.25
 """읽기의 틀림: 관절로 셈한 손의 움직임이 틀리는 양(모든 면이 같이 간 것처럼 보인다)과, 면마다의 흩어짐"""
 
@@ -991,23 +991,16 @@ class Around:
         palm = float((at.hands[-1][:3] - at.hands[-2][:3]) @ at.out) * 1e3
         short = float(at.rows[-1][sent] - at.rows[-2][sent]) - palm
         short += float(self.rng.normal(0.0, WENT_MM))
-        near: dict[str, tuple[float, float]] = {}
         went: dict[str, float] = {}
         for i, slot in enumerate(ORDER):
             dn = slot[0] - at.layer
-            if dn == 0 or abs(dn) > 2 or not a[i, 3:].any():
-                continue
-            gone = float((b[i, :3] - a[i, :3]) @ at.out) * 1e3
-            if abs(dn) == 2:
-                far = float((a[i, :3] - middle) @ at.approach)
-                if f"{dn:+d}" not in near or far < near[f"{dn:+d}"][0]:
-                    near[f"{dn:+d}"] = (far, gone)
+            if abs(dn) != 1 or not a[i, 3:].any():
                 continue
             first = at.start[slot][:3, 3] if slot in at.start else a[i, :3]
             along = float((first - middle) @ at.out) * 1e3
             if along > -12.5:
+                gone = float((b[i, :3] - a[i, :3]) @ at.out) * 1e3
                 went[f"{dn:+d} {'out' if along > 12.5 else 'mid'}"] = gone
-        went |= {name: gone for name, (_, gone) in near.items()}
         got: dict[str, float] = {}
         for name, share in SEEN.items():
             luck, off = float(self.rng.random()), float(self.rng.normal(0.0, FACE_MM))
@@ -1022,7 +1015,8 @@ class Around:
         if not upper:
             return ""
         base = float(np.median(lower)) if lower else 0.0
-        lead, most = float(np.median(upper)) - base, max(upper) - base
+        # 둘만 읽히면 덜 온 쪽이다: 한 블록만 얹혀 온 것은 위층이 끌려온 것이 아니다 (갈래 007 `tower_grip.middle`)
+        lead, most = sorted(upper)[(len(upper) - 1) // 2] - base, max(upper) - base
         self.all += lead
         self.one += most
         if lead >= FOLLOW_SHARE * run and self.all >= FOLLOW_MM:
@@ -1041,8 +1035,12 @@ class Program:
     블록이 얼마나 따라왔는지 봐서(`Around`), 따라오면 도로 넣고 낮춰 다시 당긴다 (세 번까지). 그래도 위층이 다 따라오면 놓고, 한 블록만 따라오면
     그냥 뺀다. 물기 전에 옆면을 읽어 손을 맞추는 것은 여기에 없다: 기록의 손 높이가 맞춘 뒤에 남은 어긋남이다."""
 
-    def __init__(self) -> None:
+    def __init__(self, ahead: bool = False) -> None:
         self.tries, self.low = 0, 0.0
+        self.ahead = ahead
+        """지나온 자리에서 뜬 만큼을 다음 걸음에 미리 낮춘다 (갈래 007 `tower_grip.Rising`, 12-28)"""
+        self.seen: dict[float, float] = {}
+        """선 자리마다 낮추지 않았으면 떴을 양 [mm]"""
         self.total = 0.0
         """처음 문 자리에서 다 나올 때까지 당길 길이 [mm]"""
         self.around: Around | None = None
@@ -1052,6 +1050,17 @@ class Program:
     def lower(self, at: Attempt, mm: float) -> None:
         before, self.low = self.low, min(self.low + mm, DEEPEST_MM)
         at.nudge -= self.low - before
+
+    def rising(self, to: float) -> float:
+        """그 자리에서 뜰 양: 가 본 데면 그때 잰 것, 더 멀면 마지막 두 자리에서 이어 셈한 것."""
+        if to in self.seen:
+            return self.seen[to]
+        gone = sorted(a for a in self.seen if a < to)
+        last = self.seen[gone[-1]] if gone else 0.0
+        if len(gone) < 2:
+            return last
+        slope = (last - self.seen[gone[-2]]) / (gone[-1] - gone[-2])
+        return last + max(slope, 0.0) * min(to - gone[-1], LAST_STOP_MM)
 
     def step_mm(self, sent: float) -> float:
         """다음에 설 데까지 (`next_stop`)."""
@@ -1072,12 +1081,15 @@ class Program:
             self.around = Around(at.rng.spawn(1)[0])
         at.k += 1
         lift = lift_mm(at.reads)
+        self.seen[at.sent] = lift + self.low
         if lift > RISE_MM:
             self.lower(at, min(lift, 1.0) + LOW_MM)
             if at.sent == 0.0:
                 at._pull(0.0, 0.0)  # 당기기 전에 먼저 내려놓는다
         run = self.step_mm(at.sent)
         run = run if run > 0.5 else PULL_MM  # 셈한 만큼 당겼는데 덜 나왔다
+        if self.ahead and (more := self.rising(at.sent + run) - self.low) > RISE_MM:
+            self.lower(at, min(more, 1.0) + LOW_MM)
         at._pull(run, 0.0)
         at.after(PULL if run <= CLEAR_RUN_MM else PULL_FAR)
         if at.done or self.enough or not (what := self.around.said(at, run)):
