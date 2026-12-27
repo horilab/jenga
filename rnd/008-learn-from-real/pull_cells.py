@@ -226,12 +226,13 @@ class Pull:
         m[REST] = self.total - self.sent > next_step(self.sent, self.total) + STEP_MM
         return m
 
-    def ruled(self) -> int:
+    def ruled(self, base: str = "unroll") -> int:
         """되돌리기 규칙이 고를 손짓 (실물 판 프로그램이 당기는 법, 트윈의 `pull_ways.Unroll`): 당기기 전에 돈 각을 한 번 되돌리고, 위층이 따라오면
-        도로 넣고 낮춘 뒤 다시 한 번 되돌린다. 세 번 그러고도 위층이 다 따라오면 놓고, 한 블록만 따라오면 그냥 뺀다."""
+        도로 넣고 낮춘 뒤 다시 한 번 되돌린다. 세 번 그러고도 위층이 다 따라오면 놓고, 한 블록만 따라오면 그냥 뺀다. base가 unroll-on이면 놓지 않고
+        이어 간다: 선 자리마다 놓기를 갈라 보면 "지금 놓기"와 "끝까지 가기"의 차이가 그대로 나와, 언제 놓을지를 배울 바탕이 된다."""
         m = self.mask()
         if self.said and self.tries >= TRIES_MOST:
-            return LET_GO if self.said == "all" else STRAIGHT
+            return LET_GO if self.said == "all" and base == "unroll" else STRAIGHT
         if self.said:
             return BACK_LOW if m[BACK_LOW] else LOWER if m[LOWER] else STRAIGHT
         turned = abs(self.tilt) > UNROLL_FROM_DEG
@@ -285,6 +286,8 @@ class Pull:
         return o
 
 
+BASES = ("unroll", "unroll-on")
+"""규칙에서 벗어날 이득을 배운 망의 바탕 (`Pull.ruled`)"""
 RULED: tuple[str, ...] = tuple(f"rule {name}" for name in ACTS)
 """규칙에서 벗어날 이득을 배운 망이 `CELLS`에 더해 보는 칸: 규칙이 고를 손짓"""
 
@@ -295,6 +298,7 @@ class Policy(Protocol):
     base: str
     margin: float
     doubt: float
+    tried: NDArray[np.bool_]
 
     def values(self, x: NDArray[np.float32]) -> NDArray[Any]: ...
 
@@ -311,15 +315,20 @@ def with_rule(x: NDArray[np.float32], rule: int) -> NDArray[np.float32]:
 
 
 def gain_over(policy: Policy, pull: Pull, rule: int) -> NDArray[np.float64]:
-    """손짓마다, 규칙 대신 그 손짓을 할 때의 이득에서 여유를 뺀 것. 규칙의 손짓은 0이고, 망들이 갈리면 그만큼 낮춘다."""
+    """손짓마다, 규칙 대신 그 손짓을 할 때의 이득에서 여유를 뺀 것. 규칙의 손짓은 0이고, 망들이 갈리면 그만큼 낮춘다. 갈라 본 적이 없는 손짓은 이득을
+    모르므로 고르지 못한다."""
     q = policy.values(with_rule(pull.cells(), rule))
     gain = q.mean(axis=0) - policy.doubt * q.std(axis=0) - policy.margin
     gain[rule] = 0.0
-    return np.where(pull.mask() | (np.arange(len(ACTS)) == rule), gain, -np.inf)
+    can = pull.mask() & policy.tried
+    return np.where(can | (np.arange(len(ACTS)) == rule), gain, -np.inf)
 
 
 def chosen(policy: Policy, pull: Pull, rng: np.random.Generator) -> int:
     """배운 망이 고르는 손짓. 망이 규칙에서 벗어날 이득을 배운 것이면 (`pull_fork.py`) 이득이 여유를 넘을 때만 규칙을 벗어난다."""
-    if policy.base == "unroll":
-        return int(np.argmax(gain_over(policy, pull, pull.ruled())))
+    if policy.base:
+        rule = pull.ruled(policy.base)
+        gain = gain_over(policy, pull, rule)
+        best = int(np.argmax(gain))
+        return best if gain[best] > 0.0 else rule
     return policy.pick(pull.cells(), pull.mask(), rng)

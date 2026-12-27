@@ -113,11 +113,48 @@ def test_the_rule_is_played_with_the_same_moves(record: pw.Record) -> None:  # n
     assert hand.pull.said == "" and hand.pull.ruled() == pc.SQUARE
 
 
+class Told:
+    """물리 없는 손: 손짓마다 적어 둔 것을 본다."""
+
+    def __init__(self, tilt: float, seen: list[dict[str, float]]) -> None:
+        self.pull = pc.Pull(layer=7, side=0.0, bitten=38.7, above=0.3, flex=0.4)
+        self.pull.saw(None, 0.0, tilt)
+        self.seen, self.done, self.stops = iter(seen), list[int](), 0
+
+    def mask(self) -> np.ndarray:
+        return self.pull.mask()
+
+    def do(self, act: int) -> None:
+        self.done.append(act)
+        o = self.pull.order(act)
+        if not o.let_go:
+            self.pull.saw(next(self.seen) if o.run else None, 0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("when", "want"),
+    [
+        ("let-go", [pc.SQUARE, pc.STRAIGHT, pc.STRAIGHT, pc.BACK_LOW]),
+        ("follow", [pc.SQUARE, pc.STRAIGHT, pc.STRAIGHT, pc.SHAKE, pc.SHAKE]),
+        ("always", [pc.SQUARE, pc.SHAKE, pc.SHAKE, pc.SHAKE, pc.SHAKE]),
+    ],
+)
+def test_when_a_hand_starts_to_shake(when: str, want: list[int]) -> None:
+    """견줄 후보: 규칙이 놓을 자리부터, 무엇이 따라오면 바로, 처음부터 (돈 각은 먼저 되돌린다)."""
+    still = dict.fromkeys(pc.FACES, 0.0)
+    every = {n: 9.0 if n[0] == "+" else 0.0 for n in pc.FACES}
+    way, hand = pl.Ruled(pc.SHAKE, when), Told(-1.2, [still, every, still, still, still])
+    way.hand = hand  # type: ignore[assignment]
+    for _ in want:
+        way(None, np.random.default_rng(0))  # type: ignore[arg-type]
+    assert hand.done == want
+
+
 def test_practice_strays_from_a_good_way_now_and_then() -> None:
     """바탕(규칙이나 배운 망)을 따르다 걸음의 몫(eps)만큼만 다른 손짓을 해 본다. 놓기는 드물게 해 본다."""
     mask = np.ones(len(pc.ACTS), dtype=np.bool_)
     mask[pc.NOSE_UP] = False
-    pull = SimpleNamespace(ruled=lambda: pc.STRAIGHT, mask=lambda: mask)
+    pull = SimpleNamespace(ruled=lambda base: pc.STRAIGHT, mask=lambda: mask)
     rng = np.random.default_rng(0)
     acts = [pl.choose("unroll", 0.12, pull, rng) for _ in range(6000)]  # type: ignore[arg-type]
     count = Counter(acts)

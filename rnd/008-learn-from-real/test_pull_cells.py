@@ -4,6 +4,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -154,6 +155,17 @@ def test_the_rule_is_told_by_what_the_cells_have_seen() -> None:
         assert pull.said and pull.ruled() == act
 
 
+def test_a_rule_that_goes_on_never_lets_go() -> None:
+    """놓을 때를 배우는 바탕(`unroll-on`): 세 번 낮춰도 위층이 다 따라오는 데서 놓지 않고 곧게 이어 간다. 나머지는 되돌리기 규칙과 같다."""
+    pull = bitten(tilt=-1.2)
+    assert pull.ruled("unroll-on") == pull.ruled("unroll") == pull.ruled() == pc.SQUARE
+    pull.order(pc.STRAIGHT)
+    pull.saw(ALL, 0.0, 0.0)
+    assert pull.ruled("unroll-on") == pull.ruled() == pc.BACK_LOW
+    pull.tries = pc.TRIES_MOST
+    assert (pull.ruled(), pull.ruled("unroll-on")) == (pc.LET_GO, pc.STRAIGHT)
+
+
 def test_what_followed_is_forgotten_once_it_is_put_back() -> None:
     """조금씩 따라온 것은 합쳐서 본다. 도로 넣으면 처음부터 센다."""
     little = {"+1 out": 1.2, "+1 mid": 0.0, "-1 out": 0.0, "-1 mid": 0.0}
@@ -171,17 +183,41 @@ def test_what_followed_is_forgotten_once_it_is_put_back() -> None:
     assert pull.said == "one"
 
 
-def gains(folder: Path, margin: float = 0.15, spread: float = 0.0, **gain: float) -> Path:
+def gains(
+    folder: Path,
+    margin: float = 0.15,
+    spread: float = 0.0,
+    base: Any = "unroll",
+    tried: Any = None,
+    **gain: float,
+) -> Path:
     """늘 같은 이득을 말하는 망 둘 (손짓의 이름 → 이득)."""
     n = len(pc.CELLS) + len(pc.ACTS)
     kept: dict[str, object] = {"nets": 2, "layers": 1, "mean": np.zeros(n), "scale": np.ones(n)}
     for k in range(2):
         b = np.array([gain.get(str(i), -1.0) for i in range(len(pc.ACTS))])
         kept |= {f"w{k}_0": np.zeros((len(pc.ACTS), n)), f"b{k}_0": b + (spread if k else -spread)}
-    kept |= {"base": "unroll", "margin": margin, "doubt": 1.0}
+    kept |= {"base": base, "margin": margin, "doubt": 1.0}
     kept["cells"] = json.dumps([*pc.CELLS, *pc.RULED])
+    if tried is not None:
+        kept["tried"] = np.isin(np.arange(len(pc.ACTS)), tried)
     np.savez(folder / "q.npz", **kept)  # type: ignore[arg-type]
     return folder / "q.npz"
+
+
+def test_a_gesture_nobody_tried_is_never_made(tmp_path: Path) -> None:
+    """배운 자료에 없는 손짓의 이득은 모른다: 망이 무엇이라 하든 고르지 않는다. 이득이 같으면 규칙을 따른다."""
+    rng = np.random.default_rng(0)
+    nothing = {str(a): 0.0 for a in range(len(pc.ACTS))}
+
+    def act(**more: Any) -> int:
+        file = gains(tmp_path, margin=0.0, **(nothing | more))
+        return pc.chosen(sn.QPolicy(file), bitten(tilt=-1.2), rng)
+
+    low, let = {str(pc.LOWER): 0.9}, {str(pc.LET_GO): 0.2}
+    assert act() == pc.SQUARE and act(**low) == pc.LOWER
+    assert act(tried=(pc.LET_GO,), **low) == pc.SQUARE
+    assert act(tried=(pc.LET_GO,), **(low | let)) == pc.LET_GO
 
 
 def test_it_leaves_the_rule_only_for_a_gain_beyond_the_margin(tmp_path: Path) -> None:
@@ -197,6 +233,18 @@ def test_it_leaves_the_rule_only_for_a_gain_beyond_the_margin(tmp_path: Path) ->
     assert act(bitten(tilt=-1.2), **{low: 0.1}) == pc.SQUARE
     assert act(bitten(), **{back: 0.9}) == pc.STRAIGHT  # 아직 도로 넣을 것이 없다
     assert act(bitten(), spread=0.1, **{low: 0.2}) == pc.STRAIGHT
+
+
+def test_a_net_measures_its_gain_from_the_rule_it_was_taught_with(tmp_path: Path) -> None:
+    """이어 가는 바탕으로 배운 망은 놓을 이득이 여유를 넘을 때만 놓는다: 넘지 않으면 이어 간다."""
+    rng = np.random.default_rng(0)
+    for gain, want in ((0.1, pc.STRAIGHT), (0.2, pc.LET_GO)):
+        pull = bitten()
+        pull.order(pc.STRAIGHT)
+        pull.saw(ALL, 0.0, 0.0)
+        pull.tries = pc.TRIES_MOST
+        net = sn.QPolicy(gains(tmp_path, base="unroll-on", **{str(pc.LET_GO): gain}))
+        assert pc.chosen(net, pull, rng) == want
 
 
 def test_the_gain_net_knows_what_the_rule_would_do() -> None:

@@ -44,7 +44,7 @@ class Fake:
     def __init__(self) -> None:
         self.at: Any = SimpleNamespace(done=False, value=lambda _: 1.0, over_at_grip=1.0)
         self.pull = pc.Pull(7, 0.0, 38.0, 0.0, 0.0)
-        self.pull.ruled = lambda: pc.STRAIGHT  # type: ignore[method-assign]
+        self.pull.ruled = lambda *_: pc.STRAIGHT  # type: ignore[method-assign]
         self.result, self.stops = "", 0
 
     def look(self) -> np.ndarray:
@@ -147,9 +147,9 @@ def test_only_some_stops_are_forked_and_weigh_as_all_of_them(
         assert seen == set(range(6))
 
 
-def written(folder: Path, bites: int = 1200) -> None:
-    """손으로 적은 갈라 보기: 물기마다 자리 넷 가운데 셋을 갈라, 놓기와 다른 손짓 하나를 해 봤다. 위 블록이 따라온 자리(now +1 out이 크다)에서는 놓기가
-    낫고, 낮추면 대개 조금 낫지만 여덟에 하나는 무너지고, 나머지는 조금 못하다."""
+def written(folder: Path, bites: int = 1200, others: bool = True, **by: str) -> None:
+    """손으로 적은 갈라 보기: 물기마다 자리 넷 가운데 셋을 갈라, 놓기와 다른 손짓 하나(others)를 해 봤다. 위 블록이 따라온 자리(now +1 out이
+    크다)에서는 놓기가 낫고, 낮추면 대개 조금 낫지만 여덟에 하나는 무너지고, 나머지는 조금 못하다."""
     rng, n = np.random.default_rng(1), len(pc.CELLS)
     x = rng.normal(size=(bites * 4, n)).astype(np.float32)
     left_out = rng.integers(4, size=bites)
@@ -160,6 +160,8 @@ def written(folder: Path, bites: int = 1200) -> None:
     lower = np.where(rng.random(len(at)) < 1 / 8, -6.0, 0.4)
     gain = np.where(act == pc.LOWER, lower, rng.normal(-0.3, 0.5, len(at)))
     gain = np.where(act == pc.LET_GO, np.where(dragged, 1.0, -1.2), gain)
+    if not others:
+        at, act, gain = at[::2], act[::2], gain[::2]
     folder.mkdir(parents=True)
     np.savez_compressed(
         folder / "part-t-0000.npz",
@@ -173,7 +175,7 @@ def written(folder: Path, bites: int = 1200) -> None:
         weight=np.full(len(at), 4 / 3, np.float32),
         end=np.zeros(len(at), np.int64),
         meta=json.dumps(
-            [{"seed": i // 3, "key": str(i), "world": "far", "result": "out", "score": 0.5}
+            [{"seed": i // 3, "key": str(i), "world": "far", "result": "out", "score": 0.5} | by
              for i in range(bites)]
         ),
         cells=json.dumps(pc.CELLS),
@@ -224,8 +226,22 @@ def test_the_worth_of_leaving_is_counted_from_the_forks(tmp_path: Path) -> None:
     assert pf.worth(d, told, 2.0, 1) == (0.0, 0.0, 0.0)
 
 
+def test_forks_of_another_rule_or_bite_are_not_mixed(tmp_path: Path) -> None:
+    """이득은 바탕과 무는 법에 견준 것이라, 다른 바탕의 갈래와 섞지 않는다. 그것을 적지 않은 앞의 조각은 되돌리기 규칙과 센 물기다."""
+    written(tmp_path / "a", 6, base="unroll")
+    assert pf.dataset([str(tmp_path / "a")])["by"] == ("unroll", "")
+    written(tmp_path / "b", 6, base="unroll", bite="~3")
+    with pytest.raises(AssertionError, match="바탕"):
+        pf.dataset([str(tmp_path / "a"), str(tmp_path / "b")])
+
+
+def test_a_fork_is_bitten_as_it_is_told(record: pw.Record) -> None:  # noqa: F811
+    hand = pf.bitten(record, 3, "~3")
+    assert hand is not None and hand.at.pinch == 3.0
+
+
 def test_the_net_leaves_the_rule_only_where_it_is_worse(tmp_path: Path) -> None:
-    written(tmp_path / "a")
+    written(tmp_path / "a", base="unroll-on", bite="~3")
     o = argparse.Namespace(
         data=[str(tmp_path / "a")], out=str(tmp_path / "fork-t"), name="t", nets=3, width=32, epochs=40,
         folds=3, batch=256, lr=3e-3, decay=1e-3, threads=2, seed=0, blind=0.0, more="all",
@@ -233,11 +249,11 @@ def test_the_net_leaves_the_rule_only_where_it_is_worse(tmp_path: Path) -> None:
     )  # fmt: skip
     note = pf.fit(o)
     policy = sn.QPolicy(tmp_path / "fork-t" / "q.npz")
-    assert policy.base == "unroll" and policy.margin >= 0.0
+    assert (policy.base, policy.bite) == ("unroll-on", "~3") and policy.margin >= 0.0
     rng, left, lowered = np.random.default_rng(5), {True: 0, False: 0}, 0
     for i in range(200):
         pull = pc.Pull(7, 0.0, 38.0, 0.0, 0.0)
-        pull.ruled = lambda: pc.STRAIGHT  # type: ignore[method-assign]
+        pull.ruled = lambda *_: pc.STRAIGHT  # type: ignore[method-assign]
         cells = rng.normal(size=len(pc.CELLS)).astype(np.float32)
         cells[pc.CELLS.index("now +1 out")] = 1.5 if i % 2 else -1.0
         pull.cells = lambda cells=cells: cells  # type: ignore[method-assign]
@@ -247,6 +263,35 @@ def test_the_net_leaves_the_rule_only_where_it_is_worse(tmp_path: Path) -> None:
     assert left[True] > 90 and left[False] < 8
     assert lowered < 8  # 여덟에 하나 무너지는 손짓은 나머지가 +0.4라도 평균이 손해다
     assert note["metrics"]["gain_per_bite"] > 0.4
+
+
+def test_letting_go_can_be_learned_alone(tmp_path: Path) -> None:
+    """놓기만 갈라 본 자료(`--each 0`)로는 언제 놓을지만 배운다: 해 보지 않은 손짓은 고르지 않고, 이득을 셀 때도 넣지 않는다."""
+    written(tmp_path / "a", 600, others=False, base="unroll-on", bite="~3")
+    o = argparse.Namespace(
+        data=[str(tmp_path / "a")], out=str(tmp_path / "fork-t"), name="t", nets=2, width=32, epochs=20,
+        folds=2, batch=256, lr=3e-3, decay=1e-3, threads=2, seed=0, blind=0.0, more="none",
+        track=False,
+    )  # fmt: skip
+    note = pf.fit(o)
+    json.loads((tmp_path / "fork-t" / "pull.json").read_text(encoding="utf-8"), parse_constant=bad)
+    assert "known_other" not in note["metrics"] and note["metrics"]["known_let_go"] > 0.3
+    policy = sn.QPolicy(tmp_path / "fork-t" / "q.npz")
+    assert np.flatnonzero(policy.tried).tolist() == [pc.LET_GO]
+    policy.margin, policy.doubt = 0.0, 0.0
+    rng, picked = np.random.default_rng(5), {True: set[int](), False: set[int]()}
+    for i in range(100):
+        pull = pc.Pull(7, 0.0, 38.0, 0.0, 0.0)
+        pull.ruled = lambda *_: pc.HIGHER  # type: ignore[method-assign]
+        cells = rng.normal(size=len(pc.CELLS)).astype(np.float32)
+        cells[pc.CELLS.index("now +1 out")] = 2.0 if i % 2 else -1.0
+        pull.cells = lambda cells=cells: cells  # type: ignore[method-assign]
+        picked[bool(i % 2)].add(pc.chosen(policy, pull, rng))
+    assert picked[False] == {pc.HIGHER} and pc.LET_GO in picked[True] <= {pc.HIGHER, pc.LET_GO}
+
+
+def bad(word: str) -> None:
+    raise ValueError(f"수가 아닌 값이 적혔다: {word}")
 
 
 def test_a_stopped_round_goes_on_with_what_is_left(tmp_path: Path) -> None:

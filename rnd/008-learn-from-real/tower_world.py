@@ -670,10 +670,23 @@ class World:
         now = self.hand.opening + 2 * float(self.data.ctrl[0])
         steps = max(1, round(abs(width - now) / speed / self.model.opt.timestep))
         for k in range(1, steps + 1):
-            w = now + (width - now) * k / steps
-            self.data.ctrl[0] = (w - self.hand.opening) / 2
-            self.data.ctrl[1] = -(w - self.hand.opening) / 2
-            mujoco.mj_step(self.model, self.data)
+            self._fingers(now + (width - now) * k / steps)
+
+    def _fingers(self, width: float) -> None:
+        assert self.hand is not None
+        self.data.ctrl[0] = (width - self.hand.opening) / 2
+        self.data.ctrl[1] = -(width - self.hand.opening) / 2
+        mujoco.mj_step(self.model, self.data)
+
+    def close_on(self, newton: float, speed: float, least: float) -> float:
+        """두 손가락이 평균으로 newton [N]씩 누를 때까지 좁히고 그 목표 폭 [m]을 돌려준다. least보다 좁히지는 않는다. 실물은 서보 하나가 두
+        손가락을 같이 움직여 합만 느낀다."""
+        assert self.hand is not None
+        width = self.hand.opening + 2 * float(self.data.ctrl[0])
+        while width > least and float(np.abs(self.data.actuator_force[:2]).mean()) < newton:
+            width -= speed * self.model.opt.timestep
+            self._fingers(width)
+        return width
 
     def hand_hits(self, slack: float = 3e-4) -> list[Slot]:
         """손이 지금 slack [m] 넘게 파고든 블록들. 손을 놓자마자 부르면 그 자리에 손이 들어갈 수 없다는 뜻이다.

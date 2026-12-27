@@ -31,7 +31,7 @@ import relive as rl
 import senses as sn
 import tower_world as tw
 from numpy.typing import NDArray
-from pull_cells import UNROLL_FROM_DEG
+from pull_cells import NOSE_UP, REST, SHAKE, UNROLL_FROM_DEG
 from tower_world import F, Slot
 
 SWING_SPEED = 0.02
@@ -409,11 +409,12 @@ class Both(Unroll):
         super().lower(at, mm)
 
 
-def ruled() -> Way:
-    """되돌리기 규칙을 배운 당기기의 손짓들로 (`pull_learn.Ruled`)."""
+def ruled(on: int | None = None, when: str = "let-go", base: str = "unroll") -> Way:
+    """되돌리기 규칙을 배운 당기기의 손짓들로 (`pull_learn.Ruled`). on이면 규칙이 놓을 자리에서 (when: 따라오면 바로, 처음부터) 놓지 않고 그
+    손짓으로 이어 간다. base는 갈라 보기의 바탕이다 (`pull_cells.BASES`)."""
     import pull_learn as pl
 
-    return pl.Ruled()
+    return pl.Ruled(on, when, base)
 
 
 WAYS: dict[str, Callable[[], Way]] = {
@@ -425,6 +426,12 @@ WAYS: dict[str, Callable[[], Way]] = {
     "program-shake": lambda: Shake(),
     "unroll": lambda: Unroll(),
     "unroll-hand": lambda: ruled(),
+    "unroll-on": lambda: ruled(base="unroll-on"),
+    "unroll-shake": lambda: ruled(SHAKE),
+    "shake-follow": lambda: ruled(SHAKE, "follow"),
+    "shake-all": lambda: ruled(SHAKE, "always"),
+    "unroll-nose": lambda: ruled(NOSE_UP),
+    "unroll-rest": lambda: ruled(REST),
     "unroll-quit": lambda: UnrollQuit(),
     "unroll-up": lambda: Unroll(0.8),
     "unroll-ahead": lambda: Unroll(ahead=True),
@@ -467,11 +474,18 @@ def label(name: str) -> str:
     return (way if way in WAYS else Path(path).parent.name + sharp + doubt) + at + bite
 
 
-def squaring(name: str) -> tuple[str, float, float]:
-    """법의 이름에 붙은, 물기 전에 손의 기울기를 맞추는 법: `이름@문턱`이나 `이름@문턱+맞출 기울기` [°]. 없으면 실물 판 프로그램의 것이다."""
+def squaring(name: str) -> tuple[str, float, float, float | None]:
+    """법의 이름에 붙은, 무는 법: `이름@문턱+맞출 기울기~힘` [°, °, N]. 물기 전에 손의 기울기를 문턱 안으로 맞추고 그 힘으로 문다. 적지 않은 것은 실물
+    판 프로그램의 것이다."""
     way, _, bite = name.partition("@")
-    close, _, aim = bite.partition("+")
-    return way, float(close or ex.CLOSE_DEG), float(aim or 0.0)
+    square, _, newton = bite.partition("~")
+    close, _, aim = square.partition("+")
+    return (
+        way,
+        float(close or ex.CLOSE_DEG),
+        float(aim or 0.0),
+        float(newton) if newton else None,
+    )
 
 
 def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
@@ -502,7 +516,7 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
         at.rng = np.random.default_rng([r.seed, r.attempt, 23])  # 법마다 같은 읽기의 틀림을 쓴다
         dice = np.random.default_rng([r.seed, r.attempt, 22])
         tic = time.perf_counter()
-        way_name, at.close_deg, at.aim_deg = squaring(name)
+        way_name, at.close_deg, at.aim_deg, at.pinch = squaring(name)
         at.bite()
         at._note(ex.GRIP)
         if not at.done and at.value("down") > 0:
@@ -542,7 +556,7 @@ def go_again(r: Record, out: str = "", name: str = "program") -> dict[str, Any] 
             "over_mm": round(at.value("over"), 2),
             "was": r.result,
         }
-    way_name, at.close_deg, at.aim_deg = squaring(name)
+    way_name, at.close_deg, at.aim_deg, at.pinch = squaring(name)
     at.bite()
     if not at.done:
         at._note(ex.GRIP)

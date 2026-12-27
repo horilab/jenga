@@ -85,7 +85,7 @@ class Puller:
         """선 자리에서 고른 손짓. 규칙에서 벗어날 이득을 배운 망이면 값은 그 이득에서 여유를 뺀 것이다 (규칙의 손짓은 0)."""
         pull = self.pull
         if self.policy.base:
-            q = gain_over(self.policy, pull, pull.ruled())
+            q = gain_over(self.policy, pull, pull.ruled(self.policy.base))
         else:
             q = self.policy.values(pull.cells()).mean(axis=0)
         can = pull.mask() & np.isfinite(q)

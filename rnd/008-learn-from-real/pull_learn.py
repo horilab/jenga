@@ -38,6 +38,7 @@ from pull_cells import (
     ACTS,
     BACK_LOW,
     BACK_SQUARE,
+    BASES,
     CELLS,
     CLEAR_RUN_MM,
     FROM_PUSH,
@@ -195,14 +196,25 @@ class Taught:
 
 
 class Ruled:
-    """되돌리기 규칙을 연습의 손짓으로 두는 법 (`Pull.ruled`): 손짓이 규칙만큼 되는지 `pull_ways`에서 견준다."""
+    """되돌리기 규칙을 연습의 손짓으로 두는 법 (`Pull.ruled`): 손짓이 규칙만큼 되는지 `pull_ways`에서 견준다. on을 주면 규칙이 놓을 자리에서
+    놓지 않고, 그 뒤로는 그 손짓을 되풀이하며 끝까지 당긴다. when이 follow면 무엇이 따라오면 바로, always면 돈 각을 되돌린 뒤 처음부터 그런다."""
 
-    def __init__(self) -> None:
+    def __init__(self, on: int | None = None, when: str = "let-go", base: str = "unroll") -> None:
         self.hand: Hand | None = None
+        self.on, self.when, self.going, self.base = on, when, False, base
 
     def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
         self.hand = self.hand or Hand(at)
-        self.hand.do(LET_GO if self.hand.stops >= MOST_STEPS else self.hand.pull.ruled())
+        if self.hand.stops >= MOST_STEPS:
+            self.hand.do(LET_GO)
+            return
+        act = STRAIGHT if self.going else self.hand.pull.ruled(self.base)
+        said = bool(self.hand.pull.said)
+        now = {"let-go": act == LET_GO, "follow": said, "always": act != SQUARE}[self.when]
+        if self.on is not None and (self.going or now):
+            self.going = True
+            act = self.on if self.hand.mask()[self.on] else STRAIGHT
+        self.hand.do(act)
 
 
 _POLICY: dict[str, sn.QPolicy] = {}
@@ -229,7 +241,7 @@ def choose(base: str, eps: float, pull: Pull, dice: np.random.Generator) -> int:
         share = pull.mask().astype(np.float64)
         share[LET_GO] *= STRAY_LET_GO
         return int(dice.choice(len(ACTS), p=share / share.sum()))
-    return pull.ruled() if base == "unroll" else chosen(policy_of(base), pull, dice)
+    return pull.ruled(base) if base in BASES else chosen(policy_of(base), pull, dice)
 
 
 def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]]:

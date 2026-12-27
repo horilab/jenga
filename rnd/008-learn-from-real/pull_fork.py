@@ -32,7 +32,7 @@ import senses as sn
 import tower_world as tw
 import track
 from numpy.typing import NDArray
-from pull_cells import ACTS, CELLS, FROM_PUSH, LET_GO, RULED, chosen, with_rule
+from pull_cells import ACTS, BASES, CELLS, FROM_PUSH, LET_GO, RULED, chosen, with_rule
 
 SPOTS, EASY_SPOTS = 4, 1
 """물기 하나에서 갈라 볼 자리의 수와, 규칙이 도로 넣지 않고 깨끗이 뺀 물기에서의 수(벗어나 봐야 잃기만 한다). 자리는 고르게 뽑고, 배울 때는 뽑힐
@@ -57,8 +57,8 @@ def copied(hand: pl.Hand) -> pl.Hand:
 
 
 def basic(base: str, hand: pl.Hand, dice: np.random.Generator) -> int:
-    """바탕이 고를 손짓: 되돌리기 규칙이나, 그 규칙에서 벗어날 이득을 앞서 배운 망."""
-    return hand.pull.ruled() if base == "unroll" else chosen(pl.policy_of(base), hand.pull, dice)
+    """바탕이 고를 손짓: 규칙이나, 그 규칙에서 벗어날 이득을 앞서 배운 망."""
+    return hand.pull.ruled(base) if base in BASES else chosen(pl.policy_of(base), hand.pull, dice)
 
 
 def spot_of(hand: pl.Hand, act: int) -> dict[str, Any]:
@@ -122,8 +122,9 @@ def explored(
     return {"result": hand.result, "score": score, "path": path, "forks": forks}
 
 
-def bitten(r: pw.Record, seed: int) -> pl.Hand | None:
-    """기록의 물기를 되살려 물었다. 그 사이에 무너졌거나 손이 못 들어가면 None. 손이 블록에 맞은 정도는 씨앗마다 다르다."""
+def bitten(r: pw.Record, seed: int, bite: str = "") -> pl.Hand | None:
+    """기록의 물기를 되살려 bite대로 (`pull_ways.squaring`의 `@` 뒤) 물었다. 그 사이에 무너졌거나 손이 못 들어가면 None. 손이 블록에 맞은 정도는
+    씨앗마다 다르다."""
     at = pw.restored(r, ex._TRACES[0] if ex._TRACES else ex.Traces.load())
     at._turn()
     ex.carry(at.t, at.w)
@@ -132,15 +133,16 @@ def bitten(r: pw.Record, seed: int) -> pl.Hand | None:
         return None
     at.rng = np.random.default_rng([r.seed, r.attempt, 36, seed])
     at.hidden = at.hidden | ex.roll_of(np.random.default_rng([r.seed, r.attempt, 37, seed]))
+    _, at.close_deg, at.aim_deg, at.pinch = pw.squaring(f"@{bite}")
     at.bite()
     if not at.done:
         at._note(ex.GRIP)
     return None if at.done or at.value("down") > 0 else pl.Hand(at)
 
 
-def forked(job: tuple[pw.Record, str, int, int]) -> dict[str, Any] | None:
-    r, base, each, seed = job
-    hand = bitten(r, seed)
+def forked(job: tuple[pw.Record, str, str, int, int]) -> dict[str, Any] | None:
+    r, base, bite, each, seed = job
+    hand = bitten(r, seed, bite)
     if hand is None:
         return None
     got = explored(hand, base, each, np.random.default_rng([r.seed, r.attempt, 35, seed]))
@@ -156,7 +158,8 @@ def forked(job: tuple[pw.Record, str, int, int]) -> dict[str, Any] | None:
         "result": got["result"],
         "score": round(got["score"], 4),
         "stops": len(got["path"]),
-        "base": base if base == "unroll" else Path(base).parent.name,
+        "base": base if base in BASES else Path(base).parent.name,
+        "bite": bite,
     }
     return {"path": got["path"], "forks": got["forks"], "meta": meta}
 
@@ -213,13 +216,13 @@ def play(o: argparse.Namespace) -> None:
     found = pw.bites(o.games)
     order = todo([r.key for r in found], out, o.seed, o.every, o.at)[: o.most or None]
     print(
-        f"물기 {len(found)}개 가운데 {len(order)}개, 바탕 {o.base}, 뽑은 자리마다 놓기와 다른 손짓 {o.each}개",
+        f"물기 {len(found)}개 가운데 {len(order)}개, 바탕 {o.base}@{o.bite}, 뽑은 자리마다 놓기와 다른 손짓 {o.each}개",
         flush=True,
     )
     began, held, n, forks = time.time(), list[dict[str, Any]](), 0, 0
     ends: Counter[str] = Counter()
     part = len(list(out.glob(f"part-{o.tag}-*.npz")))
-    jobs = [(found[i], o.base, o.each, o.seed) for i in order]
+    jobs = [(found[i], o.base, o.bite, o.each, o.seed) for i in order]
     with ProcessPoolExecutor(o.jobs, initializer=ex._init, initargs=(False, "real")) as pool:
         for got in pool.map(forked, jobs):
             n += 1
@@ -242,7 +245,8 @@ def play(o: argparse.Namespace) -> None:
 
 def dataset(folders: list[str]) -> dict[str, Any]:
     """조각들을 잇는다: 자리마다 (본 것 x, 할 수 있는 손짓 mask, 바탕의 손짓 rule, 물기 bite), 갈래마다 (자리 at, 해 본 손짓 act, 이득 gain, 무게
-    weight, 끝 end, 탑 seed), 갈라진 뒤에 지나간 자리마다 (then_x, then_mask, then_rule, 갈래 then_fork)."""
+    weight, 끝 end, 탑 seed), 갈라진 뒤에 지나간 자리마다 (then_x, then_mask, then_rule, 갈래 then_fork). by는 이득을 잰 (바탕, 무는 법)이다:
+    모두 같아야 한다."""
     parts: dict[str, list[Any]] = {}
     metas: list[dict[str, Any]] = []
     spots = forks = 0
@@ -265,6 +269,9 @@ def dataset(folders: list[str]) -> dict[str, Any]:
             spots, forks = spots + len(z["x"]), forks + len(z["at"])
     data: dict[str, Any] = {k: np.concatenate(v) for k, v in parts.items()}
     data["meta"] = metas
+    ways = {(m.get("base", "unroll"), m.get("bite", "")) for m in metas}
+    assert len(ways) == 1, f"바탕이나 무는 법이 다른 갈래를 섞었다: {sorted(ways)}"
+    (data["by"],) = ways
     data["tower"] = np.array([m["seed"] for m in metas])
     data["seed"] = data["tower"][data["bite"][data["at"]]]
     return data
@@ -410,6 +417,11 @@ def told_by(nets: list[Any], x: NDArray[np.float32]) -> tuple[NDArray[Any], NDAr
     return q.mean(axis=0), q.std(axis=0)
 
 
+def tried_in(d: dict[str, Any]) -> NDArray[np.bool_]:
+    """갈라 본 적이 있는 손짓들."""
+    return np.isin(np.arange(len(ACTS)), d["act"])
+
+
 def worth(
     d: dict[str, Any], gain: NDArray[np.float64], margin: float, each: int
 ) -> tuple[float, float, float]:
@@ -420,9 +432,9 @@ def worth(
     acts = np.arange(len(ACTS))
     can = (d["mask"][:, None] >> acts) & 1 == 1
     spots = np.arange(len(gain))
-    score = np.where(can, gain - margin, -np.inf)
+    score = np.where(can & tried_in(d), gain - margin, -np.inf)
     score[spots, d["rule"]] = 0.0
-    pick = score.argmax(axis=1)
+    pick = np.where(score.max(axis=1) > 0.0, score.argmax(axis=1), d["rule"])
     away = np.flatnonzero(pick != d["rule"])
     leaves, k = np.unique(d["bite"][away], return_index=True)  # 자리는 차례대로 적혀 있다
     first = np.zeros(len(gain), np.bool_)
@@ -483,7 +495,9 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
         logs += log
     save: dict[str, Any] = {"nets": o.nets, "layers": len(nets[0]), "mean": mean, "scale": scale}
     save |= {"clip": sn.CLIP, "cells": json.dumps([*CELLS, *RULED])}
-    save |= {"base": "unroll", "margin": margin, "doubt": doubt}
+    base, bite = d["by"]
+    assert base in BASES, f"규칙이 아닌 바탕의 갈래로는 아직 배우지 않는다: {base}"
+    save |= {"base": base, "bite": bite, "margin": margin, "doubt": doubt, "tried": tried_in(d)}
     for k, layers in enumerate(nets):
         for i, (w, b) in enumerate(layers):
             save[f"w{k}_{i}"], save[f"b{k}_{i}"] = w, b
@@ -493,6 +507,8 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     known: dict[str, float] = {}
     for name, i in (("let_go", d["act"] == LET_GO), ("other", d["act"] != LET_GO)):
         # 못 본 탑의 갈래에서, 이득이 흩어진 것 가운데 망이 맞힌 몫 (0이면 손짓마다의 평균보다 나을 것이 없다)
+        if not i.any():
+            continue
         w, g, guess = d["weight"][i], d["gain"][i], told[d["at"], d["act"]][i]
         plain = mean_by(d["act"][i], g, w)
         known[f"known_{name}"] = 1.0 - float(
@@ -515,6 +531,8 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
         "steps": len(d["at"]),
         "ends": dict(ends),
         "digest": f"{digest}:{len(d['at'])}",
+        "base": base,
+        "bite": bite,
         "started": began,
         "ended": time.time(),
         "metrics": metrics,
@@ -523,9 +541,8 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     }
     (out / "pull.json").write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"물기 {len(d['meta'])}개의 갈래 {len(d['at'])}개로 배움, {metrics['seconds']:.0f}초")
-    print(
-        f"못 본 탑의 이득을 맞힌 몫: 놓기 {known['known_let_go']:+.2f}, 다른 손짓 {known['known_other']:+.2f}"
-    )
+    names = {"known_let_go": "놓기", "known_other": "다른 손짓"}
+    print("못 본 탑의 이득을 맞힌 몫:", ", ".join(f"{names[k]} {v:+.2f}" for k, v in known.items()))
     print("| 의심 | 여유 | 물기 하나의 이득 (못 본 탑) | 벗어나는 물기 |\n|---|---|---|---|")
     for k, (got, off, share) in table.items():
         mark = " ←" if k == best else ""
@@ -569,7 +586,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("games", nargs="+", help="물기를 되살릴 기록의 폴더")
     p.add_argument("--out", required=True)
     p.add_argument("--tag", default="pc")
-    p.add_argument("--base", default="unroll", help="바탕: unroll(되돌리기 규칙), 앞서 배운 q.npz")
+    p.add_argument(
+        "--base",
+        default="unroll-on",
+        help="바탕: unroll(되돌리기 규칙), unroll-on(놓지 않고 이어 가는 규칙), 앞서 배운 q.npz",
+    )
+    p.add_argument("--bite", default="", help="무는 법: `문턱+맞출 기울기~힘` (`~3`은 3 N으로)")
     p.add_argument("--each", type=int, default=1, help="자리마다 놓기 말고 해 볼 손짓의 수")
     p.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼으로 나눠")
     p.add_argument("--at", type=int, nargs="+", default=[0], help="그 가운데 몇째 몫들인가")

@@ -565,7 +565,12 @@ class QPolicy:
         """위층 칸을 끝면이 보이는 층만의 읽기로 배웠는가 (`Ends`, `extract_fit.py fit --ends`): 쓰는 쪽이 같은 읽기를 넣어야 한다"""
         self.base = str(z["base"]) if "base" in z else ""
         """규칙에서 벗어날 이득을 배운 망이면 그 규칙 (`pull_cells.chosen`)"""
+        self.bite = str(z["bite"]) if "bite" in z else ""
+        """그 이득을 잰 물기의 무는 법 (`pull_ways.squaring`의 `@` 뒤): 쓰는 쪽도 그렇게 문다"""
         self.margin = float(z["margin"]) if "margin" in z else 0.0
+        many = len(self.b[0][-1])
+        self.tried = z["tried"].astype(np.bool_) if "tried" in z else np.ones(many, np.bool_)
+        """그 이득을 배울 때 갈라 본 손짓들: 나머지의 이득은 모른다"""
         if doubt is None:
             doubt = float(z["doubt"]) if "doubt" in z else 0.0
         self.eps, self.doubt = eps, doubt

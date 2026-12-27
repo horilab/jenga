@@ -211,6 +211,40 @@ def test_a_hand_that_quits_lets_go_when_one_block_still_rides(
     assert at.done and at.result == "let-go"
 
 
+def test_a_hand_that_goes_on_does_so_where_the_rule_lets_go(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """견줄 후보: 되돌리기 규칙이 놓을 자리에서 놓지 않고, 그 뒤로는 흔들며 (또는 끝을 들며) 끝까지 당긴다."""
+    import pull_learn as pl
+    from pull_cells import FACES, LET_GO, SHAKE, TRIES_MOST
+
+    every = {n: 9.0 if n[0] == "+" else 0.0 for n in FACES}
+    monkeypatch.setattr(ex.Around, "faces", lambda *_: every)  # 늘 위층이 다 따라온다
+    done: list[int] = []
+    plain = pl.Hand.do
+
+    def watched(hand: pl.Hand, act: int) -> None:
+        done.append(act)
+        plain(hand, act)
+
+    monkeypatch.setattr(pl.Hand, "do", watched)
+
+    def played(name: str) -> tuple[str, list[int], pw.Way]:
+        at, way, dice = bitten(record, 0.0), pw.WAYS[name](), np.random.default_rng(0)
+        done.clear()
+        while not at.done:
+            way(at, dice)
+        return at.result, list(done), way
+
+    result, plainly, way = played("unroll-hand")
+    assert result == "let-go" and plainly[-1] == LET_GO and plainly.count(LET_GO) == 1
+    assert way.hand.pull.tries == TRIES_MOST  # type: ignore[attr-defined]
+    result, on, _ = played("unroll-shake")
+    before = len(plainly) - 1
+    assert result != "let-go" and on[:before] == plainly[:before]
+    assert set(on[before:]) == {SHAKE}
+
+
 def test_a_shaking_hand_shakes_only_after_something_followed(
     record: pw.Record, monkeypatch: pytest.MonkeyPatch
 ) -> None:

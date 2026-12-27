@@ -107,6 +107,9 @@ CLOSE_DEG = 1.5
 ROLL_OFF_DEG, ROLL_READ_DEG = 2.0, 0.7
 """무는 자리에 처음 섰을 때 손이 블록에 견줘 기운 양의 흩어짐 (실물 판에서 읽은 것 -1.7, -0.7)과, 옆면에서 읽는 기울기의 치우침 (`settled_roll`을
 맞춘 세 블록의 남은 틀림) [°]"""
+PINCH_SPREAD = 0.3
+"""약하게 무는 힘의 흩어짐 (로그의 표준편차, 실물에서 재기 전의 가정). 실물 서보는 목표 폭을 못 따라간 양으로만 힘을 안다: 부하 한 눈금(0.8 %)이
+0.7 N쯤이고, 톱니의 마찰(2 ~ 4 %)이 닫힐 때 얹힌다 (12-27 두 판의 그리퍼 기록)"""
 TILT_READ_DEG = (0.2, 0.2)
 """오므린 뒤 블록이 돈 각을 읽는 틀림: 물기마다의 치우침과 읽을 때마다의 흩어짐 [°]. 12-27 run5b에서 두 길로 읽은 값이 0.3° 달랐다 (옆 블록에
 견준 것 -0.86, 손 안에서 읽은 것에 팔의 숨은 움직임을 더한 것 -1.17)"""
@@ -254,10 +257,11 @@ def flat(v: F) -> F:
 
 
 def roll_of(rng: np.random.Generator) -> dict[str, float]:
-    """손의 기울기를 맞추는 일에 숨은 값 둘 [°]: 처음 기운 양과 읽기의 치우침."""
+    """무는 일에 숨은 값 셋: 손이 처음 기운 양과 읽기의 치우침 [°], 약하게 물 때 (`Attempt.pinch`) 시킨 힘에 곱해지는 몫."""
     return {
         "roll_off": float(rng.normal(0.0, ROLL_OFF_DEG)),
         "roll_bias": float(rng.normal(0.0, ROLL_READ_DEG)),
+        "pinch": float(np.exp(rng.normal(0.0, PINCH_SPREAD))),
     }
 
 
@@ -274,6 +278,8 @@ class Attempt:
     """실물 판 프로그램의 법(`Program`)으로 당겼다: 손짓의 뜻이 손짓 표와 다르다"""
     close_deg, aim_deg = CLOSE_DEG, 0.0
     """손의 기울기를 맞출 때 그대로 오므리는 문턱과, 맞추려는 기울기 (+면 나온 끝을 들려고 한다)"""
+    pinch: float | None = None
+    """이 힘 [N]으로 문다. 없으면 기록의 폭까지 오므린다 (실물 판이 무는 힘: 실물의 폭 셋과 한 쌍의 단단함 6 N/mm에서 6 ~ 13 N)"""
 
     def __init__(
         self,
@@ -594,7 +600,10 @@ class Attempt:
             return
         self.w.run(0.3)
         before = self._ends()
-        self.w.close_to(h["width_mm"] * 1e-3, CLOSE_SPEED)
+        if self.pinch is None:
+            self.w.close_to(h["width_mm"] * 1e-3, CLOSE_SPEED)
+        else:
+            self.w.close_on(self.pinch * h["pinch"], CLOSE_SPEED, h["width_mm"] * 1e-3)
         self._settle()
         after = self._ends()
         self.at_grip = {
@@ -1115,7 +1124,7 @@ class Parts:
         phases: str,
         rule: Rule | None = None,
         pull: Callable[[], Callable[[Attempt, np.random.Generator], None]] | None = None,
-        squaring: tuple[float, float] = (CLOSE_DEG, 0.0),
+        squaring: "Squaring" = (CLOSE_DEG, 0.0, None),
         eps: float = 0.0,
     ) -> None:
         """phases가 비면 배운 것 없이 규칙이 다 고른다. pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`). eps는 값 망의
@@ -1127,7 +1136,7 @@ class Parts:
         self.mine = {names[p] for p in phases.split("+")} if phases else set()
 
     def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
-        at.close_deg, at.aim_deg = self.squaring
+        at.close_deg, at.aim_deg, at.pinch = self.squaring
         if at.phase == PULLING and self.pull is not None:
             if at is not self.at:
                 self.at, self.way = at, self.pull()
@@ -1177,24 +1186,24 @@ class Seen:
 
 
 _CHOOSERS: dict[str, Chooser] = {}
+Squaring = tuple[float, float, float | None]
+"""물기 전에 손의 기울기를 맞추는 문턱과 맞출 기울기 [°], 무는 힘 [N] (없으면 기록의 폭까지)"""
 
 
 def pull_of(
     words: list[str],
-) -> tuple[
-    Callable[[], Callable[[Attempt, np.random.Generator], None]] | None, tuple[float, float]
-]:
-    """당기는 법과, 물기 전에 손의 기울기를 맞추는 (문턱, 맞출 기울기): program은 실물 판 프로그램, `pull=<q.npz>`는 당기기를 배운 값
-    망(`pull_learn.py`), `way=<이름>`은 `pull_ways.WAYS`의 법이다. 이름 뒤에 `@문턱+기울기`를 붙인다 (`pull_ways.squaring`)."""
+) -> tuple[Callable[[], Callable[[Attempt, np.random.Generator], None]] | None, Squaring]:
+    """당기는 법과, 무는 법(문턱, 맞출 기울기, 힘): program은 실물 판 프로그램, `pull=<q.npz>`는 당기기를 배운 값
+    망(`pull_learn.py`), `way=<이름>`은 `pull_ways.WAYS`의 법이다. 이름 뒤에 `@문턱+기울기~힘`을 붙인다 (`pull_ways.squaring`)."""
     if "program" in words:
-        return Program, (CLOSE_DEG, 0.0)
+        return Program, (CLOSE_DEG, 0.0, None)
     name = next((w for w in words if w.startswith(("pull=", "way="))), "")
     if not name:
-        return None, (CLOSE_DEG, 0.0)
+        return None, (CLOSE_DEG, 0.0, None)
     import pull_ways as pw
 
-    way, close, aim = pw.squaring(name.removeprefix("way="))
-    return lambda: pw.way_of(way), (close, aim)
+    way, close, aim, newton = pw.squaring(name.removeprefix("way="))
+    return lambda: pw.way_of(way), (close, aim, newton)
 
 
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
