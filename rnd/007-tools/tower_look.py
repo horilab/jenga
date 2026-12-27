@@ -758,9 +758,9 @@ class QuickGame(ToolGame):
             yield from self.put_outs()
         return shift
 
-    def standing(self) -> Steps[bool | None]:
+    def standing(self, unseen: bool = True) -> Steps[bool | None]:
         """탑이 아직 서 있나: 앞에 깊이로 풀리던 자리들에서 다시 본다. 위층까지 서 있어야 풀린다 (`td.fit_place`). 어디서도 못 찍었으면 무너졌는지
-        모르는 것이라 서 있다고 본다."""
+        모르는 것이라 서 있다고 본다. 무너진 낌새가 있던 뒤에는 (unseen이 거짓) 서 있는 것을 보지 못했으면 없다고 본다."""
         margins = TOUR_MARGINS if self.tower_scene else []
         looked = 0
         for view in [v for v in self.views() if v in self.depth_at][:LOST_LOOKS]:
@@ -776,7 +776,7 @@ class QuickGame(ToolGame):
             if self.fit(*cloud, self.place_of(self.depth_at[view])) is not None:
                 self.say(f"{view}: 탑은 서 있다")
                 return True
-        self.lost = looked > 0
+        self.lost = looked > 0 or not unseen
         if self.lost:
             self.say(f"앞에 탑이 보이던 {looked}곳에서 봐도 탑이 없다")
         return not self.lost

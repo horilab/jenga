@@ -680,7 +680,8 @@ def test_picture_marks_where_the_tool_will_touch(
     b.arm.desk.ask = asked  # type: ignore[method-assign]
     assert b.centre() is not None
     [(side, up)] = seen
-    assert (side, up) == pytest.approx(b.real()[:2], abs=1.0)
+    # 8도 비튼 도구는 옆을 0.7 mm쯤 덜 잰다: 깊이 잡음을 스무 번 달리 뽑으면 -0.50 ~ -1.04 mm다
+    assert (side, up) == pytest.approx(b.real()[:2], abs=1.3)
     said = f"aims {pt.TWIST_MID_MM * math.sin(math.radians(twist)):+.1f} mm side"
     assert texts and all((said in text) == (twist != 0.0) for text in texts)
     # 십자는 잰 도구 끝이다: 진짜 도구 끝에 얹혀 있으면 도구를 맞게 잰 것이다 (실물에서는 그림에 도구가 보인다)

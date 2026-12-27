@@ -13,6 +13,7 @@ from types import SimpleNamespace as Space
 from typing import Any
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -102,6 +103,24 @@ def test_fault_comes_before_a_move_or_at_a_word() -> None:
     for text in ("벌려 잡기: 쥠 True", "10층 +0: 뺐다", "벌려 잡기: 쥠 True", "뺐다"):
         faults.said(text)
     assert did == ["stop", "die"]
+
+
+def test_the_pretend_person_takes_as_long_as_a_real_one_to_put_the_tool_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """12-27 실물 판의 첫 도구는 로봇이 기다린 지 16초 만에 물렸고, 그동안 로봇이 다음 후보들을 확인했다. 리허설의 가짜 사람은 바로 눌러 그
+    길이 한 번도 지나가지 않았다."""
+    now = [100.0]
+    monkeypatch.setattr(pt.time, "monotonic", lambda: now[0])
+    tool: Any = Space(note=lambda text: None, waiting=lambda: False)
+    nobody: Any = None
+    pt.pretend(tool, Faults("hands:15", lambda text: None), nobody, None, None, tmp_path)
+    assert not tool.waiting()
+    tool.note("도구를 기다린다")
+    now[0] += 14.0
+    assert tool.waiting()
+    now[0] += 2.0
+    assert not tool.waiting()
 
 
 def test_run_after_the_first_keeps_the_options_but_not_the_faults() -> None:

@@ -57,8 +57,11 @@ SHAPE_DEG = 30.0
 """탑 자리를 옮긴 자세의 풀이가 표의 관절 각에서 어느 관절이든 이만큼 넘게 바뀌면 쓰지 않는다 (`jenga_game.real`과 같다)"""
 SWEEP_MM = 55.0
 """판이 돌 때 팔이 탑에서 떨어져 있어야 하는 양: 탑의 모서리와 47 mm 나온 블록이 축에서 85 mm까지 쓸고 지나간다 (탑 옆면은 37.5)"""
-RETREATS_MM = (30.0, 60.0, 90.0)
-"""팔이 탑 곁에 있으면 축에서 바깥으로 이만큼씩 물러나 본다. 다 막히면 대기로 간다"""
+RETREATS_MM = tuple(
+    (out, up) for up in (0.0, 50.0, 100.0, 150.0) for out in (0.0, 30.0, 60.0, 90.0)
+)
+"""팔이 탑 곁에 있으면 (축에서 바깥으로, 위로) 이만큼 비켜 본다. 다 막히면 대기로 간다. 바깥으로만 셋을 보던 12-27 실물 판은 안전 평면의 벽에
+다 막혀 블록을 바꿀 때마다 대기까지 갔다 왔고, 거기에 톡 한 번의 95초 가운데 40초가 들었다"""
 RETREAT_DEG = 60.0
 """물러난 자세가 지금 자세에서 어느 관절이든 이만큼 넘게 바뀌면 팔 꼴이 뒤집힌 것으로 보고 쓰지 않는다"""
 APART_DEG = 2e-4
@@ -662,19 +665,26 @@ class Turner:
         ax, ay = self.robot.table.axis_mm
         away = np.array([x - ax, y - ay])
         away /= max(float(np.linalg.norm(away)), 1e-6)
-        for far in RETREATS_MM:
+        spots: list[tuple[float, float, float, list[float]]] = []
+        for out, up in RETREATS_MM[1:]:
             pose = bus.Pose(
-                xyz_mm=[x + away[0] * far, y + away[1] * far, z], quat_xyzw=list(c.tcp.quat_xyzw)
+                xyz_mm=[x + away[0] * out, y + away[1] * out, z + up],
+                quat_xyzw=list(c.tcp.quat_xyzw),
             )
             for q_deg in raw.ik(pose, near_deg=here)[:1]:
-                near = max(abs(a - b) for a, b in zip(q_deg, here, strict=True))
-                if near > RETREAT_DEG or not self.clear(list(q_deg)):
-                    continue
-                try:
-                    self.inner(PathTo(to=Joints(q_deg=list(q_deg))))
-                    return
-                except Blocked:
-                    continue
+                turns = max(abs(a - b) for a, b in zip(q_deg, here, strict=True))
+                if turns <= RETREAT_DEG:
+                    spots.append((turns, out, up, list(q_deg)))
+        for _, out, up, q_deg in sorted(spots):  # 팔이 적게 도는 자리부터
+            if not self.clear(q_deg):
+                continue
+            try:
+                self.inner(PathTo(to=Joints(q_deg=q_deg)))
+            except Blocked:
+                continue
+            self.say(f"판을 돌리기 전에 비킨다: 바깥으로 {out:.0f}, 위로 {up:.0f} mm")
+            return
+        self.say("판을 돌리기 전에 비킬 가까운 자리가 없다: 대기로 간다")
         self.inner(PathTo(to=Named(name=STANDBY)))
 
     def clear(self, q_deg: list[float]) -> bool:

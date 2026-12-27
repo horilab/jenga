@@ -264,6 +264,8 @@ NEAR_SAME_MM = 3.0
 위로 3.7 ~ 7.5 mm)"""
 NEAR_TRIES = 2
 ZERO_FRAMES = 10
+LOST_FRAMES = 3
+"""영점 장에서 처음 이만큼을 넓게 찾아도 표식이 없으면 남은 장은 보지 않는다 (넓게 찾기는 장마다 1초쯤이다)"""
 STEP_FRAMES = 2
 STEP_FRAMES_NOISY = 6
 NOISY_MM = 0.3
@@ -302,9 +304,9 @@ LOOKS, TAKES = 2, 2
 PRESSED = 4
 """위에 이만큼의 층이 얹힌 블록부터 민다. 위가 가벼운 층은 미는 블록이 바로 위층의 블록을 끌고 나간다: 12-23 실물에서 12층은 13층 블록을, 11층은 12층
 블록을 끌고 나가 뺄 때 위가 무너졌다. 더 아래에서는 위에 얹힌 층이 그 블록을 붙잡는다."""
-AT_LEAST, ENOUGH = 3, 6
-"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 3초쯤 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이 벌써
-끼웠으면 AT_LEAST개에서 그친다"""
+AT_LEAST, ENOUGH, SPARE = 3, 6, 4
+"""도구를 한 번 쥐고 밀어 볼 블록 후보의 수. 후보마다 길을 확인하느라 0.5 ~ 4초 든다: 둘째부터는 사람이 도구를 끼우는 동안 하고, 사람이
+벌써 끼웠으면 AT_LEAST개에서 그친다. 톡을 치는 판은 칠 만큼(--tap)을 사람을 부르기 전에 확인하고, 밀 때마다 채울 SPARE개를 끼우는 동안 더 본다"""
 CARRIED = ("dragged", "slid")
 """위층이나 탑을 끌고 간 판정: 그 블록은 다시 밀지도 빼지도 않는다. 빡빡해서("tight") 그친 것은 1 ~ 2 mm 민 때라 탑이 거의 그대로다"""
 CUT_SHORT = ("blocked", "guard", "blind")
@@ -458,7 +460,7 @@ class Attempt:
     index: int
     sign: int
     verdict: str
-    """`tower_feel.Verdict`나 no_pose, no_room, off_face, blocked, guard, stopping"""
+    """`tower_feel.Verdict`나 no_pose, no_room, off_face, blocked, guard, stopping, gone(위층이 제자리에 없다)"""
     why: str = ""
     twist_deg: float = 0.0
     """도구를 미는 쪽에서 비튼 각"""
@@ -1227,11 +1229,17 @@ class ToolArm:
 
     # ---- 표식 ----
 
+    def marks(self, found: fr.Reader | None, j6: float) -> fr.Reader:
+        """J6 = j6에서 표식을 읽을 읽개: 같은 도구를 앞서 읽은 것(found)이 있으면 그 놓임의 둘레만, 없으면 처음부터 넓게 찾는다."""
+        return fr.Reader(fr.load_priors(j6)) if found is None else found.near(NEAR_PX, j6)
+
     def tune(self, j6: float, tower: tuple[dict[tuple[int, int], F], F] | None = None) -> bool:
-        """고정 노출마다 두 장을 찍어 쓸 노출과 읽개를 고른다. 책상 위(tower 없음)에서는 표식을 넓게 찾고, 여섯 줄 가운데
-        가장 흐린 줄이 가장 어둡게 갈리는 노출(같으면 짧은 것)을 쓴다. 탑 앞(tower = 블록들과 미는 쪽)에서는 책상 위에서
-        찾은 자리 둘레만 보고, 표식이 읽히는 노출 가운데 탑의 깊이가 가장 많이 읽히는 것을 쓴다. 표식이 어느 노출에서도 안
-        읽히면 읽개를 비운다: 깊이로만 본다. 책상 위에서는 도구가 비스듬히 물린 양(seat)도 잰다. 표식 여섯이 다 읽혔으면 참이다."""
+        """고정 노출마다 두 장을 찍어 쓸 노출과 읽개를 고른다. 책상 위(tower 없음)에서는 여섯 줄 가운데 가장 흐린 줄이 가장
+        어둡게 갈리는 노출(같으면 짧은 것)을 쓰고, 탑 앞(tower = 블록들과 미는 쪽)에서는 표식이 읽히는 노출 가운데 탑의 깊이가
+        가장 많이 읽히는 것을 쓴다. 표식은 처음 한 번만 넓게 찾고 (탑 앞이라도 그때까지 못 찾았으면 넓게), 그 뒤로는 찾은 놓임의
+        둘레만 본다. 두 벌이 함께 읽혀야 표식을 찾은 것이다: 한 벌은 도구가 없는 장에서도 우연히 읽힌다. 어느 노출에서도 안 읽히면
+        읽개를 비운다: 깊이로만 본다. 책상 위에서는 도구가 비스듬히 물린 양(seat)도 잰다. 표식 여섯이 다 읽혔으면 참이다."""
+        found = self.found
         rows: list[dict[str, Any]] = []
         best: tuple[float, float, fr.Reader | None] | None = None
         """(점수, 노출, 읽개)"""
@@ -1256,23 +1264,17 @@ class ToolArm:
                     median_depth(shots.depths), shots.K, shots.T_cam, self.robot_tip()
                 )
                 seats += [] if off is None else [off]
-            reader: fr.Reader | None = None
-            worst, why = 0.0, "표식 없음"
-            if tower is None or self.found is not None:
-                reader = (
-                    fr.Reader(fr.load_priors(j6))
-                    if self.found is None
-                    else self.found.near(NEAR_PX, j6)
-                )
-                r = reader.read(shots.images[-1])
-                worst = min(min(s.contrast.values()) for s in r.sets.values())
-                why = r.why
-                name = f"marks-{len(self.attempts):02d}-{us:.0f}.png"
-                picture = fr.draw(shots.images[-1], reader, r, f"{us:.0f} us, depth {points}")
-                cv2.imwrite(str(self.out / name), picture)
-                if not r.ok:
-                    reader = None
-            rows.append({"us": us, "ok": reader is not None, "worst": round(worst, 1)})
+            reader: fr.Reader | None = self.marks(found, j6)
+            r = reader.read(shots.images[-1])
+            worst, why = min(min(s.contrast.values()) for s in r.sets.values()), r.why
+            name = f"marks-{len(self.attempts):02d}-{us:.0f}.png"
+            picture = fr.draw(shots.images[-1], reader, r, f"{us:.0f} us, depth {points}")
+            cv2.imwrite(str(self.out / name), picture)
+            if reader.sure:
+                found = reader
+            else:
+                reader = None
+            rows.append({"us": us, "ok": reader is not None, "worst": round(worst, 2)})
             rows[-1] |= {"points": points, "why": why}
             score = float(points) if tower is not None else worst
             if tower is None and reader is None:
@@ -1298,7 +1300,7 @@ class ToolArm:
         self.note(
             f"노출 {us:.0f} µs: 표식 {'읽힘' if self.reader is not None else '안 읽힘 (깊이로만 본다)'},"
             f" 어두움 {row.get('worst')}, 탑 깊이 점 {row.get('points')},"
-            f" 옮김 {self.reader.registered if self.reader is not None else None}"
+            f" 놓임 {self.reader.placing if self.reader is not None else None}"
         )
         return self.reader is not None and not row.get("why")
 
@@ -1549,7 +1551,7 @@ class ToolArm:
         blocks: dict[tuple[int, int], F],
     ) -> tf.Advances | None:
         """STAND_FAR_MM 앞에서 도구 끝을 끝면에 맞추고(centre), 영점과 앞 장을 잡아 판단이 그칠 때까지 조금씩(`Judge.next_mm`) 민다. 마지막
-        걸음의 층마다 간 양을 낸다."""
+        걸음의 층마다 간 양을 낸다. 읽히던 위층이 사라졌으면(gone) 아무것도 내지 않는다: 그 뒤에 읽은 것으로 믿는 탑을 고치지 않는다."""
         tag = f"{len(self.attempts):02d}-{a.layer:02d}{a.index:+d}"
         d = frame[:3, 0]
         self.target = (blocks, (a.layer, a.index))
@@ -1593,6 +1595,8 @@ class ToolArm:
         until = -math.inf
         """곁이 더 밀라고 한 데까지: 그 앞에서는 그치라는 판정을 따르지 않는다"""
         false_trips = 0
+        above = [sum(k > a.layer for k, _ in faces)]
+        """선 자리와 걸음마다 읽힌 위층 면의 수"""
         shots: Shots | None = None
         verdict: str = "go"
         while verdict == "go":
@@ -1638,6 +1642,12 @@ class ToolArm:
             # 도구가 들어간 깊이는 명령이 아니라 잰 관절에서 읽는다
             st = tf.step_of(self.tip_at(frame)[0], flex, a.layer, a.index, adv)
             verdict = judge.add(st)
+            above.append(sum(k > a.layer for k, _ in now))
+            if tf.gone(above):
+                verdict = "gone"
+                a.why = (
+                    f"읽히던 위층 면 {max(above)}개가 {above[-1]}개만 남았다: 무너졌는지 다시 본다"
+                )
             if judge.touch_mm is not None and not touched:
                 touched = True
                 self.touch(game, a)
@@ -1654,7 +1664,8 @@ class ToolArm:
                     until = at + self.further(a, st, verdict)
                 if at < until:
                     verdict, a.why, false_trips = "go", "", 0
-        if touched:
+        gone = verdict == "gone"
+        if touched and not gone:
             # 걸음마다의 두 장으로는 위층의 무늬 없는 옆면이 빠지거나 1 mm 넘게 흔들린다: 믿는 탑은 선 자리에서 여러 장으로 다시 읽어 고친다
             shots = self.sight.shots(STEP_FRAMES_NOISY, f"tool/{tag}/{a.steps:02d}-end")
             eye = self.view(shots.T_cam)
@@ -1669,7 +1680,7 @@ class ToolArm:
                 getattr(judge, "stop_value", None),
             )
         a.touch_mm = None if judge.touch_mm is None else round(judge.touch_mm, 2)
-        if judge.steps:
+        if judge.steps and not gone:
             last = judge.steps[-1]
             where = judge.block_at(last)
             if where is not None and a.near[-1]["ahead_mm"] is None and judge.touch_mm is not None:
@@ -1677,7 +1688,7 @@ class ToolArm:
             a.block_mm = round(max(where, 0.0), 2) if where is not None else 0.0
             a.above_mm, a.beside_mm, a.base_mm = last.above_mm, last.beside_mm, last.base_mm
             a.depth_mm = last.block_mm
-        return adv
+        return None if gone else adv
 
     def further(self, a: Attempt, st: tf.PushStep, verdict: str) -> float:
         """밀기를 그친다는 판정을 곁에 보인다: 더 밀 길이 [mm]를 낸다 (그치면 0)."""
@@ -1835,18 +1846,23 @@ class ToolArm:
             if again or not self.tuned:
                 self.tune(j6, tower)
                 self.tuned = True
-            elif self.found is not None:
-                self.reader = self.found.near(NEAR_PX, j6)
+            else:
+                self.reader = self.marks(self.found, j6)
             rest = self.sight.shots(ZERO_FRAMES, f"tool/{tag}/zero{'-again' if again else ''}")
             if self.reader is None:
                 return rest, None
-            readings = [self.reader.read(im) for im in rest.images]
+            readings: list[fr.FrameReading] = []
+            for image in rest.images:
+                readings.append(self.reader.read(image))
+                if len(readings) == LOST_FRAMES and self.reader.placing is None:
+                    break
             good = [r for r in readings if r.ok]
             cv2.imwrite(
                 str(self.out / f"{tag}-zero.png"),
                 fr.draw(rest.images[-1], self.reader, readings[-1], f"{tag} zero"),
             )
-            if len(good) * 2 >= len(readings):
+            if len(good) * 2 >= len(readings) and self.reader.sure:
+                self.found = self.reader
                 zero = fr.zero_of(self.reader, good)
                 means = [m for r in good if (m := fr.mean_mm(fr.deflection(r, zero))) is not None]
                 a.zero_std_mm = round(float(np.std(means)), 4) if means else None
@@ -2009,10 +2025,16 @@ class Play:
         """빼면 탑이 넘어갈 수 있어 건드리지 않는 블록"""
         self.first: FirstLook | None = None
         """탑이 돌림판에 있으면: 처음 보기 앞에서 판의 축을 잰다"""
+        self.per_tool = PER_TOOL
+        """도구를 한 번 건네받을 때 밀어 낼 블록의 수 (--per-tool)"""
         self.taps = 0
-        """도구 차례마다 밀기 전에 톡 쳐 볼 후보의 수 (--tap, 0이면 치지 않는다)"""
+        """밀 때마다 그 앞에 두는, 톡 쳐 보고 아직 밀지 않은 후보의 수 (--tap, 0이면 치지 않는다)"""
         self.tapped: dict[tuple[int, int], float | None] = {}
         """톡 쳐 본 블록과, 배운 값 망이 그 자리에서 "더 밀어 갈 때"에 매긴 값 (값을 못 얻었으면 None): 다시 치지 않는다"""
+        self.leave: dict[tuple[int, int], float] = {}
+        """같은 자리에서 "그만둘 때"에 매긴 값: 밀 값이 이보다 높지 않은 블록은 값 망 스스로도 밀지 않을 블록이다"""
+        self.doubted = False
+        """밀다가 읽히던 위층이 사라졌다: 탑이 서 있는지 볼 때까지 밀지도 빼지도 않는다"""
 
     def cut_off(self) -> None:
         """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
@@ -2269,6 +2291,8 @@ class Play:
         g, tool = self.g, self.tool
         self.stuck.clear()
         self.fails.clear()
+        self.tapped.clear()
+        self.leave.clear()
         self.dropped, self.clean = 0, False
         tool.away.clear()
         tool.grabs.clear()
@@ -2319,7 +2343,7 @@ class Play:
                 continue
             self.g.hunting = False
             own = [n for n in self.result.placed if n not in self.result.given]
-            need = min(1 if self.person.alternating() else PER_TOOL, blocks - len(own))
+            need = min(1 if self.person.alternating() else self.per_tool, blocks - len(own))
             if self.result.tries >= tries or need <= 0:
                 return
             if self.tool_turn(tries, need) or self.result.tries >= tries:
@@ -2411,24 +2435,40 @@ class Play:
         return [b for b in seen + more if self.fails[b[:2]] < PULLS and b[:2] not in self.carried]
 
     def untried(self) -> list[tuple[int, int, int]]:
-        """도구로 아직 밀어 보지 않은 후보."""
-        return [b for b in self.candidates() if b[:2] not in self.stuck]
+        """도구로 아직 밀어 보지 않은 후보. 톡 쳐 본 것이 있으면 값이 높은 것부터다 (`rank`)."""
+        left = [b for b in self.candidates() if b[:2] not in self.stuck]
+        return sorted(left, key=self.rank) if self.taps else left
+
+    def rank(self, block: tuple[int, int, int]) -> tuple[int, float]:
+        """톡 쳐 본 뒤의 차례: 값이 높은 것부터, 쳐 보지 않은 것은 그 뒤에 있던 차례대로, 값을 못 얻은 것(닿지 않았다, 서지 못했다)은 맨
+        뒤."""
+        key = block[:2]
+        value = self.tapped.get(key)
+        return (2 if key in self.tapped else 1, 0.0) if value is None else (0, -value)
+
+    def worth(self, block: tuple[int, int, int]) -> bool:
+        """톡 쳐 보니 더 밀어 갈 값이 그만둘 값보다 높았다."""
+        value = self.tapped.get(block[:2])
+        return value is not None and value > self.leave.get(block[:2], -math.inf)
 
     def tool_turn(self, tries: int, need: int = 1) -> bool:
         """도구를 건네받아 need개까지 밀어 내고, 돌려준 뒤 첫 블록을 빼서 놓는다. 나머지는 나와 있는 채로 두어 다음 보기 뒤에 뺀다 (`ready`):
         건네받을 때마다 사람이 세 번 눌러야 해서, 블록마다 받지 않는다. 더 해 볼 것이 없으면 거짓이다. 하나도 안 나왔어도 시도가 남았으면
         참이다: 위층이 끌려갔을 수 있어, 남은 블록이 있는지는 다시 보고 정한다."""
         g = self.g
-        # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다
+        # 물 자세와 놓을 자세는 도구를 쥐기 전에 확인한다: 쥔 뒤에는 도구가 탑에 걸려 다 못 가는 자세로 나온다. 톡 쳐 볼 블록은 사람을 부르기
+        # 전에 다 확인하고(하나에 0.5 ~ 4초), 밀 때마다 채울 것은 사람이 끼우는 동안 확인한다: 도구를 들고 기다리게 하지 않는다
         picks = (b for b in self.untried() if g.secure(*b))
-        todo = list(islice(picks, 1))
+        todo = list(islice(picks, max(1, self.taps)))
+        enough = self.taps + SPARE if self.taps else ENOUGH
 
         def more() -> None:
             try:
-                for block in picks:
-                    todo.append(block)
-                    if len(todo) >= (AT_LEAST if not self.tool.waiting() else ENOUGH):
+                while len(todo) < (enough if self.tool.waiting() else AT_LEAST):
+                    block = next(picks, None)
+                    if block is None:
                         break
+                    todo.append(block)
             except (Stopped, Interrupted):
                 raise
             except Exception as error:  # 여기서 접으면 사람이 끼운 도구를 두고 물러난다
@@ -2442,10 +2482,11 @@ class Play:
             self.return_tool()
             self.dropped += 1
             return self.dropped < TAKES
-        if self.taps:
-            todo = self.tap_some(todo)
         pushed = self.push_some(todo, tries, need)
         self.return_tool()
+        if self.doubted:
+            self.still_there()
+            return True
         if not pushed:
             self.tool.note(f"나온 블록이 없다 (시도 {self.result.tries}번)")
             return self.result.tries < tries
@@ -2460,18 +2501,37 @@ class Play:
             self.fails[key] += 1
         return True
 
+    def still_there(self) -> None:
+        """밀다가 읽히던 위층이 사라진 뒤, 도구를 돌려주고 나서: 앞에 탑이 보이던 자리에서 위층까지 서 있는지 본다 (12-27 실물 판은 무너진
+        뒤에도 허공을 밀고 다음 블록으로 갔다). 서 있는 것을 못 봤으면 `play`가 무너졌는지 묻고, 서 있으면 다 둘러본 뒤 이어 간다."""
+        self.doubted = self.clean = False
+        if self.one("탑이 섰나 보기", lambda: self.run(self.g.standing(unseen=False))) is not True:
+            self.g.lost = True
+
     def tap(self, layer: int, index: int, sign: int) -> Attempt:
         return self.tool.push(self.g, layer, index, sign, tap=True)
 
-    def tap_some(self, todo: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
-        """사용자가 두는 법 (톡 쳐 보고 고른다): 밀기 전에 후보를 `taps`개까지 하나씩, 닿은 뒤 두 걸음만 밀어 보고 물러난다
-        (`ToolArm.push`의 tap). 배운 값 망이 그 자리에서 "더 밀어 갈 때"에 매긴 값이 높은 블록부터 밀게 차례를 바꿔 낸다: 쳐 보지 않은
-        블록은 그 뒤에 있던 차례대로, 값을 못 얻은 블록(닿지 않았다, 서지 못했다)은 맨 뒤다. 톡에 위층이나 탑이 끌려온 블록은 접는다.
-        톡은 시도로 세지 않고, 한 번 쳐 본 블록은 다시 치지 않는다. 도구는 쥔 채다."""
+    def tap_some(self, todo: list[tuple[int, int, int]]) -> None:
+        """사용자가 두는 법 (톡 쳐 보고 고른다): 밀 때마다 그 앞에서, 쳐 보고 아직 밀지 않은 블록이 `taps`개가 될 때까지 todo의 차례대로 닿은
+        뒤 두 걸음만 밀어 보고 물러난다 (`ToolArm.push`의 tap). 시뮬레이션에서 성공률을 잰 차례다. 12-27 실물 판은 도구를 받을 때 한 번만
+        쳐 보고 그 안에서 차례로 밀어, 값 망이 "그만두는 쪽이 낫다"고 매긴 블록에 시도 둘을 썼다. 그만큼 쳤어도 밀 만한 것(`worth`)이 하나도
+        없으면 더 쳐 본다. 값을 못 얻은 블록은 세지 않는다. 톡에 위층이나 탑이 끌려온 블록은 접는다. 톡은 시도로 세지 않고, 한 번 쳐 본
+        블록은 다시 치지 않는다. 도구는 쥔 채다. 톡에 위층이 사라졌으면 그친다 (`doubted`)."""
         g = self.g
-        for layer, index, sign in todo[: self.taps]:
+
+        def filled() -> bool:
+            known = [
+                b
+                for b in todo
+                if self.tapped.get(b[:2]) is not None and b[:2] not in self.stuck | self.carried
+            ]
+            return len(known) >= self.taps and any(self.worth(b) for b in known)
+
+        for layer, index, sign in todo:
             key, name = (layer, index), f"{layer}층 {index:+d}"
-            if key in self.tapped:
+            if self.doubted or filled():
+                return
+            if key in self.tapped or key in self.stuck | self.carried:
                 continue
             if self.tool.stopping():
                 raise Interrupted("끄기 신호")
@@ -2489,20 +2549,14 @@ class Play:
             self.result.taps += 1
             if verdict in CARRIED:
                 self.carried.add(key)
+            if verdict == "gone":
+                self.carried.add(key)
+                self.doubted = True
             said = "값을 못 얻었다" if value is None else f"더 밀어 갈 값 {value:+.3f}"
             if isinstance(a, Attempt) and a.stop_value is not None:
+                self.leave[key] = a.stop_value
                 said += f" (그만둘 값 {a.stop_value:+.3f})"
             self.tool.note(f"{name} 톡: {verdict}, {said}")
-
-        def rank(block: tuple[int, int, int]) -> tuple[int, float]:
-            if block[:2] not in self.tapped:
-                return 1, 0.0
-            value = self.tapped[block[:2]]
-            return (2, 0.0) if value is None else (0, -value)
-
-        order = sorted((b for b in todo if b[:2] not in self.carried), key=rank)
-        self.tool.note(f"톡 쳐 본 뒤 미는 차례 {[(k, i) for k, i, _ in order]}")
-        return order
 
     def return_tool(self) -> None:
         """쥔 도구를 돌려준다. 길이 막히면 대기 자세로 물러난 뒤 한 번 더 하고, 그래도 막히면 선 자리에서 돌려준다: 쥔 채로는 아무것도 이어 갈
@@ -2552,13 +2606,34 @@ class Play:
     ) -> list[Attempt]:
         """차례대로 밀어, 맨 손가락으로 물 수 있을 만큼 나온 블록을 need개까지 낸다 (다 밀지 못하고 그쳤어도). 도중에 그친 것은 한 번 더
         민다: 미끄러지던 것은 바로, 꿈쩍 안 한 것은 다른 블록을 다 해 본 뒤에. 도구는 쥔 채다. 나온 블록은 그때그때 적어 둔다: 판이 거기서
-        꺼져도 로봇이 민 것이고, 다음에 뺄 것이다."""
+        꺼져도 로봇이 민 것이고, 다음에 뺄 것이다. 톡을 치는 판이면 밀 때마다 칠 것을 채우고(`tap_some`) 값이 가장 높은 것을 민다. 나온 것이
+        있는데 남은 것이 다 밀 만하지 않으면 그치고 나온 것부터 뺀다."""
         g = self.g
         queue, again = deque(todo), set[tuple[int, int]]()
         done: list[Attempt] = []
+        sliding = False
+
+        def order(block: tuple[int, int, int]) -> tuple[bool, bool, tuple[int, float]]:
+            beside = any(abs(block[0] - a.layer) == 1 for a in done)
+            return block[:2] in self.stuck, beside, self.rank(block)
+
         while queue and self.result.tries < tries and len(done) < need:
             if self.tool.stopping():
                 raise Interrupted("끄기 신호")
+            if self.taps and not sliding:
+                before_taps = self.result.taps
+                self.tap_some(list(queue))
+                if self.doubted:
+                    break
+                queue = deque(sorted((b for b in queue if b[:2] not in self.carried), key=order))
+                if self.result.taps > before_taps:
+                    self.tool.note(f"톡 쳐 본 뒤 미는 차례 {[(k, i) for k, i, _ in queue]}")
+                if not queue:
+                    break
+                if done and not self.worth(queue[0]):
+                    self.tool.note("나온 블록이 있고 남은 것은 밀 만하지 않다: 나온 것부터 뺀다")
+                    break
+            sliding = False
             layer, index, sign = block = queue.popleft()
             key, name = (layer, index), f"{layer}층 {index:+d}"
             if g.engine.attempts_left(g.turn) <= 1:
@@ -2574,6 +2649,10 @@ class Play:
             out = g.out_mm(layer, index, sign)
             if verdict == "stopping":
                 raise Interrupted("끄기 신호")
+            if verdict == "gone":
+                self.carried.add(key)
+                self.doubted = True
+                break
             if verdict in CARRIED:
                 self.carried.add(key)
             elif isinstance(a, Attempt) and tried and (verdict == "out" or out >= NEED_MM):
@@ -2592,6 +2671,7 @@ class Play:
                 if out >= tf.SLIDING_MM:
                     self.tool.note(f"{name}: {out:.0f} mm 나온 채 그쳤다: 이어서 민다")
                     queue.appendleft(block)
+                    sliding = True
                 else:
                     queue.append(block)
         return done
@@ -3146,8 +3226,15 @@ def main() -> int:
         type=int,
         default=0,
         metavar="N",
-        help="사용자가 두는 법 (톡 쳐 보고 고른다): 도구 차례마다 밀기 전에 후보 N개까지를 닿은 뒤 두 걸음만 밀어 보고, 배운 값이 높은"
-        " 블록부터 민다. --learned와 같이 쓴다 (0이면 치지 않는다)",
+        help="사용자가 두는 법 (톡 쳐 보고 고른다): 밀 때마다 그 앞에서 후보를 N개까지 닿은 뒤 두 걸음만 밀어 보고, 배운 값이 가장 높은"
+        " 블록을 민다. --learned와 같이 쓴다 (0이면 치지 않는다)",
+    )
+    ap.add_argument(
+        "--per-tool",
+        type=int,
+        default=PER_TOOL,
+        metavar="N",
+        help="도구를 한 번 건네받을 때 밀어 낼 블록의 수. 1이면 하나가 나오는 대로 도구를 돌려주고 뺀다 (블록마다 도구를 한 번 끼운다)",
     )
     ap.add_argument("--rehearse", type=float, nargs=3, metavar=("X", "Y", "YAW"), default=None)
     ap.add_argument(
@@ -3412,6 +3499,7 @@ def main() -> int:
                 )
                 play = Play(g, tool, executor.run, table.poses_deg)
                 play.taps = args.tap
+                play.per_tool = args.per_tool
                 play.last = (run_dir / LAST_FILE).exists
                 play.person.on = args.with_person
                 play.person.solo = (run_dir / SOLO_FILE).exists
@@ -3518,13 +3606,17 @@ def pretend(
     def gripped() -> str | None:
         return TOOL if hand.sure else TOWER if fakes.world.held is not None else None
 
-    note = tool.note
+    note, waiting = tool.note, tool.waiting
+    slow, until = max(faults.at.get("hands", {0})), [0.0]
 
     def heard(text: str) -> None:
         note(text)
         faults.said(text)
+        if "도구를 기다린다" in text:
+            until[0] = time.monotonic() + slow
 
     tool.gripped, tool.note = gripped, heard  # type: ignore[method-assign]
+    tool.waiting = lambda: time.monotonic() < until[0] or waiting()  # type: ignore[method-assign]
     faults.do |= {name: (run_dir / name).touch for name in (STOP_FILE, PAUSE_FILE, LAST_FILE)}
     faults.do["fall"] = lambda: fakes.world.topple()
     if outside is not None:

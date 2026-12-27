@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
@@ -202,6 +202,17 @@ SLIDING_MM = 6.0
 SLIDE_STEP_MM = 4.0
 """블록이 SLIDING_MM 미끄러져 나갔고 위층이 가만하면 걸음을 이만큼 넓힌다. 위층이 STILL_MM 가면 다시 STEP_MM다"""
 STILL_MM = 1.0
+
+GONE_FACES, GONE_STEPS = 3, 2
+"""위층의 면이 GONE_FACES개 넘게 읽히다가 GONE_STEPS걸음 잇달아 하나 아래로 떨어지면 위층이 제자리에 없는 것이다. 실물 밀기 21번(12-23, 12-27)
+가운데 탑이 무너진 하나에서만 났다"""
+
+
+def gone(seen: Sequence[int]) -> bool:
+    """걸음마다 읽힌 위층 면의 수에서, 위층이 제자리에서 사라졌다 (무너졌거나 크게 기울었다)."""
+    last = seen[-GONE_STEPS:]
+    return len(last) == GONE_STEPS and max(last) <= 1 and max(seen) >= GONE_FACES
+
 
 Verdict = Literal["go", "out", "tight", "dragged", "slid", "missed", "blind"]
 """go: 이어 민다. out: 다 밀었다. tight: 빡빡하다 (도구가 휜다). dragged: 위층이나 바로 아래층이나 옆 블록을 업고 간다. slid: 탑이 통째로 밀린다. missed: 믿는 끝면을 지나도 닿지 않는다. blind: 휨도 깊이도 잇달아 읽히지 않는다"""

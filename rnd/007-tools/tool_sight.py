@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -22,8 +23,10 @@ from numpy.typing import NDArray
 
 F = NDArray[np.float64]
 GAIN = 16.0
-MARKS_SHIFT_PX = (11.0, -7.0)
-"""가짜 장의 표식을 셈한 자리에서 옮기는 양: 실물에서 어긋날 것을 흉내 낸다"""
+MARKS_HELD = fr.Placing(3.0, -5.5, 6.5)
+"""가짜 장에서 도구가 손 안에 놓인 만큼: 12-27 실물 판의 밀기 15번에서 잰 것이다 (옮김 3화소와 5 ~ 6화소, 돎 6.0 ~ 7.1도)"""
+ASK_TIMES, ASK_WAIT_S = 3, 1.0
+"""카메라가 노출 바꾸기에 답하지 않으면 이만큼 쉬고 다시 묻는다. 12-27 실물 판에서 두 번 났고(USB 물음의 시간 초과) 그 뒤 물음은 다 되었다"""
 STOP_MM = 3.0
 """도구의 멈춤턱"""
 SLIP_MM = 0.2
@@ -82,10 +85,17 @@ class RealSight:
 
     def exposure(self, us: float, gain: float = GAIN) -> None:
         from horibot_bus import bus
-        from horibot_bus.camera import Camera
+        from horibot_bus.camera import Camera, CameraError
 
         assert isinstance(self.camera, Camera)
-        self.camera.control(exposure=bus.ExposureFixed(exposure_us=us, gain=gain))
+        for k in range(ASK_TIMES):
+            try:
+                self.camera.control(exposure=bus.ExposureFixed(exposure_us=us, gain=gain))
+                return
+            except CameraError:
+                if k + 1 == ASK_TIMES:
+                    raise
+                time.sleep(ASK_WAIT_S)
 
 
 # ---- 가짜 ----
@@ -507,14 +517,13 @@ class FakeSight:
         blocks: list[Cuboid] = [
             (T, self.world.half) for i, T in self.world.blocks.items() if i != held
         ]
-        priors = fr.load_priors(self.j6())
+        priors = MARKS_HELD.of(fr.load_priors(self.j6()))
         images = []
         for _ in range(count):
             self.n += 1
             plain = fr.synth(
                 priors,
                 deflection_mm=self.world.flex_mm,
-                shift=MARKS_SHIFT_PX,
                 seed=self.n,
                 inked=self.marks,
             )

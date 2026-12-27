@@ -398,8 +398,8 @@ class FlexTest:
                     fr.draw(images[-1], reader, r, f"{us:.0f} us"),
                 )
             rows.append({"us": us, "ok": ok, "worst_contrast": worst})
-            self.note(f"노출 {us:.0f} µs: 읽힘 {ok}, 가장 흐린 줄 {worst:.1f}")
-            if ok and (best is None or worst > best[1] + 2.0):
+            self.note(f"노출 {us:.0f} µs: 읽힘 {ok}, 가장 흐린 줄 {worst:.2f}")
+            if ok and (best is None or worst > best[1] * 1.03):
                 best = (us, worst)
         self.summary["exposures"] = rows
         if best is None:
@@ -420,7 +420,7 @@ class FlexTest:
         entry: dict[str, object] = {
             "frames": len(readings),
             "read": len(good),
-            "registered_px": reader.registered,
+            "placing": reader.placing,
             "whys": sorted({r.why for r in readings if r.why}),
         }
         zero = None

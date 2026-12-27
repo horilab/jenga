@@ -48,6 +48,8 @@ class Raw:
         self.q = list(self.named["jenga/대기"])
         self.blocked: set[tuple[float, ...]] = set()
         """갈 수 없는 관절 각 (x, y)"""
+        self.low = -math.inf
+        """팔이 이 높이보다 낮으면 갈 수 없다"""
         self.count = 0
         self.fresh()
 
@@ -90,7 +92,7 @@ class Raw:
     def path(self, to: Any, *, start: Any = None, **kw: Any) -> tuple[Any, str | None]:
         self.asked.append(("path", (to, start, kw, dict(self.objects))))
         q = to.q_deg if isinstance(to, bus.JointsGoal) else None
-        bad = q is not None and (round(q[0]), round(q[1])) in self.blocked
+        bad = q is not None and ((round(q[0]), round(q[1])) in self.blocked or q[2] < self.low)
         return SimpleNamespace(found=not bad, waypoints_deg=[], blocked=None), (
             "막혔다" if bad else None
         )
@@ -405,6 +407,20 @@ def test_the_arm_backs_away_before_the_table_turns() -> None:
     done.clear()
     turning.answer(PathTo(to=Joints(q_deg=robot.ik_at(0.0, pose(280.0, 188.0, 60.0))[0])))
     assert done[0][2] == Named(name="jenga/대기")
+
+
+def test_the_arm_is_lifted_clear_before_it_goes_all_the_way_back() -> None:
+    """12-27 실물 판: 뒤로 물러난 자리 셋이 다 막혀 블록을 바꿀 때마다 대기까지 갔다 왔다 (J3가 257°를 오가 한 번에 40초). 위로 들면 비킨다.
+    여럿이면 팔이 가장 적게 도는 자리로 간다."""
+    raw, wheel, robot = rig()
+    raw.q = [270.0, 188.0, 102.4, 0.0, 0.0, 0.0]
+    raw.fresh()
+    raw.low = 150.0
+    q = robot.ik_at(180.0, pose(270.0, 188.0, 160.0))[0]
+    turning, done = turner(robot, raw)
+    turning.answer(PathTo(to=Joints(q_deg=q)))
+    assert np.allclose(done[0][2].q_deg[:3], [270.0, 188.0, 152.4]) and done[0][1] == 0.0
+    assert len(wheel.went) == 1 and len(done) == 2
 
 
 def test_room_around_the_arm_is_asked_without_looking_for_a_way() -> None:

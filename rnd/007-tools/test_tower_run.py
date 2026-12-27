@@ -782,6 +782,10 @@ def test_dry_run_leaves_out_poses_the_servo_cannot_reach() -> None:
     assert "j3" in dry(159.6)
 
 
+STOP_VALUE = -0.2
+"""톡 친 자리에서 값 망이 "그만둘 때"에 매긴 값 (12-27 실물 판의 톡 열한 번은 -0.19 ~ -0.32)"""
+
+
 class Tapping(Bench):
     """톡 쳐 보고 고르는 판: 블록마다 톡의 값을 준다 (None이면 값을 못 얻은 톡: 닿지 않았거나 길이 막혔다)."""
 
@@ -807,6 +811,7 @@ class Tapping(Bench):
         a = pt.Attempt(layer, index, sign, verdict)
         a.steps, a.tap = 4, True
         a.value = value if isinstance(value, float) else None
+        a.stop_value = None if a.value is None else STOP_VALUE
         self.tool.attempts.append(a)
         return a
 
@@ -818,13 +823,13 @@ def test_blocks_are_tapped_first_and_the_one_worth_most_is_pushed_first() -> Non
         {(12, 0): out, (11, 0): out, (10, 0): out}, {(12, 0): -0.4, (11, 0): 0.7, (10, 0): 0.1}
     )
     assert play.tool_turn(tries=5)
-    assert play.log == ["받음 1", "톡 12", "톡 11", "톡 10", "밀기 11", "돌려줌", "빼기 11"]
+    assert play.log == ["받음 3", "톡 12", "톡 11", "톡 10", "밀기 11", "돌려줌", "빼기 11"]
     assert play.result.tries == 1
     # 다음 도구 차례에는 쳐 본 블록을 다시 치지 않고, 남은 것 가운데 값이 높은 것부터 민다
     play.log.clear()
     play.checked.clear()
     assert play.tool_turn(tries=5)
-    assert play.log == ["받음 1", "밀기 10", "돌려줌", "빼기 10"]
+    assert play.log == ["받음 2", "밀기 10", "돌려줌", "빼기 10"]
     assert play.result.taps == 3
 
 
@@ -837,7 +842,7 @@ def test_a_tap_that_got_no_value_goes_last_and_a_carried_block_is_left_alone() -
     assert play.tool_turn(tries=5)
     # 11층은 톡에 위층이 끌려왔다: 밀지 않는다. 10층(값이 가장 높다)이 안 나오면 다음 값, 값을 못 얻은 12층은 맨 뒤다
     assert play.log == [
-        "받음 1",
+        "받음 4",
         "톡 12",
         "톡 11",
         "톡 10",
@@ -848,6 +853,108 @@ def test_a_tap_that_got_no_value_goes_last_and_a_carried_block_is_left_alone() -
         "빼기 9",
     ]
     assert (11, 0) in play.carried
+
+
+def test_the_blocks_to_choose_from_are_filled_up_again_before_every_push() -> None:
+    """시뮬레이션에서 성공률을 잰 차례다: 쳐 보고 아직 밀지 않은 블록이 늘 taps개가 되게 채운 뒤 가장 높은 것을 민다. 12-27 실물 판은 도구를
+    받을 때 한 번만 쳐 보아, 값이 낮은 블록에 시도 셋을 썼다."""
+    tight = {(k, 0): [("tight", 1.0)] for k in (12, 11, 10, 9)}
+    play = Tapping(
+        {**tight, (8, 0): [("out", 38.0)]},
+        {(12, 0): -0.1, (11, 0): 0.3, (10, 0): 0.2, (9, 0): 0.6, (8, 0): 0.7},
+        taps=2,
+    )
+    assert play.tool_turn(tries=5)
+    assert play.log == [
+        "받음 2",
+        *("톡 12", "톡 11", "밀기 11"),
+        *("톡 10", "밀기 10"),
+        *("톡 9", "밀기 9"),
+        *("톡 8", "밀기 8"),
+        *("돌려줌", "빼기 8"),
+    ]
+
+
+def test_a_tap_that_got_no_value_is_made_up_for_with_another_block() -> None:
+    """12-27 실물 판의 5층과 4층은 설 길이 막혀 값이 없었다: 여섯을 쳤다고 세어 후보가 넷뿐이었다."""
+    out = [("out", 38.0)]
+    play = Tapping(
+        {(12, 0): out, (11, 0): out, (10, 0): out}, {(12, 0): None, (11, 0): 0.1, (10, 0): 0.4}, 2
+    )
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 2", "톡 12", "톡 11", "톡 10", "밀기 10", "돌려줌", "빼기 10"]
+
+
+def test_more_blocks_are_tapped_while_none_is_worth_a_try() -> None:
+    """값 망 스스로 "그만두는 쪽이 낫다"고 매긴 블록뿐이면, 밀어서 시도를 쓰기 전에 다른 블록을 더 쳐 본다."""
+    out = [("out", 38.0)]
+    play = Tapping(
+        {(12, 0): out, (11, 0): out, (10, 0): out, (9, 0): out},
+        {(12, 0): -0.6, (11, 0): -0.3, (10, 0): 0.4, (9, 0): 0.9},
+        taps=2,
+    )
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 2", "톡 12", "톡 11", "톡 10", "밀기 10", "돌려줌", "빼기 10"]
+    # 다 쳐 봐도 그런 것이 없으면 그 가운데 가장 나은 것을 민다: 시뮬레이션과 같다
+    play = Tapping({(12, 0): out, (11, 0): out}, {(12, 0): -0.6, (11, 0): -0.3}, taps=2)
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 2", "톡 12", "톡 11", "밀기 11", "돌려줌", "빼기 11"]
+
+
+def test_what_came_out_is_pulled_before_a_block_that_is_not_worth_a_try() -> None:
+    """12-27 실물 판은 7층이 나온 뒤 "그만두는 쪽이 낫다"는 8층과 6층을 밀어 시도 둘을 버렸다: 나온 것부터 뺀다."""
+    out = [("out", 38.0)]
+    ends = {(12, 0): out, (9, 0): out, (6, 0): out}
+    play = Tapping(ends, {(12, 0): 0.3, (9, 0): -0.6, (6, 0): None})
+    assert play.tool_turn(tries=5, need=2)
+    assert play.log == ["받음 3", "톡 12", "톡 9", "톡 6", "밀기 12", "돌려줌", "빼기 12"]
+    assert play.result.tries == 1
+
+
+def test_a_sliding_block_is_pushed_on_before_anything_else_is_tapped() -> None:
+    ends = {(12, 0): [("blocked", 20.0), ("out", 38.0)], (11, 0): [("out", 38.0)]}
+    play = Tapping(ends, {(12, 0): 0.3, (11, 0): 0.6}, taps=1)
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 1", "톡 12", "밀기 12", "밀기 12", "돌려줌", "빼기 12"]
+
+
+def test_blocks_to_tap_are_checked_before_the_person_is_called() -> None:
+    """물고 놓을 길은 도구를 쥐기 전에만 확인된다. 칠 블록은 사람을 부르기 전에 다 확인하고(도구를 들고 기다리게 하지 않는다), 밀 때마다 채울
+    것은 끼우는 동안 확인한다."""
+    blocks = {(k, 0): [("tight", 1.0)] * 2 for k in range(16, 3, -1)}
+    values: dict[tuple[int, int], float | str | None] = {k: 0.3 for k in blocks}
+    slow = Tapping(blocks, values)
+    slow.tool_turn(tries=1)
+    assert slow.log[0] == "받음 6" and len(slow.checked) == 6 + pt.SPARE
+    quick = Tapping(blocks, values)
+    quick.waits = False
+    quick.tool_turn(tries=1)
+    assert quick.log[0] == "받음 6" and len(quick.checked) == 6
+
+
+def test_the_second_hand_over_starts_from_the_values_already_known() -> None:
+    """앞 차례에 쳐 본 값이 높은 블록은 다시 치지 않고 맨 앞에 선다: 손으로 만든 차례에서 뒤에 있어도 빠지지 않는다."""
+    out = [("out", 38.0)]
+    play = Tapping(
+        {(k, 0): out for k in (12, 11, 10, 9)},
+        {(12, 0): 0.1, (11, 0): 0.5, (10, 0): 0.4, (9, 0): 0.0},
+        taps=3,
+    )
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 3", "톡 12", "톡 11", "톡 10", "밀기 11", "돌려줌", "빼기 11"]
+    play.log.clear()
+    assert [b[0] for b in play.untried()] == [10, 12, 9], "11층은 뺐다"
+    assert play.tool_turn(tries=5)
+    assert play.log == ["받음 7", "톡 9", "밀기 10", "돌려줌", "빼기 10"]
+
+
+def test_the_number_of_blocks_for_each_hand_over_is_set_by_an_option() -> None:
+    """--per-tool 1: 하나가 나오면 바로 돌려주고 뺀다. 시뮬레이션에서 잰 차례이고, 다음 블록이 탑을 무너뜨려도 앞 블록은 놓은 뒤다."""
+    play = Whole({(k, 0): [("out", 38.0)] for k in (12, 9)})
+    play.per_tool = 1
+    play.play(tries=99, blocks=2)
+    pushed = [w for w in play.log if w not in ("둘러봄",) and "받음" not in w]
+    assert pushed == ["밀기 12", "돌려줌", "빼기 12", "밀기 9", "돌려줌", "빼기 9"]
 
 
 def test_without_the_tap_option_nothing_is_tapped() -> None:
