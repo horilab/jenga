@@ -87,6 +87,32 @@ def test_a_gain_is_the_difference_from_the_rule(monkeypatch: pytest.MonkeyPatch)
     assert gain[0, pc.LET_GO] == pytest.approx(END.stop - END.fell + 5 * pl.STEP_COST)
     assert [p["rule"] for p in got["path"]] == [pc.STRAIGHT] * 6
     assert {r["weight"] for r in got["forks"]} == {1.0}
+    # 갈라진 뒤에 규칙으로 지나간 자리도 남는다: k째 자리에서 낮추면 남은 5 - k곳을 더 지나고(셋째 자리는 거기서 끝난다), 놓으면 없다
+    then = {(r["at"], r["act"]): [p["rule"] for p in r["then"]] for r in got["forks"]}
+    for k in range(6):
+        assert then[k, pc.LET_GO] == []
+        assert then[k, pc.LOWER] == ([] if k == 2 else [pc.STRAIGHT] * (5 - k))
+
+
+def test_the_ways_after_the_fork_are_kept_with_it(tmp_path: Path) -> None:
+    """갈라진 뒤에 지나간 자리는 갈래마다 묶여 남는다. 그것이 없는 앞서 모은 조각도 같이 읽는다."""
+
+    def spot(v: float) -> dict[str, Any]:
+        return {"x": np.full(len(pc.CELLS), v, np.float32), "mask": 3, "rule": pc.STRAIGHT}
+
+    def fork(at: int, *then: float) -> dict[str, Any]:
+        row = {"at": at, "act": pc.LOWER, "gain": 1.0, "weight": 1.0, "end": "out"}
+        return row | {"then": [spot(v) for v in then]}
+
+    meta = {"key": "a", "seed": 1, "score": 0.5}
+    bites = [
+        {"path": [spot(0.0)], "forks": [fork(0), fork(0, 1.0, 2.0)], "meta": meta},
+        {"path": [spot(0.5)], "forks": [fork(0, 3.0)], "meta": meta | {"key": "b"}},
+    ]
+    pf.keep(tmp_path / "part-a-0000.npz", bites)
+    with np.load(tmp_path / "part-a-0000.npz") as z:
+        assert z["then_x"][:, 0].tolist() == [1.0, 2.0, 3.0] and z["then"].tolist() == [0, 0, 2, 3]
+        assert z["then_rule"].tolist() == [pc.STRAIGHT] * 3 and z["at"].tolist() == [0, 0, 1]
 
 
 def again(self: Fake) -> Fake:
@@ -154,6 +180,36 @@ def written(folder: Path, bites: int = 1200) -> None:
     )  # fmt: skip
 
 
+def test_letting_go_is_learned_wherever_the_rule_went_on(tmp_path: Path) -> None:
+    """놓기를 갈라 보지 않은 자리도 규칙대로 간 끝을 안다: 물기의 처음 길과 갈라진 뒤의 길의 자리마다 놓기의 줄이 하나씩 생기고, 남은 점수는 거기까지
+    서서 본 값을 뺀 것이다. 규칙이 스스로 놓은 자리에서는 견줄 것이 없다."""
+
+    def spot(stops: int, rule: int = pc.STRAIGHT) -> dict[str, Any]:
+        x = np.zeros(len(pc.CELLS), np.float32)
+        x[pc.CELLS.index("stops")] = stops
+        return {"x": x, "mask": -1, "rule": rule}
+
+    let = {"at": 0, "act": pc.LET_GO, "gain": -0.7, "weight": 1.5, "end": "let-go", "then": []}
+    low = {"at": 0, "act": pc.LOWER, "gain": -1.0, "weight": 1.5, "end": "let-go"}
+    low["then"] = [spot(1), spot(2, pc.LET_GO)]
+    path = [spot(0), spot(1), spot(2)]
+    meta = {"key": "a", "seed": 4, "score": 0.5}
+    pf.keep(tmp_path / "part-a-0000.npz", [{"path": path, "forks": [low, let], "meta": meta}])
+    d = pf.dataset([str(tmp_path)])
+    every, only = pf.rows_of(d, "all"), pf.rows_of(d, "path")
+    assert every["at"].tolist() == [0, 0, 1, 2, 3] and only["at"].tolist() == [0, 0, 1, 2]
+    assert every["paired"].tolist() == [True, True, False, False, False]
+    assert every["act"][2:].tolist() == [pc.LET_GO] * 3 and set(every["seed"]) == {4}
+    cost = pl.STEP_COST
+    assert every["left"].tolist() == pytest.approx(
+        [0.5, 0.5, 0.5 + cost, 0.5 + 2 * cost, -0.5 + cost]
+    )
+    # 놓기는 이제 자리마다 한 번씩 있으니 뽑힐 확률로 부풀리지 않는다
+    assert every["weight"].tolist() == [1.5, 1.0, 1.0, 1.0, 1.0]
+    none = pf.rows_of(d, "none")
+    assert none["paired"].all() and none["weight"].tolist() == [1.5, 1.5]
+
+
 def test_the_worth_of_leaving_is_counted_from_the_forks(tmp_path: Path) -> None:
     """망이 처음 벗어날 자리의 갈래로, 물기 하나의 이득을 치우치지 않게 센다: 따라온 자리에서만 놓으면, 자리 넷 가운데 하나라도 따라온 물기의 몫이
     곧 이득이다."""
@@ -172,7 +228,8 @@ def test_the_net_leaves_the_rule_only_where_it_is_worse(tmp_path: Path) -> None:
     written(tmp_path / "a")
     o = argparse.Namespace(
         data=[str(tmp_path / "a")], out=str(tmp_path / "fork-t"), name="t", nets=3, width=32, epochs=40,
-        folds=3, batch=256, lr=3e-3, decay=1e-3, threads=2, seed=0, blind=0.0, track=False,
+        folds=3, batch=256, lr=3e-3, decay=1e-3, threads=2, seed=0, blind=0.0, more="all",
+        track=False,
     )  # fmt: skip
     note = pf.fit(o)
     policy = sn.QPolicy(tmp_path / "fork-t" / "q.npz")
@@ -199,7 +256,7 @@ def test_a_stopped_round_goes_on_with_what_is_left(tmp_path: Path) -> None:
     other = pf.todo(keys, tmp_path, 11, 3, [2])
     assert sorted(mine + other) == list(range(30)) and len(other) == 10
     spot = {"x": np.zeros(len(pc.CELLS), np.float32), "mask": 1, "rule": 0}
-    fork = {"at": 0, "act": 8, "gain": 0.0, "weight": 1.0, "end": "out"}
+    fork = {"at": 0, "act": 8, "gain": 0.0, "weight": 1.0, "end": "out", "then": []}
     did = [{"path": [spot], "forks": [fork], "meta": {"key": keys[i], "seed": 1}} for i in mine[:4]]
     pf.keep(tmp_path / "part-pc-0000.npz", did)
     assert pf.todo(keys, tmp_path, 11, 3, [0, 1]) == mine[4:]

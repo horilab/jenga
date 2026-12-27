@@ -61,10 +61,24 @@ def basic(base: str, hand: pl.Hand, dice: np.random.Generator) -> int:
     return hand.pull.ruled() if base == "unroll" else chosen(pl.policy_of(base), hand.pull, dice)
 
 
-def to_end(hand: pl.Hand, base: str, dice: np.random.Generator) -> float | None:
-    """바탕대로 끝까지 당긴 점수 (`senses.Reward`에, 선 자리마다 서서 본 값을 뺐다). 물리가 깨졌으면 None."""
+def spot_of(hand: pl.Hand, act: int) -> dict[str, Any]:
+    """선 자리 하나: 본 것, 할 수 있는 손짓, 바탕이 고른 손짓."""
+    mask = sum(1 << i for i, ok in enumerate(hand.mask()) if ok)
+    return {"x": hand.look(), "mask": mask, "rule": act}
+
+
+def to_end(
+    hand: pl.Hand, base: str, dice: np.random.Generator, path: list[dict[str, Any]] | None = None
+) -> float | None:
+    """바탕대로 끝까지 당긴 점수 (`senses.Reward`에, 선 자리마다 서서 본 값을 뺐다). 물리가 깨졌으면 None. path를 주면 지나온 자리를 적는다."""
     while not hand.at.done:
-        hand.do(LET_GO if hand.stops >= pl.MOST_STEPS else basic(base, hand, dice))
+        if hand.stops >= pl.MOST_STEPS:
+            hand.do(LET_GO)
+            continue
+        act = basic(base, hand, dice)
+        if path is not None:
+            path.append(spot_of(hand, act))
+        hand.do(act)
     if hand.result == "broken":
         return None
     over = hand.at.value("over") - hand.at.over_at_grip
@@ -75,14 +89,13 @@ def explored(
     hand: pl.Hand, base: str, each: int, dice: np.random.Generator
 ) -> dict[str, Any] | None:
     """문 블록 하나를 바탕대로 끝까지 당기고, 지나온 자리에서 고르게 뽑은 몇 곳에서 놓기와 다른 손짓 each개를 갈라 본다. 지나온 자리의 칸은 모두
-    적는다: 배운 망이 어디서 처음 벗어날지는 갈라 보지 않은 자리까지 봐야 안다. 물리가 깨졌으면 None."""
+    적는다: 배운 망이 어디서 처음 벗어날지는 갈라 보지 않은 자리까지 봐야 안다. 갈라진 길이 그 뒤에 지나간 자리(then)도 적는다: 거기서 바탕대로
+    하면 어떻게 끝나는지의 답이 저절로 하나씩 더 생긴다. 물리가 깨졌으면 None."""
     path: list[dict[str, Any]] = []
     held: list[tuple[int, pl.Hand]] = []
     while not hand.at.done and hand.stops < pl.MOST_STEPS:
-        act, mask, k = basic(base, hand, dice), hand.mask(), len(path)
-        path.append(
-            {"x": hand.look(), "mask": sum(1 << i for i, ok in enumerate(mask) if ok), "rule": act}
-        )
+        act, k = basic(base, hand, dice), len(path)
+        path.append(spot_of(hand, act))
         # 몇 번 설지 모르는 채로 고르게 뽑는다: k째 자리는 SPOTS/(k + 1)의 확률로 앞서 들고 있던 하나와 바꾼다
         spot = k if k < SPOTS else int(dice.integers(k + 1))
         if spot < SPOTS:
@@ -100,12 +113,12 @@ def explored(
         rest = [a for a in np.flatnonzero(mask) if a not in (act, LET_GO)]
         others = [int(a) for a in dice.permutation(rest)[:each]]
         for other in [*others, *([] if act == LET_GO else [LET_GO])]:
-            two = copied(spot_hand)
+            two, then = copied(spot_hand), list[dict[str, Any]]()
             two.do(other)
-            got = to_end(two, base, dice)
+            got = to_end(two, base, dice, then)
             if got is not None:
                 fork = {"at": k, "act": other, "gain": got - score, "end": two.result}
-                forks.append(fork | {"weight": len(path) / len(held)})
+                forks.append(fork | {"weight": len(path) / len(held), "then": then})
     return {"result": hand.result, "score": score, "path": path, "forks": forks}
 
 
@@ -148,8 +161,16 @@ def forked(job: tuple[pw.Record, str, int, int]) -> dict[str, Any] | None:
     return {"path": got["path"], "forks": got["forks"], "meta": meta}
 
 
+def table(spots: list[dict[str, Any]], prefix: str = "") -> dict[str, Any]:
+    """선 자리들의 표: 본 것 x, 할 수 있는 손짓 mask, 바탕의 손짓 rule."""
+    x = np.array([p["x"] for p in spots], np.float32).reshape(len(spots), len(CELLS))
+    whole = {k: np.array([p[k] for p in spots], np.int64) for k in ("mask", "rule")}
+    return {prefix + k: v for k, v in ({"x": x} | whole).items()}
+
+
 def keep(file: Path, bites: list[dict[str, Any]]) -> None:
-    """조각 하나: 자리 표(x, mask, rule, 물기마다의 끝 first)와 갈래 표(at: 자리 표의 줄, act, gain, end, weight)."""
+    """조각 하나: 자리 표(x, mask, rule, 물기마다의 끝 first), 갈래 표(at: 자리 표의 줄, act, gain, end, weight), 갈라진 뒤에 지나간 자리의
+    표(then_x, then_mask, then_rule, 갈래마다의 끝 then)."""
     path = [p for b in bites for p in b["path"]]
     first = np.cumsum([0, *(len(b["path"]) for b in bites)])
     forks = [
@@ -158,9 +179,9 @@ def keep(file: Path, bites: list[dict[str, Any]]) -> None:
     tmp = file.with_suffix(".tmp.npz")
     np.savez_compressed(
         tmp,
-        x=np.stack([p["x"] for p in path]),
-        mask=np.array([p["mask"] for p in path], np.int64),
-        rule=np.array([p["rule"] for p in path], np.int64),
+        **table(path),
+        **table([p for f in forks for p in f["then"]], "then_"),
+        then=np.cumsum([0, *(len(f["then"]) for f in forks)]),
         first=first,
         at=np.array([f["at"] for f in forks], np.int64),
         act=np.array([f["act"] for f in forks], np.int64),
@@ -221,10 +242,10 @@ def play(o: argparse.Namespace) -> None:
 
 def dataset(folders: list[str]) -> dict[str, Any]:
     """조각들을 잇는다: 자리마다 (본 것 x, 할 수 있는 손짓 mask, 바탕의 손짓 rule, 물기 bite), 갈래마다 (자리 at, 해 본 손짓 act, 이득 gain, 무게
-    weight, 끝 end, 탑 seed)."""
+    weight, 끝 end, 탑 seed), 갈라진 뒤에 지나간 자리마다 (then_x, then_mask, then_rule, 갈래 then_fork)."""
     parts: dict[str, list[Any]] = {}
     metas: list[dict[str, Any]] = []
-    spots = 0
+    spots = forks = 0
     for file in sorted(p for f in folders for p in Path(f).rglob("part-*.npz")):
         if ".tmp" in file.name:
             continue
@@ -235,8 +256,13 @@ def dataset(folders: list[str]) -> dict[str, Any]:
             parts.setdefault("at", []).append(z["at"] + spots)
             many = np.diff(z["first"])
             parts.setdefault("bite", []).append(np.repeat(np.arange(len(many)) + len(metas), many))
+            kept = "then" in z  # 12-28 새벽의 첫 조각들에는 없다
+            for k in ("x", "mask", "rule"):
+                parts.setdefault(f"then_{k}", []).append(z[f"then_{k}"] if kept else z[k][:0])
+            many = np.diff(z["then"]) if kept else np.zeros(len(z["at"]), np.int64)
+            parts.setdefault("then_fork", []).append(np.repeat(np.arange(len(many)) + forks, many))
             metas += json.loads(str(z["meta"]))
-            spots += len(z["x"])
+            spots, forks = spots + len(z["x"]), forks + len(z["at"])
     data: dict[str, Any] = {k: np.concatenate(v) for k, v in parts.items()}
     data["meta"] = metas
     data["tower"] = np.array([m["seed"] for m in metas])
@@ -244,66 +270,131 @@ def dataset(folders: list[str]) -> dict[str, Any]:
     return data
 
 
-def taught(
+def rows_of(d: dict[str, Any], more: str) -> dict[str, NDArray[Any]]:
+    """배울 줄: 갈래마다 하나 (자리 at, 손짓 act, 이득 gain, 무게 weight, 탑 seed)에, 갈라 보지 않은 자리의 놓기를 더한다 (paired가 거짓).
+
+    놓기의 이득은 "지금 놓은 값"에서 "규칙대로 끝까지 간 값"을 뺀 것이다. 앞의 것은 거의 정해져 있어 갈래에서 쉽게 배우고, 뒤의 것(left: 그 자리부터
+    남은 점수)은 규칙이 지나간 자리마다 답이 있다: 물기의 처음 길(more가 path나 all), 갈라진 뒤의 길(all). at은 자리 표 뒤에 갈라진 뒤의 자리를 이은
+    것의 번호다."""
+    n, letting = len(d["x"]), d["act"] == LET_GO
+    score = np.array([m["score"] for m in d["meta"]])
+    cost = pl.STEP_COST * np.concatenate([d["x"], d["then_x"]])[:, CELLS.index("stops")]
+    end = np.concatenate(
+        [score[d["bite"]], (d["gain"] + score[d["bite"][d["at"]]])[d["then_fork"]]]
+    )
+    left, rule = end + cost, np.concatenate([d["rule"], d["then_rule"]])
+    towers = np.concatenate([d["tower"][d["bite"]], d["seed"][d["then_fork"]]])
+    spare = rule != LET_GO
+    spare[d["at"][letting]] = False
+    spare[n if more == "path" else 0 if more == "none" else len(left) :] = False
+    at = np.concatenate([d["at"], np.flatnonzero(spare)])
+    paired = np.arange(len(at)) < len(d["at"])
+    alone = np.full(int(spare.sum()), LET_GO)
+    # 놓기는 이제 거의 모든 자리에 있으니 한 자리를 하나로 센다. 나머지 손짓은 뽑힐 확률만큼 무겁게 센다
+    weight = np.where(letting & (more != "none"), 1.0, d["weight"])
+    return {
+        "at": at,
+        "act": np.concatenate([d["act"], alone]),
+        "gain": np.concatenate([d["gain"], np.zeros(len(alone))]).astype(np.float32),
+        "weight": np.concatenate([weight, np.ones(len(alone))]),
+        "seed": towers[at],
+        "paired": paired,
+        "left": left[at],
+    }
+
+
+def learned(
     x: NDArray[np.float32],
-    d: dict[str, Any],
-    mine: NDArray[np.bool_],
+    act: NDArray[Any],
+    goal: NDArray[Any],
+    weight: NDArray[Any],
+    held: NDArray[Any],
+    outs: int,
     o: argparse.Namespace,
-    k: int,
-) -> tuple[list[tuple[NDArray[Any], NDArray[Any]]], list[dict[str, Any]]]:
-    """망 하나: mine의 탑에서 다시 뽑아 배우고, 못 뽑힌 탑에 가장 잘 맞은 때의 것을 쓴다. 처음에는 어디서나 이득 0을 낸다. 차의 제곱은 손짓마다 그
-    이득이 흩어진 크기로 나눠 센다: 배우는 것은 여전히 평균이고, 드물게 무너지는 손짓의 흔들림이 다른 손짓의 신호를 덮지 않는다."""
+    rng: np.random.Generator,
+) -> tuple[Any, list[float]]:
+    """줄마다 고른 칸(act)의 값이 goal이 되게 배운 망: weight로 배우고, held에 가장 잘 맞은 때의 것을 쓴다. 처음에는 어디서나 0을 낸다."""
     import extract_fit as ef
     import torch
     from torch import nn
 
-    torch.manual_seed(o.seed * 1000 + k)
-    rng = np.random.default_rng([o.seed, k])
-    towers = np.unique(d["seed"][mine])
-    times = dict(zip(towers, rng.poisson(1.0, len(towers)), strict=True))
-    many = np.array([times.get(s, 0) for s in d["seed"]]) * mine
-    noise = np.ones(len(ACTS))
-    for a in range(len(ACTS)):
-        if (got := d["gain"][mine & (d["act"] == a)]).size > 1:
-            noise[a] = max(float(got.var()), 0.05)
-    every = d["weight"] / noise[d["act"]]
-    weight = every * many
-    learn, out_of_bag = np.flatnonzero(weight > 0), np.flatnonzero(mine & (many == 0))
     net = nn.Sequential(
         nn.Linear(x.shape[1], o.width), nn.ReLU(),
         nn.Linear(o.width, o.width), nn.ReLU(),
-        nn.Linear(o.width, len(ACTS)),
+        nn.Linear(o.width, outs),
     )  # fmt: skip
     last = net[-1]
     assert isinstance(last, nn.Linear)
     nn.init.zeros_(last.weight)
     nn.init.zeros_(last.bias)
     ef.quick()
-    X, A = torch.as_tensor(x[d["at"]]), torch.as_tensor(d["act"])
-    G, W = torch.as_tensor(d["gain"]), torch.as_tensor(weight, dtype=torch.float32)
-    held_w = torch.as_tensor(every[out_of_bag], dtype=torch.float32)
+    X, A = torch.as_tensor(x), torch.as_tensor(act)
+    G, W, H = (torch.as_tensor(v, dtype=torch.float32) for v in (goal, weight, held))
     opt = torch.optim.AdamW(net.parameters(), lr=o.lr, weight_decay=o.decay)
 
     def miss(i: Any, w: Any) -> Any:
-        return (w * (net(X[i]).gather(1, A[i, None])[:, 0] - G[i]) ** 2).sum() / w.sum()
+        return (w[i] * (net(X[i]).gather(1, A[i, None])[:, 0] - G[i]) ** 2).sum() / w[i].sum()
 
-    log, best = [], (np.inf, 0, copy.deepcopy(net.state_dict()))
-    for epoch in range(o.epochs):
-        order = torch.as_tensor(rng.permutation(learn))
+    log, best = list[float](), (np.inf, copy.deepcopy(net.state_dict()))
+    mine, apart = np.flatnonzero(weight > 0), torch.as_tensor(np.flatnonzero(held > 0))
+    for _ in range(o.epochs):
+        order = torch.as_tensor(rng.permutation(mine))
         for i in range(0, len(order), o.batch):
-            part = order[i : i + o.batch]
-            loss = miss(part, W[part])
+            loss = miss(order[i : i + o.batch], W)
             opt.zero_grad()
             loss.backward()
             opt.step()
         with torch.no_grad():
-            held = float(miss(torch.as_tensor(out_of_bag), held_w))
-        log.append({"net": k, "epoch": epoch + 1, "held": held})
-        if held < best[0]:
-            best = (held, epoch, copy.deepcopy(net.state_dict()))
-    net.load_state_dict(best[2])
+            log.append(float(miss(apart, H)))
+        if log[-1] < best[0]:
+            best = (log[-1], copy.deepcopy(net.state_dict()))
+    net.load_state_dict(best[1])
+    return net, log
+
+
+def taught(
+    x: NDArray[np.float32],
+    r: dict[str, NDArray[Any]],
+    mine: NDArray[np.bool_],
+    o: argparse.Namespace,
+    k: int,
+) -> tuple[list[tuple[NDArray[Any], NDArray[Any]]], list[dict[str, Any]]]:
+    """망 하나: mine의 줄에서 탑째 다시 뽑아 배우고, 못 뽑힌 탑에 가장 잘 맞은 때의 것을 쓴다. 차의 제곱은 손짓마다 그 이득이 흩어진 크기로 나눠
+    센다: 배우는 것은 여전히 평균이고, 드물게 무너지는 손짓의 흔들림이 다른 손짓의 신호를 덮지 않는다."""
+    import torch
+    from torch import nn
+
+    torch.manual_seed(o.seed * 1000 + k)
+    rng = np.random.default_rng([o.seed, k])
+    towers = np.unique(r["seed"][mine])
+    times = dict(zip(towers, rng.poisson(1.0, len(towers)), strict=True))
+    many = np.array([times.get(s, 0) for s in r["seed"]]) * mine
+    apart = mine & (many == 0)
+    goal, act = r["gain"].astype(np.float64), r["act"]
+    if len(
+        alone := np.flatnonzero(~r["paired"])
+    ):  # 지금 놓은 값을 먼저 배워, 규칙대로 간 값을 뺀다
+        i = np.flatnonzero(r["paired"] & (act == LET_GO))
+        now = (goal + r["left"])[i]
+        net, _ = learned(x[r["at"][i]], act[i] * 0, now, many[i], apart[i], 1, o, rng)
+        with torch.no_grad():
+            worth_now = net(torch.as_tensor(x[r["at"][alone]]))[:, 0].numpy()
+        goal[alone] = worth_now - r["left"][alone]
+    noise = np.ones(len(ACTS))
+    for a in range(len(ACTS)):
+        if (got := goal[mine & (act == a)]).size > 1:
+            noise[a] = max(float(got.var()), 0.05)
+    every = r["weight"] / noise[act]
+    net, held = learned(x[r["at"]], act, goal, every * many, every * apart, len(ACTS), o, rng)
     layers = [m for m in net if isinstance(m, nn.Linear)]
+    log = [{"net": k, "epoch": e + 1, "held": v} for e, v in enumerate(held)]
     return [(m.weight.detach().numpy(), m.bias.detach().numpy()) for m in layers], log
+
+
+def mean_by(act: NDArray[Any], gain: NDArray[Any], weight: NDArray[Any]) -> NDArray[Any]:
+    """줄마다, 그 손짓의 이득 평균."""
+    total = np.bincount(act, gain * weight, len(ACTS))
+    return (total / np.maximum(np.bincount(act, weight, len(ACTS)), 1e-9))[act]
 
 
 def told_by(nets: list[Any], x: NDArray[np.float32]) -> tuple[NDArray[Any], NDArray[Any]]:
@@ -360,20 +451,24 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     gone = (
         rng.random(len(d["meta"])) < o.blind
     )  # 앞 판에서 밀어 둔 블록을 뺄 때는 밀 때 본 것이 없다
-    d["x"][np.ix_(np.flatnonzero(gone[d["bite"]]), [CELLS.index(c) for c in FROM_PUSH])] = 0.0
+    blind = [CELLS.index(c) for c in FROM_PUSH]
+    d["x"][np.ix_(np.flatnonzero(gone[d["bite"]]), blind)] = 0.0
+    d["then_x"][np.ix_(np.flatnonzero(gone[d["bite"][d["at"]]][d["then_fork"]]), blind)] = 0.0
     mean = np.concatenate([d["x"].mean(axis=0), np.zeros(len(RULED))])
     scale = np.concatenate([np.maximum(d["x"].std(axis=0), 1e-3), np.ones(len(RULED))])
-    seen = np.stack([with_rule(x, int(r)) for x, r in zip(d["x"], d["rule"], strict=True)])
+    spots = zip([*d["x"], *d["then_x"]], [*d["rule"], *d["then_rule"]], strict=True)
+    seen = np.stack([with_rule(x, int(r)) for x, r in spots])
     x = np.clip((seen - mean) / scale, -sn.CLIP, sn.CLIP).astype(np.float32)
+    r = rows_of(d, o.more)
 
     towers = np.unique(d["tower"])
     fold = dict(zip(towers, rng.integers(o.folds, size=len(towers)), strict=True))
     of = np.array([fold[s] for s in d["tower"]])[d["bite"]]  # 자리마다
-    of_fork = of[d["at"]]
-    told, spread, logs = np.zeros((len(x), len(ACTS))), np.zeros((len(x), len(ACTS))), []
+    of_row = np.array([fold[s] for s in r["seed"]])
+    told, spread, logs = np.zeros((len(of), len(ACTS))), np.zeros((len(of), len(ACTS))), []
     for f in range(o.folds):  # 그 탑을 못 본 망들이 말하는 이득으로 의심과 여유를 정한다
-        nets = [taught(x, d, of_fork != f, o, 100 * (f + 1) + k)[0] for k in range(o.nets)]
-        told[of == f], spread[of == f] = told_by(nets, x[of == f])
+        nets = [taught(x, r, of_row != f, o, 100 * (f + 1) + k)[0] for k in range(o.nets)]
+        told[of == f], spread[of == f] = told_by(nets, x[: len(of)][of == f])
     each = max(
         round(float(np.mean(d["act"] != LET_GO) / max(np.mean(d["act"] == LET_GO), 1e-9))), 1
     )
@@ -383,7 +478,7 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
 
     nets = []
     for k in range(o.nets):
-        layers, log = taught(x, d, np.ones(len(of_fork), np.bool_), o, k)
+        layers, log = taught(x, r, np.ones(len(of_row), np.bool_), o, k)
         nets.append(layers)
         logs += log
     save: dict[str, Any] = {"nets": o.nets, "layers": len(nets[0]), "mean": mean, "scale": scale}
@@ -395,7 +490,15 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     np.savez(out / "q.npz", **save)
 
     ends = Counter(m["result"] for m in d["meta"])
-    metrics = {
+    known: dict[str, float] = {}
+    for name, i in (("let_go", d["act"] == LET_GO), ("other", d["act"] != LET_GO)):
+        # 못 본 탑의 갈래에서, 이득이 흩어진 것 가운데 망이 맞힌 몫 (0이면 손짓마다의 평균보다 나을 것이 없다)
+        w, g, guess = d["weight"][i], d["gain"][i], told[d["at"], d["act"]][i]
+        plain = mean_by(d["act"][i], g, w)
+        known[f"known_{name}"] = 1.0 - float(
+            (w * (g - guess) ** 2).sum() / (w * (g - plain) ** 2).sum()
+        )
+    metrics = known | {
         "doubt": doubt,
         "margin": margin,
         "gain_per_bite": table[best][0],
@@ -420,6 +523,9 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     }
     (out / "pull.json").write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"물기 {len(d['meta'])}개의 갈래 {len(d['at'])}개로 배움, {metrics['seconds']:.0f}초")
+    print(
+        f"못 본 탑의 이득을 맞힌 몫: 놓기 {known['known_let_go']:+.2f}, 다른 손짓 {known['known_other']:+.2f}"
+    )
     print("| 의심 | 여유 | 물기 하나의 이득 (못 본 탑) | 벗어나는 물기 |\n|---|---|---|---|")
     for k, (got, off, share) in table.items():
         mark = " ←" if k == best else ""
@@ -485,6 +591,12 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--lr", type=float, default=1e-3)
     f.add_argument("--decay", type=float, default=1e-2)
     f.add_argument("--blind", type=float, default=0.33, help="밀 때 본 칸을 비울 물기의 몫")
+    f.add_argument(
+        "--more",
+        choices=("none", "path", "all"),
+        default="all",
+        help="갈라 보지 않은 자리의 놓기도 배운다: 물기의 처음 길에서(path), 갈라진 뒤의 길에서도(all)",
+    )
     f.add_argument("--threads", type=int, default=4)
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--no-track", dest="track", action="store_false")
