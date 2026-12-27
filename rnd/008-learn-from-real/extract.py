@@ -370,6 +370,10 @@ class Attempt:
         else:
             dz = {PULL: 0.0, PULL_FAR: 0.0, PULL_DOWN: -NUDGE_MM, PULL_UP: NUDGE_MM}[action]
             self._pull(FAR_MM if action == PULL_FAR else PULL_MM, dz)
+        self.after(action)
+
+    def after(self, action: int) -> None:
+        """손짓 하나를 한 뒤: 적고, 시도가 끝났는지 본다."""
         if not np.isfinite(self.w.data.qpos).all():
             self.done, self.result = True, "broken"
             return
@@ -487,10 +491,14 @@ class Attempt:
         self.phase = LOOKING
 
     def _grip(self) -> None:
-        """판을 90° 더 돌려 블록이 나온 쪽을 팔 앞으로 가져와 손으로 문다. 손이 들어갈 자리에 다른 블록이 있으면 물지 못하고 끝난다."""
-        h = self.hidden
+        """판을 90° 더 돌려 블록이 나온 쪽을 팔 앞으로 가져와 손으로 문다."""
         carry(self.t, self.w)
         self._turn()
+        self.bite()
+
+    def bite(self) -> None:
+        """팔 앞에 온 블록을 손으로 문다. 손이 들어갈 자리에 다른 블록이 있으면 물지 못하고 끝난다."""
+        h = self.hidden
         T = self.t.poses[self.slot]
         self.out = flat(T[:3, 0] * np.sign(T[:3, 0] @ self.u))
         approach = tw.rotz(np.radians(h["side"] * (90.0 + h["toward_deg"]))) @ self.out

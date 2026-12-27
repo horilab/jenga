@@ -217,10 +217,15 @@ def test_next_wants_are_computed_on_the_games_the_chosen_net_played(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folders: list[str]
 ) -> None:
     """견줌 폴더의 이름은 값 망의 이름과 다르다 (`tap6-v7-push-sr`): 그 판으로 셈한다. 휨이 안 읽히게 한 판(`blind-`)은 실물의 보통
-    걸음과 견줄 것이 아니다. 12-27: 고른 값 망이 v7이 되자 없는 폴더(`extract-eval/v7`)를 읽어 판 뒤 명령이 첫 단계에서 멈췄다."""
+    걸음과 견줄 것이 아니다. 12-27: 고른 값 망이 v7이 되자 없는 폴더(`extract-eval/v7`)를 읽어 판 뒤 명령이 첫 단계에서 멈췄다.
+    그 값 망이 배운 기록도 같이 넘긴다 (이 PC에 있는 것만)."""
     out = tmp_path / "008"
     (out / "extract-fit" / "v7").mkdir(parents=True)
-    (out / "extract-fit" / "v7" / "fit.json").write_text("{}", encoding="utf-8")
+    learned = tmp_path / "extract-a"
+    learned.mkdir()
+    (out / "extract-fit" / "v7" / "fit.json").write_text(
+        json.dumps({"data": [str(learned), str(tmp_path / "gone")]}), encoding="utf-8"
+    )
     (out / "chosen-fit.txt").write_text("v7\n", encoding="utf-8")
     for at, name in enumerate(folders):
         (out / "extract-eval" / name).mkdir(parents=True)
@@ -233,17 +238,17 @@ def test_next_wants_are_computed_on_the_games_the_chosen_net_played(
         {"extracted": ["9층 +0"], "placed": ["9층 +0"], "fell": []},
     )
     cycle.add(out, run, cut=True, fell=[])
-    asked: list[str] = []
+    asked: list[tuple[str, object]] = []
 
-    def compute(fit: str, real: str, twin: str, *_: object, **__: object) -> dict[str, object]:
-        asked.append(twin)
+    def compute(fit: str, real: str, twin: str, *_: object, **more: object) -> dict[str, object]:
+        asked.append((Path(twin).name, more["taught"]))
         return {}
 
     monkeypatch.setitem(
         sys.modules, "wants", SimpleNamespace(compute=compute, told=lambda note: "다음")
     )
     cycle.refresh(out, 1)
-    assert [Path(a).name for a in asked] == folders[:1]
+    assert asked == [(folders[0], [str(learned)])]
 
 
 def test_a_net_that_played_no_games_does_not_stop_the_rest(

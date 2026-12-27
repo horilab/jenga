@@ -8,7 +8,8 @@
 1. 없는 종류: 값 망이 고르는 일(밀기, 옆에서 보기, 당기기, 놓기)과 시도의 끝마다 실물 기록이 몇 개인가. 0인 것이 먼저다.
 2. 안 가 본 층: 트윈의 견줄 판에서 정책이 손을 댄 층 가운데 실물 기록이 없는 층과, 정책이 그 층에 손대는 몫.
 3. 트윈 밖의 실물: 실물 걸음의 칸에서 가장 가까운 트윈 걸음까지의 거리를, 트윈 걸음이 다른 시도의 트윈 걸음까지 가는 거리와 견준다.
-   그 거리의 95 % 자리보다 먼 실물 걸음은 트윈이 못 내는 실물이다: 어느 칸이 다른지도 같이 낸다.
+   그 거리의 95 % 자리보다 먼 실물 걸음은 트윈이 못 내는 실물이다: 어느 칸이 다른지도 같이 낸다. 트윈 걸음은 그 값 망이 둔 판의 것과
+   배운 기록(`--taught`)의 것이다: 값 망이 일찍 그만두는 밀기는 스스로 둔 판에 남지 않는다.
 4. 값 망이 갈리는 곳: 실물 걸음에서 망들이 내는 값의 흩어짐을 트윈 걸음에서의 흩어짐과 견준다.
 
     python wants.py <값 망 fit 폴더> <실물 기록 json> <트윈 견줄 판 폴더> --out <real-wants.json>
@@ -122,8 +123,13 @@ def nearest(
 ) -> F:
     """a의 줄마다 b에서 가장 가까운 줄까지의 거리와 그 줄의 번호 (묶음을 주면 같은 묶음의 줄은 뺀다)."""
     out = np.zeros((len(a), 2))
+    size = (b**2).sum(axis=1)
     for i in range(0, len(a), 256):
-        d = np.sqrt(((a[i : i + 256, None, :] - b[None, :, :]) ** 2).sum(axis=2))
+        part = a[i : i + 256]
+        # 줄이 십만이 넘어도 되게, 줄마다 빼지 않고 길이와 곱으로 셈한다
+        d = np.sqrt(
+            np.maximum((part**2).sum(axis=1)[:, None] + size[None, :] - 2.0 * part @ b.T, 0.0)
+        )
         if a_group is not None and b_group is not None:
             d[a_group[i : i + 256, None] == b_group[None, :]] = np.inf
         at = d.argmin(axis=1)
@@ -155,6 +161,17 @@ def outside(
         "twin_median": float(np.median(among)),
         "unlike": [(int(k), float(part[k] / max(part.sum(), 1e-9))) for k in order],
     }
+
+
+def push_steps(*played: dict[str, Any]) -> tuple[F, NDArray[np.int64]]:
+    """트윈 기록들(`extract_fit.dataset`)의 밀기 걸음을 밀기 칸만으로 모은 것과, 걸음마다 어느 시도인가 (기록끼리 번호가 겹치지 않게)."""
+    rows, groups, at = [], [], 0
+    for d in played:
+        push = d["a"] < PUSH_ACTIONS
+        rows.append(d["x"][push][:, PUSH].astype(np.float64))
+        groups.append(d["group"][push] + at)
+        at += int(d["group"].max(initial=-1)) + 1
+    return np.concatenate(rows), np.concatenate(groups)
 
 
 def pull_outside(
@@ -315,9 +332,11 @@ def compute(
     jobs: int = 3,
     seed: int = 0,
     straight: Sequence[str] = (),
+    taught: Sequence[str] = (),
 ) -> dict[str, Any]:
     """목록을 셈해 out_file에 쓰고 돌려준다. 그 파일이 이미 있으면 그 뒤로 실물에서 더 들어온 종류를 이어 적는다.
-    straight는 옆에서 보지 않고 바로 문 트윈 판의 폴더들이다 (있으면 실물 당기기 걸음을 그것과 견준다, `pull_twin`)."""
+    straight는 옆에서 보지 않고 바로 문 트윈 판의 폴더들이다 (있으면 실물 당기기 걸음을 그것과 견준다, `pull_twin`). taught는 그 값
+    망이 배운 트윈 기록의 폴더들이다: 실물 걸음이 트윈 밖인지는 이것과 그 값 망이 둔 판(twin_dir)을 합쳐 본다."""
     rng = np.random.default_rng(seed)
     reward = sn.Reward()
     book = json.loads(Path(real_file).read_text(encoding="utf-8"))
@@ -332,9 +351,11 @@ def compute(
         np.float64
     )
     d = ef.dataset([twin_dir], 1, jobs, reward, ends=policy.ends)
-    pushing = d["a"] < PUSH_ACTIONS
-    twin, group = d["x"][pushing].astype(np.float64), d["group"][pushing]
-    out = outside(real[:, PUSH], twin[:, PUSH], group, rng)
+    twin = d["x"][d["a"] < PUSH_ACTIONS].astype(np.float64)
+    learned = [f for f in taught if ef.part_files([f])]
+    more = [ef.dataset(learned, 1, jobs, reward, ends=policy.ends)] if learned else []
+    known, group = push_steps(d, *more)
+    out = outside(real[:, PUSH], known, group, rng)
     doubt = (float(np.median(spread(policy, real))), float(np.median(spread(policy, twin))))
     touched: dict[int, float] = {}
     for m in d["meta"]:
@@ -379,7 +400,7 @@ def compute(
             "twin_median": round(out["twin_median"], 4),
             "unlike": [[NAMES[k], round(part, 4)] for k, part in out["unlike"]],
             "steps": len(real),
-            "twin_steps": len(twin),
+            "twin_steps": len(known),
             "by_try": by_try,
         },
         "pull_outside": apart,
@@ -443,8 +464,10 @@ def main() -> None:
     a.add_argument(
         "--straight", nargs="*", default=[], help="옆에서 보지 않고 바로 문 트윈 판의 폴더들"
     )
+    a.add_argument("--taught", nargs="*", default=[], help="그 값 망이 배운 트윈 기록의 폴더들")
     o = a.parse_args()
-    print(told(compute(o.fit, o.real, o.twin, o.out, o.jobs, o.seed, o.straight)))
+    note = compute(o.fit, o.real, o.twin, o.out, o.jobs, o.seed, o.straight, o.taught)
+    print(told(note))
     print(f"→ {o.out}")
 
 

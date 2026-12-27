@@ -169,6 +169,14 @@ def games_played(folder: Path, fit: str) -> Path | None:
     return folder / "extract-eval" / names[0] if names else None
 
 
+def taught(folder: Path, fit: str) -> list[str]:
+    """그 값 망이 배운 트윈 기록의 폴더들 (배울 때 `fit.json`에 적은 것 가운데 이 PC에 있는 것)."""
+    note = folder / "extract-fit" / fit / "fit.json"
+    if not note.exists():
+        return []
+    return [d for d in json.loads(note.read_text("utf-8")).get("data", []) if Path(d).exists()]
+
+
 def next_round(folder: Path) -> int:
     done = [
         int(m.group(1))
@@ -218,6 +226,7 @@ def refresh(folder: Path, jobs: int) -> None:
             jobs,
             # 바로 문 판: 이 PC의 버릇·값 망(`straight.sh`)과 노트북이 실물 눈으로 읽으며 둔 것(`loop.sh`가 가져온다)
             straight=[str(folder / k) for k in ("extract-s0", "extract-sq", "extract-sr")],
+            taught=taught(folder, fit),
         )
         print(wants.told(note))
     if fit:

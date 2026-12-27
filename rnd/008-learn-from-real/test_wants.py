@@ -79,6 +79,30 @@ def test_real_steps_the_twin_never_made_are_told_apart_and_the_cell_is_named() -
     assert out["unlike"][0][1] > 0.8
 
 
+def test_steps_the_net_was_taught_on_are_steps_the_twin_makes() -> None:
+    """12-27: 무너진 실물 밀기(블록이 위층을 통째로 업고 감)가 "트윈 밖"으로 세어졌다. 값 망이 둔 판에는 없지만(일찍 그만둔다) 그 값 망이
+    배운 트윈 기록에는 있는 밀기다: 트윈이 못 내는 실물이 아니다."""
+    rng = np.random.default_rng(0)
+
+    def played(n: int, tries: int, far: float = 0.0) -> dict[str, Any]:
+        x = rng.normal(size=(n, sn.SIZE))
+        x[:, 11] += far  # 위층이 간 양
+        pulls = np.arange(n) % 10 == 9
+        return {
+            "x": x,
+            "a": np.where(pulls, 4, 0),
+            "group": np.repeat(np.arange(tries), n // tries),
+        }
+
+    own, taught = played(800, 80), played(800, 80, far=12.0)
+    real = played(40, 4, far=12.0)["x"][:, wants.PUSH]
+    x, group = wants.push_steps(own)
+    assert len(x) == 720 and wants.outside(real, x, group, rng)["share"] > 0.9
+    x, group = wants.push_steps(own, taught)
+    assert len(x) == 1440 and len(np.unique(group)) == 160  # 시도의 번호가 겹치지 않는다
+    assert wants.outside(real, x, group, rng)["share"] < 0.3
+
+
 def test_missing_kinds_come_first_and_unrecorded_steps_are_work_on_the_code() -> None:
     have = wants.kinds([attempt(20, "cut"), attempt(11, "left")])
     out = {"share": 0.25, "unlike": [(16, 0.4), (17, 0.05), (11, 0.05)]}

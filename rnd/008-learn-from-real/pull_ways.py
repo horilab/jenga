@@ -1,0 +1,411 @@
+"""당기는 법 가르기 (갈래 008): 같은 탑, 같은 밀기, 같은 물기에서 당기는 법만 바꿔 끝까지 해 본다.
+
+견줌 판에서 무너진 시도는 거의 다 당길 때 무너졌다 (log 12-27). 판을 통째로 견주면 첫 시도 뒤로 탑이 갈라져, 당기는 법의 차이가 다른
+일에 묻힌다. 여기서는 이미 둔 판의 기록(`extract.py run`)에서 물기를 고른 순간의 탑을 되살린다. 씨앗으로 탑의 두께와 마찰을 다시 뽑고,
+블록 자세와 팔의 숨은 틀림(손 높이, 무는 자리)은 기록의 것을 쓴다. 판을 돌려 손으로 문 뒤, 그 탑의 사본마다 법 하나로 당긴다.
+
+    python pull_ways.py run <판 폴더> [...] --out <폴더> [--most 200] [--jobs 7] [--ways rule,level,...]
+    python pull_ways.py show <폴더>
+
+법은 `WAYS`에 있다. 지금 손짓(`extract.ACTIONS`)에 없는 것(옆으로 흔들기, 고쳐 물기, 한 번에 빼기, 무르게 쥐기)은 여기서만 해 본다:
+나은 것이 나오면 손짓에 넣고 값 망이 배우게 한다.
+"""
+
+import argparse
+import copy
+import json
+import math
+import time
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import extract as ex
+import mujoco
+import numpy as np
+import relive as rl
+import senses as sn
+import tower_world as tw
+from numpy.typing import NDArray
+from tower_world import F, Slot
+
+LIFT_MM = 0.25
+"""`level`: 물 때 나온 끝이 이만큼 넘게 들리거나 눌렸으면 손을 그 반대로 옮긴다 (읽기 잡음 0.1 mm쯤의 두 배 넘게)"""
+SWING_SPEED = 0.02
+FAST_SPEED = 0.04
+REGRIP_MM = 9.0
+"""`regrip`: 이만큼 당길 때마다 손을 벌렸다 다시 쥔다"""
+SOFT = 1 / 6
+"""`soft`: 문 뒤 손이 위아래로 버티는 단단함을 이만큼으로 줄인다"""
+
+
+@dataclass
+class Record:
+    """이미 둔 판에서 물기까지 간 시도 하나."""
+
+    seed: int
+    attempt: int
+    world: str
+    slot: Slot
+    u: F
+    hidden: dict[str, float]
+    before: dict[Slot, F]
+    """밀기 전 블록 자세"""
+    held: dict[Slot, F]
+    """물기를 고른 순간의 블록 자세"""
+    rows: NDArray[np.float64]
+    reads: NDArray[np.float64]
+    """밀기 걸음들의 참값과 읽기"""
+    result: str
+    """그 판에서 이 시도의 끝"""
+    ends: bool
+
+
+def matrix(v: F) -> F:
+    """자리와 쿼터니언(w가 앞) → 4×4."""
+    T = np.eye(4)
+    out = np.zeros(9)
+    mujoco.mju_quat2Mat(out, np.asarray(v[3:], dtype=np.float64))
+    T[:3, :3], T[:3, 3] = out.reshape(3, 3), v[:3]
+    return T
+
+
+def poses_of(row: NDArray[Any]) -> dict[Slot, F]:
+    """자세 한 줄(39칸) → 블록마다의 4×4. 치운 블록의 칸(쿼터니언이 0)은 뺀다."""
+    return {s: matrix(row[i]) for i, s in enumerate(ex.ORDER) if np.abs(row[i, 3:]).max() > 0.5}
+
+
+def records(folders: list[str]) -> list[Record]:
+    """폴더들의 판에서 물기까지 간 시도들. 손이 들어갈 자리가 없던 것은 뺀다 (당기지 못했다)."""
+    out: list[Record] = []
+    phase = ex.COLS.index("phase")
+    for folder in folders:
+        for file in sorted(Path(folder).glob("part-*.npz")):
+            if ".tmp" in file.name:
+                continue
+            with np.load(file) as z:
+                rows, reads, poses, first = z["rows"], z["reads"], z["poses"], z["first"]
+                meta = json.loads(str(z["meta"]))
+            for m, a, b in zip(meta, first[:-1], first[1:], strict=True):
+                if m.get("tap") or not m["grip"] or m["result"] in ("no-room", "broken"):
+                    continue
+                push = np.flatnonzero(rows[a:b, phase] == ex.PUSHING)
+                if not len(push) or len(push) == b - a:
+                    continue
+                held = a + int(push[-1])
+                out.append(
+                    Record(
+                        seed=int(m["seed"]),
+                        attempt=int(m["attempt"]),
+                        world=m["world"],
+                        slot=(int(m["layer"]), int(m["place"])),
+                        u=np.asarray(m["u"], dtype=np.float64),
+                        hidden=dict(m["hidden"]),
+                        before=poses_of(poses[a]),
+                        held=poses_of(poses[held]),
+                        rows=rows[a : held + 1].astype(np.float64),
+                        reads=reads[a : held + 1].astype(np.float64),
+                        result=m["result"],
+                        ends=bool(m.get("ends")),
+                    )
+                )
+    return out
+
+
+def restored(r: Record, traces: ex.Traces) -> ex.Attempt:
+    """물기를 고른 순간의 시도. 물리는 아직 없다: 판을 돌리고(`_turn`) 물면(`bite`) 생긴다."""
+    t = tw.draw_real(np.random.default_rng(r.seed), rl.WORLDS[r.world][0])
+    foot = np.mean([T[:2, 3] for s, T in t.poses.items() if s[0] == 1], axis=0)
+    off = np.random.default_rng([r.seed, 10]).normal(0.0, ex.AXIS_OFF_MM * 1e-3, 2)
+    for s in list(t.poses):
+        if s in r.held:
+            t.poses[s] = r.held[s]
+        else:
+            ex.take(t, s)
+    rng = np.random.default_rng([r.seed, r.attempt, 21])
+    at = object.__new__(ex.Attempt)
+    at.t, at.slot, at.rng, at.world = t, r.slot, rng, r.world
+    at.traces = traces
+    at.table = tw.Table(axis=(float(foot[0] + off[0]), float(foot[1] + off[1])))
+    _, at.contact_s, below = rl.WORLDS[r.world]
+    at.layer = r.slot[0]
+    at.frozen = [s for s in t.poses if s[0] < at.layer - below]
+    at.arm = ex.Arm(rng, traces)
+    at.up, at.u = np.array([0.0, 0.0, 1.0]), ex.flat(np.append(r.u[:2], 0.0))
+    at.hidden = dict(r.hidden)
+    at.start = {s: T for s, T in r.before.items() if s not in set(at.frozen)}
+    at.share = 0.0
+    at.phase, at.look_first = ex.PUSHING, False
+    at.rows, at.reads = [list(v) for v in r.rows], [np.array(v) for v in r.reads]
+    at.k, at.pushes = len(at.rows) - 1, len(at.rows) - 1
+    at.sent, at.went = at.value("sent"), at.value("went")
+    at.nudge, at.grip_at, at.out, at.grip_side = 0.0, np.zeros(3), at.u, np.zeros(3)
+    at.at_grip, at.blocked = {}, []
+    at.over_at_grip, at.clear, at.approach = at.value("over"), 0.0, np.zeros(3)
+    at.block_down = at.unstable = at.done = False
+    at.result = ""
+    seed = int(rng.integers(2**62))
+    at.senses = sn.Senses(
+        np.random.default_rng(seed),
+        eyes="real",
+        ends=sn.Ends(
+            np.random.default_rng([seed, 1]), ex.ORDER, [s in t.poses for s in ex.ORDER], at.layer
+        )
+        if r.ends
+        else None,
+        blind=False,
+    )
+    at.poses, at.hands, at.speed = [], [], 0.0
+    at.quarters, at.turned = 0, 0.0
+    at.turn_pick = [int(rng.integers(len(traces.turn))) for _ in range(2)]
+    return at
+
+
+def twin_of(at: ex.Attempt) -> ex.Attempt:
+    """판을 돌린 뒤, 아직 물지 않은 시도의 사본. 탑과 적은 줄과 눈을 갈라 둔다 (블록 자세는 늘 새 배열로 바뀌므로 책만 베낀다)."""
+    new = copy.copy(at)
+    t = at.t
+    new.t = replace(t, poses=dict(t.poses), thick=dict(t.thick), top=dict(t.top), ends=dict(t.ends))
+    new.rows, new.reads = [list(v) for v in at.rows], list(at.reads)
+    new.poses, new.hands, new.blocked = list(at.poses), list(at.hands), []
+    new.at_grip, new.senses = dict(at.at_grip), copy.deepcopy(at.senses)
+    return new
+
+
+# ---- 당기는 법 ----
+
+Way = Callable[[ex.Attempt, np.random.Generator], None]
+"""손짓 하나를 한다 (시도가 끝날 때까지 되부른다)"""
+
+
+def follow_mm(at: ex.Attempt) -> float:
+    """문 뒤로 위층이나 옆 블록이 따라온 양 (읽은 값): 규칙이 놓을지 보는 것과 같다."""
+    a, r = np.asarray(at.reads), sn.READ.index
+    push, pull = a[a[:, r("phase")] == ex.PUSHING], a[a[:, r("phase")] == ex.PULLING]
+
+    def mid(part: NDArray[np.float64], col: str) -> float:
+        v = part[-3:, r(col)]
+        v = v[~np.isnan(v)]
+        return float(np.median(v)) if len(v) else 0.0
+
+    return max(mid(pull, c) - mid(push, c) for c in ("above", "beside"))
+
+
+def stopped(at: ex.Attempt) -> bool:
+    """규칙처럼, 너무 따라오면 놓는다. 놓았으면 참."""
+    if follow_mm(at) <= ex.Rule().follow_stop:
+        return False
+    at.step(ex.RELEASE)
+    return True
+
+
+def rule(at: ex.Attempt, dice: np.random.Generator) -> None:
+    at.step(ex.Rule()(at, dice))
+
+
+def always(at: ex.Attempt, dice: np.random.Generator) -> None:
+    """무엇이 따라와도 놓지 않는다."""
+    at.step(ex.PULL)
+
+
+def level(at: ex.Attempt, dice: np.random.Generator) -> None:
+    """물 때 나온 끝이 들렸으면 손을 낮추며, 눌렸으면 높이며 당긴다: 끝이 물기 전 높이로 돌아올 때까지."""
+    if stopped(at):
+        return
+    r = sn.READ.index
+    a = np.asarray(at.reads)
+    push, pull = a[a[:, r("phase")] == ex.PUSHING], a[a[:, r("phase")] == ex.PULLING]
+    before = push[-3:, r("end_up")]
+    before = before[~np.isnan(before)]
+    lift = float(pull[-1, r("end_up")]) - (float(np.median(before)) if len(before) else 0.0)
+    want = ex.PULL_DOWN if lift > LIFT_MM else ex.PULL_UP if lift < -LIFT_MM else ex.PULL
+    at.step(want if at.mask()[want] else ex.PULL)
+
+
+def pull_by(at: ex.Attempt, mm: float, swing_mm: float = 0.0, speed: float = ex.PULL_SPEED) -> None:
+    """mm만큼 당긴다. swing_mm이면 그동안 손을 옆으로 그만큼 오른쪽, 왼쪽, 가운데로 흔든다."""
+    base = at.sent
+    ways = (swing_mm, -swing_mm, 0.0) if swing_mm else (0.0,)
+    for i, swing in enumerate(ways, start=1):
+        at.sent = base + mm * i / len(ways)
+        side, up = at.arm.pull(at.sent)
+        to = at.out * at.sent + at.grip_side * (side + swing) + at.up * (up + at.nudge)
+        at.w.move_base(at.grip_at + to * 1e-3, SWING_SPEED if swing_mm else speed)
+    at.went = at.sent
+    at._settle()
+
+
+def swing(mm: float) -> Way:
+    """3 mm마다 옆으로 ±mm 흔들며 당긴다: 옆으로 미끄러지는 동안은 당기는 쪽의 마찰이 준다."""
+
+    def way(at: ex.Attempt, dice: np.random.Generator) -> None:
+        if stopped(at):
+            return
+        at.k += 1
+        pull_by(at, ex.PULL_MM, mm)
+        at.after(ex.PULL)
+
+    return way
+
+
+def regrip(at: ex.Attempt, dice: np.random.Generator) -> None:
+    """9 mm마다 손을 벌렸다 다시 쥔다: 물며 생긴 힘과 당기며 쌓인 힘을 푼다."""
+    if stopped(at):
+        return
+    at.k += 1
+    if at.sent > 0.0 and at.sent % REGRIP_MM < ex.PULL_MM / 2:
+        at.w.close_to(at.clear, 0.01)
+        at.w.run(0.2)
+        at.w.close_to(at.hidden["width_mm"] * 1e-3, ex.CLOSE_SPEED)
+        at._settle()
+    pull_by(at, ex.PULL_MM)
+    at.after(ex.PULL)
+
+
+def fast(at: ex.Attempt, dice: np.random.Generator) -> None:
+    """남은 길이를 멈추지 않고 한 번에 40 mm/s로 뺀다."""
+    at.k += 1
+    left = ex.FREE_MM - at.value("block") + 3.0
+    pull_by(at, left if left > 0.0 else ex.PULL_MM, speed=FAST_SPEED)
+    at.after(ex.PULL_FAR)
+
+
+def soft(at: ex.Attempt, dice: np.random.Generator) -> None:
+    """문 뒤 손이 위아래로 무르게 버틴다 (서보 이득을 낮춘 것에 견준다). 그 밖은 규칙과 같다."""
+    j = at.w.model.joint("move/x").id
+    full = 800.0 * at.hidden["palm"]
+    at.w.model.jnt_stiffness[j] = full * SOFT
+    at.step(ex.Rule()(at, dice))
+
+
+WAYS: dict[str, Way] = {
+    "rule": rule,
+    "always": always,
+    "level": level,
+    "swing1": swing(1.0),
+    "swing2": swing(2.0),
+    "regrip": regrip,
+    "fast": fast,
+    "soft": soft,
+}
+
+
+def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
+    """기록 하나를 되살려 법마다 끝까지 당긴다."""
+    r, ways = job
+    began = time.perf_counter()
+    base = restored(r, ex._TRACES[0] if ex._TRACES else ex.Traces.load())
+    base._turn()
+    ex.carry(base.t, base.w)
+    base._turn()
+    down = tw.fallen({s: r.held[s] for s in base.t.poses}, base.t.poses, r.slot)
+    row: dict[str, Any] = {
+        "seed": r.seed,
+        "attempt": r.attempt,
+        "layer": r.slot[0],
+        "place": r.slot[1],
+        "world": r.world,
+        "was": r.result,
+        "high_mm": r.hidden["high_mm"],
+        "out_mm": round(float(r.rows[-1, ex.COLS.index("block")]), 2),
+        "over_mm": round(float(r.rows[-1, ex.COLS.index("over")]), 2),
+        "ways": {},
+    }
+    if down:  # 되살려 돌리는 동안 무너졌다: 당기기를 견줄 자리가 아니다
+        return row | {"broke": len(down)}
+    for name in ways:
+        at = twin_of(base)
+        dice = np.random.default_rng([r.seed, r.attempt, 22])
+        tic = time.perf_counter()
+        at.bite()
+        at._note(ex.GRIP)
+        if not at.done and at.value("down") > 0:
+            at._finish("fell")
+        while not at.done:
+            WAYS[name](at, dice)
+        last = at.rows[-1]
+        col = ex.COLS.index
+        row["ways"][name] = {
+            "result": at.result,
+            "lift": round(at.at_grip.get("lift", math.nan), 3),
+            "block": round(last[col("block")], 1),
+            "over": round(last[col("over")] - at.over_at_grip, 2),
+            "most": round(last[col("most")], 1),
+            "down": int(last[col("down")]),
+            "s": round(time.perf_counter() - tic, 1),
+        }
+    return row | {"s": round(time.perf_counter() - began, 1)}
+
+
+def run(o: argparse.Namespace) -> None:
+    found = records(o.games)
+    order = np.random.default_rng(o.seed).permutation(len(found))[: o.most or None]
+    ways = tuple(o.ways.split(",")) if o.ways else tuple(WAYS)
+    out = Path(o.out)
+    out.mkdir(parents=True, exist_ok=True)
+    print(
+        f"물기까지 간 시도 {len(found)}개 가운데 {len(order)}개, 법 {', '.join(ways)}", flush=True
+    )
+    began, rows = time.time(), []
+    with ProcessPoolExecutor(o.jobs, initializer=ex._init, initargs=(False, "real")) as pool:
+        for row in pool.map(go, [(found[i], ways) for i in order]):
+            rows.append(row)
+            if len(rows) % 20 == 0 or len(rows) == len(order):
+                (out / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
+                print(f"{len(rows)}/{len(order)}, {time.time() - began:.0f} s", flush=True)
+
+
+def paired(a: list[bool], b: list[bool]) -> tuple[int, int, float]:
+    """한쪽만 해낸 수 둘과, 우연히 이만큼 갈릴 확률 (두 쪽 부호 검정)."""
+    only_a = sum(x and not y for x, y in zip(a, b, strict=True))
+    only_b = sum(y and not x for x, y in zip(a, b, strict=True))
+    n, k = only_a + only_b, min(only_a, only_b)
+    p = min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2**n) if n else 1.0
+    return only_a, only_b, p
+
+
+def show(o: argparse.Namespace) -> None:
+    rows = [r for f in o.folders for r in json.loads((Path(f) / "rows.json").read_text("utf-8"))]
+    good = [r for r in rows if r["ways"]]
+    print(f"되살린 시도 {len(rows)}개, 견준 것 {len(good)}개")
+    was = Counter(r["was"] for r in good)
+    print("그 판에서의 끝:", ", ".join(f"{k} {n} ({n / len(good):.0%})" for k, n in was.items()))
+    names = list(good[0]["ways"])
+    base = [r["ways"]["rule"]["result"] == "out" for r in good] if "rule" in names else None
+    print(
+        "| 법 | 빼냄 | 깨끗이 | 무너짐 | 놓음 | 그 밖 | 규칙과 짝 (이 법만 / 규칙만, 확률) | 초 |"
+    )
+    print("|---|---|---|---|---|---|---|---|")
+    for name in names:
+        got = [r["ways"][name] for r in good]
+        n = Counter(g["result"] for g in got)
+        clean = sum(g["result"] == "out" and g["most"] < ex.CLEAN_MM for g in got)
+        out = [g["result"] == "out" for g in got]
+        pair = "" if base is None else "{} / {}, {:.2f}".format(*paired(out, base))
+        rest = len(got) - n["out"] - n["fell"] - n["let-go"]
+        share = [f"{v / len(got):.0%}" for v in (n["out"], clean, n["fell"], n["let-go"], rest)]
+        spent = float(np.median([g["s"] for g in got]))
+        print(f"| {name} | {' | '.join(share)} | {pair} | {spent:.1f} |")
+
+
+def main() -> None:
+    a = argparse.ArgumentParser()
+    sub = a.add_subparsers(dest="what", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("games", nargs="+")
+    r.add_argument("--out", required=True)
+    r.add_argument("--most", type=int, default=0, help="되살릴 시도 수 (0이면 모두)")
+    r.add_argument("--jobs", type=int, default=7)
+    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--ways", default="", help="쉼표로 이은 법 이름 (없으면 모두)")
+    s = sub.add_parser("show")
+    s.add_argument("folders", nargs="+")
+    o = a.parse_args()
+    (run if o.what == "run" else show)(o)
+
+
+if __name__ == "__main__":
+    main()
