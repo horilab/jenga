@@ -173,11 +173,24 @@ def keep(file: Path, bites: list[dict[str, Any]]) -> None:
     tmp.replace(file)
 
 
+def todo(keys: list[str], out: Path, seed: int, every: int, at: list[int]) -> list[int]:
+    """이번에 해 볼 물기의 번호: 섞은 차례에서 이 PC의 몫 가운데, out에 아직 없는 것. 나눈 뒤에 뺀다: 거꾸로 하면 누가 얼마나 했느냐에 따라 몫이
+    달라져 같은 것을 둘이 한다."""
+    done: set[str] = set()
+    for file in out.glob("part-*.npz"):
+        if ".tmp" not in file.name:
+            with np.load(file) as z:
+                done |= {m["key"] for m in json.loads(str(z["meta"]))}
+    order = np.random.default_rng(seed).permutation(len(keys))
+    return [int(i) for k, i in enumerate(order) if k % every in at and keys[i] not in done]
+
+
 def play(o: argparse.Namespace) -> None:
+    """물기마다 갈라 본다. 멈췄으면 같은 명령으로 잇는다 (바퀴마다 다른 --out과 --seed를 준다)."""
     out = Path(o.out)
     out.mkdir(parents=True, exist_ok=True)
     found = pw.bites(o.games)
-    order = np.random.default_rng(o.seed).permutation(len(found))[o.at :: o.every][: o.most or None]
+    order = todo([r.key for r in found], out, o.seed, o.every, o.at)[: o.most or None]
     print(
         f"물기 {len(found)}개 가운데 {len(order)}개, 바탕 {o.base}, 뽑은 자리마다 놓기와 다른 손짓 {o.each}개",
         flush=True,
@@ -452,8 +465,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--tag", default="pc")
     p.add_argument("--base", default="unroll", help="바탕: unroll(되돌리기 규칙), 앞서 배운 q.npz")
     p.add_argument("--each", type=int, default=1, help="자리마다 놓기 말고 해 볼 손짓의 수")
-    p.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼마다 하나씩")
-    p.add_argument("--at", type=int, default=0)
+    p.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼으로 나눠")
+    p.add_argument("--at", type=int, nargs="+", default=[0], help="그 가운데 몇째 몫들인가")
     p.add_argument("--most", type=int, default=0)
     p.add_argument("--seed", type=int, default=0, help="물기의 차례와 난수. 바퀴마다 다르게 준다")
     p.add_argument("--jobs", type=int, default=6)

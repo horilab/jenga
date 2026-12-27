@@ -192,6 +192,20 @@ def test_the_net_leaves_the_rule_only_where_it_is_worse(tmp_path: Path) -> None:
     assert note["metrics"]["gain_per_bite"] > 0.4
 
 
+def test_a_stopped_round_goes_on_with_what_is_left(tmp_path: Path) -> None:
+    """PC마다 제 몫만 하고, 멈췄다 다시 하면 그 폴더에 있는 물기는 건너뛴다. 앞에서 한 것이 있어도 몫은 그대로다."""
+    keys = [str(i) for i in range(30)]
+    mine = pf.todo(keys, tmp_path, 11, 3, [0, 1])
+    other = pf.todo(keys, tmp_path, 11, 3, [2])
+    assert sorted(mine + other) == list(range(30)) and len(other) == 10
+    spot = {"x": np.zeros(len(pc.CELLS), np.float32), "mask": 1, "rule": 0}
+    fork = {"at": 0, "act": 8, "gain": 0.0, "weight": 1.0, "end": "out"}
+    did = [{"path": [spot], "forks": [fork], "meta": {"key": keys[i], "seed": 1}} for i in mine[:4]]
+    pf.keep(tmp_path / "part-pc-0000.npz", did)
+    assert pf.todo(keys, tmp_path, 11, 3, [0, 1]) == mine[4:]
+    assert pf.todo(keys, tmp_path, 11, 3, [2]) == other
+
+
 def test_the_real_puller_takes_the_same_net(tmp_path: Path) -> None:
     """실물 판의 연결(`real_pull.puller`)도 이 망을 읽어, 규칙에서 벗어날 때만 벗어난다."""
     import real_pull as rp
