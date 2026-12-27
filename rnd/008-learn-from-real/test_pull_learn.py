@@ -5,6 +5,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ import extract as ex  # noqa: E402
 import pull_learn as pl  # noqa: E402
 import pull_ways as pw  # noqa: E402
 import senses as sn  # noqa: E402
+from test_bite import held  # noqa: E402
 from test_pull_ways import bitten, record  # noqa: E402, F401
 
 
@@ -51,6 +53,38 @@ def test_putting_it_back_starts_over_lower_or_higher(record: pw.Record) -> None:
         assert not hand.mask()[act]
 
 
+def test_the_hand_sees_and_undoes_the_turn_of_the_block(record: pw.Record) -> None:  # noqa: F811
+    """오므리며 블록이 돈 각이 칸에 읽히고, 되돌리면 당기지 않은 채 각이 준다."""
+    hand = pl.Hand(held(record, -1.4))
+    cell, was = pl.CELLS.index, hand.at.pitch
+    assert hand.look()[cell("tilt")] == pytest.approx(was, abs=0.9) and hand.mask()[pl.SQUARE]
+    hand.tilt = was
+    hand.do(pl.SQUARE)
+    assert hand.at.sent == 0.0 and abs(hand.at.pitch) < 0.5 * abs(was)
+    assert hand.look()[cell("rolled")] == pytest.approx(-was, abs=1e-5)
+
+
+def test_the_nose_goes_up_and_down_while_it_pulls(record: pw.Record) -> None:  # noqa: F811
+    for act, way in ((pl.NOSE_UP, 1.0), (pl.NOSE_DOWN, -1.0)):
+        hand = pl.Hand(held(record))
+        was = hand.at.pitch
+        hand.do(act)
+        assert hand.at.sent == 3.0 and hand.rolled == way * pl.NOSE_DEG
+        assert (
+            hand.at.pitch - was
+        ) * way > 0.1  # 숙이면 블록이 아래층 모서리를 딛고 위층을 들어야 해 덜 돈다
+        hand.rolled = way * pl.ROLLED_MOST_DEG
+        assert not hand.mask()[act]
+
+
+def test_putting_it_back_can_also_undo_the_turn(record: pw.Record) -> None:  # noqa: F811
+    hand = pl.Hand(held(record, -1.4))
+    hand.do(pl.STRAIGHT)
+    hand.tilt = hand.at.pitch
+    hand.do(pl.BACK_SQUARE)
+    assert hand.at.sent == 0.0 and hand.tries == 1 and hand.rolled > 0.5
+
+
 def test_the_hand_stays_within_its_limits(record: pw.Record) -> None:  # noqa: F811
     hand = pl.Hand(bitten(record, 0.0))
     hand.at.nudge = -ex.DEEPEST_MM
@@ -75,11 +109,12 @@ def test_practice_tries_every_move() -> None:
     """버릇을 시도마다 새로 뽑으면 손짓마다 골고루 해 본다: 해 보지 않은 손짓의 값은 배울 수 없다. 놓기는 드물게 한다 (끝나 버린다)."""
     count: Counter[int] = Counter()
     mask = np.ones(len(pl.ACTS), dtype=np.bool_)
+    hand = SimpleNamespace(by_program=lambda: pl.STRAIGHT, by_square=lambda: pl.SQUARE)
     for i in range(400):
         rng = np.random.default_rng(i)
         habit = pl.Habit.draw(rng)
         for _ in range(5):
-            count[habit.pick(pl.STRAIGHT, mask, rng)] += 1
+            count[habit.pick(hand, mask, rng)] += 1  # type: ignore[arg-type]
     share = {a: count[a] / sum(count.values()) for a in range(len(pl.ACTS))}
     assert share[pl.STRAIGHT] > 0.25 and min(share.values()) > 0.005
     assert share[pl.LET_GO] < 0.05

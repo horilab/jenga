@@ -44,8 +44,13 @@ ACTS = (
     "도로 넣고 높이기",
     "끝까지 한 번에",
     "놓기",
+    "각 되돌리기",
+    "끝을 들며",
+    "끝을 숙이며",
+    "도로 넣고 각 되돌리기",
 )
 STRAIGHT, LEVEL, LOWER, HIGHER, SHAKE, BACK_LOW, BACK_HIGH, REST, LET_GO = range(9)
+SQUARE, NOSE_UP, NOSE_DOWN, BACK_SQUARE = range(9, 13)
 CELLS = (
     "sent",
     "left",
@@ -63,10 +68,15 @@ CELLS = (
     "flex",
     "saw flex",
     "stops",
+    "tilt",
+    "rolled",
 )
 """값 망이 보는 칸 [mm]: 당긴 길이, 남은 길이, 블록의 나온 끝이 뜬 양, 손을 높인 양(낮추면 음수), 도로 넣은 횟수, 이번 걸음, 면마다 이번에 따라온
-양·읽혔는지·도로 넣은 뒤로 따라온 합, 층, 자리(손 쪽 가장자리 −1, 가운데 0, 먼 가장자리 +1), 물 때 나와 있던 양, 밀며 위층이 간 양과 끝의 휨, 선 횟수"""
+양·읽혔는지·도로 넣은 뒤로 따라온 합, 층, 자리(손 쪽 가장자리 −1, 가운데 0, 먼 가장자리 +1), 물 때 나와 있던 양, 밀며 위층이 간 양과 끝의 휨, 선 횟수, 블록의
+나온 끝이 물기 전보다 들린 각과 손을 돌려 든 각 [°]. 면마다의 양에는 손이 셈한 만큼 가지 못한 양이 같이 들어 있다: 당기는 힘을 눈으로 재는 셈이다"""
 STEP_MM, SHAKE_MM = 0.5, 2.0
+NOSE_DEG, SQUARE_MOST_DEG, ROLLED_MOST_DEG = 0.5, 2.0, 4.0
+"""손을 돌려 끝을 들거나 숙이는 한 번의 각, 한 번에 되돌리는 각의 끝, 손을 돌린 합의 끝 [°]"""
 RISE_MOST_MM = 1.5
 """한 번에 맞추는 양의 끝 [mm] (실물 판 프로그램과 같다)"""
 TRIES_MOST = 3
@@ -83,6 +93,8 @@ class Hand:
     def __init__(self, at: ex.Attempt) -> None:
         self.at = at
         self.eyes = ex.Around(at.rng.spawn(1)[0])
+        self.level, self.rolled = ex.Tilt(at.rng.spawn(1)[0]), 0.0
+        self.tilt = self.level(at)
         self.bitten = at.value("block")
         self.way = ex.Program()
         self.way.total = self.total = max(ex.FREE_MM - self.bitten + 1.0, ex.PULL_MM)
@@ -127,6 +139,8 @@ class Hand:
                 0.0 if math.isnan(self.flex) else self.flex,
                 float(not math.isnan(self.flex)),
                 self.stops,
+                self.tilt,
+                self.rolled,
             ],
             np.float32,
         )
@@ -138,6 +152,10 @@ class Hand:
         m[HIGHER] = at.nudge + STEP_MM <= ex.NUDGE_MOST_MM + 1e-9
         back = 0.0 < at.sent <= ex.BACK_FROM_MM and self.tries < TRIES_MOST
         m[BACK_LOW], m[BACK_HIGH] = back and m[LOWER], back and m[HIGHER]
+        m[BACK_SQUARE] = back
+        m[SQUARE] = abs(self.square()) > NOSE_DEG / 5
+        m[NOSE_UP] = self.rolled + NOSE_DEG <= ROLLED_MOST_DEG + 1e-9
+        m[NOSE_DOWN] = self.rolled - NOSE_DEG >= -ROLLED_MOST_DEG - 1e-9
         m[REST] = self.total - at.sent > self.way.step_mm(at.sent) + STEP_MM
         return m
 
@@ -145,17 +163,39 @@ class Hand:
         """손이 견디는 데까지만 높이거나 낮춘다."""
         return float(np.clip(self.at.nudge + dz, -ex.DEEPEST_MM, ex.NUDGE_MOST_MM)) - self.at.nudge
 
+    def square(self) -> float:
+        """읽은 만큼 각을 되돌리려면 손을 돌릴 각 [°]."""
+        back = float(np.clip(-self.tilt, -SQUARE_MOST_DEG, SQUARE_MOST_DEG))
+        return float(np.clip(self.rolled + back, -ROLLED_MOST_DEG, ROLLED_MOST_DEG)) - self.rolled
+
+    def turn(self, deg: float) -> None:
+        self.at.roll(deg)
+        self.rolled += deg
+
     def do(self, act: int) -> None:
-        at, self.stops = self.at, self.stops + 1
+        self.stops += 1
         if act == LET_GO:
-            at.step(ex.RELEASE)
+            self.at.step(ex.RELEASE)
             return
+        self.move(act)
+        if not self.at.done:
+            self.tilt = self.level(self.at)
+
+    def move(self, act: int) -> None:
+        at = self.at
         at.k += 1
         rise = ex.lift_mm(at.reads)
-        if act in (BACK_LOW, BACK_HIGH):
+        if act == SQUARE:  # 당기지 않고 각만 되돌린 뒤 다시 본다
+            self.turn(self.square())
+            at.after(ex.PULL)
+            return
+        if act in (BACK_LOW, BACK_HIGH, BACK_SQUARE):
             low = -max(STEP_MM, min(rise, RISE_MOST_MM) + ex.LOW_MM)
             at._pull(-at.sent, 0.0)
-            at._pull(0.0, self.within(low if act == BACK_LOW else STEP_MM))
+            if act == BACK_SQUARE:
+                self.turn(self.square())
+            else:
+                at._pull(0.0, self.within(low if act == BACK_LOW else STEP_MM))
             at.after(ex.PULL_DOWN if act == BACK_LOW else ex.PULL_UP)
             self.tries, self.run, self.got = self.tries + 1, 0.0, {}
             self.sum = dict.fromkeys(ex.SEEN, 0.0)
@@ -168,6 +208,8 @@ class Hand:
             HIGHER: STEP_MM,
         }.get(act, 0.0)
         dz = self.within(dz)
+        if act in (NOSE_UP, NOSE_DOWN):
+            self.turn(NOSE_DEG if act == NOSE_UP else -NOSE_DEG)
         if dz and at.sent == 0.0:
             at._pull(0.0, dz)  # 당기기 전에는 제자리에서 맞춘다
             dz = 0.0
@@ -196,24 +238,38 @@ class Hand:
             return BACK_LOW if self.mask()[BACK_LOW] else LOWER
         return LEVEL if ex.lift_mm(self.at.reads) > ex.RISE_MM else STRAIGHT
 
+    def by_square(self) -> int:
+        """오므리며 돈 각을 먼저 되돌리고, 위층이 따라오면 도로 넣고 되돌리는 법 (`pull_ways.Unroll`에 가깝다): 연습의 셋째 바탕이다."""
+        m = self.mask()
+        if self.said and self.tries >= TRIES_MOST:
+            return LET_GO if self.said == "all" else STRAIGHT
+        if self.said and m[BACK_SQUARE]:
+            return BACK_SQUARE
+        return SQUARE if abs(self.tilt) > pw.UNROLL_FROM_DEG and m[SQUARE] else STRAIGHT
+
 
 @dataclass(frozen=True)
 class Habit:
-    """연습의 버릇: 시도마다 새로 뽑는다. 반은 실물 판 프로그램의 손짓을 바탕으로, 반은 손짓마다의 몫을 아무렇게나 뽑아 고른다."""
+    """연습의 버릇: 시도마다 새로 뽑는다. 셋 가운데 하나는 실물 판 프로그램의 손짓을, 하나는 돈 각을 되돌리는 법을 바탕으로 하고, 나머지는 손짓마다의
+    몫을 아무렇게나 뽑아 고른다."""
 
     follow: float
-    """실물 판 프로그램이 고를 손짓을 그대로 두는 몫"""
+    """바탕이 고를 손짓을 그대로 두는 몫"""
+    square: bool
+    """바탕이 돈 각을 되돌리는 법인가 (아니면 실물 판 프로그램)"""
     share: tuple[float, ...]
 
     @staticmethod
     def draw(rng: np.random.Generator) -> "Habit":
-        weight = np.array([4.0, 2.0, 1.2, 1.2, 1.2, 0.8, 0.8, 0.6, 0.2])
+        weight = np.array([4.0, 1.6, 1.2, 1.2, 1.0, 0.7, 0.7, 0.6, 0.2, 1.6, 1.2, 1.2, 0.7])
         share = rng.dirichlet(weight * 0.6)
-        return Habit(0.7 if rng.random() < 0.5 else 0.0, tuple(share))
+        base = rng.random()
+        return Habit(0.75 if base < 2 / 3 else 0.0, bool(base < 1 / 3), tuple(share))
 
-    def pick(self, program: int, mask: NDArray[np.bool_], rng: np.random.Generator) -> int:
-        if rng.random() < self.follow and mask[program]:
-            return program
+    def pick(self, hand: Hand, mask: NDArray[np.bool_], rng: np.random.Generator) -> int:
+        base = hand.by_square() if self.square else hand.by_program()
+        if rng.random() < self.follow and mask[base]:
+            return base
         share = np.where(mask, np.maximum(self.share, 5e-3), 0.0)
         share[LET_GO] = 0.03 * share.sum()  # 놓으면 끝난다: 드물게, 그래도 값을 알 만큼은 해 본다
         return int(rng.choice(len(ACTS), p=share / share.sum()))
@@ -267,6 +323,8 @@ def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]
         dice = np.random.default_rng([r.seed, r.attempt, 25, seed, n])
         at = pw.twin_of(base)
         at.rng = np.random.default_rng([r.seed, r.attempt, 26, seed, n])
+        # 같은 물기라도 손이 블록에 맞은 정도는 해 볼 때마다 다르다
+        at.hidden = at.hidden | ex.roll_of(np.random.default_rng([r.seed, r.attempt, 27, seed, n]))
         at.bite()
         if not at.done:
             at._note(ex.GRIP)
@@ -278,7 +336,7 @@ def practise(job: tuple[pw.Record, int, str, float, int]) -> list[dict[str, Any]
         while not at.done and hand.stops < MOST_STEPS:
             x, mask = hand.look(), hand.mask()
             if who == "mix":
-                act = habit.pick(hand.by_program(), mask, dice)
+                act = habit.pick(hand, mask, dice)
             elif dice.random() < eps:
                 act = int(dice.choice(np.flatnonzero(mask)))
             else:
@@ -424,7 +482,7 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     gap = np.abs(flat[d["a"][held]] - d["g"][held])
     floor = float(np.where(gap < 1.0, 0.5 * gap * gap, gap - 0.5).mean())
     low, high = float(d["g"].min()), float(d["g"].max())
-    got = ef.learn(o, steps, low, high, began, floor)
+    got = ef.learn(o, steps, low, high, began, floor, len(ACTS))
     save: dict[str, Any] = {"nets": o.nets, "layers": len(got[0]["layers"]), "mean": mean}
     save |= {"scale": scale, "clip": sn.CLIP}
     for g in got:

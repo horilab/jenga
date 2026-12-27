@@ -49,6 +49,8 @@ def record() -> pw.Record:
             "past_mm": 3.0,
             "toward_deg": 10.0,
             "palm": 1.5,
+            "roll_off": 0.0,
+            "roll_bias": 0.0,
         },
         before=before,
         held=held,
@@ -202,8 +204,11 @@ def test_a_shaking_hand_shakes_only_after_something_followed(
     assert at.sent > 0.0 and np.ptp(sides) > 3.0
 
 
-def two_frames(shift: dict[tuple[int, int], float]) -> SimpleNamespace:
-    """5층에서 +x로 당기는 시도의 앞뒤 두 걸음. shift의 블록만 그만큼(mm) 당기는 쪽으로 갔다. 손은 -y 쪽에서 들어온다."""
+def two_frames(
+    shift: dict[tuple[int, int], float], run: float = 4.0, went: float | None = None
+) -> SimpleNamespace:
+    """5층에서 +x로 run만큼 당기는 시도의 앞뒤 두 걸음. shift의 블록만 그만큼(mm) 당기는 쪽으로 갔고, 손은 went만큼 (없으면 보낸 만큼) 갔다.
+    손은 -y 쪽에서 들어온다."""
     first = np.zeros((len(ex.ORDER), 7), np.float32)
     start = {}
     for i, (layer, place) in enumerate(ex.ORDER):
@@ -215,6 +220,9 @@ def two_frames(shift: dict[tuple[int, int], float]) -> SimpleNamespace:
     second = first.copy()
     for slot, mm in shift.items():
         second[ex.ORDER.index(slot), 0] += mm * 1e-3
+    rows, hands = np.zeros((2, len(ex.COLS))), np.zeros((2, 7), np.float32)
+    rows[1, ex.COLS.index("sent")] = run
+    hands[1, 0] = (run if went is None else went) * 1e-3
     return SimpleNamespace(
         layer=5,
         slot=(5, 0),
@@ -222,12 +230,14 @@ def two_frames(shift: dict[tuple[int, int], float]) -> SimpleNamespace:
         approach=np.array([0.0, 1.0, 0.0]),
         start=start,
         poses=[first, second],
+        rows=rows,
+        hands=hands,
     )
 
 
 def told(shift: dict[tuple[int, int], float], run: float = 4.0, times: int = 200) -> Counter[str]:
     """같은 걸음을 여러 번 읽었을 때 나오는 말의 수."""
-    at, out = two_frames(shift), Counter[str]()
+    at, out = two_frames(shift, run), Counter[str]()
     for i in range(times):
         around = ex.Around(np.random.default_rng(i))
         around.said(at, run)  # type: ignore[arg-type]
@@ -251,7 +261,7 @@ def test_eyes_tell_one_rider_from_the_whole_tower() -> None:
 def test_eyes_do_not_read_a_long_step() -> None:
     """끝면의 홈 무늬가 되풀이되어 6.5 mm보다 긴 걸음은 읽지 못한다."""
     around = ex.Around(np.random.default_rng(0))
-    assert around.said(two_frames({(6, 1): 9.0}), 9.0) == ""  # type: ignore[arg-type]
+    assert around.said(two_frames({(6, 1): 9.0}, 9.0), 9.0) == ""  # type: ignore[arg-type]
 
 
 def test_a_pulled_block_goes_well_clear_before_it_goes_up(

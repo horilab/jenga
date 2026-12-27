@@ -279,6 +279,8 @@ class Hand:
     k_finger: float = 12000.0
     """손가락 하나의 단단함 [N/m]: 펜을 쥔 시험(0030)에서 한 쌍이 약 6 N/mm"""
     friction: float = 0.25
+    pivot: float = 0.1
+    """손이 도는 축이 손끝에서 뒤로 떨어진 거리 [m]"""
 
 
 @dataclass(frozen=True)
@@ -518,7 +520,7 @@ class World:
         for a, ax, k in zip("xyz", ("1 0 0", "0 1 0", "0 0 1"), hand.k_turn, strict=True):
             d = 2 * 0.7 * np.sqrt(k * inertia)
             lines.append(
-                f'        <joint name="turn/{a}" type="hinge" axis="{ax}" pos="0 0 -0.1" stiffness="{k:.6g}"'
+                f'        <joint name="turn/{a}" type="hinge" axis="{ax}" pos="0 0 {-hand.pivot:.6g}" stiffness="{k:.6g}"'
                 f' damping="{d:.6g}"/>'
             )
         lines.append(
@@ -639,6 +641,16 @@ class World:
         """밑동을 따라가는 관절(`side`, `lift`, `give`, `move/x` 들)이 밑동에서 벗어난 양 [m]."""
         j = self.model.joint(joint)
         return float(self.data.qpos[j.qposadr[0]] - self.model.qpos_spring[j.qposadr[0]])
+
+    def tilt_hand(self, deg: float, speed: float = 3.0) -> None:
+        """손의 밑동을 다가가는 축(도구 z) 둘레로 지금보다 deg [°] 더 돌린다 (speed는 °/s)."""
+        assert self.hand is not None
+        j = int(self.model.joint("turn/z").qposadr[0])
+        start = float(self.model.qpos_spring[j])
+        steps = max(1, round(abs(deg) / speed / self.model.opt.timestep))
+        for k in range(1, steps + 1):
+            self.model.qpos_spring[j] = start + np.radians(deg) * k / steps
+            mujoco.mj_step(self.model, self.data)
 
     def push_to(self, depth: float, speed: float) -> None:
         """도구 밑동을 끝면에서 depth 깊이까지 (끝면 앞 gap에서 떠난다)."""

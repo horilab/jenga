@@ -90,6 +90,25 @@ CLOSE_SPEED = 0.0044
 """손가락 사이가 좁아지는 빠르기 [m/s]: 실물은 30 mm에서 16 ~ 17 mm까지 3.0 ~ 3.5초"""
 WIDTH_MM = (16.0, 17.2)
 """다 오므린 폭: 실물 셋은 16.03, 16.18, 17.14"""
+HAND_K = tw.Hand(
+    R=np.eye(3),
+    at=np.zeros(3),
+    k_move=(4170.0, 5000.0, 2000.0),
+    k_turn=(3.07, 27.8, 30.0),
+    pivot=0.123,
+)
+"""무는 자세에서 손끝의 무름 (도구의 위아래, 당기는 쪽, 다가가는 쪽 [N/m]과 그 축 둘레 [N·m/rad]): 관절마다 잰 무름(horibot 보정, 12-04 실물 사진
+284장)을 실물 물기 다섯의 자세에서 손끝으로 옮긴 것이다. 당기는 쪽이 약 200 N/m로 가장 무르다: 1 N이면 5 mm 덜 간다"""
+STIFF = (0.7, 1.4)
+"""그 단단함에 시도마다 곱하는 몫의 두 끝"""
+CLOSE_DEG = 1.5
+"""실물 판 프로그램은 손의 기울기가 이 안으로 맞게 읽히면 오므린다 (갈래 007 `tower_grip.CLOSE_DEG`)"""
+ROLL_OFF_DEG, ROLL_READ_DEG = 2.0, 0.7
+"""무는 자리에 처음 섰을 때 손이 블록에 견줘 기운 양의 흩어짐 (실물 판에서 읽은 것 -1.7, -0.7)과, 옆면에서 읽는 기울기의 치우침 (`settled_roll`을
+맞춘 세 블록의 남은 틀림) [°]"""
+TILT_READ_DEG = (0.2, 0.2)
+"""오므린 뒤 블록이 돈 각을 읽는 틀림: 물기마다의 치우침과 읽을 때마다의 흩어짐 [°]. 12-27 run5b에서 두 길로 읽은 값이 0.3° 달랐다 (옆 블록에
+견준 것 -0.86, 손 안에서 읽은 것에 팔의 숨은 움직임을 더한 것 -1.17)"""
 LOST_MM = 12.0
 """손이 간 만큼 블록이 못 따라와 이만큼 벌어지면 놓친 것이다"""
 MOST_DECISIONS = 80
@@ -233,11 +252,27 @@ def flat(v: F) -> F:
     return out / float(np.linalg.norm(out))
 
 
+def roll_of(rng: np.random.Generator) -> dict[str, float]:
+    """손의 기울기를 맞추는 일에 숨은 값 둘 [°]: 처음 기운 양과 읽기의 치우침."""
+    return {
+        "roll_off": float(rng.normal(0.0, ROLL_OFF_DEG)),
+        "roll_bias": float(rng.normal(0.0, ROLL_READ_DEG)),
+    }
+
+
+def squared(off: float, bias: float, close: float, aim: float = 0.0) -> float:
+    """옆면을 읽어 손을 맞춘 뒤 남는 차 [°]. 손은 처음에 off만큼 기울어 있고(+면 나온 끝을 들려고 한다) 읽기는 bias만큼 치우친다. 읽은 차가 close
+    안이면 그대로 오므리고, 아니면 읽은 만큼 돌려 aim에 맞춘다."""
+    return off if abs(off + bias - aim) <= close else aim - bias
+
+
 class Attempt:
     """탑 t에서 slot 블록을 sign 쪽으로 밀어 빼는 시도 하나. `step`으로 손짓을 하나씩 한다."""
 
     by_program = False
     """실물 판 프로그램의 법(`Program`)으로 당겼다: 손짓의 뜻이 손짓 표와 다르다"""
+    close_deg, aim_deg = CLOSE_DEG, 0.0
+    """손의 기울기를 맞출 때 그대로 오므리는 문턱과, 맞추려는 기울기 (+면 나온 끝을 들려고 한다)"""
 
     def __init__(
         self,
@@ -276,6 +311,7 @@ class Attempt:
             "past_mm": float(PAST_MM + rng.normal(0.0, 1.0)),
             "toward_deg": float(TOWARD_DEG + rng.normal(0.0, 2.0)),
             "palm": float(np.exp(rng.uniform(0.0, np.log(3.75)))),
+            **roll_of(rng.spawn(1)[0]),
         }
         h = self.hidden
         self.axis = tw.rotz(np.radians(h["twist_deg"])) @ self.u
@@ -502,22 +538,37 @@ class Attempt:
         self._turn()
         self.bite()
 
+    def grasp(self, T: F, roll: float) -> tuple[F, F]:
+        """T에 놓인 블록을 무는 손의 방향과 손끝 자리. 실물 판 프로그램처럼 블록이 놓인 높이와 기울기에 맞춰 서되, 높이는 읽기의 틀림만큼, 기울기는
+        roll [°]만큼 (+면 나온 끝을 들려고 한다) 어긋나 있다."""
+        h = self.hidden
+        along = T[:3, 0] * np.sign(T[:3, 0] @ self.u)
+        out = flat(along)
+        approach = tw.rotz(np.radians(h["side"] * (90.0 + h["toward_deg"]))) @ out
+        level = np.column_stack([self.up, np.cross(approach, self.up), approach])
+        pitch = np.arcsin(along[2]) + np.radians(roll)
+        R = level @ tw.rotz(-h["side"] * pitch)
+        at = (
+            T[:3, 3]
+            + along * (tw.LENGTH / 2 - h["bite_mm"] * 1e-3)
+            + approach * h["past_mm"] * 1e-3
+            + self.up * (h["high_mm"] - LOW_MM) * 1e-3
+        )
+        return R, at
+
     def bite(self) -> None:
         """팔 앞에 온 블록을 손으로 문다. 손이 들어갈 자리에 다른 블록이 있으면 물지 못하고 끝난다."""
         h = self.hidden
-        T = self.t.poses[self.slot]
+        T = self.lay = self.t.poses[self.slot].copy()
         self.out = flat(T[:3, 0] * np.sign(T[:3, 0] @ self.u))
-        approach = tw.rotz(np.radians(h["side"] * (90.0 + h["toward_deg"]))) @ self.out
-        R = np.column_stack([self.up, np.cross(approach, self.up), approach])
-        at = (
-            T[:3, 3]
-            + self.out * (tw.LENGTH / 2 - h["bite_mm"] * 1e-3)
-            + approach * h["past_mm"] * 1e-3
-            + self.up * h["high_mm"] * 1e-3
-        )
+        R, at = self.grasp(T, squared(h["roll_off"], h["roll_bias"], self.close_deg, self.aim_deg))
+        approach = R[:, 2]
         # 손가락이 블록에 닿지 않을 만큼 벌려 놓는다: 손이 높으면 아래 손가락이 먼저 닿아 블록을 민다 (chain.py와 같다)
         clear = self.t.thick.get(self.slot, tw.THICK) + (2 * abs(h["high_mm"]) + 1.5) * 1e-3
         self.clear = min(clear, OPEN_MM * 1e-3)
+        share = np.log(h["palm"]) / np.log(3.75)  # 0 ~ 1에서 고르다
+        stiff = float(STIFF[0] * (STIFF[1] / STIFF[0]) ** share)
+        (mx, my, mz), (tx, ty, tz) = HAND_K.k_move, HAND_K.k_turn
         self.w = tw.World(
             self.t,
             frozen=self.frozen,
@@ -525,7 +576,9 @@ class Attempt:
                 R=R,
                 at=at,
                 opening=self.clear,
-                k_move=(800.0 * h["palm"], 500.0 * h["palm"], 800.0 * h["palm"]),
+                k_move=(mx * stiff, my * stiff, mz * stiff),
+                k_turn=(tx * stiff, ty * stiff, tz * stiff),
+                pivot=HAND_K.pivot,
             ),
             contact_s=self.contact_s,
         )
@@ -564,6 +617,17 @@ class Attempt:
             + (self.out * self.sent + self.grip_side * side + self.up * (up + self.nudge)) * 1e-3
         )
         self.w.move_base(to, PULL_SPEED)
+        self._settle()
+
+    @property
+    def pitch(self) -> float:
+        """문 블록의 나온 끝이 물기 전보다 들린 각 [°] (숙었으면 음수)."""
+        ends = [M[2, 0] * np.sign(M[:3, 0] @ self.u) for M in (self.w.at(self.slot), self.lay)]
+        return float(np.degrees(np.arcsin(ends[0]) - np.arcsin(ends[1])))
+
+    def roll(self, deg: float) -> None:
+        """손을 다가가는 축 둘레로 돌려 문 블록의 나온 끝을 deg [°]만큼 든다 (음수면 숙인다)."""
+        self.w.tilt_hand(-self.hidden["side"] * deg)
         self._settle()
 
     def _release(self) -> None:
@@ -892,8 +956,18 @@ SEEN = {"+1 out": 0.83, "+1 mid": 0.67, "+2": 0.6, "-1 out": 0.83, "-1 mid": 0.7
 """당기며 선 걸음에서 둘레 블록의 면이 읽히는 몫 (점수 0.9 넘게): 바로 위(+1)아래(-1)층의 끝면 가운데 나가는 쪽(out) 블록과 가운데(mid) 블록,
 두 층 떨어진 층(+2, -2)은 카메라 쪽 블록의 긴 옆면. 실물 당기기 넷(12-23의 셋, 12-27의 하나)의 걸음 12개에서 셌다. 나가는 쪽 블록은 손 바로
 앞이라 거의 늘 보이고, 반대쪽 끝은 한 번도 안 읽혔다"""
-ARM_SHORT_MM, FACE_MM = (0.4, 0.6), 0.25
-"""읽기의 틀림: 팔이 셈한 만큼 가지 않아 모든 면이 같이 간 것처럼 보이는 양(평균, 흩어짐)과, 면마다의 흩어짐"""
+WENT_MM, FACE_MM = 0.2, 0.25
+"""읽기의 틀림: 관절로 셈한 손의 움직임이 틀리는 양(모든 면이 같이 간 것처럼 보인다)과, 면마다의 흩어짐"""
+
+
+class Tilt:
+    """문 블록의 나온 끝이 물기 전보다 들린 각을 읽는 눈 (`TILT_READ_DEG`)."""
+
+    def __init__(self, rng: np.random.Generator) -> None:
+        self.rng, self.off = rng, float(rng.normal(0.0, TILT_READ_DEG[0]))
+
+    def __call__(self, at: Attempt) -> float:
+        return at.pitch + self.off + float(self.rng.normal(0.0, TILT_READ_DEG[1]))
 
 
 class Around:
@@ -912,7 +986,11 @@ class Around:
         """이번 걸음에 읽힌 면마다 당기는 쪽으로 따라온 양 [mm] (`SEEN`의 이름)."""
         a, b = at.poses[-2], at.poses[-1]
         middle = np.mean([T[:3, 3] for T in at.start.values()], axis=0)
-        short = float(self.rng.normal(*ARM_SHORT_MM))
+        # 카메라는 손에 있다: 손이 셈한 만큼 가지 못하면(당기는 힘에 팔이 휜다) 모든 면이 그만큼 같이 간 것처럼 보인다
+        sent = COLS.index("sent")
+        palm = float((at.hands[-1][:3] - at.hands[-2][:3]) @ at.out) * 1e3
+        short = float(at.rows[-1][sent] - at.rows[-2][sent]) - palm
+        short += float(self.rng.normal(0.0, WENT_MM))
         near: dict[str, tuple[float, float]] = {}
         went: dict[str, float] = {}
         for i, slot in enumerate(ORDER):
@@ -1047,17 +1125,19 @@ class Parts:
         phases: str,
         rule: Rule | None = None,
         pull: Callable[[], Callable[[Attempt, np.random.Generator], None]] | None = None,
+        squaring: tuple[float, float] = (CLOSE_DEG, 0.0),
         eps: float = 0.0,
     ) -> None:
         """phases가 비면 배운 것 없이 규칙이 다 고른다. pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`). eps는 값 망의
         손짓 가운데 아무거나 고르는 몫이다."""
         self.learned = Learned(path, eps, 0.0) if phases else None
-        self.rule, self.pull = rule or Rule(), pull
+        self.rule, self.pull, self.squaring = rule or Rule(), pull, squaring
         self.at: Attempt | None = None
         names = {"push": PUSHING, "look": LOOKING, "pull": PULLING}
         self.mine = {names[p] for p in phases.split("+")} if phases else set()
 
     def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        at.close_deg, at.aim_deg = self.squaring
         if at.phase == PULLING and self.pull is not None:
             if at is not self.at:
                 self.at, self.way = at, self.pull()
@@ -1109,33 +1189,39 @@ class Seen:
 _CHOOSERS: dict[str, Chooser] = {}
 
 
-def taught_pull(
+def pull_of(
     words: list[str],
-) -> Callable[[], Callable[[Attempt, np.random.Generator], None]] | None:
-    """`pull=<q.npz>`가 있으면 당기기를 배운 값 망(`pull_learn.py`)이 당긴다."""
-    path = next((w[5:] for w in words if w.startswith("pull=")), "")
-    if not path:
-        return None
-    import pull_learn as pl
+) -> tuple[
+    Callable[[], Callable[[Attempt, np.random.Generator], None]] | None, tuple[float, float]
+]:
+    """당기는 법과, 물기 전에 손의 기울기를 맞추는 (문턱, 맞출 기울기): program은 실물 판 프로그램, `pull=<q.npz>`는 당기기를 배운 값
+    망(`pull_learn.py`), `way=<이름>`은 `pull_ways.WAYS`의 법이다. 이름 뒤에 `@문턱+기울기`를 붙인다 (`pull_ways.squaring`)."""
+    if "program" in words:
+        return Program, (CLOSE_DEG, 0.0)
+    name = next((w for w in words if w.startswith(("pull=", "way="))), "")
+    if not name:
+        return None, (CLOSE_DEG, 0.0)
+    import pull_ways as pw
 
-    return lambda: pl.Taught(pl.policy_of(path))
+    way, close, aim = pw.squaring(name.removeprefix("way="))
+    return lambda: pw.way_of(way), (close, aim)
 
 
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|pull=<당기기를 배운 npz>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|pull=<당기기를 배운 npz>][|way=<`pull_ways`의 법>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
     단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
     level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
-    (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|program (톡 없이 같은 차례로 규칙이 밀고
-    당기기는 그 프로그램의 법: 배운 것이 규칙보다 나은지 견줄 바탕)."""
+    (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|<당기는 법> (톡 없이 같은 차례로 규칙이
+    밀고 당기기는 그 법: 배운 것이 규칙보다 나은지 견줄 바탕은 rule|middle|program이다)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
         if spec in ("rule", "always"):
             _CHOOSERS[spec] = Rule(careful=spec == "rule")
-        elif spec == "rule|middle|program":
-            _CHOOSERS[spec] = Parts("", "", None, Program)
+        elif spec.startswith("rule|middle|"):
+            _CHOOSERS[spec] = Parts("", "", None, *pull_of(spec.split("|")))
         else:
             kind, path, *rest = spec.split("|")
             if kind == "vla":
@@ -1149,9 +1235,10 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
                     (r for r in rest if r not in words and not r.isdigit() and "=" not in r), ""
                 )
                 rule = Level() if "level" in rest else Rule()
-                pull = Program if "program" in rest else taught_pull(rest)
                 _CHOOSERS[spec] = (
-                    Parts(path, phases, rule, pull, eps) if phases else Learned(path, eps, 0.0)
+                    Parts(path, phases, rule, *pull_of(rest), eps)
+                    if phases
+                    else Learned(path, eps, 0.0)
                 )
             else:
                 eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])

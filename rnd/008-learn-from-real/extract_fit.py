@@ -403,7 +403,7 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
     huber = nn.SmoothL1Loss()
     log: list[dict[str, Any]] = []
     torch.manual_seed(o.seed * 100 + k)
-    q = body(o.width, ACTIONS, dev, x.shape[1])
+    q = body(o.width, job["acts"], dev, x.shape[1])
     # 끝 점수에 맞추는 이 단계는 끝을 아는 걸음만 쓴다 (물기에서 자른 실물 걸음은 뒤 단계에서 다음 걸음의 값을 이어 받는다)
     ended = idx[known[idx]]
     opt = torch.optim.Adam(q.parameters(), lr=o.lr, weight_decay=o.decay)
@@ -484,9 +484,15 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def learn(
-    o: argparse.Namespace, folder: Path, low: float, high: float, began: float, floor: float = 0.0
+    o: argparse.Namespace,
+    folder: Path,
+    low: float,
+    high: float,
+    began: float,
+    floor: float = 0.0,
+    acts: int = ACTIONS,
 ) -> list[dict[str, Any]]:
-    """망들을 가르친다 (`put_steps`가 적은 폴더에서). `o.procs`가 1보다 크면 프로세스마다 하나씩 나눠 돌린다."""
+    """망들을 가르친다 (`put_steps`가 적은 폴더에서). acts는 손짓의 수다. `o.procs`가 1보다 크면 프로세스마다 하나씩 나눠 돌린다."""
     jobs = [
         {
             "o": o,
@@ -496,6 +502,7 @@ def learn(
             "high": high,
             "began": began,
             "floor": floor,
+            "acts": acts,
         }
         for k in range(o.nets)
     ]

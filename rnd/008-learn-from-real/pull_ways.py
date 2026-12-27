@@ -37,6 +37,8 @@ SWING_SPEED = 0.02
 FAST_SPEED = 0.04
 REGRIP_MM = 9.0
 """`regrip`: 이만큼 당길 때마다 손을 벌렸다 다시 쥔다"""
+UNROLL_FROM_DEG = 0.2
+"""`Unroll`: 읽은 각이 이보다 작으면 손을 그대로 둔다"""
 
 
 @dataclass
@@ -190,7 +192,7 @@ def restored(r: Record, traces: ex.Traces) -> ex.Attempt:
     at.frozen = [s for s in t.poses if s[0] < at.layer - below]
     at.arm = ex.Arm(rng, traces)
     at.up, at.u = np.array([0.0, 0.0, 1.0]), ex.flat(np.append(r.u[:2], 0.0))
-    at.hidden = dict(r.hidden)
+    at.hidden = ex.roll_of(np.random.default_rng([r.seed, r.attempt, 27])) | dict(r.hidden)
     at.start = {s: T for s, T in r.before.items() if s not in set(at.frozen)}
     at.share = 0.0
     at.phase, at.look_first = ex.PUSHING, False
@@ -324,7 +326,9 @@ def softly(way: Way, share: float) -> Way:
 
     def soft(at: ex.Attempt, dice: np.random.Generator) -> None:
         j = at.w.model.joint("move/x").id
-        at.w.model.jnt_stiffness[j] = 800.0 * at.hidden["palm"] * share
+        if not hasattr(at, "firm"):
+            at.firm = float(at.w.model.jnt_stiffness[j])  # type: ignore[attr-defined]
+        at.w.model.jnt_stiffness[j] = at.firm * share  # type: ignore[attr-defined]
         way(at, dice)
 
     return soft
@@ -362,6 +366,41 @@ class Shake(ex.Program):
             del at._pull
 
 
+class Unroll(ex.Program):
+    """오므리며 블록이 돈 각을 읽어 손을 그만큼 되돌리고 당긴다: 도로 넣고 다시 당길 때도 그렇게 한다. up이면 나온 끝이 그만큼 들린 데로 맞춘다."""
+
+    def __init__(self, up: float = 0.0) -> None:
+        super().__init__()
+        self.up = up
+        self.eyes: ex.Tilt | None = None
+
+    def undo(self, at: ex.Attempt) -> None:
+        if self.eyes is None:
+            self.eyes = ex.Tilt(at.rng.spawn(1)[0])
+        told = self.eyes(at)
+        if abs(told - self.up) > UNROLL_FROM_DEG:
+            at.roll(self.up - told)
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        if self.around is None:
+            self.undo(at)
+        tries = self.tries
+        super().__call__(at, dice)
+        if self.tries > tries and not at.done:
+            self.undo(at)
+
+
+class Both(Unroll):
+    """거기에 더해, 블록의 나온 끝이 눌려 있으면 손을 낮추지 않고 그만큼 높인다 (실물 판 프로그램은 위층이 따라오면 늘 낮춘다)."""
+
+    def lower(self, at: ex.Attempt, mm: float) -> None:
+        lift = ex.lift_mm(at.reads)
+        if lift < 0.0:
+            at.nudge += min(-lift, 1.0)
+            return
+        super().lower(at, mm)
+
+
 WAYS: dict[str, Callable[[], Way]] = {
     "rule": lambda: rule,
     "always": lambda: always,
@@ -369,6 +408,10 @@ WAYS: dict[str, Callable[[], Way]] = {
     "program": lambda: ex.Program(),
     "program-quit": lambda: Quit(),
     "program-shake": lambda: Shake(),
+    "unroll": lambda: Unroll(),
+    "unroll-up": lambda: Unroll(0.8),
+    "both": lambda: Both(),
+    "both-up": lambda: Both(0.8),
     "swing1": lambda: swing(1.0),
     "swing2": lambda: swing(2.0),
     "regrip": lambda: regrip,
@@ -400,7 +443,15 @@ def way_of(name: str) -> Way:
 
 def label(name: str) -> str:
     """표에 적을 이름: 값 망은 그 폴더의 이름이다."""
-    return name if name in WAYS else Path(name.removeprefix("pull=")).parent.name
+    way, at, bite = name.partition("@")
+    return (way if way in WAYS else Path(way.removeprefix("pull=")).parent.name) + at + bite
+
+
+def squaring(name: str) -> tuple[str, float, float]:
+    """법의 이름에 붙은, 물기 전에 손의 기울기를 맞추는 법: `이름@문턱`이나 `이름@문턱+맞출 기울기` [°]. 없으면 실물 판 프로그램의 것이다."""
+    way, _, bite = name.partition("@")
+    close, _, aim = bite.partition("+")
+    return way, float(close or ex.CLOSE_DEG), float(aim or 0.0)
 
 
 def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
@@ -428,13 +479,16 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
         return row | {"broke": len(down)}
     for name in ways:
         at = twin_of(base)
+        at.rng = np.random.default_rng([r.seed, r.attempt, 23])  # 법마다 같은 읽기의 틀림을 쓴다
         dice = np.random.default_rng([r.seed, r.attempt, 22])
         tic = time.perf_counter()
+        way_name, at.close_deg, at.aim_deg = squaring(name)
         at.bite()
         at._note(ex.GRIP)
         if not at.done and at.value("down") > 0:
             at._finish("fell")
-        way = way_of(name)
+        turned = 0.0 if at.result == "no-room" else at.pitch
+        way = way_of(way_name)
         while not at.done:
             way(at, dice)
         last = at.rows[-1]
@@ -442,6 +496,7 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
         row["ways"][label(name)] = {
             "result": at.result,
             "lift": round(at.at_grip.get("lift", math.nan), 3),
+            "turned": round(turned, 2),
             "block": round(last[col("block")], 1),
             "over": round(last[col("over")] - at.over_at_grip, 2),
             "most": round(last[col("most")], 1),
@@ -451,8 +506,8 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
     return row | {"s": round(time.perf_counter() - began, 1)}
 
 
-def go_again(r: Record, out: str = "") -> dict[str, Any] | None:
-    """기록 하나의 물기를 되살려 실물 판 프로그램의 법(`extract.Program`)으로 끝까지 당긴 끝. 그 사이에 다른 프로세스가 out에 적었으면
+def go_again(r: Record, out: str = "", name: str = "program") -> dict[str, Any] | None:
+    """기록 하나의 물기를 되살려 name의 법(없으면 실물 판 프로그램의 것)으로 끝까지 당긴 끝. 그 사이에 다른 프로세스가 out에 적었으면
     None이다 (여럿이 앞뒤에서 나눠 돌 수 있다)."""
     if out and not left([r], Path(out)):
         return None
@@ -467,12 +522,13 @@ def go_again(r: Record, out: str = "") -> dict[str, Any] | None:
             "over_mm": round(at.value("over"), 2),
             "was": r.result,
         }
+    way_name, at.close_deg, at.aim_deg = squaring(name)
     at.bite()
     if not at.done:
         at._note(ex.GRIP)
         if at.value("down") > 0:
             at._finish("fell")
-    way, dice = ex.Program(), np.random.default_rng([r.seed, r.attempt, 23])
+    way, dice = way_of(way_name), np.random.default_rng([r.seed, r.attempt, 23])
     while not at.done:
         way(at, dice)
     return {
@@ -492,14 +548,17 @@ def again(o: argparse.Namespace) -> None:
     todo = left(every, out, o.every, o.at)
     if o.back:
         todo.reverse()
-    print(f"물기를 고른 시도 {len(every)}개, 이번에 다시 당길 것 {len(todo)}개", flush=True)
+    print(
+        f"물기를 고른 시도 {len(every)}개, 이번에 {o.way}(으)로 다시 당길 것 {len(todo)}개",
+        flush=True,
+    )
     began, n = time.time(), 0
     ends: Counter[str] = Counter()
     with (
         ProcessPoolExecutor(o.jobs, initializer=ex._init, initargs=(False, "real")) as pool,
         (out / f"ends-{o.tag}.jsonl").open("a", encoding="utf-8", newline="\n") as file,
     ):
-        for got in pool.map(go_again, todo, [str(out)] * len(todo)):
+        for got in pool.map(go_again, todo, [str(out)] * len(todo), [o.way] * len(todo)):
             if got is None:
                 n += 1
                 continue
@@ -581,6 +640,7 @@ def main() -> None:
     g.add_argument("--out", required=True)
     g.add_argument("--tag", default="pc", help="이 PC가 적는 파일의 이름 (ends-<이름>.jsonl)")
     g.add_argument("--jobs", type=int, default=6)
+    g.add_argument("--way", default="program", help="당기는 법의 이름 (`way_of`, `squaring`)")
     g.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼마다 하나씩")
     g.add_argument("--at", type=int, default=0, help="나눈 것 가운데 몇째인가 (0부터)")
     g.add_argument("--back", action="store_true", help="뒤에서부터 (앞에서 도는 것과 만난다)")
