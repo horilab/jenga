@@ -33,6 +33,7 @@ from arm_error import ArmError  # pyright: ignore[reportMissingImports]
 from horibot_bus import bus
 from numpy.typing import NDArray
 from tool_sight import GAIN, Shots  # pyright: ignore[reportMissingImports]
+from tower_aim import GRAB  # pyright: ignore[reportMissingImports]
 
 from horilab_msgs import Pose
 from horilab_robot import Blocked, Box, Go, Joints, Named, PathTo, SceneSet, ToPose
@@ -775,6 +776,15 @@ class Station:
                 return self.robot.remember(found, deg)
         return None
 
+    def reaches(self, name: str, k: int, stand: Callable[[Pose], Pose]) -> bool:
+        """그 이름의 k째 자세에서 같은 팔 꼴로 stand(그 끝점에서 셈한 다른 끝점)에도 설 수 있는가 (관절 한계만 본다)."""
+        q = self.solve(name, k)
+        if q is None:
+            return False
+        there = to_bus_pose(stand(from_bus_pose(self.robot.fk(q))))
+        ways = self.robot.ik(there, near_deg=q)
+        return any(max(abs(a - b) for a, b in zip(w, q, strict=True)) <= SHAPE_DEG for w in ways)
+
     def use(self, name: str, k: int) -> list[float] | None:
         """그 이름의 자세를 k째 것으로 바꿔 넣는다: 넣은 관절 각 (설 수 없으면 None이고 그대로다)."""
         q = self.solve(name, k)
@@ -1015,6 +1025,8 @@ class OnTable:
 
     station: Station
     say: Callable[[str], None]
+    stand: Callable[[str, Pose], Pose] | None = None
+    """물기 자세(이름, 도구 끝점)로 갈 때 탑을 재러 설 끝점 (`push_tower.ToolArm.stand_for`). 재지 않는 판이면 None이다"""
 
     def answer(self, q: Any) -> Any:
         if not isinstance(q, PlaceTower):
@@ -1042,8 +1054,13 @@ class OnTable:
             yield partial(robot.ik_at, wrap(camera_deg - side_deg))
 
     def forms(self, name: str) -> Iterator[Pose]:
-        """그 이름의 자세를 차례로 넣으며, 그때의 도구 끝점을 탑 좌표로 낸다 (`tower_look.QuickGame.forms`)."""
-        for k in range(self.station.ways(name)):
+        """그 이름의 자세를 차례로 넣으며, 그때의 도구 끝점을 탑 좌표로 낸다 (`tower_look.QuickGame.forms`). 물기 자세는 탑을 재러 물러설 수 있는
+        꼴부터다: 첫 꼴이 관절 한계에 붙어 있으면 재지 못하고 믿는 자리로 가서 문다 (12-27: 5 ~ 7층)."""
+        ways = list(range(self.station.ways(name)))
+        if self.stand is not None and name.startswith(GRAB):
+            stand = partial(self.stand, name)
+            ways.sort(key=lambda k: not self.station.reaches(name, k, stand))
+        for k in ways:
             q_deg = self.station.use(name, k)
             if q_deg is not None:
                 yield from_bus_pose(self.station.robot.fk(q_deg))

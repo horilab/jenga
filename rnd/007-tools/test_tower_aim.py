@@ -49,7 +49,7 @@ from horilab_robot import (
 from horilab_vision.depth import median_depth
 from jenga_msgs import Block, Seen
 from jenga_skills.fake import FakeWorld
-from jenga_skills.names import TOWER
+from jenga_skills.names import TOWER, grab_start
 from jenga_tower import TowerGeometry, load_params, moved
 from jenga_tower.top import Box3, overlap
 
@@ -357,8 +357,12 @@ def test_no_way_to_the_measuring_place_means_the_computed_pose() -> None:
         return answer(q)
 
     a.answer = walled
+    said: list[str] = []
+    a.note = said.append
     a(go(GRAB))
     assert robot.asked == [go(GRAB)] and (a.off == 0.0).all()
+    # 말없이 넘어가면 재지 않고 문 것을 판 뒤에도 모른다 (12-27 run4)
+    assert len(said) == 1 and "잡기/11/0/+/옆+" in said[0] and "아래팔 ↔ 벽" in said[0]
 
 
 def test_grab_that_is_not_measured_goes_to_the_named_start() -> None:
@@ -505,6 +509,22 @@ def before(tower: Tower, tcp: np.ndarray) -> tuple[Any, Any]:
     ]
     pending = (*tower.key, tower.sign)
     return arm, Space(pending=pending, geom=tower.geom, state=Space(slots=slots, top=[]))
+
+
+@pytest.mark.parametrize("eta", [1, -1])
+@pytest.mark.parametrize("key", [(9, -1), (9, 0), (10, 1)])
+def test_where_to_stand_is_known_before_the_block_is_pushed(key: tuple[int, int], eta: int) -> None:
+    """어느 팔 꼴로 물지는 밀기 전에 정한다. 그때 물어보는 설 자리가, 다 밀고 나서 실제로 가는 자리와 같다: 나온 블록이 카메라에 가장 가까우면 더
+    멀리 선다."""
+    towers = [Tower(key, 1, out, fixed((0.0, 0.0, 0.0))) for out in (0.0, pt.OUT_MM)]
+    start = towers[1].table_start(eta, 20.0)
+    d = tp.facing(towers[1].geom, start[:3, 2])
+    want = ta.behind(start, blocks_of(towers[1]), HALF, d, key[0])
+    for t, out in zip(towers, (0.0, pt.OUT_MM), strict=True):
+        arm, g = before(t, start)
+        g.out_mm = lambda *_, out=out: out
+        stand = arm.stand_for(g, grab_start(*key, 1, eta), Pose.from_matrix(start))
+        assert stand.to_matrix() == pytest.approx(want, abs=1e-9)
 
 
 def test_tower_that_is_elsewhere_is_looked_at_again_once() -> None:

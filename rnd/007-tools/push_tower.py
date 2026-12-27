@@ -96,6 +96,7 @@ from tool_sight import (  # pyright: ignore[reportMissingImports]
 from tower_look import (  # pyright: ignore[reportMissingImports]
     BUMPED_DEG,
     BUMPED_MM,
+    OUT_MM,
     SHAKY,
     SIDE_ROOM_MM,
     STANDS_MM,
@@ -176,7 +177,7 @@ from jenga_msgs import (
 from jenga_skills import WAIT, LookFailed, Reach, go_wait
 from jenga_skills.names import TOWER, slot_name
 from jenga_skills.scene import game_scene
-from jenga_tower import JengaParams, carried, load_params, push_frame
+from jenga_tower import JengaParams, carried, load_params, moved, push_frame
 from jenga_tower.params import TowerPlace
 from jenga_tower.rules import RuleEngine, Turn
 
@@ -1082,6 +1083,17 @@ class ToolArm:
         tcp = Pose(xyz_mm=list(at.xyz_mm), quat_xyzw=list(at.quat_xyzw)).to_matrix()
         d = facing(g.geom, tcp[:3, 2])
         return Pose.from_matrix(ta.behind(tcp, slots_of(g), self.half, d, g.pending[0]))
+
+    def stand_for(self, g: ToolGame, name: str, tcp: Pose) -> Pose:
+        """물기 출발 자세 name(끝점 tcp)에서 탑을 재러 물러설 끝점 (`grab_from`이 갈 곳). 아직 안 나온 블록은 다 민 다음을 본다: 나온 블록이
+        카메라에 가장 가까우면 더 멀리 서야 한다."""
+        ((layer, index, sign, _),) = Reach.from_names([name]).grab
+        blocks, key = slots_of(g), (layer, index)
+        if key in blocks:
+            more = max(OUT_MM - g.out_mm(layer, index, sign), 0.0)
+            blocks[key] = moved(blocks[key], g.geom.axis(layer) * (sign * more * 1e-3))
+        T = tcp.to_matrix()
+        return Pose.from_matrix(ta.behind(T, blocks, self.half, facing(g.geom, T[:3, 2]), layer))
 
     def before_grab(self, g: ToolGame, tcp: F) -> F | None:
         """물 블록 앞(끝점 tcp)에 선 채, 탑이 믿는 자리에서 벗어나 보이는 양 [m] (`tower_aim.measure`). 탑이 믿는 자리에 없거나, 안 읽히거나,
@@ -3484,6 +3496,8 @@ def main() -> int:
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 g.forms = getattr(real, "forms", None)
                 g.nearly = not args.far
+                if isinstance(real, TurnedAnswers) and not args.far:
+                    real.stand = partial(tool.stand_for, g)
                 g.tucks = args.tuck
                 aim = ta.Aim(
                     pulling(respond, g, tool),
@@ -3492,6 +3506,7 @@ def main() -> int:
                     lambda tcp: tool.before_grab(g, tcp),
                     lambda d, under, before: tool.before_place(g, d, under, before),
                     lambda d, under, found: tool.choose_place(g, d, under, found),
+                    tool.note,
                 )
                 g.aim, g.aimed = aim.look, aim.settle
                 executor = Executor(

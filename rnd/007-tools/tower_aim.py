@@ -201,8 +201,10 @@ class Aim:
         grab: Callable[[F], F | None],
         front: Callable[[F, tn.Carrier, Found | None], Found | None],
         choose: Callable[[F, tn.Carrier, Found | None], F | None],
+        note: Callable[[str], None] = lambda _: None,
     ) -> None:
         self.answer = answer
+        self.note = note
         self.scene = scene
         """믿는 탑의 장면"""
         self.start = start
@@ -239,8 +241,8 @@ class Aim:
         if stand is not None:
             try:
                 reply = self.answer(PathTo(to=ToPose(pose=stand, near=name)))
-            except Blocked:
-                pass
+            except Blocked as error:
+                self.note(f"{name}: 탑을 재러 설 길이 없다: 재지 않고 문다 ({error})")
             else:
                 assert isinstance(reply, Moved)
                 off = None if reply.tcp is None else self.grab(reply.tcp.to_matrix())

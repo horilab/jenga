@@ -582,6 +582,58 @@ def test_each_shape_comes_with_its_tool_pose() -> None:
     assert turns == pytest.approx([station.near(name)[0]["turn"], 8.0])
 
 
+BACK = 30.0
+
+
+def back(name: str, tcp: Pose) -> Pose:
+    """물기 자세에서 재러 설 곳: 여기서는 BACK만큼 아래다."""
+    assert name.startswith("jenga/잡기/")
+    x, y, z = tcp.xyz_mm
+    return tcp.model_copy(update={"xyz_mm": [x, y, z - BACK]})
+
+
+def cramped(raw: Raw, yaw: float) -> None:
+    """그 방향의 꼴로는 재러 설 곳에 못 선다 (관절 한계)."""
+    solve = raw.ik
+
+    def ik(at: bus.Pose, **kw: Any) -> list[list[float]]:
+        low = at.xyz_mm[2] < 124.0 - BACK / 2
+        return [] if low and tb.apart(yaw_of(at), yaw) < 1.0 else solve(at, **kw)
+
+    raw.ik = ik  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize(
+    ("kind", "stuck", "first"),
+    [
+        ("잡기/05/0/+/옆+", None, 0.0),
+        ("잡기/05/0/+/옆+", 0.0, 8.0),
+        ("잡기/05/0/+/옆+", 8.0, 0.0),
+        ("놓기/14/0/+/+", 0.0, 0.0),
+    ],
+)
+def test_shapes_that_can_stand_back_to_measure_come_first(
+    kind: str, stuck: float | None, first: float
+) -> None:
+    """물기 앞에서 탑을 재려면 출발 자세에서 물러서야 한다. 첫 꼴이 관절 한계에 붙어 있으면 재지 못한 채 물었다 (12-27: 5 ~ 7층). 물러설 수
+    있는 꼴부터 해 보고, 못 물러서는 꼴도 버리지는 않는다. 다른 자세의 차례는 그대로다."""
+    raw, _, robot = rig()
+    data, name = table_data(), f"jenga/{kind}"
+    data["poses"][name] = data["poses"].pop("jenga/잡기/05/0/+/옆+")
+    answers: Any = tb.OnTable()
+    answers.station = tb.Station(data, robot, {})
+    answers.stand = back
+    answers.station.put(TowerPlace(center=(0.200, 0.192), yaw=0.0, layers=13))
+    if stuck is not None:
+        cramped(raw, stuck)
+    turns = []
+    for tcp in answers.forms(name):
+        q = next(list(p.q_deg) for p in robot.poses() if p.name == name)
+        turns.append(robot.turn_of(q))
+        assert list(tcp.xyz_mm) == pytest.approx(robot.fk(q).xyz_mm)
+    assert turns == pytest.approx([first, 8.0 - first])
+
+
 # ---- 축 재기 ----
 
 
