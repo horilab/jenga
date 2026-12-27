@@ -15,7 +15,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import extract as ex  # noqa: E402
+import relive as rl  # noqa: E402
 import senses as sn  # noqa: E402
+import tower_world as tw  # noqa: E402
 
 
 def reads(flex: list[float], block: list[float] | None = None) -> NDArray[np.float64]:
@@ -39,6 +41,7 @@ def bare(
     taps.seen, taps.done, taps.again = dict(seen), set(done), again
     taps.most, taps.dice = most, np.random.default_rng([seed, 11])
     taps.turns, taps.outs, taps.pair, taps.stop = False, 0, False, {}
+    taps.middle = False
     return taps
 
 
@@ -104,6 +107,54 @@ def test_with_a_cap_only_that_many_untried_blocks_are_kept_tapped() -> None:
     assert len(again) == 1 and again[0] not in {*first, *more}
     # 남은 블록이 모자라면 있는 만큼만
     assert len(bare({}, set(), False, most=6).todo(spots[:2])) == 2
+
+
+def test_blocks_are_tapped_in_the_order_the_run_program_taps_them() -> None:
+    """실물 판 프로그램은 아무 블록이나 치지 않는다 (갈래 007 `push_tower.py`의 candidates): 가운데 블록부터, 위에 넷 넘게 얹힌 층의
+    위층부터. 그만큼 쳤어도 밀 만한 것이 하나도 없으면 더 쳐 본다 (`tap_some`). 12-27까지 트윈은 아무 여섯이나 쳐서, 가장자리 블록을
+    실물보다 자주 밀었다."""
+    spots: list[ex.Slot] = [(k, i) for k in range(4, 13) for i in (-1, 0, 1)]
+    taps = bare({}, set(), False, most=6)
+    taps.middle = True
+    order = taps.todo(spots)
+    assert order[:9] == [(9, 0), (8, 0), (7, 0), (6, 0), (5, 0), (4, 0), (10, 0), (11, 0), (12, 0)]
+    assert {i for _, i in order[9:]} == {-1, 1} and len(order) == len(spots)
+    # 여섯을 쳤고 그 가운데 밀 만한 것이 있으면 그친다
+    for slot in order[:6]:
+        assert not taps.full(spots)
+        taps.seen[slot], taps.stop[slot] = (-0.4, 1.0), -0.2
+    assert not taps.full(spots)  # 여섯 다 그만두는 쪽이 낫다
+    taps.seen[(10, 0)], taps.stop[(10, 0)] = (0.3, 1.0), -0.2
+    assert taps.full(spots)
+    # 손댄 블록은 세지 않는다: 밀 때마다 모자란 만큼 더 친다
+    taps.done |= {(10, 0), (9, 0)}
+    assert not taps.full(spots) and taps.todo(spots)[0] == (11, 0)
+    # 아무 여섯이나 치는 판은 고른 것을 다 친다
+    assert not bare({}, set(), False, most=6).full(spots)
+
+
+def test_the_run_program_reaches_one_layer_lower_than_the_practice_games() -> None:
+    """실물 판 프로그램은 4층도 민다 (12-27 리허설의 첫 밀기). 트윈의 연습 판은 5층부터라, 그 차례로 두는 판은 4층도 후보에 넣는다."""
+    t = tw.draw_real(np.random.default_rng(0), rl.WORLDS["shape"][0])
+    assert min(k for k, _ in ex.candidates(t)) == 5
+    assert min(k for k, _ in ex.candidates(t, layers=ex.RUN_LAYERS)) == 4
+    assert ex.reach_of("tap|D:/v7/q.npz|6|push|middle|program") == ex.RUN_LAYERS
+    assert ex.reach_of("tap|D:/v7/q.npz|6|push|program") == ex.LAYERS
+
+
+def test_the_rule_can_take_blocks_in_the_run_programs_order_too() -> None:
+    """배운 것이 규칙보다 나은지는 고르는 것 말고는 같은 판끼리 견준다: 규칙이 두는 판(`rule|middle|program`)도 같은 층에서 같은 차례로,
+    톡 없이 앞에서부터 손댄다 (12-23 실물 판의 규칙 프로그램). 한 번 손댄 블록은 다시 고르지 않는다."""
+    spots: list[ex.Slot] = [(k, i) for k in (12, 9, 4) for i in (-1, 0, 1)]
+    assert ex.run_order(spots)[:3] == [(9, 0), (4, 0), (12, 0)]
+    dice = np.random.default_rng(3)
+    first = ex.untapped("rule|middle|program", spots, set(), dice)
+    assert first == (9, 0) and ex.untapped("rule|middle|program", spots, {(9, 0)}, dice) == (4, 0)
+    assert ex.untapped("rule|middle|program", [(9, 0)], {(9, 0)}, dice) is None
+    # 그 말이 없으면 전처럼 아무 블록이나 고른다 (난수의 차례도 그대로다)
+    old = spots[int(np.random.default_rng(5).integers(len(spots)))]
+    assert ex.untapped("rule", spots, {old}, np.random.default_rng(5)) == old
+    assert ex.reach_of("rule|middle|program") == ex.RUN_LAYERS and ex.reach_of("rule") == ex.LAYERS
 
 
 def test_tool_turns_do_not_fill_up_the_tapped_blocks_until_the_tool_is_given_back() -> None:

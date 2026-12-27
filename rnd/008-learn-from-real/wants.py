@@ -25,7 +25,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -109,8 +109,10 @@ def kinds(tries: Rows, pulls: Rows = (), places: Rows = ()) -> dict[str, int]:
     }
 
 
-def twin_kinds(actions: NDArray[Any], results: list[str]) -> dict[str, int]:
-    """트윈의 견준 판에 그 일이 몇 번 있었는가: 0이면 배우는 환경에 그 일이 없다."""
+def twin_kinds(*datasets: Mapping[str, Any]) -> dict[str, int]:
+    """트윈에 그 일이 몇 번 있었는가 (값 망이 둔 판과 배운 기록을 합쳐): 0이면 배우는 환경에 그 일이 없다."""
+    actions = np.concatenate([d["a"] for d in datasets])
+    results = [str(m.get("result", "")) for d in datasets for m in d["meta"]]
     return {
         "밀기 걸음": int((actions < PUSH_ACTIONS).sum()),
         "당기기 걸음": int((actions >= PUSH_ACTIONS).sum()),
@@ -361,7 +363,7 @@ def compute(
     for m in d["meta"]:
         touched[int(m["layer"])] = touched.get(int(m["layer"]), 0.0) + 1.0 / len(d["meta"])
     real_layers = {int(m["layer"]) for m in real_meta}
-    twin_have = twin_kinds(d["a"], [str(m.get("result", "")) for m in d["meta"]])
+    twin_have = twin_kinds(d, *more)
     by_try, at = [], 0
     for k, m in zip(pushed, real_meta, strict=True):
         n = int(k.sum())

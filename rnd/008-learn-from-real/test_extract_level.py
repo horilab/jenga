@@ -78,3 +78,27 @@ def test_games_can_pull_the_way_the_run_program_does(monkeypatch: pytest.MonkeyP
     one, two = pulling([0.0], [0.0]), pulling([0.0], [0.0])
     assert [pick(at, dice) for at in (one, one, two)] == [ex.DID] * 3  # type: ignore[arg-type]
     assert [w.tries for w in made] == [2, 1]
+    # 배운 것이 규칙보다 나은지는 당기기가 같은 판끼리 견준다: 배운 것 없이 규칙이 밀고 같은 법으로 당긴다
+    plain = ex.chooser("rule|middle|program", dice)
+    assert isinstance(plain, ex.Parts) and plain.learned is None and not plain.mine
+    three = pulling([0.0], [0.0])
+    assert plain(three, dice) == ex.DID and [w.tries for w in made] == [2, 1, 1]  # type: ignore[arg-type]
+    three.phase = ex.PUSHING
+    monkeypatch.setattr(plain, "rule", lambda *_: ex.PUSH4)
+    assert plain(three, dice) == ex.PUSH4  # type: ignore[arg-type]
+
+
+def test_practice_can_follow_the_run_program_and_still_try_other_pushes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """실물 판과 같은 차례·층·당기기로 연습 판을 모으되, 값 망이 고르는 밀기의 얼마는 아무 손짓이나 해 본다 (`eps=<몫>`): 4층처럼 배운 적
+    없는 자리의 끝을 값 망이 배우려면, 제 버릇 밖의 손짓도 기록에 있어야 한다."""
+    monkeypatch.setattr(ex, "_CHOOSERS", {})
+    monkeypatch.setattr(ex, "Learned", lambda path, eps, doubt: (path, eps, doubt))
+    dice = np.random.default_rng(0)
+    path = "D:/fits/v7/q.npz"
+    pick = ex.chooser(f"tap|{path}|6|push|middle|program|eps=0.05", dice)
+    assert isinstance(pick, ex.Parts)
+    assert pick.learned == (path, 0.05, 0.0) and pick.mine == {ex.PUSHING}
+    pick = ex.chooser(f"tap|{path}|6|push|middle|program", dice)
+    assert isinstance(pick, ex.Parts) and pick.learned == (path, 0.0, 0.0)

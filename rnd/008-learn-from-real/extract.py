@@ -977,12 +977,15 @@ class Parts:
         phases: str,
         rule: Rule | None = None,
         pull: Callable[[], "Program"] | None = None,
+        eps: float = 0.0,
     ) -> None:
-        """pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`)."""
-        self.learned, self.rule, self.pull = Learned(path, 0.0, 0.0), rule or Rule(), pull
+        """phases가 비면 배운 것 없이 규칙이 다 고른다. pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`). eps는 값 망의
+        손짓 가운데 아무거나 고르는 몫이다."""
+        self.learned = Learned(path, eps, 0.0) if phases else None
+        self.rule, self.pull = rule or Rule(), pull
         self.at: Attempt | None = None
         names = {"push": PUSHING, "look": LOOKING, "pull": PULLING}
-        self.mine = {names[p] for p in phases.split("+")}
+        self.mine = {names[p] for p in phases.split("+")} if phases else set()
 
     def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
         if at.phase == PULLING and self.pull is not None:
@@ -991,7 +994,9 @@ class Parts:
             self.way(at, rng)
             at.by_program = True
             return DID
-        return (self.learned if at.phase in self.mine else self.rule)(at, rng)
+        if self.learned is not None and at.phase in self.mine:
+            return self.learned(at, rng)
+        return self.rule(at, rng)
 
 
 class Seen:
@@ -1037,15 +1042,18 @@ _CHOOSERS: dict[str, Chooser] = {}
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|level][|program] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
     단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
     level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
-    (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|program`이다)."""
+    (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|program (톡 없이 같은 차례로 규칙이 밀고
+    당기기는 그 프로그램의 법: 배운 것이 규칙보다 나은지 견줄 바탕)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
         if spec in ("rule", "always"):
             _CHOOSERS[spec] = Rule(careful=spec == "rule")
+        elif spec == "rule|middle|program":
+            _CHOOSERS[spec] = Parts("", "", None, Program)
         else:
             kind, path, *rest = spec.split("|")
             if kind == "vla":
@@ -1053,12 +1061,15 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
             elif kind == "parts":
                 _CHOOSERS[spec] = Parts(path, rest[0])
             elif kind == "tap":
-                words = ("again", "turns", "pair", "level", "program")
-                phases = next((r for r in rest if r not in words and not r.isdigit()), "")
+                words = ("again", "turns", "pair", "middle", "level", "program")
+                eps = next((float(r[4:]) for r in rest if r.startswith("eps=")), 0.0)
+                phases = next(
+                    (r for r in rest if r not in words and not r.isdigit() and "=" not in r), ""
+                )
                 rule = Level() if "level" in rest else Rule()
                 pull = Program if "program" in rest else None
                 _CHOOSERS[spec] = (
-                    Parts(path, phases, rule, pull) if phases else Learned(path, 0.0, 0.0)
+                    Parts(path, phases, rule, pull, eps) if phases else Learned(path, eps, 0.0)
                 )
             else:
                 eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
@@ -1074,10 +1085,35 @@ def tapped(reads: Any) -> bool:
     return sn.tapped(reads)
 
 
+RUN_LAYERS = (4, 12)
+"""실물 판 프로그램이 손대는 층 (12-27 리허설 e1의 후보. 3층은 팔이 닿지 않는다)"""
+PRESSED = 4
+"""실물 판 프로그램이 먼저 치는 층: 위에 이만큼 넘게 얹힌 층 (갈래 007 `push_tower.py`의 같은 이름)"""
 PER_TOOL = 2
 """실물 판 프로그램이 도구를 한 번 받아 밀어 내는 블록 수 (갈래 007의 --per-tool의 기본값)"""
 CAME_OUT = ("out", "let-go", "slipped", "dropped")
 """끝까지 밀려 나와 물어 본 시도의 끝들"""
+
+
+def run_order(spots: Collection[Slot]) -> list[Slot]:
+    """실물 판 프로그램이 블록에 손대는 차례 (갈래 007 `push_tower.py`의 candidates): 가운데 블록부터, 위에 `PRESSED`층 넘게 얹힌 층부터, 그
+    안에서는 위층부터. 거기 있는 "넘어갈 걱정"과 "놓을 층"의 차례는 옮기지 않았다."""
+    top = LAYERS[1] + 1
+    return sorted(spots, key=lambda s: (s[1] != 0, max(0, PRESSED - (top - s[0])), -s[0], s[1]))
+
+
+def reach_of(who: str) -> tuple[int, int]:
+    """고르는 쪽의 이름마다 손댈 층 (아래, 위)."""
+    return RUN_LAYERS if "middle" in who.split("|") else LAYERS
+
+
+def untapped(
+    who: str, spots: list[Slot], tried: Collection[Slot], rng: np.random.Generator
+) -> Slot | None:
+    """톡 없이 두는 판이 손댈 블록: 아무거나, middle을 적었으면 실물 판 프로그램의 차례로 아직 안 해 본 것 (다 해 봤으면 None)."""
+    if "middle" not in who.split("|"):
+        return spots[int(rng.integers(len(spots)))]
+    return next((s for s in run_order(spots) if s not in tried), None)
 
 
 class Taps:
@@ -1088,7 +1124,9 @@ class Taps:
     (탑이 달라졌으니 값도 달라졌을 수 있다). 수를 적으면(`tap|<값 망>|6`) 쳐 보고 아직 손대지 않은 블록을 시도마다 그만큼까지 채운다
     (갈래 007의 --tap 6). 그때 again은 쓰지 않는다. turns를 더 적으면 12-27까지의 실물 판 프로그램의 차례다: 도구를 받을 때 한 번만
     채우고, `PER_TOOL`개가 나오거나 쳐 본 것이 떨어질 때까지 그 안에서 값이 높은 차례로 민다. pair를 더 적으면 시도마다 바로 빼지 않고
-    `PER_TOOL`개를 밀어 놓은 뒤에 차례로 뺀다 (도구를 한 번 끼워 둘을 미는 판: 갈래 007의 --per-tool 2)."""
+    `PER_TOOL`개를 밀어 놓은 뒤에 차례로 뺀다 (도구를 한 번 끼워 둘을 미는 판: 갈래 007의 --per-tool 2). middle을 더 적으면 칠 블록을 아무거나
+    뽑지 않고 실물 판 프로그램의 차례로 친다 (`push_tower.py`의 candidates와 tap_some): 가운데 블록부터, 위에 `PRESSED`층 넘게 얹힌 층의
+    위층부터. 그만큼 쳤어도 밀 만한 것이 하나도 없으면 더 친다."""
 
     def __init__(self, spec: str, seed: int = 0) -> None:
         _, path, *rest = spec.split("|")
@@ -1109,6 +1147,8 @@ class Taps:
         """이번 도구 차례에 밀려 나온 블록 수"""
         self.pair = "pair" in rest
         """PER_TOOL개를 밀어 놓은 뒤에 뺀다"""
+        self.middle = "middle" in rest
+        """실물 판 프로그램의 차례로 친다"""
 
     def ended(self, result: str) -> None:
         """고른 블록의 시도가 이렇게 끝났다."""
@@ -1123,8 +1163,16 @@ class Taps:
                 return []
             self.outs = 0
         fresh = [s for s in spots if s not in self.done and s not in self.seen]
+        if self.middle:
+            return run_order(fresh)
         order = self.dice.permutation(len(fresh))[: max(self.most - have, 0)]
         return [fresh[i] for i in sorted(order)]
+
+    def full(self, spots: list[Slot]) -> bool:
+        """실물 판 프로그램의 차례로 칠 때, 이제 그만 쳐도 되나: 쳐 보고 손대지 않은 것이 수를 채웠고 그 가운데 밀 만한 것이 있다."""
+        known = [s for s in spots if s in self.seen and s not in self.done]
+        worth = any(self.seen[s][0] > self.stop.get(s, -np.inf) for s in known)
+        return self.middle and len(known) >= self.most and worth
 
     def worth(self, at: "Attempt") -> tuple[float, float]:
         """(더 밀어 갈 때의 값, 그만둘 때의 값): 망들이 손짓마다 매긴 값의 평균에서, 두 밀기 손짓 가운데 큰 것과 LEAVE."""
@@ -1169,11 +1217,16 @@ class Taps:
 # ---- 판 하나 ----
 
 
-def candidates(t: tw.Tower, within: float = 0.003, out: Collection[Slot] = ()) -> list[Slot]:
+def candidates(
+    t: tw.Tower,
+    within: float = 0.003,
+    out: Collection[Slot] = (),
+    layers: tuple[int, int] = LAYERS,
+) -> list[Slot]:
     """밀어 볼 수 있는 자리: 제자리에 있고(within 안), 빼도 그 층에 가운데 블록이나 양옆 블록이 남는 것. 밀어 놓은 블록(out)은 이미
     빠진 것으로 본다."""
     spots: list[Slot] = []
-    for layer in range(LAYERS[0], LAYERS[1] + 1):
+    for layer in range(layers[0], layers[1] + 1):
         have = {i for i in (-1, 0, 1) if (layer, i) in t.poses and (layer, i) not in out}
         for i in have:
             rest = have - {i}
@@ -1208,6 +1261,7 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
     axis = (float(foot[0] + off[0]), float(foot[1] + off[1]))
     attempts: list[dict[str, Any]] = []
     taps = Taps(who, seed) if who.startswith("tap|") else None
+    reach, tried = reach_of(who), set[Slot]()
     waiting: list[tuple[int, Attempt, Chooser, float]] = []
     """밀어 놓고 아직 안 뺀 시도들 (번째, 시도, 고르는 쪽, 든 시간): pair일 때만"""
 
@@ -1244,15 +1298,19 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
     n, standing = 0, True
     while standing and n < tries:
         out = [at.slot for _, at, _, _ in waiting]
-        spots = candidates(t, out=out)
+        spots = candidates(t, out=out, layers=reach)
         if not spots:
             break
         if taps is None:
-            slot = spots[int(rng.integers(len(spots)))]
+            slot = untapped(who, spots, tried, rng)
+            if slot is None:
+                break
             sign = float(rng.choice((-1.0, 1.0)))
         else:
             for spot in taps.todo(spots):
-                if spot not in candidates(t, out=out):
+                if taps.full(candidates(t, TAPPED_IN_M, out, reach)):
+                    break
+                if spot not in candidates(t, out=out, layers=reach):
                     continue  # 앞의 톡에 밀려 제자리를 벗어났다
                 tic = time.perf_counter()
                 probe = taps.tap(t, spot, rng, world, traces, axis)
@@ -1265,13 +1323,14 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
                 if probe.result in ("fell", "broken"):
                     standing = False
                     break
-            pick = taps.best(candidates(t, TAPPED_IN_M, out), out) if standing else None
+            pick = taps.best(candidates(t, TAPPED_IN_M, out, reach), out) if standing else None
             if pick is None:
                 if not (standing and waiting):
                     break
                 standing = pull_out()  # 더 밀 만한 것이 없다: 밀어 놓은 것부터 뺀다
                 continue
             slot, sign = pick
+        tried.add(slot)
         at = Attempt(t, slot, sign, rng, world, traces, axis)
         standing = go_on(n, at, chooser(who, dice), hold=taps is not None and taps.pair)
         n += 1

@@ -64,3 +64,8 @@ def test_rule_is_compared_in_the_same_kind_of_game(folder: Path) -> None:
     assert (
         "처음 보는 탑 48개: v7은 선 채 둘 넘게 뺀 판 22, 떨어져 끝난 판 19 / 규칙은 7, 21" in text
     )
+    # 실물 판 프로그램의 당기기로 둔 판은, 그 당기기로 규칙이 둔 판이 생긴 뒤에 그것과 견준다
+    judged(folder, "tap6-v7-run", goal_games=32, fell_games=16, turns=1)
+    assert asks.with_rule("v7") == ("tap6-v7-push-sr", "rule-sr")
+    judged(folder, "rule-run", goal_games=12, fell_games=15, turns=1)
+    assert asks.with_rule("v7") == ("tap6-v7-run", "rule-run")

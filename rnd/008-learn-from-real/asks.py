@@ -91,6 +91,8 @@ def with_rule(name: str) -> tuple[str, str] | None:
     for folder in judged(name):
         mine = summary(folder) or {}
         rule = "rule-sr" if "-sr" in folder else "rule-t" if "turns" in mine else "rule"
+        if folder.endswith("-run"):  # 손대는 차례와 당기기가 실물 판 프로그램과 같은 판
+            rule = "rule-run"
         same = (summary(rule) or {}).get("games") == mine["games"]
         if same and not folder.startswith("blind-"):
             return folder, rule

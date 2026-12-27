@@ -78,6 +78,8 @@ def pulled_ends(folders: list[str]) -> dict[str, dict[str, Any]]:
     ends: dict[str, dict[str, Any]] = {}
     for file in sorted(f for folder in folders for f in Path(folder).glob("ends-*.jsonl")):
         for line in file.read_text(encoding="utf-8").splitlines():
+            if not line.endswith("}"):  # 쓰는 중인 줄
+                continue
             got = json.loads(line)
             ends[got["key"]] = {"result": got["result"], "over_mm": got["over_mm"]}
     return ends
@@ -86,12 +88,13 @@ def pulled_ends(folders: list[str]) -> dict[str, dict[str, Any]]:
 def handed_over(
     rows: F, meta: dict[str, Any], cols: tuple[str, ...], ends: dict[str, dict[str, Any]], key: str
 ) -> tuple[F, dict[str, Any]] | None:
-    """물기부터는 실물 판 프로그램이 하는 시도로: 물기를 마지막 손짓으로 자르고 끝을 바꾼다. 물기를 고르지 않은 시도와, 손이 들어갈 자리가
-    없던 물기는 끝이 그대로다. 아직 다시 당겨 보지 않은 것은 None이다 (배우지 않는다)."""
+    """물기부터는 실물 판 프로그램이 하는 시도로: 물기를 마지막 손짓으로 자르고 끝을 바꾼다. 물기를 고르지 않은 시도, 손이 들어갈 자리가
+    없던 물기, 이미 그 프로그램이 당긴 시도(적어 둔 것의 `program`)는 끝이 그대로다. 아직 다시 당겨 보지 않은 것은 None이다
+    (배우지 않는다)."""
     grip = np.flatnonzero(rows[1:, cols.index("action")] == GRIP)
     if not len(grip):
         return rows, meta
-    if meta["result"] != "no-room":
+    if meta["result"] != "no-room" and not meta.get("program"):
         if key not in ends:
             return None
         meta = {**meta, **ends[key]}
@@ -270,19 +273,17 @@ def dataset(
     ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서.
     blind는 트윈의 읽기 가운데 휨이 안 읽히는 것으로 뽑는 몫이다 (실물 시도는 읽힌 그대로다)."""
     rows, meta, cols = read_parts(folders)
-    # 실물 판 프로그램의 당기기(`extract.Program`)로 둔 시도는 손짓의 뜻이 손짓 표와 달라 배우는 데 쓰지 않는다
-    keep = [
-        i
-        for i in range(len(rows))
-        if len(rows[i]) > 1 and meta[i]["result"] != "broken" and not meta[i].get("program")
-    ]
-    if pulled:
-        known, keys = pulled_ends(pulled), keys_of(folders)
-        cut = {i: handed_over(rows[i], meta[i], cols, known, keys[i]) for i in keep}
-        for i, got_i in cut.items():
-            if got_i is not None:
-                rows[i], meta[i] = got_i
-        keep = [i for i in keep if cut[i] is not None]
+    keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
+    known = pulled_ends(pulled) if pulled else {}
+    keys = keys_of(folders) if pulled else [""] * len(rows)
+    for i in list(keep):
+        # 실물 판 프로그램의 당기기(`extract.Program`)로 둔 시도는 당긴 손짓의 뜻이 손짓 표와 달라 늘 물기에서 자른다
+        if pulled or meta[i].get("program"):
+            cut = handed_over(rows[i], meta[i], cols, known, keys[i])
+            if cut is None:
+                keep.remove(i)
+            else:
+                rows[i], meta[i] = cut
     if eyes == "real":
         meta = [{**m, "read_eyes": "real"} if m.get("straight") else m for m in meta]
     work: list[tuple[Any, ...]] = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]

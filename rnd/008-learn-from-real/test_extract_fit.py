@@ -152,13 +152,22 @@ def test_teaching_flushes_numbers_too_small_to_matter(tmp_path: Path) -> None:
         torch.set_flush_denormal(False)
 
 
-def test_tries_pulled_by_the_run_program_are_not_taught(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+COLS = ("phase", "action", "mask")
+PUSH, GRIP, LEAVE, PULL = 0, 2, 3, 4
+
+
+def tried(*actions: int) -> Any:
+    """손짓들만 적힌 시도의 줄 (첫 줄은 손대기 전)."""
+    return np.array([[0.0, float(a), 511.0] for a in (0, *actions)])
+
+
+def test_tries_pulled_by_the_run_program_are_taught_up_to_the_grip(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """실물 판 프로그램이 당긴 시도는 손짓의 뜻(간 폭, 낮춘 양)이 손짓 표와 달라 배우는 데 쓰지 않는다."""
-    kinds = [{"result": "out"}, {"result": "out", "program": True}, {"result": "broken"}]
-    rows = [np.zeros((3, 4)) for _ in kinds]
-    monkeypatch.setattr(ef, "read_parts", lambda _: (rows, kinds, ("a",)))
+    """실물 판 프로그램이 당긴 시도는 당긴 손짓의 뜻(간 폭, 낮춘 양)이 손짓 표와 달라 물기에서 자른다. 끝은 이미 그 프로그램의 것이다."""
+    kinds = [{"result": "out"}, {"result": "let-go", "program": True}, {"result": "broken"}]
+    rows = [tried(PUSH, GRIP, PULL), tried(PUSH, PUSH, GRIP, -1, -1), tried(PUSH)]
+    monkeypatch.setattr(ef, "read_parts", lambda _: (rows, kinds, COLS))
     asked: list[Any] = []
 
     class Pool:
@@ -173,16 +182,8 @@ def test_tries_pulled_by_the_run_program_are_not_taught(
 
     monkeypatch.setattr(ef, "ProcessPoolExecutor", Pool)
     got = ef.dataset(["x"], 1, 1, sn.Reward())
-    assert [m["result"] for m in got["meta"]] == ["out"] and len(asked) == 1
-
-
-COLS = ("phase", "action", "mask")
-PUSH, GRIP, LEAVE, PULL = 0, 2, 3, 4
-
-
-def tried(*actions: int) -> Any:
-    """손짓들만 적힌 시도의 줄 (첫 줄은 손대기 전)."""
-    return np.array([[0.0, float(a), 511.0] for a in (0, *actions)])
+    assert [m["result"] for m in got["meta"]] == ["out", "let-go"]
+    assert [work[0][1:, 1].tolist() for work in asked] == [[PUSH, GRIP, PULL], [PUSH, PUSH, GRIP]]
 
 
 def test_a_try_ends_where_the_run_program_takes_over() -> None:
@@ -202,6 +203,10 @@ def test_a_try_ends_where_the_run_program_takes_over() -> None:
     left = {"result": "left", "over_mm": 1.0, "layer": 7}
     rows, now = cut(tried(PUSH, LEAVE), left, "a/b/part-1.npz#2")
     assert len(rows) == 3 and now == left
+    # 그 프로그램이 당긴 시도는 다시 당겨 볼 것이 없다
+    own = {"result": "fell", "over_mm": 3.0, "layer": 7, "program": True}
+    rows, now = cut(tried(PUSH, GRIP, -1), own, "a/b/part-1.npz#4")
+    assert len(rows) == 3 and now == own
     none = {"result": "no-room", "over_mm": 1.0, "layer": 7}
     rows, now = cut(tried(PUSH, GRIP), none, "a/b/part-1.npz#3")
     assert len(rows) == 3 and now == none

@@ -9,7 +9,7 @@
 #   TAG=t70 GATHER=0 bash loop.sh 2 --tau 0.7     # 같은 바퀴의 다른 설정: 이름은 v2-t70, 다른 PC는 그대로 둔다
 #   EYES=real GATHER=0 bash loop.sh 5 ...         # 바로 문 시도의 당기기를 실물 판 프로그램의 눈으로 읽어 배우고(senses.Senses),
 #                                                 # 그 차례와 눈으로 도는 탑 48개에서도 견준다 (extract-eval/<이름>-sr,
-#                                                 # 실물 판과 같은 조합은 extract-eval/tap6-<이름>-program)
+#                                                 # 실물 판과 같은 조합은 extract-eval/tap6-<이름>-run)
 #   DROP='extract-q4' bash loop.sh 6 ...          # 이 정규식에 걸리는 기록 폴더는 빼고 가르친다
 #   FETCH=0 bash loop.sh 6 ...                    # 다른 PC에서 가져오지 않는다: 이 PC에 있는 기록 그대로 가르친다
 #   BASE=v5-noq4b bash loop.sh 6 ...              # 지금 쓰는 값 망 말고 이 값 망과도 같은 탑끼리 짝지어 견준다
@@ -86,28 +86,28 @@ else
 fi
 
 E=$B/extract-eval
-# 4b. 실물 판 프로그램과 같은 조합으로 같은 탑 첫 48개에서: 톡 여섯으로 고르고, 밀기만 이 값 망이 하고, 바로 물고, 당기기는 실물 판
-#     프로그램의 법이다 (extract.Program: 뜬 만큼 낮추고, 위층이 따라오면 도로 넣고 다시 당긴다). 12-27까지는 당기기가 3 mm씩 곧게 당기는
-#     환경의 규칙이었고 그 견줌의 이름은 tap6-<이름>-push-sr이다: 이 줄과 견주지 않는다. 다음 실물 판에 이 값 망을 쓸지는 이 줄로 정하므로
-#     먼저 돌린다
+# 4b. 실물 판 프로그램과 같은 조합으로 같은 탑 첫 48개에서: 가운데 블록부터 톡 여섯으로 고르고, 밀기만 이 값 망이 하고, 바로 물고, 당기기는
+#     실물 판 프로그램의 법이다 (extract.Program: 뜬 만큼 낮추고, 위층이 따라오면 도로 넣고 다시 당긴다). 12-27까지의 견줌
+#     tap6-<이름>-push-sr은 아무 블록이나 톡 치고 3 mm씩 곧게 당겼다: 이 줄과 견주지 않는다. 다음 실물 판에 이 값 망을 쓸지는 이 줄로
+#     정하므로 먼저 돌린다
 if [ "${EYES:-}" = real ]; then
-  T=tap6-$NAME-program
+  T=tap6-$NAME-run
   $PY -X utf8 $W/extract.py run --seeds 48 --first 900000 --jobs ${JOBS:-10} --chunk 24 --tries 5 --straight --eyes real \
-    --who "tap|$BW/extract-fit/$NAME/q.npz|6|push|program" --out $BW/extract-eval/$T >$E/$T.log 2>&1
+    --who "tap|$BW/extract-fit/$NAME/q.npz|6|push|middle|program" --out $BW/extract-eval/$T >$E/$T.log 2>&1
   $PY -X utf8 $W/extract.py show $BW/extract-eval/$T >$E/$T.show.txt 2>&1
   cp $E/$T.show.txt $E/$T/show.txt
   if [ ! -f $E/$T/mlflow_run.txt ]; then # 이어 돌릴 때 같은 줄을 MLflow에 두 번 올리지 않는다
-    $RP -X utf8 $W/track.py baseline $T $BW/extract-eval/$T --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push|program" \
+    $RP -X utf8 $W/track.py baseline $T $BW/extract-eval/$T --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push|middle|program" \
       --param straight=1 --param eyes=real 2>&1 | grep -v 'View \|^$'
   fi
   line() { echo "$(grep '둘을 빼낼 때까지' $1 | tail -1) | $(grep -o '탑이 선 채 둘 넘게 빼낸 판 [0-9/]*' $1 | tail -1) | $(grep -o '블록이 떨어져 끝난 판.*' $1 | tail -1)"; }
   say "실물 판과 같은 조합: $(line $E/$T.show.txt)"
   NOW=$(cat $B/chosen-fit.txt 2>/dev/null)
-  if [ -n "$NOW" ] && [ -f $E/tap6-$NOW-program.show.txt ]; then say "지금 쓰는 $NOW의 같은 줄: $(line $E/tap6-$NOW-program.show.txt)"; fi
+  if [ -n "$NOW" ] && [ -f $E/tap6-$NOW-run.show.txt ]; then say "지금 쓰는 $NOW의 같은 줄: $(line $E/tap6-$NOW-run.show.txt)"; fi
   # 같은 탑끼리 짝지어: 한쪽만 해낸 탑의 수와, 두 값 망이 같은데도 우연히 그만큼 갈릴 확률 (pairs.py)
   for o in $(echo $NOW ${BASE:-} | tr ' ' '\n' | awk '!seen[$0]++'); do
-    if [ "$o" != "$NAME" ] && [ -d $E/tap6-$o-program ]; then
-      $RP -X utf8 $W/pairs.py $BW/extract-eval/$T $BW/extract-eval/tap6-$o-program 2>&1 | while IFS= read -r l; do say "$l"; done
+    if [ "$o" != "$NAME" ] && [ -d $E/tap6-$o-run ]; then
+      $RP -X utf8 $W/pairs.py $BW/extract-eval/$T $BW/extract-eval/tap6-$o-run 2>&1 | while IFS= read -r l; do say "$l"; done
     fi
   done
   # 탑 48개에서 새 값 망이 뚜렷이 진 것으로 나오면(0.05 밑) 버리기 전에 다른 탑 72개(씨앗 900048 ~)를 더 둬서 합친 120개로 본다
@@ -115,20 +115,20 @@ if [ "${EYES:-}" = real ]; then
   # 합친 조각은 build/008/joined/에 둔다: extract-*가 아닌 자리라 표와 요구 목록의 셈에 같은 판이 두 번 들어가지 않는다
   if [ "${MORE:-0}" = 1 ]; then
     $PY -X utf8 $W/extract.py run --seeds 72 --first 900048 --jobs ${JOBS:-10} --chunk 24 --tries 5 --straight --eyes real \
-      --who "tap|$BW/extract-fit/$NAME/q.npz|6|push|program" --out $BW/extract-eval/$T-b >$E/$T-b.log 2>&1
+      --who "tap|$BW/extract-fit/$NAME/q.npz|6|push|middle|program" --out $BW/extract-eval/$T-b >$E/$T-b.log 2>&1
     $PY -X utf8 $W/extract.py show $BW/extract-eval/$T-b >$E/$T-b.show.txt 2>&1
     cp $E/$T-b.show.txt $E/$T-b/show.txt
     if [ ! -f $E/$T-b/mlflow_run.txt ]; then
-      $RP -X utf8 $W/track.py baseline $T-b $BW/extract-eval/$T-b --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push|program" \
+      $RP -X utf8 $W/track.py baseline $T-b $BW/extract-eval/$T-b --param fit=$NAME --param who="tap|$BW/extract-fit/$NAME/q.npz|6|push|middle|program" \
         --param straight=1 --param eyes=real 2>&1 | grep -v 'View \|^$'
     fi
     say "실물 판과 같은 조합, 다른 탑 72개: $(line $E/$T-b.show.txt)"
     join() { mkdir -p $B/joined/$1-120 && cp $E/$1/part-*.npz $E/$1-b/part-*.npz $B/joined/$1-120/; }
     join $T
     for o in $(echo $NOW ${BASE:-} | tr ' ' '\n' | awk '!seen[$0]++'); do
-      if [ "$o" != "$NAME" ] && [ -d $E/tap6-$o-program ] && [ -d $E/tap6-$o-program-b ]; then
-        join tap6-$o-program
-        $RP -X utf8 $W/pairs.py $BW/joined/$T-120 $BW/joined/tap6-$o-program-120 2>&1 | while IFS= read -r l; do say "$l"; done
+      if [ "$o" != "$NAME" ] && [ -d $E/tap6-$o-run ] && [ -d $E/tap6-$o-run-b ]; then
+        join tap6-$o-run
+        $RP -X utf8 $W/pairs.py $BW/joined/$T-120 $BW/joined/tap6-$o-run-120 2>&1 | while IFS= read -r l; do say "$l"; done
       fi
     done
   fi

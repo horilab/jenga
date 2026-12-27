@@ -189,6 +189,7 @@ def test_every_try_that_chose_to_bite_is_pulled_again(tmp_path: Path, record: pw
         ("left", [ex.PUSH1, ex.LEAVE], [ex.PUSHING] * 3),
         ("left", [ex.PUSH1, ex.GRIP, ex.LEAVE], [ex.PUSHING, ex.PUSHING, ex.LOOKING, ex.LOOKING]),
         ("no-room", [ex.PUSH1, ex.GRIP], [ex.PUSHING, ex.PUSHING, ex.PULLING]),
+        ("out", [ex.PUSH1, ex.GRIP, ex.DID], [ex.PUSHING, ex.PUSHING, ex.PULLING, ex.PULLING]),
     ]
     rows, meta, first = [], [], [0]
     for i, (result, acts, phases) in enumerate(kinds):
@@ -199,6 +200,7 @@ def test_every_try_that_chose_to_bite_is_pulled_again(tmp_path: Path, record: pw
         meta.append(
             {"seed": SEED, "attempt": i, "world": WORLD, "layer": 9, "place": 0, "result": result}
             | {"u": record.u.tolist(), "hidden": record.hidden, "grip": {}}
+            | ({"program": True} if ex.DID in acts else {})  # 이미 그 법으로 당긴 것
         )
     pose = np.zeros((first[-1], len(ex.ORDER), 7), np.float32)
     pose[:, :, 3] = 1.0
@@ -212,7 +214,7 @@ def test_every_try_that_chose_to_bite_is_pulled_again(tmp_path: Path, record: pw
     )
     found = pw.bites([str(folder)])
     keys = ef.keys_of([str(folder)])
-    assert len(keys) == 4 and [r.key for r in found] == [keys[0], keys[2]]
+    assert len(keys) == 5 and [r.key for r in found] == [keys[0], keys[2]]
     assert [len(r.rows) for r in found] == [2, 2]
     out = tmp_path / "again"
     out.mkdir()
@@ -222,4 +224,10 @@ def test_every_try_that_chose_to_bite_is_pulled_again(tmp_path: Path, record: pw
     assert [r.key for r in pw.left(found, out)] == [keys[2]]
     assert [r.key for r in pw.left(found, out, 2, 0)] == []  # 나눈 몫은 누가 얼마나 했든 그대로다
     assert [r.key for r in pw.left(found, out, 2, 1)] == [keys[2]]
+    assert (
+        pw.go_again(found[0], str(out)) is None
+    )  # 그 사이에 다른 프로세스가 적은 것은 당기지 않는다
+    with (out / "ends-pc.jsonl").open("a", encoding="utf-8") as file:
+        file.write(json.dumps({"key": keys[2]})[:-3])  # 쓰는 중인 줄
+    assert [r.key for r in pw.left(found, out)] == [keys[2]]
     assert ef.pulled_ends([str(out)]) == {keys[0]: {"result": "out", "over_mm": 0.1}}

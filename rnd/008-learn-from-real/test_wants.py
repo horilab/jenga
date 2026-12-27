@@ -103,6 +103,16 @@ def test_steps_the_net_was_taught_on_are_steps_the_twin_makes() -> None:
     assert wants.outside(real, x, group, rng)["share"] < 0.3
 
 
+def test_what_the_twin_can_do_is_counted_over_everything_the_net_was_taught_on() -> None:
+    """실물 판 프로그램이 당긴 판은 물기에서 잘려 당기기 걸음이 없다 (`extract_fit.dataset`): 배운 기록에 당기기가 있으면 트윈에 없는 일이
+    아니다."""
+    games = {"a": np.array([0, 1, 2]), "meta": [{"result": "out"}]}
+    learned = {"a": np.array([0, 2, 5, 6]), "meta": [{"result": "fell"}, {}]}
+    assert wants.twin_kinds(games)["당기기 걸음"] == 0
+    both = wants.twin_kinds(games, learned)
+    assert (both["밀기 걸음"], both["당기기 걸음"], both["탑 위에 놓기"]) == (5, 2, 0)
+
+
 def test_missing_kinds_come_first_and_unrecorded_steps_are_work_on_the_code() -> None:
     have = wants.kinds([attempt(20, "cut"), attempt(11, "left")])
     out = {"share": 0.25, "unlike": [(16, 0.4), (17, 0.05), (11, 0.05)]}

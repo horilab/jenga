@@ -139,6 +139,9 @@ ENDS=$($RP -X utf8 -c "import sys, numpy as np; z = np.load(sys.argv[1]); print(
 # 휨이 끝까지 안 읽히는 트윈 시도를 섞는 몫도 지금 쓰는 값 망과 같게 한다 (12-27 실물 판의 둘째 도구 차례는 표식을 못 읽었다)
 BLIND=$($RP -X utf8 -c "import json, sys; v = json.load(open(sys.argv[1], encoding='utf-8')).get('blind_share', 0.0); print(f'--blind {v}' if v else '')" \
   $BW/extract-fit/$(cat $B/chosen-fit.txt)/fit.json)
+# 물기부터는 실물 판 프로그램이 당긴 끝으로 배웠으면(--pulled, 다시 당긴 끝을 적은 폴더) 새 값 망도 그렇게 배운다
+PULLED=$($RP -X utf8 -c "import json, sys; v = json.load(open(sys.argv[1], encoding='utf-8'))['args'].get('pulled') or []; print(' '.join(['--pulled', *v]) if v else '')" \
+  $BW/extract-fit/$(cat $B/chosen-fit.txt)/fit.json)
 echo "$(date +%H:%M:%S) 4. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B/chosen-fit.txt)${ENDS:+, 위층은 끝면이 보이는 층만으로 읽는다}, 기록은 $B/loop-v$N.log)"
 # 되풀이 25: 같은 기록에서 60과 견줘 나쁘지 않고(탑 120개: 29 / 36 / −0.373 대 32 / 40 / −0.426, 29 / 43 / −0.470) 가르치기가
 # 짧다 (시도 14,570개로 25는 10분, 60은 31 ~ 40분이었다. 아래처럼 묶어 둔 기록 6,601개로는 4분 33초. log 12-25 "값 망 고르기")
@@ -149,7 +152,7 @@ echo "$(date +%H:%M:%S) 4. 다시 배우기: v$N (지금 쓰는 값 망 $(cat $B
 #   BASE: 같은 트윈 기록에 실물 판만 뺀 값 망. 새 값 망을 지금 쓰는 값 망과 이것 둘 다와 짝지어 견준다. 끝면 층만 읽는 눈이면
 #     같은 기록을 그 눈으로 가르친 v5-noq4b-ends다 (log 12-26 새벽)
 DROP=${DROP-extract-q4} FETCH=${FETCH:-0} BASE=${BASE-v5-noq4b${ENDS:+-ends}} EYES=real GATHER=0 JOBS=${JOBS:-10} UNTIL=${QUICK:+4b} \
-  bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 $ENDS $BLIND >$B/loop-v$N.log 2>&1
+  bash $W/loop.sh $N --real $BW/real_tries.json --procs 5 --threads 1 --rounds 25 $ENDS $BLIND $PULLED >$B/loop-v$N.log 2>&1
 grep -v "$F" $B/loop-v$N.log | grep "\[v$N\]" | sed 's/[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}/<addr>/g'
 echo "$(date +%H:%M:%S) 값 망 쪽 끝: 표는 $B/loop.md"
 

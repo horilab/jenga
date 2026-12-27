@@ -131,6 +131,8 @@ def bites(folders: list[str]) -> list[Record]:
             grip = np.flatnonzero(rows[a + 1 : b, action] == ex.GRIP)
             if m.get("tap") or not len(grip) or m["result"] in ("no-room", "broken"):
                 continue
+            if m.get("program"):  # 이미 그 법으로 당긴 판이다
+                continue
             held = a + int(grip[0])  # 물기를 고르기 앞의 줄
             part = rows[a : held + 1]
             eyes = sn.Senses(
@@ -163,6 +165,7 @@ def left(found: list[Record], out: Path, every: int = 1, at: int = 0) -> list[Re
         json.loads(line)["key"]
         for file in out.glob("ends-*.jsonl")
         for line in file.read_text(encoding="utf-8").splitlines()
+        if line.endswith("}")  # 다른 프로세스가 쓰는 중인 줄은 아직 없는 것으로 본다
     }
     return [r for r in found[at::every] if r.key not in done]
 
@@ -409,8 +412,11 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
     return row | {"s": round(time.perf_counter() - began, 1)}
 
 
-def go_again(r: Record) -> dict[str, Any]:
-    """기록 하나의 물기를 되살려 실물 판 프로그램의 법(`extract.Program`)으로 끝까지 당긴 끝."""
+def go_again(r: Record, out: str = "") -> dict[str, Any] | None:
+    """기록 하나의 물기를 되살려 실물 판 프로그램의 법(`extract.Program`)으로 끝까지 당긴 끝. 그 사이에 다른 프로세스가 out에 적었으면
+    None이다 (여럿이 앞뒤에서 나눠 돌 수 있다)."""
+    if out and not left([r], Path(out)):
+        return None
     at = restored(r, ex._TRACES[0] if ex._TRACES else ex.Traces.load())
     at._turn()
     ex.carry(at.t, at.w)
@@ -445,6 +451,8 @@ def again(o: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     every = bites(o.games)
     todo = left(every, out, o.every, o.at)
+    if o.back:
+        todo.reverse()
     print(f"물기를 고른 시도 {len(every)}개, 이번에 다시 당길 것 {len(todo)}개", flush=True)
     began, n = time.time(), 0
     ends: Counter[str] = Counter()
@@ -452,7 +460,10 @@ def again(o: argparse.Namespace) -> None:
         ProcessPoolExecutor(o.jobs, initializer=ex._init, initargs=(False, "real")) as pool,
         (out / f"ends-{o.tag}.jsonl").open("a", encoding="utf-8", newline="\n") as file,
     ):
-        for got in pool.map(go_again, todo):
+        for got in pool.map(go_again, todo, [str(out)] * len(todo)):
+            if got is None:
+                n += 1
+                continue
             file.write(json.dumps(got, ensure_ascii=False) + "\n")
             file.flush()
             n += 1
@@ -533,6 +544,7 @@ def main() -> None:
     g.add_argument("--jobs", type=int, default=6)
     g.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼마다 하나씩")
     g.add_argument("--at", type=int, default=0, help="나눈 것 가운데 몇째인가 (0부터)")
+    g.add_argument("--back", action="store_true", help="뒤에서부터 (앞에서 도는 것과 만난다)")
     s = sub.add_parser("show")
     s.add_argument("folders", nargs="+")
     o = a.parse_args()
