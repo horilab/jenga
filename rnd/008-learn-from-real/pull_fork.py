@@ -74,35 +74,39 @@ def to_end(hand: pl.Hand, base: str, dice: np.random.Generator) -> float | None:
 def explored(
     hand: pl.Hand, base: str, each: int, dice: np.random.Generator
 ) -> dict[str, Any] | None:
-    """문 블록 하나를 바탕대로 당기며, 뽑힌 자리에서 놓기와 다른 손짓 each개를 갈라 본다. 지나온 자리의 칸은 모두 적는다: 배운 망이 어디서 처음
-    벗어날지는 갈라 보지 않은 자리까지 봐야 안다. 물리가 깨졌으면 None."""
-    first = copied(hand)
-    score = to_end(first, base, dice)
-    if score is None:
-        return None
-    over = first.at.value("over") - first.at.over_at_grip
-    easy = first.result == "out" and over < ex.CLEAN_MM and first.pull.tries == 0
-    n = min(first.stops, pl.MOST_STEPS)
-    many = min(EASY_SPOTS if easy else SPOTS, n)
-    spots = set(dice.permutation(n)[:many].tolist())
-    path, forks = [], []
+    """문 블록 하나를 바탕대로 끝까지 당기고, 지나온 자리에서 고르게 뽑은 몇 곳에서 놓기와 다른 손짓 each개를 갈라 본다. 지나온 자리의 칸은 모두
+    적는다: 배운 망이 어디서 처음 벗어날지는 갈라 보지 않은 자리까지 봐야 안다. 물리가 깨졌으면 None."""
+    path: list[dict[str, Any]] = []
+    held: list[tuple[int, pl.Hand]] = []
     while not hand.at.done and hand.stops < pl.MOST_STEPS:
-        act, mask = basic(base, hand, dice), hand.mask()
+        act, mask, k = basic(base, hand, dice), hand.mask(), len(path)
         path.append(
             {"x": hand.look(), "mask": sum(1 << i for i, ok in enumerate(mask) if ok), "rule": act}
         )
-        if hand.stops in spots:
-            rest = [a for a in np.flatnonzero(mask) if a not in (act, LET_GO)]
-            others = [int(a) for a in dice.permutation(rest)[:each]]
-            for other in [*others, *([] if act == LET_GO else [LET_GO])]:
-                two = copied(hand)
-                two.do(other)
-                got = to_end(two, base, dice)
-                if got is not None:
-                    fork = {"at": len(path) - 1, "act": other, "gain": got - score}
-                    forks.append(fork | {"end": two.result, "weight": n / many})
+        # 몇 번 설지 모르는 채로 고르게 뽑는다: k째 자리는 SPOTS/(k + 1)의 확률로 앞서 들고 있던 하나와 바꾼다
+        spot = k if k < SPOTS else int(dice.integers(k + 1))
+        if spot < SPOTS:
+            held[spot : spot + 1] = [(k, copied(hand))]
         hand.do(act)
-    return {"result": first.result, "score": score, "path": path, "forks": forks}
+    score = to_end(hand, base, dice)
+    if score is None:
+        return None
+    over = hand.at.value("over") - hand.at.over_at_grip
+    if hand.result == "out" and over < ex.CLEAN_MM and hand.pull.tries == 0:
+        held = [held[i] for i in dice.permutation(len(held))[:EASY_SPOTS]]
+    forks = []
+    for k, spot_hand in held:
+        act, mask = path[k]["rule"], spot_hand.mask()
+        rest = [a for a in np.flatnonzero(mask) if a not in (act, LET_GO)]
+        others = [int(a) for a in dice.permutation(rest)[:each]]
+        for other in [*others, *([] if act == LET_GO else [LET_GO])]:
+            two = copied(spot_hand)
+            two.do(other)
+            got = to_end(two, base, dice)
+            if got is not None:
+                fork = {"at": k, "act": other, "gain": got - score, "end": two.result}
+                forks.append(fork | {"weight": len(path) / len(held)})
+    return {"result": hand.result, "score": score, "path": path, "forks": forks}
 
 
 def bitten(r: pw.Record, seed: int) -> pl.Hand | None:
