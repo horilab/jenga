@@ -253,6 +253,9 @@
 5. 실물 R1 ([0009](decisions/0009-real-data-plan.md)): 판 1(보고 닿기)은 위 "지금 단계"의 준비와 리허설 뒤, 판 2(스스로 흩고 쌓기)·판 3(밀기·빼기)은 horibot 1.0 뒤. 그 뒤 시뮬레이션 맞추기, 정책, 관문, 계단 1 ~ 3.
 
 그 밖의 일:
+- 기록 지키기 (2026-12-27, [horibot 0056](https://github.com/horilab/horibot/blob/main/docs/decisions/0056-nas-backup.md)): NAS의 둘째 사본은 USB 외장하드에 Hyper Backup으로 두기로 했고, 외장하드는 아직 사지 않았다. NAS 쪽 할 일(알림, Postgres 덤프, 스냅샷)은 [horibot status](https://github.com/horilab/horibot/blob/main/docs/status.md)에 있고, 이 레포에서 할 것은 둘이다.
+  - 판이 끝나면 판 폴더가 스스로 NAS에 올라가게 한다 (만들 것, 실물 없이, 다음 실물 판 전). 2026-12-12 ~ 12-27의 실물 판 폴더 22개(10,215 파일, 10.6 GiB)가 개발 PC의 하드디스크에만 있어 12-27에 올리고 목록에 적었다. 올리기가 손으로 돌리는 명령(`horilab_archive upload`)이라 빠졌다. 만들기 전까지는 실물 판을 한 날 세션을 닫기 전에 올린다.
+  - 카메라 장을 줄이는 젠가용 규칙을 정한다 (실물 없이. NAS에 1.2 TiB가 남아 급하지 않다). NAS의 horibot 카메라 기록 324 GB 가운데 315 GB가 2026-12-04 밤 ~ 12-12 판의 줄이지 않은 장이다. horibot의 줄이기(`tools/storage.py thin`)는 horibot 실행 기록의 버티기 안에 찍힌 장만 남겨서, 이 폴더들에 돌리면 판의 장이 지워진다 (겹치는 실행 기록이 없는 폴더는 장 전부). 그래서 쓰지 않는다. 무엇을 남길지는 학습과 시뮬레이션 맞추기가 쓰는 장을 보고 정한다.
 - 설계 코드를 옮긴다 (horibot의 팔 모델 입구 뒤).
 - 백엔드와 젠가 화면: [0005](decisions/0005-game-screen.md)의 7의 차례대로. 1~4는 horibot을 기다리지 않는다. "이번 판의 모델 판"과 저절로 되돌린 일을 보이는 카드를 더한다 (0008의 영향).- 새 꾸러미(MLflow, PyTorch, 분할 모델 꾸러미 등)는 넣기 전에 판과 올린 때를 확인하고 허락받는다. horibot의 순서는 horibot의 [status.md](https://github.com/horilab/horibot/blob/main/docs/status.md)에 있다.
 
