@@ -37,6 +37,9 @@ STUCK_S, STUCK_DEG = 1.2, 1.0  # 가야 할 자리와 STUCK_DEG 넘게 떨어진
 GAINS = (600, 300)  # 위치 제어의 P, D (12-23 실물에서 고름)
 SLOW = (2, 15)  # 가속·속도 프로파일: 약 3.4 rpm (한 바퀴 18초쯤)
 QUARTER = (4, 66)  # 90도를 2초쯤에 (통과 기준 3의 빠르기)
+NEAR_TICKS = (
+    3  # 서보가 내는 길의 끝은 목표와 눈금 하나쯤 다를 수 있다 (12-27 실물: 목표 9249, 길의 끝 9250)
+)
 BIN = 10  # 전류를 모아 볼 각도 칸 [도]
 
 # XL330-M288 표 (Protocol 2.0): 주소, 바이트
@@ -161,7 +164,8 @@ class Turntable:
                 raise Stopped(
                     f"{name}: {self.deg(pos):.0f}도에서 {abs(current)} mA로 밀어도 안 움직임"
                 )
-            still = still + 1 if want == goal and b.read(MOVING) == 0 else 0
+            there = abs(want - goal) <= NEAR_TICKS
+            still = still + 1 if there and b.read(MOVING) == 0 else 0
             if still >= 10:
                 return self.deg(pos) - self.deg(goal)
             if t > 60:
@@ -241,15 +245,17 @@ def show(bus: Bus) -> None:
 
 
 class Fake:
-    """흉내 서보: 사다리꼴로 가고, 각도마다 마찰 전류가 다르다. jam(도)에서 막힌다."""
+    """흉내 서보: 사다리꼴로 가고, 각도마다 마찰 전류가 다르다. jam(도)에서 막힌다. off는 길의 끝이 목표와 다른 눈금이다."""
 
-    def __init__(self, rub: tuple[int, int] = (0, 0), jam: float | None = None) -> None:
+    def __init__(
+        self, rub: tuple[int, int] = (0, 0), jam: float | None = None, off: int = 0
+    ) -> None:
         self.regs: dict[Reg, int] = {}
         self.t = 0.0
         self.pos = self.want = 1234.0
         self.speed = 0.0
         self.home = self.pos
-        self.rub, self.jam = rub, jam
+        self.rub, self.jam, self.off = rub, jam, off
         self.torque_log: list[int] = []
 
     def write(self, reg: Reg, value: int) -> None:
@@ -265,7 +271,7 @@ class Fake:
         if reg == TRAJECTORY:
             return round(self.want)
         if reg == MOVING:
-            return int(abs(self.regs.get(GOAL, 0) - self.pos) > 1)
+            return int(abs(self.regs.get(GOAL, 0) + self.off - self.pos) > 1)
         if reg == CURRENT:
             blocked = abs(self.want - self.pos) > 5
             if blocked:
@@ -278,7 +284,7 @@ class Fake:
         self.t += dt
         if not self.regs.get(TORQUE):
             return
-        goal = self.regs[GOAL]
+        goal = self.regs[GOAL] + self.off
         top = self.regs.get(VELOCITY, 15) * 0.229 / 60 * TICKS
         step = max(-top * dt, min(top * dt, goal - self.want))
         self.speed = step
@@ -305,10 +311,14 @@ def selftest() -> None:
     assert end.startswith("끝까지"), end
     one = [r for r in rubbing.rows if r[0] == "한 바퀴"]
     assert rubs(current_by_angle(one)) == [120, 130, 140], current_by_angle(one)
+    _, end = turn(Fake(off=1))
+    assert end.startswith("끝까지"), f"길의 끝이 목표와 한 눈금 다른 서보: {end}"
     _, end = turn(jammed := Fake(jam=200.0))
     assert end.startswith("멈춤: 한 바퀴: 200도"), end
     assert jammed.torque_log[-1] == 0
-    print("selftest 통과: 걸림 없음, 120~150도 쓸림 찾기, 200도에서 막히면 토크 끔")
+    print(
+        "selftest 통과: 걸림 없음, 120~150도 쓸림 찾기, 한 눈금 어긋난 끝, 200도에서 막히면 토크 끔"
+    )
 
 
 def main() -> None:
