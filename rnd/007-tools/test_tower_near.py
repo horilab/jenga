@@ -147,6 +147,17 @@ def test_near_look_reads_how_far_the_arm_is_off(key: tuple[int, int], up: int) -
         assert near.ahead_mm == pytest.approx(-2.0, abs=0.8)
 
 
+@pytest.mark.parametrize("up", [1, -1], ids=["카메라 왼쪽", "카메라 오른쪽"])
+@pytest.mark.parametrize("side", [-21.0, -17.0, -14.0, 14.0, 17.0, 21.0])
+def test_tower_far_to_the_side_is_read_where_it_is(side: float, up: int) -> None:
+    """믿는 모서리의 둘레만 찾아서, 탑이 카메라에서 먼 쪽으로 더 벗어나 있으면 그 끝의 값(13.6 mm)을 맞는 값처럼 냈고 22 mm면 못 읽었다. 12-27
+    실물 판에서 짝수 층의 옆 어긋남이 12.1 ~ 12.6 mm로, 그 끝에 닿기 직전이었다."""
+    near, _, _ = stood((8, 0), 1, up, 0.0, (side, 1.0, 3.0), (0.0, 0.0))
+    assert near.side_mm == pytest.approx(-side, abs=1.2)
+    assert near.ahead_mm == pytest.approx(-3.0, abs=1.2)
+    assert near.ends >= tn.MIN_LAYERS and near.seams >= tn.MIN_SEAMS
+
+
 @pytest.mark.parametrize("key", [(9, 0), (8, 0)])
 @pytest.mark.parametrize("high", [-9.0, 7.5, 10.0, -13.0])
 def test_height_is_read_by_the_grooves_when_the_arm_is_half_a_layer_off(
@@ -444,8 +455,31 @@ def test_height_told_by_the_grooves_is_followed_without_asking(tmp_path: Path) -
     assert b.real()[1] == pytest.approx(0.0, abs=1.2)
 
 
+@pytest.mark.parametrize(
+    ("off", "seat"),
+    [
+        ((13.2, 0.0, 0.0), (0.0, 0.0)),
+        ((12.8, 0.6, 1.7), (0.0, 0.0)),
+        ((-11.5, 0.0, 0.0), (0.0, 5.0)),
+        ((17.0, 0.0, 0.0), (0.0, 0.0)),
+        ((0.0, 0.0, 12.8), (0.0, 0.0)),
+    ],
+    ids=["run4의 8층", "run4의 6층", "비스듬히 물린 도구까지", "더 큰 것", "앞뒤"],
+)
+def test_large_offset_seen_twice_is_followed_without_asking(
+    tmp_path: Path, off: tuple[float, float, float], seat: tuple[float, float]
+) -> None:
+    """12 mm를 넘으면 잘못 잰 것으로 보고 물었고, 답이 없으면 그 블록을 접었다. 실물에서 그렇게 물은 여섯 번이 다 맞게 잰 것이었다 (12-23 넷,
+    12-27 둘). 옮겨 서서 한 번 더 재어 그대로면 스스로 민다."""
+    b = Bench(tmp_path, off, seat)
+    assert b.centre() is not None and not b.arm.desk.asked
+    assert len(b.attempt.near) >= 2 and b.closest < -5.0
+    side, high, ahead = b.real()
+    assert abs(side) < 1.6 and abs(high) < 1.6 and ahead == pytest.approx(-pt.STAND_MM, abs=1.6)
+
+
 def test_offset_too_large_to_be_true_is_not_pushed(tmp_path: Path) -> None:
-    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0))
+    b = Bench(tmp_path, (-17.0, 0.0), (0.0, 5.0))
     assert b.centre() is None
     assert b.robot.lines == 1 and "너무 크다" in b.attempt.why
 
@@ -490,17 +524,17 @@ def test_shifted_stroke_that_the_arm_cannot_make_asks_for_another_stand(tmp_path
     ("script", "asked", "side"),
     [
         (["take", "go"], 2, 0.0),
-        (["nudge 16.5", "go"], 2, 0.0),
+        (["nudge 22", "go"], 2, 0.0),
         # 옮길 때마다 지금 자리에서 더 옮긴다. 옮긴 뒤에 답이 없으면 민다
-        (["nudge 10 0 0", "nudge 6.5"], 3, 0.0),
-        (["go"], 1, -16.5),
+        (["nudge 15 0 0", "nudge 7"], 3, 0.0),
+        (["go"], 1, -22.0),
     ],
 )
 def test_side_decides_where_to_push_when_the_offset_looks_too_large(
     tmp_path: Path, script: list[str], asked: int, side: float
 ) -> None:
     """잰 어긋남이 커서 못 미는 블록을 접지 않고 묻는다: 잰 만큼, 사진에서 본 만큼, 아니면 그대로."""
-    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0))
+    b = Bench(tmp_path, (-17.0, 0.0), (0.0, 5.0))
     b.arm.desk.script.extend(script)
     assert b.centre() is not None
     assert len(b.arm.desk.asked) == asked
@@ -558,7 +592,7 @@ def test_first_place_to_push_is_shown_before_the_tool_touches(
 
 def test_place_the_side_chose_is_kept_when_the_arm_has_to_stand_again(tmp_path: Path) -> None:
     """곁이 정한 자리로 못 밀면 다른 자세로 다시 선다: 거기서 또 재거나 묻지 않는다."""
-    b = Bench(tmp_path, (-11.5, 0.0), (0.0, 5.0), blocked=1)
+    b = Bench(tmp_path, (-17.0, 0.0), (0.0, 5.0), blocked=1)
     b.arm.desk.script.append("take")
     with pytest.raises(pt.Restand) as stood_again:
         b.centre()

@@ -58,9 +58,9 @@ SPARE_MM = 3.0
 LIMIT_MM = 12.0
 """탑이 옆이나 앞뒤로 이보다 크게 벗어나 보이면 믿는 자리가 틀렸다 (팔만으로는 12-13 실물에서 가장 큰 것이 9 mm)"""
 SURE_MM = 14.0
-"""여기까지는 크게 벗어나 보여도 그 양은 맞다. 더 크면 재는 폭(`tower_near`: 옆 20, 앞뒤 15 mm)의 끝이라 얼마나 벗어났는지 모른다"""
-SURE_LEFT_MM = 20.0
-"""옆은 왼쪽(+)으로 여기까지 맞다 (가짜 탑에서 +22 mm까지 맞게 읽고, 오른쪽은 -13 mm에서 더 늘지 않는다)"""
+"""여기까지는 크게 벗어나 보여도 그 양은 맞다. 더 크면 재는 폭(`tower_near`: 앞뒤 15 mm)의 끝이라 얼마나 벗어났는지 모른다"""
+SURE_SIDE_MM = 20.0
+"""옆은 양쪽으로 여기까지 맞다 (`tower_near.look`이 찾는 폭을 읽은 자리로 옮겨 가며 읽는다)"""
 UP_LIMIT_MM = 6.0
 """위아래로 이보다 크게 벗어나 보이면 이웃 층의 줄을 읽었을 수 있다 (층 사이 줄은 18.17 mm마다 같은 모양이다). 끝면의 홈으로 층까지 맞게
 읽은 높이(`Near.sure_up`)는 `LIMIT_MM`까지 믿는다"""
@@ -273,7 +273,7 @@ def offset_of(near: tn.Near, d: F) -> F | None:
         return None
     off = (np.cross(UP, d) * (side or 0.0) + UP * (up or 0.0) + d * (ahead or 0.0)) * 1e-3
     most = max(abs(side or 0.0), abs(ahead or 0.0))
-    sure = -SURE_MM <= (side or 0.0) <= SURE_LEFT_MM and abs(ahead or 0.0) <= SURE_MM
+    sure = abs(side or 0.0) <= SURE_SIDE_MM and abs(ahead or 0.0) <= SURE_MM
     if most > LIMIT_MM or abs(up or 0.0) > up_limit(near):
         s, u, a = ("모름" if v is None else f"{v:+.1f} mm" for v in (side, up, ahead))
         far = f"탑이 믿는 자리에서 옆으로 {s}, 위아래로 {u}, 앞뒤로 {a} 벗어나 보인다"

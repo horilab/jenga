@@ -256,9 +256,12 @@ NEAR_OK_MM = (1.5, 1.2, 1.5)
 """선 자리에서 잰 어긋남(옆, 위, 앞뒤)이 이 안이면 옮기지 않는다 (재는 틀림 0.4 ~ 1 mm보다 크게)"""
 NEAR_LEFT_MM = (3.5, 2.5, 4.0)
 """NEAR_TRIES번 옮긴 뒤 이만큼 안에 남았으면 민다: 끝면의 여유(옆 8.5, 위아래 5 mm)의 절반 안"""
-NEAR_LIMIT_MM = (12.0, 6.0, 12.0)
-"""이보다 크게 어긋나 보이면 잘못 잰 것으로 보고 밀지 않는다 (12-13 실물에서 가장 큰 것: 옆 9, 위아래 3 mm). 앞뒤는 STAND_FAR_MM
-앞에서 처음 재므로 탑이 이만큼 가까워도 닿지 않는다"""
+NEAR_LIMIT_MM = (20.0, 12.0, 14.0)
+"""여기까지는 잰 만큼 옮겨 서서 다시 재어, 그대로면 민다. 더 크면 곁에 묻고 답이 없으면 접는다 (`tower_near`가 맞게 읽는 폭의 안쪽이다). 전에는
+옆과 앞뒤 12 mm가 넘으면 잘못 잰 것으로 보고 물었는데, 실물에서 그렇게 물은 여섯 번이 다 맞게 잰 것이었다 (12-23 넷, 12-27 둘). 앞뒤는
+STAND_FAR_MM 앞에서 처음 재므로 탑이 이만큼 가까워도 닿지 않는다"""
+NEAR_UP_MM = 6.0
+"""끝면의 홈으로 층을 가리지 못한 높이(`Near.sure_up`이 거짓)는 여기까지만 믿는다: 이웃 층의 줄을 읽었을 수 있다"""
 NEAR_SAME_MM = 3.0
 """그보다 커도, 같은 자세로 앞서 민 블록에서 배운 양과 이 안으로 같으면 믿는다: 팔이 늘 그만큼 벗어나 서는 것이다 (12-23 실물: 벽 쪽에서 밀 때마다
 위로 3.7 ~ 7.5 mm)"""
@@ -1748,7 +1751,7 @@ class ToolArm:
             fine, last = bool((left <= NEAR_OK_MM).all()), k == NEAR_TRIES
             known = self.learned(d)
             side_ok, up_ok, ahead_ok = NEAR_LIMIT_MM
-            far = np.abs(want) > (side_ok, side_ok if near.sure_up else up_ok, ahead_ok)
+            far = np.abs(want) > (side_ok, up_ok if near.sure_up else NEAR_UP_MM, ahead_ok)
             if known is not None:
                 far &= np.abs(want - axes @ known * 1e3) > NEAR_SAME_MM
             if far.any():

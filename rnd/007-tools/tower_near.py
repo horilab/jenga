@@ -53,6 +53,14 @@ ON_FACE_MM = 3.0
 """면에서 이만큼 안이면 면 위의 점이다"""
 FACE_OFF_MM = 15.0
 """면이 믿는 자리에서 앞뒤로 이만큼 안이면 그 면이다 (12-05 실물 팔은 7 mm까지 벗어나 섰다)"""
+CENTRED_MM = 5.0
+"""찾는 폭의 한가운데에서 이보다 벗어나 읽히면, 읽은 자리를 한가운데로 두고 같은 장을 다시 읽는다. 탑이 찾는 폭 밖에 있으면 그 끝의 값이 맞는
+값처럼 나온다: 카메라에서 먼 쪽으로 13.6 mm (12-27, 실물 장 35벌과 가짜 탑)"""
+SAME_MM = 1.0
+"""옮겨 다시 읽은 값이 이만큼 안에서 같으면 처음 읽은 것이 맞았다: 그것을 그대로 쓴다"""
+ASIDE_MM = (12.0, -12.0)
+"""한가운데에서 옆을 못 읽으면 한가운데를 옆으로 이만큼 옮겨 본다"""
+CENTRE_TIMES = 3
 CLEAR_MM = 104.0
 """믿는 모서리가 카메라에서 이보다 가까우면 그 층은 재지 않는다: 탑이 믿는 자리보다 LIMIT만큼 가까이 있어도 읽히는 거리"""
 FACE_SHARE = 0.35
@@ -165,20 +173,75 @@ def look(
     seat: tuple[float, float] | None = None,
     under: Carrier | None = None,
 ) -> Near:
+    """선 자리의 장에서 탑과 도구가 벗어난 양을 읽는다 (`_look`의 값들). 탑이 믿는 자리에서 많이 벗어나 읽히거나 안 읽히면, 찾는 폭을 그리로
+    옮겨 같은 장을 다시 읽는다."""
+    left = np.cross(UP, d)
+
+    def about(side: float, ahead: float) -> Near:
+        """탑이 옆으로 side, 앞으로 ahead [mm] 벗어나 있다고 보고 그 둘레를 읽은 것. 값은 믿는 자리에서 잰 것이다."""
+        by = (left * side + d * ahead) * 1e-3
+        there = None if under is None else replace(under, blocks=_moved(under.blocks, by))
+        near = _level(
+            depth_m, image, K, T_cam, _moved(blocks, by), half_m, d, layer, tip, seat, there
+        )
+        return replace(
+            near,
+            side_mm=None if near.side_mm is None else near.side_mm + side,
+            ahead_mm=None if near.ahead_mm is None else near.ahead_mm + ahead,
+        )
+
+    near, at = about(0.0, 0.0), (0.0, 0.0)
+    if near.side_mm is None:
+        aside = {mm: about(mm, 0.0) for mm in ASIDE_MM}
+        mm = max(aside, key=lambda k: (aside[k].side_mm is not None, aside[k].ends, aside[k].seams))
+        if aside[mm].side_mm is not None and aside[mm].ends >= MIN_LAYERS:
+            near, at = aside[mm], (mm, 0.0)
+    for _ in range(CENTRE_TIMES):
+        if near.side_mm is None:
+            break
+        to = (near.side_mm, at[1] if near.ahead_mm is None else near.ahead_mm)
+        if max(abs(to[0] - at[0]), abs(to[1] - at[1])) <= CENTRED_MM:
+            break
+        again = about(*to)
+        if again.side_mm is None or (again.grade, again.layers) < (near.grade, MIN_LAYERS):
+            break
+        ahead = to[1] if again.ahead_mm is None else again.ahead_mm
+        if max(abs(again.side_mm - to[0]), abs(ahead - to[1])) <= SAME_MM:
+            break
+        near, at = again, to
+    return near
+
+
+def _moved(blocks: Mapping[Slot, F], by_m: F) -> Mapping[Slot, F]:
+    if not by_m.any():
+        return blocks
+    out = {k: T.copy() for k, T in blocks.items()}
+    for T in out.values():
+        T[:3, 3] += by_m
+    return out
+
+
+def _level(
+    depth_m: NDArray[np.float32],
+    image: NDArray[np.uint8],
+    K: F,
+    T_cam: F,
+    blocks: Mapping[Slot, F],
+    half_m: F,
+    d: F,
+    layer: int,
+    tip: F | None,
+    seat: tuple[float, float] | None,
+    under: Carrier | None,
+) -> Near:
     """`_look`에서 높이가 많이 벗어난 것이 확실하면, 옆과 앞뒤를 제 높이의 층에서 다시 잰다."""
     near = _look(depth_m, image, K, T_cam, blocks, half_m, d, layer, tip, seat, under)
     if near.up_mm is None or not near.sure_up or abs(near.up_mm) <= LIFT_MM:
         return near
     up = near.up_mm
-
-    def lifted(old: Mapping[Slot, F]) -> dict[Slot, F]:
-        out = {k: T.copy() for k, T in old.items()}
-        for T in out.values():
-            T[2, 3] += up * 1e-3
-        return out
-
-    under = None if under is None else replace(under, blocks=lifted(under.blocks))
-    again = _look(depth_m, image, K, T_cam, lifted(blocks), half_m, d, layer, tip, seat, under)
+    by = UP * up * 1e-3
+    under = None if under is None else replace(under, blocks=_moved(under.blocks, by))
+    again = _look(depth_m, image, K, T_cam, _moved(blocks, by), half_m, d, layer, tip, seat, under)
     if again.up_mm is None:
         return replace(again, up_mm=up, seams=near.seams, sure_up=True)
     return replace(again, up_mm=up + again.up_mm)
