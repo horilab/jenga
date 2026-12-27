@@ -45,6 +45,11 @@ TAP_MM = 2
 """톡 쳐 보기: 닿은 뒤 이만큼(걸음, mm) 더 밀어 보고 물러난다"""
 
 
+def try_key(file: Path, i: int) -> str:
+    """기록에 있는 시도 하나의 열쇠: 조각 파일과 그 안의 번째. PC마다 폴더의 앞이 달라 뒤의 두 폴더만 쓴다."""
+    return f"{file.parent.parent.name}/{file.parent.name}/{file.name}#{i}"
+
+
 def tapped(reads: Any) -> bool:
     """톡이 끝났나 (트윈의 `extract.py`와 실물 판 프로그램의 `real_judge.tap_judge`가 같이 쓴다): 닿은 뒤 `TAP_MM`걸음을 더
     갔거나(닿았는지는 정책이 보는 것과 같이 휨 읽기로 가른다, `TOUCH_MM`), 휨 없이도 블록이 `TAP_MM` mm 넘게 간 것이 보였다

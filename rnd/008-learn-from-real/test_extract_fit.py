@@ -5,12 +5,14 @@
 """
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -148,3 +150,82 @@ def test_teaching_flushes_numbers_too_small_to_matter(tmp_path: Path) -> None:
         assert tiny() == 0.0
     finally:
         torch.set_flush_denormal(False)
+
+
+def test_tries_pulled_by_the_run_program_are_not_taught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실물 판 프로그램이 당긴 시도는 손짓의 뜻(간 폭, 낮춘 양)이 손짓 표와 달라 배우는 데 쓰지 않는다."""
+    kinds = [{"result": "out"}, {"result": "out", "program": True}, {"result": "broken"}]
+    rows = [np.zeros((3, 4)) for _ in kinds]
+    monkeypatch.setattr(ef, "read_parts", lambda _: (rows, kinds, ("a",)))
+    asked: list[Any] = []
+
+    class Pool:
+        def __init__(self, *_: Any) -> None: ...
+        def __enter__(self) -> "Pool":
+            return self
+
+        def __exit__(self, *_: Any) -> None: ...
+        def map(self, _: Any, work: list[Any], chunksize: int) -> list[dict[str, Any]]:
+            asked.extend(work)
+            return [{"a": np.zeros(2)} for _ in work]
+
+    monkeypatch.setattr(ef, "ProcessPoolExecutor", Pool)
+    got = ef.dataset(["x"], 1, 1, sn.Reward())
+    assert [m["result"] for m in got["meta"]] == ["out"] and len(asked) == 1
+
+
+COLS = ("phase", "action", "mask")
+PUSH, GRIP, LEAVE, PULL = 0, 2, 3, 4
+
+
+def tried(*actions: int) -> Any:
+    """손짓들만 적힌 시도의 줄 (첫 줄은 손대기 전)."""
+    return np.array([[0.0, float(a), 511.0] for a in (0, *actions)])
+
+
+def test_a_try_ends_where_the_run_program_takes_over() -> None:
+    """물기부터는 실물 판 프로그램이 한다: 물기를 마지막 손짓으로 자르고, 끝은 그 프로그램이 같은 탑에서 당긴 것으로 바꾼다."""
+    ends = {"a/b/part-1.npz#0": {"result": "out", "over_mm": 0.4}}
+    meta = {"result": "let-go", "over_mm": 6.0, "layer": 7}
+
+    def cut(rows: Any, m: dict[str, Any], key: str) -> Any:
+        return ef.handed_over(rows, m, COLS, ends, key)
+
+    rows, now = cut(tried(PUSH, PUSH, GRIP, PULL, PULL), meta, "a/b/part-1.npz#0")
+    assert rows[1:, 1].tolist() == [PUSH, PUSH, GRIP]
+    assert now == {"result": "out", "over_mm": 0.4, "layer": 7} and meta["result"] == "let-go"
+    # 옆에서 보고 그만둔 것도 물기를 골랐으니 그 프로그램이 당긴 끝을 쓴다. 아직 다시 당겨 보지 않은 것은 배우지 않는다
+    assert cut(tried(PUSH, GRIP, LEAVE), meta, "a/b/part-1.npz#1") is None
+    # 물기를 고르지 않은 시도와, 손이 들어갈 자리가 없던 물기는 끝이 그대로다
+    left = {"result": "left", "over_mm": 1.0, "layer": 7}
+    rows, now = cut(tried(PUSH, LEAVE), left, "a/b/part-1.npz#2")
+    assert len(rows) == 3 and now == left
+    none = {"result": "no-room", "over_mm": 1.0, "layer": 7}
+    rows, now = cut(tried(PUSH, GRIP), none, "a/b/part-1.npz#3")
+    assert len(rows) == 3 and now == none
+
+
+def test_real_tries_end_at_the_grip_when_the_run_program_pulls(tmp_path: Path) -> None:
+    """실물 시도의 당기기는 바로 그 프로그램이 한 것이라, 끝은 그대로 두고 물기에서 자른다."""
+    n = 5
+    row = {
+        "layer": 7,
+        "index": 0,
+        "who": "real-q",
+        "game": "g",
+        "result": "out",
+        "over_mm": 1.5,
+        "reads": np.zeros((n, len(sn.READ))).tolist(),
+        "masks": [511] * n,
+        "actions": [PUSH, PUSH, GRIP, PULL, PULL],
+    }
+    file = tmp_path / "tries.json"
+    file.write_text(json.dumps({"tries": [row]}), encoding="utf-8")
+    reward = sn.Reward()
+    (whole,), _ = ef.real_items(str(file), 1, reward)
+    (cut,), _ = ef.real_items(str(file), 1, reward, handed=True)
+    assert len(whole["a"]) == 5 and cut["a"].tolist() == [PUSH, PUSH, GRIP]
+    assert cut["done"].tolist() == [False, False, True] and cut["known"].all()
+    assert cut["r"][-1] == whole["r"][-1]

@@ -6,9 +6,10 @@
 
     python pull_ways.py run <판 폴더> [...] --out <폴더> [--most 200] [--jobs 7] [--ways rule,level,...]
     python pull_ways.py show <폴더>
+    python pull_ways.py again <배운 기록의 폴더> [...] --out <폴더>   # 물기마다 실물 판 프로그램의 법으로 다시 당긴 끝을 적는다
 
-법은 `WAYS`에 있다. 지금 손짓(`extract.ACTIONS`)에 없는 것(옆으로 흔들기, 고쳐 물기, 한 번에 빼기, 무르게 쥐기)은 여기서만 해 본다:
-나은 것이 나오면 손짓에 넣고 값 망이 배우게 한다.
+법은 `WAYS`에 있다. `program`은 갈래 007의 실물 판 프로그램이 당기는 법이다. 지금 손짓(`extract.ACTIONS`)에 없는 것(제자리에서 낮추기, 도로
+넣기, 옆으로 흔들기, 고쳐 물기, 한 번에 빼기, 무르게 쥐기)은 여기서만 해 본다: 나은 것이 나오면 손짓에 넣고 값 망이 배우게 한다. 이름 대신 값 망 파일의 길(`.../v8/q.npz`)을 적으면 그 값 망이 당긴다: 배운 당기기를 재는 잣대다.
 """
 
 import argparse
@@ -32,14 +33,10 @@ import tower_world as tw
 from numpy.typing import NDArray
 from tower_world import F, Slot
 
-LIFT_MM = 0.25
-"""`level`: 물 때 나온 끝이 이만큼 넘게 들리거나 눌렸으면 손을 그 반대로 옮긴다 (읽기 잡음 0.1 mm쯤의 두 배 넘게)"""
 SWING_SPEED = 0.02
 FAST_SPEED = 0.04
 REGRIP_MM = 9.0
 """`regrip`: 이만큼 당길 때마다 손을 벌렸다 다시 쥔다"""
-SOFT = 1 / 6
-"""`soft`: 문 뒤 손이 위아래로 버티는 단단함을 이만큼으로 줄인다"""
 
 
 @dataclass
@@ -62,6 +59,8 @@ class Record:
     result: str
     """그 판에서 이 시도의 끝"""
     ends: bool
+    key: str = ""
+    """기록에서의 자리 (`senses.try_key`)"""
 
 
 def matrix(v: F) -> F:
@@ -113,6 +112,59 @@ def records(folders: list[str]) -> list[Record]:
                     )
                 )
     return out
+
+
+def bites(folders: list[str]) -> list[Record]:
+    """폴더들의 기록에서 물기를 고른 시도 모두 (옆에서 보고 그만둔 것도 든다. 손이 들어갈 자리가 없던 것은 뺀다): 다시 당겨 볼 것들이다.
+    읽기를 적지 않은 옛 기록은 참값에서 새로 읽는다."""
+    out: list[Record] = []
+    action = ex.COLS.index("action")
+    for file in sorted(p for f in folders for p in Path(f).rglob("part-*.npz")):
+        if ".tmp" in file.name:
+            continue
+        with np.load(file) as z:
+            cols = list(json.loads(str(z["cols"])))
+            rows, poses, first = z["rows"].astype(np.float64), z["poses"], z["first"]
+            meta = json.loads(str(z["meta"]))
+        rows = rows[:, [cols.index(c) for c in ex.COLS]]
+        for i, (m, a, b) in enumerate(zip(meta, first[:-1], first[1:], strict=True)):
+            grip = np.flatnonzero(rows[a + 1 : b, action] == ex.GRIP)
+            if m.get("tap") or not len(grip) or m["result"] in ("no-room", "broken"):
+                continue
+            held = a + int(grip[0])  # 물기를 고르기 앞의 줄
+            part = rows[a : held + 1]
+            eyes = sn.Senses(
+                np.random.default_rng([int(m["seed"]), int(m["attempt"]), 24]), eyes="real"
+            )
+            out.append(
+                Record(
+                    seed=int(m["seed"]),
+                    attempt=int(m["attempt"]),
+                    world=m["world"],
+                    slot=(int(m["layer"]), int(m["place"])),
+                    u=np.asarray(m["u"], dtype=np.float64),
+                    hidden=dict(m["hidden"]),
+                    before=poses_of(poses[a]),
+                    held=poses_of(poses[held]),
+                    rows=part,
+                    reads=eyes.read(part, ex.COLS),
+                    result=m["result"],
+                    ends=bool(m.get("ends")),
+                    key=sn.try_key(file, i),
+                )
+            )
+    return out
+
+
+def left(found: list[Record], out: Path, every: int = 1, at: int = 0) -> list[Record]:
+    """아직 다시 당겨 보지 않은 것 (out의 `ends-*.jsonl`에 없는 것). 여럿이 나누면 먼저 나누고 한 것을 뺀다: 거꾸로 하면 누가 얼마나
+    했느냐에 따라 몫이 달라져 같은 것을 둘이 당긴다."""
+    done = {
+        json.loads(line)["key"]
+        for file in out.glob("ends-*.jsonl")
+        for line in file.read_text(encoding="utf-8").splitlines()
+    }
+    return [r for r in found[at::every] if r.key not in done]
 
 
 def restored(r: Record, traces: ex.Traces) -> ex.Attempt:
@@ -213,16 +265,7 @@ def always(at: ex.Attempt, dice: np.random.Generator) -> None:
 
 def level(at: ex.Attempt, dice: np.random.Generator) -> None:
     """물 때 나온 끝이 들렸으면 손을 낮추며, 눌렸으면 높이며 당긴다: 끝이 물기 전 높이로 돌아올 때까지."""
-    if stopped(at):
-        return
-    r = sn.READ.index
-    a = np.asarray(at.reads)
-    push, pull = a[a[:, r("phase")] == ex.PUSHING], a[a[:, r("phase")] == ex.PULLING]
-    before = push[-3:, r("end_up")]
-    before = before[~np.isnan(before)]
-    lift = float(pull[-1, r("end_up")]) - (float(np.median(before)) if len(before) else 0.0)
-    want = ex.PULL_DOWN if lift > LIFT_MM else ex.PULL_UP if lift < -LIFT_MM else ex.PULL
-    at.step(want if at.mask()[want] else ex.PULL)
+    at.step(ex.Level()(at, dice))
 
 
 def pull_by(at: ex.Attempt, mm: float, swing_mm: float = 0.0, speed: float = ex.PULL_SPEED) -> None:
@@ -273,24 +316,49 @@ def fast(at: ex.Attempt, dice: np.random.Generator) -> None:
     at.after(ex.PULL_FAR)
 
 
-def soft(at: ex.Attempt, dice: np.random.Generator) -> None:
-    """문 뒤 손이 위아래로 무르게 버틴다 (서보 이득을 낮춘 것에 견준다). 그 밖은 규칙과 같다."""
-    j = at.w.model.joint("move/x").id
-    full = 800.0 * at.hidden["palm"]
-    at.w.model.jnt_stiffness[j] = full * SOFT
-    at.step(ex.Rule()(at, dice))
+def softly(way: Way, share: float) -> Way:
+    """문 뒤 손이 위아래로 버티는 단단함을 share로 줄이고 way로 당긴다 (서보 이득을 낮춘 것에 견준다)."""
+
+    def soft(at: ex.Attempt, dice: np.random.Generator) -> None:
+        j = at.w.model.joint("move/x").id
+        at.w.model.jnt_stiffness[j] = 800.0 * at.hidden["palm"] * share
+        way(at, dice)
+
+    return soft
 
 
-WAYS: dict[str, Way] = {
-    "rule": rule,
-    "always": always,
-    "level": level,
-    "swing1": swing(1.0),
-    "swing2": swing(2.0),
-    "regrip": regrip,
-    "fast": fast,
-    "soft": soft,
+WAYS: dict[str, Callable[[], Way]] = {
+    "rule": lambda: rule,
+    "always": lambda: always,
+    "level": lambda: level,
+    "program": lambda: ex.Program(),
+    "swing1": lambda: swing(1.0),
+    "swing2": lambda: swing(2.0),
+    "regrip": lambda: regrip,
+    "fast": lambda: fast,
+    "soft2": lambda: softly(rule, 1 / 2),
+    "soft3": lambda: softly(rule, 1 / 3),
+    "soft": lambda: softly(rule, 1 / 6),
+    "level-soft3": lambda: softly(level, 1 / 3),
+    "program-soft3": lambda: softly(ex.Program(), 1 / 3),
 }
+"""법의 이름 → 시도마다 새로 만드는 법"""
+_NETS: dict[str, ex.Learned] = {}
+
+
+def way_of(name: str) -> Way:
+    """이름의 법. `WAYS`에 없으면 값 망 파일(q.npz)의 길이다: 그 값 망이 손짓마다 고른다."""
+    if name in WAYS:
+        return WAYS[name]()
+    if name not in _NETS:
+        _NETS[name] = ex.Learned(name, 0.0, 0.0)
+    net = _NETS[name]
+    return lambda at, dice: at.step(net(at, dice))
+
+
+def label(name: str) -> str:
+    """표에 적을 이름: 값 망은 그 폴더의 이름이다."""
+    return name if name in WAYS else Path(name).parent.name
 
 
 def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
@@ -324,11 +392,12 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
         at._note(ex.GRIP)
         if not at.done and at.value("down") > 0:
             at._finish("fell")
+        way = way_of(name)
         while not at.done:
-            WAYS[name](at, dice)
+            way(at, dice)
         last = at.rows[-1]
         col = ex.COLS.index
-        row["ways"][name] = {
+        row["ways"][label(name)] = {
             "result": at.result,
             "lift": round(at.at_grip.get("lift", math.nan), 3),
             "block": round(last[col("block")], 1),
@@ -340,9 +409,62 @@ def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:
     return row | {"s": round(time.perf_counter() - began, 1)}
 
 
+def go_again(r: Record) -> dict[str, Any]:
+    """기록 하나의 물기를 되살려 실물 판 프로그램의 법(`extract.Program`)으로 끝까지 당긴 끝."""
+    at = restored(r, ex._TRACES[0] if ex._TRACES else ex.Traces.load())
+    at._turn()
+    ex.carry(at.t, at.w)
+    at._turn()
+    if tw.fallen({s: r.held[s] for s in at.t.poses}, at.t.poses, r.slot):
+        return {
+            "key": r.key,
+            "result": "fell",
+            "over_mm": round(at.value("over"), 2),
+            "was": r.result,
+        }
+    at.bite()
+    if not at.done:
+        at._note(ex.GRIP)
+        if at.value("down") > 0:
+            at._finish("fell")
+    way, dice = ex.Program(), np.random.default_rng([r.seed, r.attempt, 23])
+    while not at.done:
+        way(at, dice)
+    return {
+        "key": r.key,
+        "result": at.result,
+        "over_mm": round(at.value("over"), 2),
+        "block_mm": round(at.value("block"), 1),
+        "was": r.result,
+    }
+
+
+def again(o: argparse.Namespace) -> None:
+    """배운 기록의 물기마다 다시 당겨, 끝을 한 줄씩 적는다 (멈췄다 같은 명령으로 잇는다)."""
+    out = Path(o.out)
+    out.mkdir(parents=True, exist_ok=True)
+    every = bites(o.games)
+    todo = left(every, out, o.every, o.at)
+    print(f"물기를 고른 시도 {len(every)}개, 이번에 다시 당길 것 {len(todo)}개", flush=True)
+    began, n = time.time(), 0
+    ends: Counter[str] = Counter()
+    with (
+        ProcessPoolExecutor(o.jobs, initializer=ex._init, initargs=(False, "real")) as pool,
+        (out / f"ends-{o.tag}.jsonl").open("a", encoding="utf-8", newline="\n") as file,
+    ):
+        for got in pool.map(go_again, todo):
+            file.write(json.dumps(got, ensure_ascii=False) + "\n")
+            file.flush()
+            n += 1
+            ends[f"{got['was']} → {got['result']}"] += 1
+            if n % 50 == 0 or n == len(todo):
+                told = ", ".join(f"{k} {v}" for k, v in ends.most_common())
+                print(f"{n}/{len(todo)}, {time.time() - began:.0f} s | {told}", flush=True)
+
+
 def run(o: argparse.Namespace) -> None:
     found = records(o.games)
-    order = np.random.default_rng(o.seed).permutation(len(found))[: o.most or None]
+    order = np.random.default_rng(o.seed).permutation(len(found))[o.skip :][: o.most or None]
     ways = tuple(o.ways.split(",")) if o.ways else tuple(WAYS)
     out = Path(o.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -398,13 +520,23 @@ def main() -> None:
     r.add_argument("games", nargs="+")
     r.add_argument("--out", required=True)
     r.add_argument("--most", type=int, default=0, help="되살릴 시도 수 (0이면 모두)")
+    r.add_argument(
+        "--skip", type=int, default=0, help="앞 판에서 이미 견준 시도 수 (이만큼 건너뛴다)"
+    )
     r.add_argument("--jobs", type=int, default=7)
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--ways", default="", help="쉼표로 이은 법 이름 (없으면 모두)")
+    g = sub.add_parser("again")
+    g.add_argument("games", nargs="+", help="값 망이 배운 기록의 폴더들")
+    g.add_argument("--out", required=True)
+    g.add_argument("--tag", default="pc", help="이 PC가 적는 파일의 이름 (ends-<이름>.jsonl)")
+    g.add_argument("--jobs", type=int, default=6)
+    g.add_argument("--every", type=int, default=1, help="PC 여럿이 나눌 때: 이만큼마다 하나씩")
+    g.add_argument("--at", type=int, default=0, help="나눈 것 가운데 몇째인가 (0부터)")
     s = sub.add_parser("show")
     s.add_argument("folders", nargs="+")
     o = a.parse_args()
-    (run if o.what == "run" else show)(o)
+    {"run": run, "again": again, "show": show}[o.what](o)
 
 
 if __name__ == "__main__":

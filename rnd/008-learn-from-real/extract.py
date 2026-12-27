@@ -233,6 +233,9 @@ def flat(v: F) -> F:
 class Attempt:
     """탑 t에서 slot 블록을 sign 쪽으로 밀어 빼는 시도 하나. `step`으로 손짓을 하나씩 한다."""
 
+    by_program = False
+    """실물 판 프로그램의 법(`Program`)으로 당겼다: 손짓의 뜻이 손짓 표와 다르다"""
+
     def __init__(
         self,
         t: tw.Tower,
@@ -844,6 +847,107 @@ class Rule:
         return RELEASE if self.careful and follow > self.follow_stop else PULL
 
 
+def lift_mm(reads: Any) -> float:
+    """문 뒤에, 물기 전보다 블록의 나온 끝이 들린 양 (읽은 값. 눌렸으면 음수)."""
+    a, r = np.asarray(reads), sn.READ.index
+    push, pull = a[a[:, r("phase")] == PUSHING], a[a[:, r("phase")] == PULLING]
+    before = push[-3:, r("end_up")]
+    before = before[~np.isnan(before)]
+    return float(pull[-1, r("end_up")]) - (float(np.median(before)) if len(before) else 0.0)
+
+
+@dataclass(frozen=True)
+class Level(Rule):
+    """규칙과 같되, 당길 때 나온 끝이 들려 있으면 손을 낮추며, 눌려 있으면 높이며 당긴다. 갈래 007의 실물 판 프로그램이 하는 일에
+    가깝다 (`tower_grip.pull_out`): 규칙(3 mm씩 곧게)보다 실물 판의 당기기에 맞는 바탕이다."""
+
+    lift: float = 0.25
+    """이만큼 넘게 들리거나 눌렸으면 맞춘다 [mm] (읽기 잡음 0.1 mm쯤의 두 배 넘게)"""
+
+    def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        want = super().__call__(at, rng)
+        if want != PULL:
+            return want
+        lift = lift_mm(at.reads)
+        want = PULL_DOWN if lift > self.lift else PULL_UP if lift < -self.lift else PULL
+        return want if at.mask()[want] else PULL
+
+
+# 갈래 007의 실물 판 프로그램이 당길 때 쓰는 문턱 (`tower_grip.py`의 같은 이름)
+RISE_MM, LOW_MM, DOWN_MM, DEEPEST_MM = 0.4, 0.2, 0.5, 3.0
+STOPS_MM, LAST_STOP_MM = (3.0, 4.0, 4.0, 4.0), 5.0
+HALF_WAY_MM, BACK_FROM_MM, RETRIES = 25.0, 9.0, 3
+FOLLOW_SHARE, FOLLOW_MM, WITH_SHARE, WITH_RUN_MM = 0.35, 0.8, 0.85, 2.0
+CLEAR_RUN_MM = 6.5
+DID = -1
+"""고르는 쪽이 손짓을 고르지 않고 스스로 움직였다 (`Program`)"""
+
+
+class Program:
+    """갈래 007의 실물 판 프로그램이 당기는 법 (`tower_grip.pull_out`)을 시도 하나 동안. 블록이 떠 있으면 손을 낮추고, 서서 볼 때마다 위층이
+    아래층보다 얼마나 따라왔는지 봐서, 따라오면 도로 넣고 낮춰 다시 당긴다 (세 번까지). 그래도 따라오면 놓는다. 물기 전에 옆면을 읽어 손을
+    맞추는 것은 여기에 없다: 기록의 손 높이가 맞춘 뒤에 남은 어긋남이다."""
+
+    def __init__(self) -> None:
+        self.tries, self.low, self.along = 0, 0.0, 0.0
+        self.total = 0.0
+        """처음 문 자리에서 다 나올 때까지 당길 길이 [mm]"""
+
+    def lower(self, at: Attempt, mm: float) -> None:
+        before, self.low = self.low, min(self.low + mm, DEEPEST_MM)
+        at.nudge -= self.low - before
+
+    def step_mm(self, sent: float) -> float:
+        """다음에 설 데까지 (`next_stop`)."""
+        left = self.total - sent
+        inside = left + tw.LENGTH * 1e3 - FREE_MM  # 탑 안에 남은 길이
+        if inside > HALF_WAY_MM:
+            gone = 0.0
+            for step in STOPS_MM:
+                gone += step
+                if gone > sent + 0.5:
+                    return gone - sent
+            return LAST_STOP_MM
+        return left if left <= HALF_WAY_MM / 2 else left / 2
+
+    def follows(self, at: Attempt, run: float) -> bool:
+        """이번 걸음에 위층이 끌려왔나 (`Following.add`의 "all"). 긴 걸음은 읽히지 않는다."""
+        if run > CLEAR_RUN_MM:
+            return False
+        a, r = np.nan_to_num(np.asarray(at.reads[-2:]), nan=0.0), sn.READ.index
+        upper, lower = (float(a[1, r(c)] - a[0, r(c)]) for c in ("above", "below"))
+        self.along += upper - lower
+        if upper - lower >= FOLLOW_SHARE * run and self.along >= FOLLOW_MM:
+            return True
+        return run >= WITH_RUN_MM and upper >= WITH_SHARE * run
+
+    def __call__(self, at: Attempt, dice: np.random.Generator) -> None:
+        if not self.total:
+            self.total = max(FREE_MM - at.value("block") + 1.0, PULL_MM)
+        at.k += 1
+        lift = lift_mm(at.reads)
+        if lift > RISE_MM:
+            self.lower(at, min(lift, 1.0) + LOW_MM)
+            if at.sent == 0.0:
+                at._pull(0.0, 0.0)  # 당기기 전에 먼저 내려놓는다
+        run = self.step_mm(at.sent)
+        run = run if run > 0.5 else PULL_MM  # 셈한 만큼 당겼는데 덜 나왔다
+        at._pull(run, 0.0)
+        at.after(PULL if run <= CLEAR_RUN_MM else PULL_FAR)
+        if at.done or not self.follows(at, run):
+            return
+        if self.tries == RETRIES:
+            at.step(RELEASE)
+            return
+        self.tries += 1
+        if at.sent <= BACK_FROM_MM:
+            at._pull(-at.sent, 0.0)
+        self.lower(at, max(DOWN_MM, min(lift_mm(at.reads), 1.5) + LOW_MM))
+        at._pull(0.0, 0.0)
+        at.after(PULL_DOWN)
+        self.along = 0.0
+
+
 class Learned:
     """배운 값 망(`senses.QPolicy`)으로 고른다."""
 
@@ -867,12 +971,26 @@ class Parts:
     """단계마다 고르는 쪽을 달리한다: 적어 준 단계(push, look, pull)는 배운 값 망이, 나머지는 규칙이 고른다. 배운 정책이 어느 단계에서
     규칙보다 낫고 못한지 가르고, 실물에는 나은 단계부터 올리려는 것이다."""
 
-    def __init__(self, path: str, phases: str) -> None:
-        self.learned, self.rule = Learned(path, 0.0, 0.0), Rule()
+    def __init__(
+        self,
+        path: str,
+        phases: str,
+        rule: Rule | None = None,
+        pull: Callable[[], "Program"] | None = None,
+    ) -> None:
+        """pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`)."""
+        self.learned, self.rule, self.pull = Learned(path, 0.0, 0.0), rule or Rule(), pull
+        self.at: Attempt | None = None
         names = {"push": PUSHING, "look": LOOKING, "pull": PULLING}
         self.mine = {names[p] for p in phases.split("+")}
 
     def __call__(self, at: Attempt, rng: np.random.Generator) -> int:
+        if at.phase == PULLING and self.pull is not None:
+            if at is not self.at:
+                self.at, self.way = at, self.pull()
+            self.way(at, rng)
+            at.by_program = True
+            return DID
         return (self.learned if at.phase in self.mine else self.rule)(at, rng)
 
 
@@ -919,8 +1037,10 @@ _CHOOSERS: dict[str, Chooser] = {}
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`. 단계들을
-    적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다)."""
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|level][|program] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
+    level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
+    (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|program`이다)."""
     if spec == "habit":
         return Habit.draw(rng)
     if spec not in _CHOOSERS:
@@ -933,9 +1053,13 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
             elif kind == "parts":
                 _CHOOSERS[spec] = Parts(path, rest[0])
             elif kind == "tap":
-                words = ("again", "turns", "pair")
+                words = ("again", "turns", "pair", "level", "program")
                 phases = next((r for r in rest if r not in words and not r.isdigit()), "")
-                _CHOOSERS[spec] = Parts(path, phases) if phases else Learned(path, 0.0, 0.0)
+                rule = Level() if "level" in rest else Rule()
+                pull = Program if "program" in rest else None
+                _CHOOSERS[spec] = (
+                    Parts(path, phases, rule, pull) if phases else Learned(path, 0.0, 0.0)
+                )
             else:
                 eps, doubt = (float(v) for v in [*rest, "0", "0"][:2])
                 _CHOOSERS[spec] = Learned(path, eps, doubt)
@@ -1096,9 +1220,10 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
                 at.park()
                 waiting.append((n, at, choose, time.perf_counter() - tic))
                 return True
-            at.step(action)
+            if action != DID:
+                at.step(action)
         got = at.pack()
-        got["meta"].update(seed=seed, attempt=n, who=who.split("|")[0])
+        got["meta"].update(seed=seed, attempt=n, who=who.split("|")[0], program=at.by_program)
         got["meta"]["habit"] = asdict(choose) if isinstance(choose, Habit) else {}
         got["meta"]["cpu_s"] = round(spent + time.perf_counter() - tic, 1)
         attempts.append(got)

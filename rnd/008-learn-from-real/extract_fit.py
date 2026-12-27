@@ -13,6 +13,9 @@
 
 읽기의 잡음은 기록의 참값에 여기서 새로 섞는다 (시도마다 `--draws`번): 같은 판을 다르게 읽은 것들이 된다.
 
+`--pulled <폴더>`면 물기부터는 실물 판 프로그램이 당긴다고 두고 배운다: 시도를 물기에서 자르고, 끝은 그 프로그램의 법으로 같은 탑에서 다시
+당겨 본 것(`pull_ways.py again`이 적는다)으로 바꾼다. 실물에서 당기는 것은 값 망이 아니라 그 프로그램이라, 밀기의 값도 그 뒤를 봐야 맞는다.
+
 `--ends`면 위층이 간 양을 끝면이 보이는 층만으로 읽은 값으로 배운다 (`senses.Ends`): 트윈의 시도는 기록의 블록 자세에서 그 눈으로
 다시 읽고, 실물 시도는 걸음 기록의 블록마다 읽은 값에서 같은 셈으로 낸 줄(`reads_ends`)을 쓴다. 값 망 파일에 그 눈으로 배웠다고
 적혀(`ends`), 쓰는 쪽(트윈의 견줌과 실물 판 프로그램)이 같은 읽기를 넣는다.
@@ -59,6 +62,40 @@ def digest_of(folders: list[str]) -> tuple[int, str]:
     for p in files:
         h.update(f"{p.parent.name}/{p.name}:{p.stat().st_size}\n".encode())
     return len(files), h.hexdigest()
+
+
+def keys_of(folders: list[str]) -> list[str]:
+    """시도마다의 열쇠 (`read_parts`와 같은 차례)."""
+    keys: list[str] = []
+    for p in part_files(folders):
+        with np.load(p) as z:
+            keys += [sn.try_key(p, i) for i in range(len(z["first"]) - 1)]
+    return keys
+
+
+def pulled_ends(folders: list[str]) -> dict[str, dict[str, Any]]:
+    """물기마다 실물 판 프로그램의 법으로 다시 당긴 끝 (`pull_ways.py again`이 쓴 `ends-*.jsonl`들): 열쇠 → 끝과 끌린 양."""
+    ends: dict[str, dict[str, Any]] = {}
+    for file in sorted(f for folder in folders for f in Path(folder).glob("ends-*.jsonl")):
+        for line in file.read_text(encoding="utf-8").splitlines():
+            got = json.loads(line)
+            ends[got["key"]] = {"result": got["result"], "over_mm": got["over_mm"]}
+    return ends
+
+
+def handed_over(
+    rows: F, meta: dict[str, Any], cols: tuple[str, ...], ends: dict[str, dict[str, Any]], key: str
+) -> tuple[F, dict[str, Any]] | None:
+    """물기부터는 실물 판 프로그램이 하는 시도로: 물기를 마지막 손짓으로 자르고 끝을 바꾼다. 물기를 고르지 않은 시도와, 손이 들어갈 자리가
+    없던 물기는 끝이 그대로다. 아직 다시 당겨 보지 않은 것은 None이다 (배우지 않는다)."""
+    grip = np.flatnonzero(rows[1:, cols.index("action")] == GRIP)
+    if not len(grip):
+        return rows, meta
+    if meta["result"] != "no-room":
+        if key not in ends:
+            return None
+        meta = {**meta, **ends[key]}
+    return rows[: int(grip[0]) + 2], meta
 
 
 def read_parts(folders: list[str]) -> tuple[list[F], list[dict[str, Any]], tuple[str, ...]]:
@@ -151,7 +188,7 @@ def one(job: tuple[Any, ...]) -> dict[str, Any]:
 
 
 def real_items(
-    path: str, times: int, reward: sn.Reward, ends: bool = False
+    path: str, times: int, reward: sn.Reward, ends: bool = False, handed: bool = False
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """실물 밀기(`real_judge.py tries`가 쓴 파일)를 걸음 묶음으로 (묶음들, 적어 둔 것들).
 
@@ -159,7 +196,8 @@ def real_items(
     끝 점수는 실물의 끝에서 온다. 물기에서 자른 시도("cut": 손짓이 읽기보다 하나 적다)는 끝이 없다: 끝 점수를 모르는 걸음이라
     (known이 False) 끝 점수에 맞추는 첫 단계에서는 빼고, 다음 걸음의 값을 이어 받는 단계에서만 쓴다.
     씨앗은 음수로 적는다: 떼어 두는 탑에 들지 않고 늘 배우는 쪽에 든다.
-    ends면 위층을 끝면이 보이는 층만으로 읽은 줄(`reads_ends`)을 쓴다: 없는 파일(앞서 만든 것)이면 다시 만들라고 멈춘다."""
+    ends면 위층을 끝면이 보이는 층만으로 읽은 줄(`reads_ends`)을 쓴다: 없는 파일(앞서 만든 것)이면 다시 만들라고 멈춘다.
+    handed면 물기를 마지막 손짓으로 자른다 (`handed_over`): 그 뒤는 실물 판 프로그램이 당긴 것이라 끝은 그대로다."""
     book = json.loads(Path(path).read_text(encoding="utf-8"))["tries"]
     items: list[dict[str, Any]] = []
     meta: list[dict[str, Any]] = []
@@ -175,18 +213,21 @@ def real_items(
         masks = np.array(p["masks"], dtype=np.int64)
         steps = len(p["actions"])
         ended = steps == len(reads)
+        if handed and GRIP in p["actions"]:
+            steps = p["actions"].index(GRIP) + 1
         r = np.full(steps, reward.look)
         done = np.zeros(steps, dtype=np.bool_)
-        nxt, nmask = f[1:], masks[1:]
+        nxt, nmask = f[1 : steps + 1], masks[1 : steps + 1]
         if ended:
             r[-1] += reward.end(p["result"], p["over_mm"])
             done[-1] = True
-            nxt, nmask = np.concatenate([nxt, f[-1:]]), np.concatenate([nmask, masks[-1:]])
+            if len(nxt) < steps:
+                nxt, nmask = np.concatenate([nxt, f[-1:]]), np.concatenate([nmask, masks[-1:]])
         items.append(
             {
                 "x": np.tile(f[:steps], (times, 1)),
                 "nx": np.tile(nxt, (times, 1)),
-                "a": np.tile(np.array(p["actions"], dtype=np.int64), times),
+                "a": np.tile(np.array(p["actions"][:steps], dtype=np.int64), times),
                 "r": np.tile(r, times),
                 "g": np.tile(np.cumsum(r[::-1])[::-1], times),
                 "done": np.tile(done, times),
@@ -220,26 +261,42 @@ def dataset(
     eyes: str = "twin",
     ends: bool = False,
     blind: float = 0.0,
+    pulled: list[str] | None = None,
 ) -> dict[str, Any]:
-    """eyes가 "real"이면 옆에서 보지 않고 바로 문 시도(실물 판 프로그램의 차례, 적어 둔 것의 `straight`)의 당기기 단계를 실물 판
+    """pulled를 주면 물기부터는 실물 판 프로그램이 당긴 끝으로 배운다 (`handed_over`). eyes가 "real"이면 옆에서 보지 않고 바로 문 시도(실물 판 프로그램의 차례, 적어 둔 것의 `straight`)의 당기기 단계를 실물 판
     프로그램의 눈으로 읽는다 (`senses.Senses`): 실물 당기기 걸음(`real_judge.pull_part`)과 같은 짜임의 칸이 된다. 옆에서 본
     시도는 그대로 읽는다 (그 걸음은 트윈에만 있다).
 
     ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서.
     blind는 트윈의 읽기 가운데 휨이 안 읽히는 것으로 뽑는 몫이다 (실물 시도는 읽힌 그대로다)."""
     rows, meta, cols = read_parts(folders)
-    keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
+    # 실물 판 프로그램의 당기기(`extract.Program`)로 둔 시도는 손짓의 뜻이 손짓 표와 달라 배우는 데 쓰지 않는다
+    keep = [
+        i
+        for i in range(len(rows))
+        if len(rows[i]) > 1 and meta[i]["result"] != "broken" and not meta[i].get("program")
+    ]
+    if pulled:
+        known, keys = pulled_ends(pulled), keys_of(folders)
+        cut = {i: handed_over(rows[i], meta[i], cols, known, keys[i]) for i in keep}
+        for i, got_i in cut.items():
+            if got_i is not None:
+                rows[i], meta[i] = got_i
+        keep = [i for i in keep if cut[i] is not None]
     if eyes == "real":
         meta = [{**m, "read_eyes": "real"} if m.get("straight") else m for m in meta]
     work: list[tuple[Any, ...]] = [(rows[i], meta[i], cols, draws, i, reward) for i in keep]
     if ends or blind > 0.0:
         seen: list[F] | list[None] = read_seen(folders) if ends else [None] * len(rows)
-        work = [(*job, seen[i], blind) for job, i in zip(work, keep, strict=True)]
+        work = [
+            (*job, None if (s := seen[i]) is None else s[: len(rows[i])], blind)
+            for job, i in zip(work, keep, strict=True)
+        ]
     with ProcessPoolExecutor(jobs) as pool:
         got = list(pool.map(one, work, chunksize=64))
     kept = [meta[i] for i in keep]
     if real:
-        items, more = real_items(real, times, reward, ends)
+        items, more = real_items(real, times, reward, ends, bool(pulled))
         got += items
         kept += more
     sizes = [len(g["a"]) for g in got]
@@ -527,7 +584,23 @@ def fit(o: argparse.Namespace) -> None:
         import hashlib
 
         digest = hashlib.sha256(digest.encode() + Path(o.real).read_bytes()).hexdigest()
-    d = dataset(o.data, o.draws, o.jobs, reward, o.real, o.real_times, o.eyes, o.ends, o.blind)
+    if o.pulled:
+        import hashlib
+
+        again = json.dumps(pulled_ends(o.pulled), sort_keys=True)
+        digest = hashlib.sha256((digest + again).encode()).hexdigest()
+    d = dataset(
+        o.data,
+        o.draws,
+        o.jobs,
+        reward,
+        o.real,
+        o.real_times,
+        o.eyes,
+        o.ends,
+        o.blind,
+        o.pulled,
+    )
     meta = d["meta"]
     n_try = len(meta)
     ends: dict[str, int] = {}
@@ -668,6 +741,7 @@ def fit(o: argparse.Namespace) -> None:
         "real_eyes_tries": sum(1 for m in meta if m.get("read_eyes") == "real"),
         "end_eyes": bool(o.ends),
         "blind_share": float(o.blind),
+        "pulled_again": len(pulled_ends(o.pulled)) if o.pulled else 0,
         "data": o.data,
         "tries": n_try,
         "steps": len(d["a"]) // o.draws,
@@ -818,6 +892,12 @@ def main() -> None:
         type=float,
         default=0.0,
         help="트윈의 읽기 가운데 휨이 끝까지 안 읽히는 것으로 뽑는 몫 (12-23과 12-27 실물 판을 합쳐 밀기와 톡 21번 가운데 7번)",
+    )
+    f.add_argument(
+        "--pulled",
+        nargs="*",
+        default=[],
+        help="물기부터는 실물 판 프로그램이 당긴다고 두고 배운다: `pull_ways.py again`이 끝을 적은 폴더",
     )
     r = sub.add_parser("real")
     r.add_argument("policy")
