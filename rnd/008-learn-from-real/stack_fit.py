@@ -23,7 +23,7 @@ import numpy as np
 import senses as sn
 import stack_env as se
 import track
-from extract_fit import digest_of, quick, read_parts
+from extract_fit import digest_of, misfit, quick, read_parts
 from numpy.typing import NDArray
 
 F = NDArray[np.float64]
@@ -128,7 +128,7 @@ def fit(o: argparse.Namespace) -> None:
             nn.Linear(o.width, out),
         )
 
-    huber = nn.SmoothL1Loss()
+    miss = misfit()
     able = torch.as_tensor(bits(d["mask"]))
 
     def quiet(v: Any, b: Any) -> Any:
@@ -142,7 +142,7 @@ def fit(o: argparse.Namespace) -> None:
             for k in range(ACTIONS)
         ]
     )
-    floor = float(huber(flat[a[test_idx]], g[test_idx]))
+    floor = float(miss(flat[a[test_idx]], g[test_idx]))
     log: list[dict[str, Any]] = []
     nets, picks = [], []
     for k in range(o.nets):
@@ -160,14 +160,14 @@ def fit(o: argparse.Namespace) -> None:
             for i in range(0, len(perm), o.batch):
                 b = perm[i : i + o.batch]
                 v = q(x[b])
-                loss = huber(v.gather(1, a[b, None])[:, 0], g[b]) + o.cql * quiet(v, b)
+                loss = miss(v.gather(1, a[b, None])[:, 0], g[b]) + o.cql * quiet(v, b)
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
                 total += float(loss.detach()) * len(b)
             with torch.no_grad():
                 v = q(x[test_idx])
-                held = float(huber(v.gather(1, a[test_idx, None])[:, 0], g[test_idx]))
+                held = float(miss(v.gather(1, a[test_idx, None])[:, 0], g[test_idx]))
                 both = held + o.cql * float(quiet(v, test_idx))
             log.append({"net": k, "epoch": epoch, "train": total / len(perm), "held_mc": held})
             if both < best[0]:
@@ -206,7 +206,7 @@ def fit(o: argparse.Namespace) -> None:
                 with torch.no_grad():
                     goal = r[b] + (1.0 - done[b]) * v(nx[b])[:, 0].clamp(low, high)
                 got = q(x[b])
-                loss = huber(got.gather(1, a[b, None])[:, 0], goal) + o.cql * quiet(got, b)
+                loss = miss(got.gather(1, a[b, None])[:, 0], goal) + o.cql * quiet(got, b)
                 oq.zero_grad()
                 loss.backward()
                 oq.step()
@@ -329,8 +329,8 @@ def fit_pick(o: argparse.Namespace) -> None:
     x = torch.as_tensor(np.clip((x0 - mean) / scale, -sn.CLIP, sn.CLIP), dtype=torch.float32)
     y = torch.as_tensor(y0, dtype=torch.float32)
     train_idx, test_idx = np.flatnonzero(~test), torch.as_tensor(np.flatnonzero(test))
-    huber = nn.SmoothL1Loss()
-    floor = float(huber(y[train_idx].mean().expand(len(test_idx)), y[test_idx]))
+    miss = misfit()
+    floor = float(miss(y[train_idx].mean().expand(len(test_idx)), y[test_idx]))
     save: dict[str, Any] = {
         "nets": o.nets,
         "layers": 3,
@@ -355,12 +355,12 @@ def fit_pick(o: argparse.Namespace) -> None:
             perm = idx[torch.randperm(len(idx))]
             for i in range(0, len(perm), o.batch):
                 b = perm[i : i + o.batch]
-                loss = huber(q(x[b])[:, 0], y[b])
+                loss = miss(q(x[b])[:, 0], y[b])
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
             with torch.no_grad():
-                held = float(huber(q(x[test_idx])[:, 0], y[test_idx]))
+                held = float(miss(q(x[test_idx])[:, 0], y[test_idx]))
             history.append((f"held_net{k}", held, epoch))
             if held < best[0]:
                 best = (held, epoch, copy.deepcopy(q.state_dict()))

@@ -404,6 +404,8 @@ def forget_push(d: dict[str, Any], share: float, rng: np.random.Generator) -> ND
 
 
 def fit(o: argparse.Namespace) -> dict[str, Any]:
+    import torch
+
     began = time.time()
     d, out = dataset(o.data), Path(o.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -443,8 +445,10 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
         [d["g"][~test][d["a"][~test] == k].mean() if (d["a"][~test] == k).any() else 0.0
          for k in range(len(ACTS))]
     )  # fmt: skip
-    gap = np.abs(flat[d["a"][held]] - d["g"][held])
-    floor = float(np.where(gap < 1.0, 0.5 * gap * gap, gap - 0.5).mean())
+    flat_miss = (
+        torch.as_tensor(v, dtype=torch.float32) for v in (flat[d["a"][held]], d["g"][held])
+    )
+    floor = float(ef.misfit(o.loss)(*flat_miss))
     low, high = float(d["g"].min()), float(d["g"].max())
     got = ef.learn(o, steps, low, high, began, floor, len(ACTS))
     save: dict[str, Any] = {"nets": o.nets, "layers": len(got[0]["layers"]), "mean": mean}
@@ -586,6 +590,7 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--name", default="")
     f.add_argument("--how", default="iql", choices=("iql", "mc"))
     f.add_argument("--tau", type=float, default=0.8)
+    f.add_argument("--loss", default="square", choices=("square", "huber"), help="`ef.misfit`")
     f.add_argument("--nets", type=int, default=5)
     f.add_argument("--width", type=int, default=96)
     f.add_argument("--epochs", type=int, default=40)

@@ -106,6 +106,24 @@ def test_a_net_learns_the_end_score_of_the_move_taken_in_its_steps(tmp_path: Pat
     assert [row["epoch"] for row in first["log"]] == list(range(1, len(first["log"]) + 1))
 
 
+@pytest.mark.parametrize("how", ["mc", "iql"])
+def test_a_rare_collapse_weighs_what_it_costs(tmp_path: Path, how: str) -> None:
+    """여덟에 하나 무너지는(-5) 손짓의 값은 그 평균(+0.28)이다: 늘 +0.5를 받는 손짓보다 낮다. 12-27까지는 1보다 큰 차를 깎아 재서 +0.9로 배웠고,
+    그 값으로 고르면 탑을 무너뜨리는 쪽을 골랐다."""
+    n, rng = 6000, np.random.default_rng(4)
+    data, _ = steps(n)
+    fell = rng.random(n) < 0.12
+    data["g"] = np.where(data["a"] == 1, 0.5, np.where(fell, -5.0, 1.0))
+    data["r"] = data["g"]
+    train = np.setdiff1d(np.arange(n), data["test_idx"])
+    ef.put_steps(tmp_path, data, [train])
+    o = options(how=how, nets=1, epochs=8, patience=8, rounds=3, lr=1e-3)
+    (net,) = ef.learn(o, tmp_path, -5.0, 1.0, time.time())
+    q = values(net["layers"], data["x"][data["test_idx"]])
+    assert q[:, 0].mean() == pytest.approx(0.28, abs=0.2)
+    assert q[:, 1].mean() == pytest.approx(0.5, abs=0.15)
+
+
 def test_each_round_of_the_next_step_stage_is_reported_for_every_net(tmp_path: Path) -> None:
     nets = taught(tmp_path / "iql", rounds=3)
     for n in nets:

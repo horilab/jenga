@@ -138,7 +138,7 @@ def fit(o: argparse.Namespace) -> None:
     r, g, done = (torch.as_tensor(d[k], dtype=torch.float32) for k in ("r", "g", "done"))
     low, high = float(d["g"].min()), float(d["g"].max())
     train_idx, test_idx = np.flatnonzero(~test), torch.as_tensor(np.flatnonzero(test))
-    huber = nn.SmoothL1Loss()
+    miss = ef.misfit()
     times = np.where(np.arange(len(tries)) < len(fresh), o.times, 1)
     """도구 판의 시도를 되풀이하는 횟수: 앞 기록이 스무 배 넘게 많아, 그대로 두면 다른 도구의 값이 거의 안 배워진다"""
 
@@ -161,7 +161,7 @@ def fit(o: argparse.Namespace) -> None:
             for k in range(te.ACTIONS)
         ]
     )
-    floor = float(huber(torch.as_tensor(flat[d["a"][test]], dtype=torch.float32), g[test_idx]))
+    floor = float(miss(torch.as_tensor(flat[d["a"][test]], dtype=torch.float32), g[test_idx]))
     history: list[tuple[str, float, int]] = []
     nets, picks = [], []
     for k in range(o.nets):
@@ -175,13 +175,13 @@ def fit(o: argparse.Namespace) -> None:
         for epoch in range(1, o.epochs + 1):
             total = 0.0
             for b in idx[torch.randperm(len(idx))].split(o.batch):
-                loss = huber(chosen(q, b), g[b])
+                loss = miss(chosen(q, b), g[b])
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
                 total += float(loss.detach()) * len(b) / len(idx)
             with torch.no_grad():
-                held = float(huber(chosen(q, test_idx), g[test_idx]))
+                held = float(miss(chosen(q, test_idx), g[test_idx]))
             history += [(f"mc_train_net{k}", total, epoch), (f"mc_held_net{k}", held, epoch)]
             if held < best[0]:
                 best = (held, epoch, copy.deepcopy(q.state_dict()))
@@ -216,7 +216,7 @@ def fit(o: argparse.Namespace) -> None:
                     continue  # 처음 몇 바퀴는 V만 지금 Q에 맞춘다
                 with torch.no_grad():
                     goal = r[b] + (1.0 - done[b]) * v(nx[b])[:, 0].clamp(low, high)
-                loss = huber(chosen(q, b), goal)
+                loss = miss(chosen(q, b), goal)
                 oq.zero_grad()
                 loss.backward()
                 oq.step()

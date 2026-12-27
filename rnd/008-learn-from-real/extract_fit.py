@@ -356,6 +356,17 @@ def body(width: int, outs: int, dev: Any, size: int = sn.SIZE) -> Any:
     ).to(dev)
 
 
+def misfit(how: str = "square") -> Any:
+    """값과 실제 점수의 차를 재는 법. square는 차의 제곱이라 배운 값이 평균이 된다. huber(12-27까지의 모든 값 망)는 1보다 큰 차를 곧은 줄로 깎아
+    재서 드문 무너짐(-5)을 거의 안 봤다: 여덟에 하나 무너지는 손짓의 값이 평균 +0.28인데 +0.85로 나왔다 (`test_extract_fit.py`)."""
+    from torch import nn
+
+    if how == "huber":
+        return nn.SmoothL1Loss()
+    square = nn.MSELoss()
+    return lambda value, score: 0.5 * square(value, score)
+
+
 def quick() -> None:
     """이 프로세스의 셈에서 비정규 수(float32로 1.2e-38보다 작은 수)를 0으로 내린다.
 
@@ -387,7 +398,6 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
     import copy
 
     import torch
-    from torch import nn
 
     o, k, began = job["o"], job["k"], job["began"]
     low, high = job["low"], job["high"]
@@ -400,7 +410,7 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
     idx = torch.as_tensor(
         np.load(Path(job["folder"]) / f"pick{k}.npy"), dtype=torch.int64, device=dev
     )
-    huber = nn.SmoothL1Loss()
+    miss = misfit(getattr(o, "loss", "square"))
     log: list[dict[str, Any]] = []
     torch.manual_seed(o.seed * 100 + k)
     q = body(o.width, job["acts"], dev, x.shape[1])
@@ -413,13 +423,13 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
         total = 0.0
         for i in range(0, len(perm), o.batch):
             b = perm[i : i + o.batch]
-            loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], g[b])
+            loss = miss(q(x[b]).gather(1, a[b, None])[:, 0], g[b])
             opt.zero_grad()
             loss.backward()
             opt.step()
             total += float(loss.detach()) * len(b)
         with torch.no_grad():
-            held = float(huber(q(x[test_idx]).gather(1, a[test_idx, None])[:, 0], g[test_idx]))
+            held = float(miss(q(x[test_idx]).gather(1, a[test_idx, None])[:, 0], g[test_idx]))
         log.append({"net": k, "epoch": epoch + 1, "train": total / len(perm), "held_mc": held})
         # 떼어 둔 탑의 실제 점수에 가장 잘 맞은 때의 망을 쓴다 (외우기 전)
         if held < best[0]:
@@ -462,7 +472,7 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
                 with torch.no_grad():
                     # 값은 기록에서 본 점수의 범위를 벗어날 수 없다
                     goal = r[b] + (1.0 - done[b]) * v(nx[b])[:, 0].clamp(low, high)
-                loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], goal)
+                loss = miss(q(x[b]).gather(1, a[b, None])[:, 0], goal)
                 oq.zero_grad()
                 loss.backward()
                 oq.step()
@@ -536,7 +546,7 @@ def fqi(
     x, nx, a, r = d["x"], d["nx"], d["a"], d["r"]
     done, test_idx = d["done"], d["test_idx"]
     mask = torch.as_tensor(nmask, dtype=torch.bool, device=dev)
-    huber = nn.SmoothL1Loss()
+    miss = misfit(getattr(o, "loss", "square"))
     nets = []
     for given in layers:
         q = body(o.width, ACTIONS, dev)
@@ -558,14 +568,14 @@ def fqi(
             perm = idx[torch.randperm(len(idx), device=dev)]
             for i in range(0, len(perm), o.batch):
                 b = perm[i : i + o.batch]
-                loss = huber(q(x[b]).gather(1, a[b, None])[:, 0], target[b])
+                loss = miss(q(x[b]).gather(1, a[b, None])[:, 0], target[b])
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
                 total += float(loss.detach()) * len(b) / len(perm) / len(nets)
         with torch.no_grad():
             seen = torch.stack([q(x[test_idx]) for q in nets]).mean(dim=0)
-            td = float(huber(seen.gather(1, a[test_idx, None])[:, 0], target[test_idx]))
+            td = float(miss(seen.gather(1, a[test_idx, None])[:, 0], target[test_idx]))
         log.append(
             {"round": rnd + 1, "train": total, "held_td": td, "target": float(target.mean())}
         )
@@ -581,7 +591,6 @@ def fqi(
 
 def fit(o: argparse.Namespace) -> None:
     import torch
-    from torch import nn
 
     began = time.time()
     # 떨어뜨린 끝의 점수만 바꿔 배울 수 있다: 더 빼기와 덜 떨어뜨리기 사이에서 어디에 설지를 정하는 손잡이다.
@@ -654,7 +663,7 @@ def fit(o: argparse.Namespace) -> None:
             for k in range(ACTIONS)
         ]
     )
-    floor = float(nn.SmoothL1Loss()(flat[a[test_rows]], g[test_rows]))
+    floor = float(misfit(o.loss)(flat[a[test_rows]], g[test_rows]))
     # 망마다 시도를 다시 뽑아(있는 것에서 되풀이를 허락하고) 서로 다르게 배우게 한다
     drawn: list[NDArray[np.int64]] = []
     for _ in range(o.nets):
@@ -857,6 +866,12 @@ def main() -> None:
     f.add_argument("--name", default="", help="MLflow 실행 이름 (없으면 out 폴더 이름)")
     f.add_argument("--how", default="mc", choices=["mc", "fqi", "iql"])
     f.add_argument("--tau", type=float, default=0.8, help="iql에서 값의 위쪽 기댓값")
+    f.add_argument(
+        "--loss",
+        default="square",
+        choices=["square", "huber"],
+        help="값과 점수의 차를 재는 법. huber는 12-27까지의 것 (견줄 때만 쓴다, `misfit`)",
+    )
     f.add_argument("--draws", type=int, default=4)
     f.add_argument("--nets", type=int, default=5)
     f.add_argument("--width", type=int, default=128)
