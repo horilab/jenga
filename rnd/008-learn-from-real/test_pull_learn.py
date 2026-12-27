@@ -229,7 +229,14 @@ def test_the_fit_learns_to_avoid_the_move_that_drops_the_tower(tmp_path: Path) -
         first=np.arange(tries + 1),
         meta=json.dumps(
             [
-                {"seed": i, "key": str(i), "result": r, "over_mm": 0.0, "most_mm": 0.0}
+                {
+                    "seed": i,
+                    "key": str(i),
+                    "world": "far",
+                    "result": r,
+                    "over_mm": 0.0,
+                    "most_mm": 0.0,
+                }
                 for i, r in enumerate(ends)
             ]
         ),
@@ -237,7 +244,7 @@ def test_the_fit_learns_to_avoid_the_move_that_drops_the_tower(tmp_path: Path) -
     )
     o = argparse.Namespace(
         data=[str(folder)], out=str(tmp_path / "fit"), name="t", how="iql", tau=0.8, nets=2, width=16, epochs=30,
-        patience=30, rounds=2, hold=0.2, decay=1e-4, batch=64, lr=1e-2, threads=1, procs=1, seed=0, cuda=False, track=False, blind=0.3,
+        patience=30, rounds=2, hold=0.2, decay=1e-4, batch=64, lr=1e-2, threads=1, procs=1, seed=0, cuda=False, track=False, blind=0.3, real_times=5,
     )  # fmt: skip
     note = pl.fit(o)
     policy = sn.QPolicy(tmp_path / "fit" / "q.npz")

@@ -10,19 +10,39 @@
 실물 당기기의 기록(`tool/pulls.jsonl`)에 값 망을 대 보기 (판에 넣기 전의 기록 시험): 걸음마다 그 자리에서 망이 무엇을 고르는지 적는다.
 
     python real_pull.py replay <q.npz> <pulls.jsonl>...
+
+실물 당기기를 다음 바퀴의 연습으로 (`pull_learn.py fit <연습 폴더>... <이 폴더>`). 판 뒤에는 `cycle.py after`가 장부의 판들로 한다:
+
+    python real_pull.py tries <pulls.jsonl>... --out <폴더>
 """
 
 import argparse
 import json
 import math
 import sys
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import senses as sn
-from pull_cells import ACTS, CELLS, LET_GO, Order, Pull
+from numpy.typing import NDArray
+from pull_cells import (
+    ACTS,
+    BACK_HIGH,
+    BACK_LOW,
+    BACK_SQUARE,
+    CELLS,
+    LENGTH_MM,
+    LET_GO,
+    LOWER,
+    REST,
+    SQUARE,
+    STRAIGHT,
+    Order,
+    Pull,
+)
 
 MOST_STOPS = 40
 """이만큼 서고도 못 뺐으면 놓는다 (`pull_learn.MOST_STEPS`)"""
@@ -89,12 +109,14 @@ def puller(policy: Path | str, ends: bool = False) -> Make:
     return make
 
 
-# ---- 기록 시험 ----
+# ---- 실물 기록을 되짚기 ----
+
+Row = Mapping[str, Any]
 
 
-def grips(rows: Iterable[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
+def grips(rows: Iterable[Row]) -> list[list[Row]]:
     """당기기 기록의 줄들을 물기마다 묶는다."""
-    out: list[list[Mapping[str, Any]]] = []
+    out: list[list[Row]] = []
     for r in rows:
         if r["what"] == "grip":
             out.append([])
@@ -103,26 +125,121 @@ def grips(rows: Iterable[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
     return out
 
 
-def replay(make: Make, rows: Sequence[Mapping[str, Any]]) -> list[tuple[float, str, str]]:
-    """물기 하나의 기록을 그대로 따라가며, 선 자리마다 (당긴 양, 망이 고르는 손짓, 값이 큰 셋)을 낸다. 판이 한 움직임은 칸에 그대로 적는다."""
-    first = rows[0]
-    p = make(int(first["layer"]), float(first.get("side") or 0.0), 75.0 - first["inside_mm"], [])
-    pull, told = p.pull, list[tuple[float, str, str]]()
-    for r in rows:
-        if r["what"] == "end":
+def moves(rows: Sequence[Row]) -> list[tuple[int | None, Row]]:
+    """물기 하나의 기록에서 선 자리마다 (거기로 온 손짓, 그 자리의 줄). 첫 자리(문 뒤)의 손짓은 없다. 배운 망이 당긴 기록에는 손짓의 이름이 있고,
+    규칙이 당긴 기록은 가장 가까운 손짓으로 옮긴다: 도로 넣고 낮춘 것은 하나로, 낮추고 당긴 것은 낮추며 당기기로."""
+    out: list[tuple[int | None, Row]] = [(None, rows[0])]
+    lowered = False
+    for r in rows[1:]:
+        what = r["what"]
+        if what == "end":
             break
-        if r["what"] == "back":
+        if r.get("act") in ACTS:
+            out.append((ACTS.index(r["act"]), r))
+        elif what == "step":
+            out.append((LOWER if lowered else STRAIGHT, r))
+            lowered = False
+        elif what == "back":
+            out.append((BACK_LOW, r))
+        elif what == "square":
+            out.append((SQUARE, r))
+        elif what == "lower" and out[-1][0] == BACK_LOW and r["at"] == 0.0:
+            out[-1] = (BACK_LOW, r)
+        elif what == "lower":
+            lowered = lowered or r["by"] > 0.0
+    return out
+
+
+def follow(pull: Pull, rows: Sequence[Row]) -> Iterable[tuple[NDArray[np.float32], int]]:
+    """선 자리마다 (망이 볼 칸, 거기까지 온 손짓 또는 -1). 칸의 셈은 고른 손짓이 아니라 판이 정말 한 움직임을 따른다."""
+    for k, (act, r) in enumerate(moves(rows)):
+        at = float(r["at"])
+        if act in (BACK_LOW, BACK_HIGH, BACK_SQUARE):
             pull.tries, pull.run = pull.tries + 1, 0.0
             pull.got, pull.sum = {}, dict.fromkeys(pull.sum, 0.0)
         elif r["what"] == "step":
-            pull.run = float(r["at"]) - pull.sent
-        pull.sent, pull.nudge = float(r["at"]), -float(r["low"])
-        pull.rolled, pull.stops = float(r.get("rolled_all") or 0.0), len(told)
+            pull.run = at - pull.sent
+        pull.sent, pull.nudge, pull.stops = at, -float(r["low"]), k
+        pull.rolled = float(r.get("rolled_all") or 0.0)
         pull.saw(r["faces"] if r["what"] == "step" else None, r["rise"], r["tilt"] or 0.0)
+        yield pull.cells(), -1 if act is None else act
+
+
+def replay(make: Make, rows: Sequence[Row]) -> list[tuple[float, str, str]]:
+    """물기 하나의 기록을 따라가며, 선 자리마다 (당긴 양, 망이 고르는 손짓, 값이 큰 셋)을 낸다."""
+    first, told = rows[0], list[tuple[float, str, str]]()
+    p = make(
+        int(first["layer"]), float(first.get("side") or 0.0), LENGTH_MM - first["inside_mm"], []
+    )
+    for _ in follow(p.pull, rows):
         act = p.choose()
         best = sorted((-v, a) for v, a in zip(p.values, ACTS, strict=True) if not math.isnan(v))
-        told.append((pull.sent, ACTS[act], ", ".join(f"{a} {-v:+.2f}" for v, a in best[:3])))
+        told.append((p.pull.sent, ACTS[act], ", ".join(f"{a} {-v:+.2f}" for v, a in best[:3])))
     return told
+
+
+ENDS = {"held": "out", "left": "let-go", "stuck": "let-go", "missed": "slipped", "fell": "fell"}
+"""판 프로그램이 적은 끝 → 연습의 끝"""
+
+
+def taught(rows: Sequence[Row], name: str, fell: bool) -> dict[str, Any]:
+    """물기 하나의 기록을 연습의 시도 하나로 (`pull_learn.keep`이 적는 꼴): 선 자리마다의 칸과, 거기서 한 손짓."""
+    first, end = rows[0], str(rows[-1].get("end"))
+    pull = Pull(
+        int(first["layer"]),
+        float(first.get("side") or 0.0),
+        LENGTH_MM - first["inside_mm"],
+        float(first.get("above") or 0.0),
+        math.nan if first.get("flex") is None else float(first["flex"]),
+    )
+    xs, came, masks = [], [], []
+    for x, act in follow(pull, rows):
+        xs.append(x)
+        came.append(act)
+        masks.append(pull.mask())
+    # 자리마다의 손짓은 다음 자리로 온 손짓이다. 마지막 자리의 것은 끝이 말한다
+    last = LET_GO if end == "left" else REST if end != "None" else STRAIGHT
+    acts = [*came[1:], last]
+    if end == "held" and len(xs) > 1:
+        xs, acts, masks = xs[:-1], acts[:-1], masks[:-1]  # 다 나온 자리에서는 고를 것이 없다
+    for a, m in zip(acts, masks, strict=True):
+        m[a] = True
+    most = max(pull.sum[n] - pull.sum[f"-{n[1:]}"] for n in ("+1 out", "+1 mid"))
+    return {
+        "x": np.stack(xs),
+        "a": acts,
+        "mask": [sum(1 << i for i, ok in enumerate(m) if ok) for m in masks],
+        "meta": {
+            "seed": -1 - zlib.crc32(name.encode()) % 10**6,
+            "attempt": 0,
+            "key": name,
+            "layer": int(first["layer"]),
+            "place": int(first["index"]),
+            "world": "real",
+            "result": "fell" if fell else ENDS.get(end, "let-go"),
+            "over_mm": round(max(most, 0.0), 2),
+            "most_mm": round(max(most, 0.0), 2),
+            "who": "real",
+        },
+    }
+
+
+def collect(files: Iterable[tuple[Path, set[tuple[int, int]]]], out: Path) -> list[dict[str, Any]]:
+    """실물 당기기의 기록들(파일, 그 판에서 당기다 탑을 무너뜨린 블록)을 연습 조각 하나로 적고, 시도들을 낸다. 블록의 각을 적지 않던 기록
+    (12-27까지)과, 끝이 없는데 무너진 것도 아닌 물기는 건너뛴다."""
+    import pull_learn
+
+    got = []
+    for file, fell in files:
+        lines = file.read_text(encoding="utf-8").splitlines()
+        for k, rows in enumerate(grips(json.loads(s) for s in lines if s.strip())):
+            down = (int(rows[0]["layer"]), int(rows[0]["index"])) in fell
+            if "tilt" in rows[0] and (down or rows[-1]["what"] == "end"):
+                got.append(taught(rows, f"{file.as_posix()}#{k}", down))
+    out.mkdir(parents=True, exist_ok=True)
+    if got:
+        pull_learn.keep(out / "part-real.npz", got)
+    return got
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -131,12 +248,20 @@ def main(argv: list[str] | None = None) -> None:
     r = sub.add_parser("replay")
     r.add_argument("policy")
     r.add_argument("pulls", nargs="+")
+    t = sub.add_parser("tries")
+    t.add_argument("pulls", nargs="+")
+    t.add_argument("--out", required=True, help="연습 조각을 둘 폴더 (`pull_learn.py fit`에 준다)")
     o = a.parse_args(argv)
+    if o.what == "tries":
+        got = collect(((Path(f), set[tuple[int, int]]()) for f in o.pulls), Path(o.out))
+        ends = ", ".join(f"{t['meta']['layer']}층 {t['meta']['result']}" for t in got)
+        print(f"실물 물기 {len(got)}개 (걸음 {sum(len(t['a']) for t in got)}): {ends}")
+        return
     make = puller(o.policy)
     for file in o.pulls:
         lines = Path(file).read_text(encoding="utf-8").splitlines()
         for rows in grips(json.loads(s) for s in lines if s.strip()):
-            end = rows[-1].get("end") if rows[-1]["what"] == "end" else "?"
+            end = rows[-1].get("end", "없음")
             print(f"\n{file}: {rows[0]['layer']}층 {rows[0]['index']:+d} (실제 끝: {end})")
             for at, name, best in replay(make, rows):
                 print(f"  {at:4.0f} mm: {name}  ({best})")

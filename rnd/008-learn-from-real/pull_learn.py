@@ -360,7 +360,9 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     rng = np.random.default_rng(o.seed)
     forget_push(d, o.blind, rng)
     towers = np.unique(d["seed"])
-    apart = towers[rng.random(len(towers)) < o.hold]  # 같은 탑은 서로 닮았다: 탑째로 떼어 둔다
+    # 같은 탑은 서로 닮았다: 탑째로 떼어 둔다. 실물에서 당긴 것(음수)은 늘 배우는 쪽이다
+    apart = towers[(rng.random(len(towers)) < o.hold) & (towers >= 0)]
+    real = np.array([m["world"] == "real" for m in d["meta"]])
     test = np.isin(d["seed"], apart)
     mean, scale = d["x"][~test].mean(axis=0), np.maximum(d["x"][~test].std(axis=0), 1e-3)
 
@@ -370,8 +372,8 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     train, held = np.flatnonzero(~test), np.flatnonzero(test)
     picks = []
     for _ in range(o.nets):  # 망마다 시도를 다시 뽑아 서로 다르게 배우게 한다
-        times = rng.poisson(1.0, len(d["meta"]))[d["try"][train]]
-        picks.append(np.repeat(train, times))
+        times = np.where(real, o.real_times, rng.poisson(1.0, len(real)))
+        picks.append(np.repeat(train, times[d["try"][train]]))
     steps = out / "steps"
     ef.put_steps(
         steps,
@@ -421,6 +423,7 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     note = {
         "args": {k: v for k, v in vars(o).items() if k != "what"},
         "tries": len(d["meta"]),
+        "real_tries": int(real.sum()),
         "steps": len(d["a"]),
         "ends": dict(ends),
         "digest": f"{digest}:{len(d['a'])}",
@@ -433,7 +436,7 @@ def fit(o: argparse.Namespace) -> dict[str, Any]:
     }
     (out / "fit.json").write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
     print(
-        f"연습 {len(d['meta'])}번 (걸음 {len(d['a'])}): "
+        f"연습 {len(d['meta'])}번 (걸음 {len(d['a'])}, 실물 {real.sum()}번은 {o.real_times}배로): "
         + ", ".join(f"{k} {v}" for k, v in ends.most_common())
     )
     print(
@@ -457,6 +460,7 @@ def put(folder: Path, note: dict[str, Any], name: str) -> None:
         params={
             **args,
             "tries": note["tries"],
+            "real_tries": note["real_tries"],
             "steps": note["steps"],
             **{f"end_{k}": v for k, v in note["ends"].items()},
         },
@@ -525,6 +529,7 @@ def main(argv: list[str] | None = None) -> None:
     f.add_argument("--procs", type=int, default=5)
     f.add_argument("--seed", type=int, default=0)
     f.add_argument("--blind", type=float, default=0.33, help="밀 때 본 칸을 비울 시도의 몫")
+    f.add_argument("--real-times", type=int, default=40, help="실물에서 당긴 것 하나의 무게")
     f.add_argument("--cuda", action="store_true")
     f.add_argument("--no-track", dest="track", action="store_false")
     o = a.parse_args(argv)

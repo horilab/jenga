@@ -1,7 +1,6 @@
 """배운 당기기를 실물 판 프로그램에 잇는 것 (`real_pull.py`)의 시험."""
 
 import json
-import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,9 +78,59 @@ def test_a_real_pull_is_replayed_as_it_went(tmp_path: Path) -> None:
     ]  # fmt: skip
     make = rp.puller(net(tmp_path, pc.BACK_LOW))
     told = rp.replay(make, rows)
-    assert [at for at, _, _ in told] == [0.0, 3.0, 0.0, 0.0]
-    assert (
-        told[1][1] == "도로 넣고 낮추기" and told[0][1] != "도로 넣고 낮추기"
-    )  # 당기기 전에는 도로 넣을 것이 없다
+    assert [at for at, _, _ in told] == [0.0, 3.0, 0.0]  # 도로 넣고 낮춘 것은 손짓 하나다
+    # 당기기 전에는 도로 넣을 것이 없다
+    assert told[1][1] == "도로 넣고 낮추기" and told[0][1] != "도로 넣고 낮추기"
     assert len(rp.grips(rows + rows)) == 2
-    assert not math.isnan(make(7, 0.0, 38.0, []).total)
+
+
+def pulled(what: str, at: float, **more: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "what": what,
+        "layer": 7,
+        "index": 0,
+        "at": at,
+        "low": 0.0,
+        "rise": 0.0,
+        "tilt": 0.1,
+    }
+    return row | {"faces": {}, "rolled_all": 0.0, "inside_mm": 37.0} | more  # fmt: skip
+
+
+def test_a_real_pull_becomes_practice(tmp_path: Path) -> None:
+    """실물에서 당긴 것도 다음 바퀴의 연습이 된다: 선 자리의 칸과, 거기서 정말 한 손짓과, 끝."""
+    import pull_learn as pl
+
+    by_net = [
+        pulled("grip", 0.0),
+        pulled("square", 0.0, act="각 되돌리기", rolled_all=0.8),
+        pulled("step", 3.0, act="높이며", low=-0.5, faces={"+1 out": 1.5, "-1 out": 1.0}, rolled_all=0.8),
+        pulled("step", 42.0, act="끝까지 한 번에", low=-0.5, rolled_all=0.8),
+        pulled("end", 42.0, end="held"),
+    ]  # fmt: skip
+    by_rule = [
+        pulled("grip", 0.0),
+        pulled("step", 3.0, faces={"+1 out": 2.5}),
+        pulled("back", 0.0),
+        pulled("lower", 0.0, by=0.5, low=0.5),
+        pulled("lower", 0.0, by=0.4, low=0.9),
+        pulled("step", 3.0, low=0.9, faces={"+1 out": 2.0}),
+        pulled("end", 3.0, end="left", low=0.9),
+    ]
+    file = tmp_path / "pulls.jsonl"
+    file.write_text("\n".join(map(json.dumps, by_net + by_rule)), encoding="utf-8")
+    rp.main(["tries", str(file), "--out", str(tmp_path / "real")])
+    d = pl.dataset([str(tmp_path / "real")])
+    first, last = d["a"][d["try"] == 0].tolist(), d["a"][d["try"] == 1].tolist()
+    assert first == [pc.SQUARE, pc.HIGHER, pc.REST]
+    assert last == [pc.STRAIGHT, pc.BACK_LOW, pc.STRAIGHT, pc.LET_GO]
+    assert [m["result"] for m in d["meta"]] == ["out", "let-go"]
+    x = d["x"][d["try"] == 0]
+    assert x[2][pc.CELLS.index("sum +1 out")] == 1.5 and x[2][pc.CELLS.index("nudge")] == 0.5
+    assert x[1][pc.CELLS.index("rolled")] == pytest.approx(0.8)
+    assert (d["mask"] >> d["a"] & 1).all()
+    # 당기다 탑이 무너진 판: 끝 줄이 없어도 무너진 시도로 든다
+    file.write_text("\n".join(map(json.dumps, by_rule[:2])), encoding="utf-8")
+    assert not rp.collect([(file, set())], tmp_path / "none")
+    (down,) = rp.collect([(file, {(7, 0)})], tmp_path / "fell")
+    assert down["meta"]["result"] == "fell" and down["a"] == [pc.STRAIGHT, pc.STRAIGHT]

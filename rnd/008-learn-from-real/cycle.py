@@ -30,10 +30,15 @@ from typing import Any
 import asks
 import real_judge as rj
 import real_notes as rn
+import real_pull
 
 BOOK = "real-runs.json"
 FLEX = "real-flex"
 """판 뒤에 기록 장에서 다시 읽은 휨을 두는 폴더 (갈래 007 `flex_again.py --out`): 있는 판은 그 휨으로 배운다"""
+
+
+PULLS = "pull-practice/real"
+"""실물에서 당긴 것을 트윈의 연습과 같은 꼴로 두는 폴더 (`pull_learn.py fit`에 연습 폴더들과 같이 준다)"""
 
 
 def read_book(folder: Path) -> list[dict[str, Any]]:
@@ -106,6 +111,7 @@ def convert(folder: Path) -> dict[str, Any]:
     places: list[dict[str, Any]] = []
     unread: list[str] = []
     again: list[str] = []
+    files: list[tuple[Path, set[tuple[int, int]]]] = []
     for run in read_book(folder):
         game = Path(run["game"])
         flex = rj.flex_again(folder / FLEX, game.name)
@@ -118,6 +124,12 @@ def convert(folder: Path) -> dict[str, Any]:
         pulls += [] if run["cut"] else [{"game": game.name, **p} for p in notes["pulls"]]
         places += [{"game": game.name, **p} for p in notes["places"]]
         unread += [f"{game.name}: {line}" for line in notes["unread"]]
+        down = {(a, b) for a, b in run["fell"]} if run.get("fell_during") == "pull" else set()
+        if not run["cut"] and (game / "tool/pulls.jsonl").exists():
+            files.append((game / "tool/pulls.jsonl", down))
+    # 블록의 각을 적지 않던 12-27까지의 판은 그 장에서 다시 읽어 둔 것을 쓴다
+    files += [(f, set()) for f in sorted((folder / "real-pulls").glob("*.jsonl"))]
+    practice = real_pull.collect(files, folder / PULLS)
     (folder / "real_tries.json").write_text(
         json.dumps(
             {
@@ -151,6 +163,7 @@ def convert(folder: Path) -> dict[str, Any]:
         "learned_runs": sorted(learned),
         "pull_steps": sum(len(p["steps"]) for p in pulls),
         "pull_tries": sum("pull" in t for t in found),
+        "pull_practice": len(practice),
         "places": len(places),
         "unread": unread,
         "flex_again": again,
@@ -207,7 +220,8 @@ def refresh(folder: Path, jobs: int) -> None:
         print(f"  뺌: {line}")
     print(
         f"판 기록에서 읽은 당기기 걸음 {done['pull_steps']}개 (당기기 단계까지 옮긴 시도 {done['pull_tries']}개),"
-        f" 놓기 {done['places']}번, 못 읽은 줄 {len(done['unread'])}개"
+        f" 놓기 {done['places']}번, 못 읽은 줄 {len(done['unread'])}개."
+        f" 당기기를 배우는 연습에 넣은 실물 물기 {done['pull_practice']}개 ({(folder / PULLS).as_posix()})"
     )
     for line in done["unread"][:5]:
         print(f"  못 읽음: {line[:160]}")

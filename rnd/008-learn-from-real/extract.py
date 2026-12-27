@@ -1035,8 +1035,10 @@ class Program:
     블록이 얼마나 따라왔는지 봐서(`Around`), 따라오면 도로 넣고 낮춰 다시 당긴다 (세 번까지). 그래도 위층이 다 따라오면 놓고, 한 블록만 따라오면
     그냥 뺀다. 물기 전에 옆면을 읽어 손을 맞추는 것은 여기에 없다: 기록의 손 높이가 맞춘 뒤에 남은 어긋남이다."""
 
-    def __init__(self, ahead: bool = False) -> None:
+    def __init__(self, ahead: bool = False, more: float = 1.0) -> None:
         self.tries, self.low = 0, 0.0
+        self.more = more
+        """위층이 따라왔을 때 그때 뜬 양의 몇 배를 낮추나"""
         self.ahead = ahead
         """지나온 자리에서 뜬 만큼을 다음 걸음에 미리 낮춘다 (갈래 007 `tower_grip.Rising`, 12-28)"""
         self.seen: dict[float, float] = {}
@@ -1102,7 +1104,7 @@ class Program:
         self.tries += 1
         if at.sent <= BACK_FROM_MM:
             at._pull(-at.sent, 0.0)
-        self.lower(at, max(DOWN_MM, min(lift_mm(at.reads), 1.5) + LOW_MM))
+        self.lower(at, max(DOWN_MM, self.more * min(lift_mm(at.reads), 1.5) + LOW_MM))
         at._pull(0.0, 0.0)
         at.after(PULL_DOWN)
         self.around.reset()
