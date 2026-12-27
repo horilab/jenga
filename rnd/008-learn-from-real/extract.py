@@ -888,11 +888,10 @@ DID = -1
 
 ONE_MM = 2.0
 """위층에서 한 블록만 따라온 합이 이만큼이면 낮춰서 다시 당긴다"""
-SEEN = {(1, "out"): 0.83, (1, "mid"): 0.67, (-1, "out"): 0.83, (-1, "mid"): 0.75}
-"""당기며 선 걸음에서 바로 위아래층의 끝면이 읽히는 몫 (점수 0.9 넘게). 실물 당기기 넷(12-23의 셋, 12-27의 하나)의 걸음 12개에서 셌다. 나가는
-쪽 블록은 손 바로 앞이라 거의 늘 보이고, 반대쪽 끝은 한 번도 안 읽혔다"""
-SEEN_NEXT = {2: 0.6, -2: 0.55}
-"""두 층 떨어진 층은 카메라 쪽 블록의 긴 옆면 하나가 보인다"""
+SEEN = {"+1 out": 0.83, "+1 mid": 0.67, "+2": 0.6, "-1 out": 0.83, "-1 mid": 0.75, "-2": 0.55}
+"""당기며 선 걸음에서 둘레 블록의 면이 읽히는 몫 (점수 0.9 넘게): 바로 위(+1)아래(-1)층의 끝면 가운데 나가는 쪽(out) 블록과 가운데(mid) 블록,
+두 층 떨어진 층(+2, -2)은 카메라 쪽 블록의 긴 옆면. 실물 당기기 넷(12-23의 셋, 12-27의 하나)의 걸음 12개에서 셌다. 나가는 쪽 블록은 손 바로
+앞이라 거의 늘 보이고, 반대쪽 끝은 한 번도 안 읽혔다"""
 ARM_SHORT_MM, FACE_MM = (0.4, 0.6), 0.25
 """읽기의 틀림: 팔이 셈한 만큼 가지 않아 모든 면이 같이 간 것처럼 보이는 양(평균, 흩어짐)과, 면마다의 흩어짐"""
 
@@ -905,42 +904,43 @@ class Around:
         self.all, self.one = 0.0, 0.0
         """위층이, 그리고 위층에서 가장 많이 온 블록이 아래층보다 더 따라온 합 [mm]"""
 
-    def faces(self, at: Attempt) -> tuple[list[float], list[float]]:
-        """이번 걸음에 읽힌 (위 두 층, 아래 두 층)의 면마다 당기는 쪽으로 따라온 양."""
+    def reset(self) -> None:
+        """도로 넣고 다시 당긴다: 따라온 합을 처음부터 센다."""
+        self.all, self.one = 0.0, 0.0
+
+    def faces(self, at: Attempt) -> dict[str, float]:
+        """이번 걸음에 읽힌 면마다 당기는 쪽으로 따라온 양 [mm] (`SEEN`의 이름)."""
         a, b = at.poses[-2], at.poses[-1]
         middle = np.mean([T[:3, 3] for T in at.start.values()], axis=0)
         short = float(self.rng.normal(*ARM_SHORT_MM))
-        near: dict[int, tuple[float, float]] = {}
-        got: tuple[list[float], list[float]] = ([], [])
-
-        def read(dn: int, went: float, share: float) -> None:
-            luck, off = float(self.rng.random()), float(self.rng.normal(0.0, FACE_MM))
-            if luck < share:
-                got[0 if dn > 0 else 1].append(went + short + off)
-
+        near: dict[str, tuple[float, float]] = {}
+        went: dict[str, float] = {}
         for i, slot in enumerate(ORDER):
             dn = slot[0] - at.layer
-            if dn == 0 or abs(dn) > 2 or slot not in at.start or not a[i, 3:].any():
+            if dn == 0 or abs(dn) > 2 or not a[i, 3:].any():
                 continue
-            went = float((b[i, :3] - a[i, :3]) @ at.out) * 1e3
+            gone = float((b[i, :3] - a[i, :3]) @ at.out) * 1e3
             if abs(dn) == 2:
                 far = float((a[i, :3] - middle) @ at.approach)
-                if dn not in near or far < near[dn][0]:
-                    near[dn] = (far, went)
+                if f"{dn:+d}" not in near or far < near[f"{dn:+d}"][0]:
+                    near[f"{dn:+d}"] = (far, gone)
                 continue
-            along = float((at.start[slot][:3, 3] - middle) @ at.out) * 1e3
-            side = "out" if along > 12.5 else "mid" if along > -12.5 else ""
-            if side:
-                read(dn, went, SEEN[dn, side])
-        for dn, (_, went) in near.items():
-            read(dn, went, SEEN_NEXT[dn])
+            first = at.start[slot][:3, 3] if slot in at.start else a[i, :3]
+            along = float((first - middle) @ at.out) * 1e3
+            if along > -12.5:
+                went[f"{dn:+d} {'out' if along > 12.5 else 'mid'}"] = gone
+        went |= {name: gone for name, (_, gone) in near.items()}
+        got: dict[str, float] = {}
+        for name, share in SEEN.items():
+            luck, off = float(self.rng.random()), float(self.rng.normal(0.0, FACE_MM))
+            if name in went and luck < share:
+                got[name] = went[name] + short + off
         return got
 
-    def said(self, at: Attempt, run: float) -> str:
-        """이번 걸음까지 보고: "all"(위층이 끌려온다), "one"(한 블록만), "". 긴 걸음은 읽히지 않는다."""
-        if run > CLEAR_RUN_MM:
-            return ""
-        upper, lower = self.faces(at)
+    def judge(self, got: dict[str, float], run: float) -> str:
+        """읽힌 것으로 보고: "all"(위층이 끌려온다), "one"(한 블록만), ""."""
+        upper = [v for name, v in got.items() if name[0] == "+"]
+        lower = [v for name, v in got.items() if name[0] == "-"]
         if not upper:
             return ""
         base = float(np.median(lower)) if lower else 0.0
@@ -952,6 +952,10 @@ class Around:
         if run >= WITH_RUN_MM and lead + base >= WITH_SHARE * run:
             return "all"
         return "one" if most >= FOLLOW_SHARE * run and self.one >= ONE_MM else ""
+
+    def said(self, at: Attempt, run: float) -> str:
+        """이번 걸음까지 보고. 긴 걸음은 읽히지 않는다."""
+        return self.judge(self.faces(at), run) if run <= CLEAR_RUN_MM else ""
 
 
 class Program:
@@ -1011,7 +1015,7 @@ class Program:
         self.lower(at, max(DOWN_MM, min(lift_mm(at.reads), 1.5) + LOW_MM))
         at._pull(0.0, 0.0)
         at.after(PULL_DOWN)
-        self.around.all, self.around.one = 0.0, 0.0
+        self.around.reset()
 
 
 class Learned:
@@ -1042,7 +1046,7 @@ class Parts:
         path: str,
         phases: str,
         rule: Rule | None = None,
-        pull: Callable[[], "Program"] | None = None,
+        pull: Callable[[], Callable[[Attempt, np.random.Generator], None]] | None = None,
         eps: float = 0.0,
     ) -> None:
         """phases가 비면 배운 것 없이 규칙이 다 고른다. pull을 주면 당기기는 시도마다 새로 만든 그것이 스스로 한다 (답은 `DID`). eps는 값 망의
@@ -1105,10 +1109,22 @@ class Seen:
 _CHOOSERS: dict[str, Chooser] = {}
 
 
+def taught_pull(
+    words: list[str],
+) -> Callable[[], Callable[[Attempt, np.random.Generator], None]] | None:
+    """`pull=<q.npz>`가 있으면 당기기를 배운 값 망(`pull_learn.py`)이 당긴다."""
+    path = next((w[5:] for w in words if w.startswith("pull=")), "")
+    if not path:
+        return None
+    import pull_learn as pl
+
+    return lambda: pl.Taught(pl.policy_of(path))
+
+
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|level][|program][|pull=<당기기를 배운 npz>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
     단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
     level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
     (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|program (톡 없이 같은 차례로 규칙이 밀고
@@ -1133,7 +1149,7 @@ def chooser(spec: str, rng: np.random.Generator) -> Chooser:
                     (r for r in rest if r not in words and not r.isdigit() and "=" not in r), ""
                 )
                 rule = Level() if "level" in rest else Rule()
-                pull = Program if "program" in rest else None
+                pull = Program if "program" in rest else taught_pull(rest)
                 _CHOOSERS[spec] = (
                     Parts(path, phases, rule, pull, eps) if phases else Learned(path, eps, 0.0)
                 )

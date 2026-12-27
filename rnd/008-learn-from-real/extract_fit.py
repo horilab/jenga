@@ -344,11 +344,11 @@ def held_steps(folder: str, dev: Any) -> dict[str, Any]:
     return _HELD
 
 
-def body(width: int, outs: int, dev: Any) -> Any:
+def body(width: int, outs: int, dev: Any, size: int = sn.SIZE) -> Any:
     from torch import nn
 
     return nn.Sequential(
-        nn.Linear(sn.SIZE, width),
+        nn.Linear(size, width),
         nn.ReLU(),
         nn.Linear(width, width),
         nn.ReLU(),
@@ -403,7 +403,7 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
     huber = nn.SmoothL1Loss()
     log: list[dict[str, Any]] = []
     torch.manual_seed(o.seed * 100 + k)
-    q = body(o.width, ACTIONS, dev)
+    q = body(o.width, ACTIONS, dev, x.shape[1])
     # 끝 점수에 맞추는 이 단계는 끝을 아는 걸음만 쓴다 (물기에서 자른 실물 걸음은 뒤 단계에서 다음 걸음의 값을 이어 받는다)
     ended = idx[known[idx]]
     opt = torch.optim.Adam(q.parameters(), lr=o.lr, weight_decay=o.decay)
@@ -442,7 +442,7 @@ def learn_one(job: dict[str, Any]) -> dict[str, Any]:
             # 위쪽 기댓값: 값이 Q보다 낮을 때(u > 0)를 tau, 높을 때를 1 - tau로 센다
             return (torch.where(u > 0, o.tau, 1.0 - o.tau) * u * u).mean()
 
-        v = body(o.width, 1, dev)
+        v = body(o.width, 1, dev, x.shape[1])
         qs = copy.deepcopy(q)  # 천천히 따라가는 Q: V의 과녁
         ov = torch.optim.Adam(v.parameters(), lr=o.lr, weight_decay=o.decay)
         oq = torch.optim.Adam(q.parameters(), lr=o.lr * 0.3, weight_decay=o.decay)

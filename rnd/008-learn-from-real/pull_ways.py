@@ -384,9 +384,14 @@ _NETS: dict[str, ex.Learned] = {}
 
 
 def way_of(name: str) -> Way:
-    """이름의 법. `WAYS`에 없으면 값 망 파일(q.npz)의 길이다: 그 값 망이 손짓마다 고른다."""
+    """이름의 법. `pull=<q.npz>`는 당기기를 배운 값 망(`pull_learn.py`)이다. `WAYS`에 없으면 값 망 파일(q.npz)의 길이다: 그 값 망이
+    손짓마다 고른다."""
     if name in WAYS:
         return WAYS[name]()
+    if name.startswith("pull="):
+        import pull_learn as pl
+
+        return pl.Taught(pl.policy_of(name[5:]))
     if name not in _NETS:
         _NETS[name] = ex.Learned(name, 0.0, 0.0)
     net = _NETS[name]
@@ -395,7 +400,7 @@ def way_of(name: str) -> Way:
 
 def label(name: str) -> str:
     """표에 적을 이름: 값 망은 그 폴더의 이름이다."""
-    return name if name in WAYS else Path(name).parent.name
+    return name if name in WAYS else Path(name.removeprefix("pull=")).parent.name
 
 
 def go(job: tuple[Record, tuple[str, ...]]) -> dict[str, Any]:

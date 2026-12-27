@@ -254,9 +254,12 @@ def test_eyes_do_not_read_a_long_step() -> None:
     assert around.said(two_frames({(6, 1): 9.0}), 9.0) == ""  # type: ignore[arg-type]
 
 
-def test_a_pulled_block_goes_well_clear_before_it_goes_up(record: pw.Record) -> None:
+def test_a_pulled_block_goes_well_clear_before_it_goes_up(
+    record: pw.Record, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """12-27 실물 판에서 팔은 다 뺀 블록을 든 채 탑에서 60 mm 더 물러난 뒤에 올랐다: 뒤끝이 탑 면에서 70 mm 떨어진 데다. 그보다 가까이서 들면
     위층에서 나와 있는 블록을 블록의 뒤끝이 들어 올린다 (12-27까지의 트윈은 16 mm에서 들어 탑을 무너뜨렸다)."""
+    monkeypatch.setattr(ex.Around, "said", lambda *_: "")  # 당기는 동안은 곧게
     at = bitten(record, 0.0)
     moves: list[np.ndarray] = []
     plain = at.w.move_base
