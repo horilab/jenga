@@ -46,11 +46,29 @@ def pulled(layer: int) -> ep.Episode:
     """당기기: 물고, 3 mm와 4 mm를 당기고, 도로 넣고, 0.5 mm 낮추고, 다시 3 mm."""
     steps = [
         ep.Step(k=0, did=ep.Did(action="grip", sent_mm=0.0, low_mm=0.0, width_mm=16.5)),
-        step(1, "pull", sent_mm=3.0, step_mm=3.0, low_mm=0.0, upper_mm=2.0, lower_mm=1.8),
-        step(2, "pull", sent_mm=7.0, step_mm=4.0, low_mm=0.0, upper_mm=4.8, lower_mm=1.1),
-        step(3, "back", sent_mm=0.0, step_mm=-7.0, low_mm=0.0),
-        step(4, "lower", sent_mm=0.0, step_mm=0.0, low_mm=0.5),
-        step(5, "pull", sent_mm=3.0, step_mm=3.0, low_mm=0.5, lower_mm=2.0),
+        step(
+            1,
+            "pull",
+            sent_mm=3.0,
+            step_mm=3.0,
+            low_mm=0.0,
+            upper_mm=2.0,
+            lower_mm=1.8,
+            raised_mm=-0.4,
+        ),
+        step(
+            2,
+            "pull",
+            sent_mm=7.0,
+            step_mm=4.0,
+            low_mm=0.0,
+            upper_mm=4.8,
+            lower_mm=1.1,
+            raised_mm=-0.3,
+        ),
+        step(3, "back", sent_mm=0.0, step_mm=-7.0, low_mm=0.0, raised_mm=0.0),
+        step(4, "lower", sent_mm=0.0, step_mm=0.0, low_mm=0.5, lower_mm=0.0, raised_mm=-0.1),
+        step(5, "pull", sent_mm=3.0, step_mm=3.0, low_mm=0.5, lower_mm=2.0, raised_mm=-0.6),
     ]
     return ep.Episode(
         id=f"{RUN}#pull-{layer:02d}+0-1",
@@ -81,6 +99,16 @@ def test_real_steps_become_the_orders_the_twin_is_given() -> None:
         ("lower", 0.5, 4),
         ("pull", 3.0, 5),
     ]
+
+
+def test_the_height_the_real_hand_went_is_carried_with_each_pull() -> None:
+    todo = ta.orders(pulled(9))
+    # 당긴 걸음과 낮춘 걸음에는 실물이 장에서 읽은 "손이 탑에 견줘 올라간 양"이 실린다. 도로 넣는 걸음은 면을 읽지 않아 잰 것이 없다
+    assert [o.up for o in todo] == [-0.4, -0.3, None, -0.1, -0.6]
+    # 그 길을 후보 탑의 손에 줄 때: 걸음 뒤마다 손이 문 자리보다 올라가 있는 양. 재지 않은 도로 넣기는 두 가지로 둔다
+    stay, back = ta.heights(todo, "stay"), ta.heights(todo, "back")
+    assert stay == [-0.4, -0.7, -0.7, -0.8, -1.4]  # 내려간 채로 있다
+    assert back == [-0.4, -0.7, 0.0, -0.1, -0.7]  # 당기며 내려간 만큼 도로 올라온다
 
 
 def test_an_action_the_twin_cannot_do_is_refused_by_name() -> None:
@@ -156,8 +184,9 @@ def test_one_candidate_tower_goes_through_the_same_orders_and_says_what_it_read(
     assert set(first["faces"]) <= set(ta.FACES)
     # 멀리 물러난 걸음은 실물처럼 면을 읽지 않는다
     assert steps[2]["faces"] == {} and steps[2]["upper_mm"] is None
-    # 낮추기는 실물 프로그램처럼 다음 당기기부터 들어간다: 그 걸음에는 손이 서 있다
-    assert (steps[3]["low_mm"], steps[3]["hand_mm"], steps[3]["raised_mm"]) == (0.5, 0.0, 0.0)
+    # 낮추는 걸음: 실물 프로그램처럼 그 자리에서 손을 0.5 mm 낮추라고 시킨다 (앞뒤로는 가지 않는다)
+    assert steps[3]["low_mm"] == 0.5 and abs(steps[3]["hand_mm"]) < 0.3
+    assert -0.6 <= steps[3]["raised_mm"] <= 0.05
     assert (steps[4]["low_mm"], steps[4]["sent_mm"]) == (0.5, 3.0)
 
 

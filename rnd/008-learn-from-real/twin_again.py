@@ -11,12 +11,12 @@
 - 실물이 읽은 값은 견주는 데만 쓴다. 후보 탑이 낸 값은 둘을 적는다: 참값(블록마다 그 걸음에 간 양)과, 실물처럼 읽은 값(읽힌 면만, 읽기의 잡음과
   손이 셈한 만큼 못 간 양이 섞인다. `extract.Around`).
 
-- 손짓의 차례와 때는 실물 프로그램(갈래 007 `tower_grip.pull_out`)과 같다: 낮추기는 다음 당기기부터 들어가고, 멀리 물러난 걸음에는 면을 읽지
-  않는다.
+- 손짓의 차례와 때는 실물 프로그램(갈래 007 `tower_grip.pull_out`)과 같다: 낮추는 걸음에는 그 자리에서 손을 낮추라고 시키고, 멀리 물러난
+  걸음에는 면을 읽지 않는다.
 
 아직 못 하는 것: 앞 판에서 밀어 둔 블록의 당기기, 한 판의 둘째 당기기(앞 당기기가 탑을 바꾼다), 손을 돌리거나 흔드는 손짓.
 
-    python twin_again.py run <시도 기록 폴더> <판> --pull <당기기 시도의 이름> --seeds 16 --jobs 8 --out <폴더>
+    python twin_again.py run <시도 기록 폴더> <판> --pull <당기기 시도의 이름> --seeds 16 --jobs 8 --out <폴더> [--sink back|stay]
     python twin_again.py show <폴더>
 """
 
@@ -57,6 +57,8 @@ class Order:
     """밀기: 밑동이 실제로 간 자리 (믿는 끝면에서, 실물 팔이 읽은 것)"""
     k: int = 0
     """실물 걸음의 번호"""
+    up: float | None = None
+    """당기기와 낮추기: 그 걸음에 손이 탑에 견줘 올라간 양 (실물이 장에서 읽은 것. 아래층이 안 읽힌 걸음과 멀리 물러난 걸음은 없다)"""
 
 
 def orders(e: ep.Episode) -> list[Order]:
@@ -68,14 +70,39 @@ def orders(e: ep.Episode) -> list[Order]:
         if d.action == "push":
             if d.step_mm is not None:
                 out.append(Order("push", float(d.step_mm), d.went_mm, s.k))
-        elif d.action in ("pull", "back"):
-            out.append(Order(d.action, float(d.step_mm or 0.0), None, s.k))
-        elif d.action == "lower":
-            now = float(d.low_mm or 0.0)
-            out.append(Order("lower", round(now - low, 3), None, s.k))
+        elif d.action in ("pull", "back", "lower"):
+            read = d.action != "back" and s.read.get("lower_mm") is not None
+            up = s.read.get("raised_mm") if read else None
+            mm = (
+                round(float(d.low_mm or 0.0) - low, 3)
+                if d.action == "lower"
+                else float(d.step_mm or 0.0)
+            )
+            out.append(Order(d.action, mm, None, s.k, up))
         elif d.action != "grip":
             raise ValueError(f"{e.id} 걸음 {s.k}: 트윈에서 다시 할 줄 모르는 손짓이다 ({d.action})")
         low = float(d.low_mm) if d.low_mm is not None else low
+    return out
+
+
+SINKS = ("back", "stay")
+"""실물에서 잰 손의 위아래 길을 후보 탑의 손에 그대로 줄 때, 실물이 재지 않은 걸음(도로 넣기)을 어떻게 두나: back은 그 묶음에서 내려간 만큼
+도로 올라온다, stay는 내려간 채로 있다 (실물 프로그램이 셈한 `rise`와 같다)"""
+
+
+def heights(todo: Sequence[Order], sink: str) -> list[float]:
+    """당기기 명령마다, 그 걸음 뒤에 손이 문 자리보다 올라가 있는 양 [mm]: 실물이 걸음마다 읽은 양을 더한 것 (`SINKS`)."""
+    out, high, cycle = [], 0.0, 0.0
+    for o in todo:
+        if o.what == "pull":
+            high += o.up or 0.0
+            cycle += o.up or 0.0
+        elif o.what == "lower":
+            high += o.up or 0.0
+        elif o.what == "back":
+            high -= cycle if sink == "back" else 0.0
+            cycle = 0.0
+        out.append(round(high, 3))
     return out
 
 
@@ -175,9 +202,10 @@ def told(at: ex.Attempt, around: ex.Around, o: Order, ends0: float) -> dict[str,
 
 
 def again(
-    episodes: Sequence[ep.Episode], pull: str, seed: int, keep: Path | None = None
+    episodes: Sequence[ep.Episode], pull: str, seed: int, keep: Path | None = None, sink: str = ""
 ) -> dict[str, Any]:
-    """후보 탑 하나(씨앗)에서 그 당기기까지를 실물의 명령대로 다시 한다. keep을 주면 당기기 동안의 블록·손 자세를 거기에 적는다 (다시 보기용)."""
+    """후보 탑 하나(씨앗)에서 그 당기기까지를 실물의 명령대로 다시 한다. keep을 주면 당기기 동안의 블록·손 자세를 거기에 적는다 (다시 보기용).
+    sink(`SINKS`)를 주면 당기는 동안 손의 위아래 길을 실물에서 잰 것으로 준다: 트윈 팔이 당기며 뜨는 양과 시킨 낮춤 대신이다."""
     plan = planned(episodes, pull)
     traces = ready()
     rng = np.random.default_rng([seed, 8])
@@ -245,13 +273,16 @@ def again(
         return out | {"end": at.result}  # 손이 들어갈 자리가 없었다
     around = ex.Around(at.rng.spawn(1)[0])
     ends0 = at._ends() - at.at_grip.get("lift", 0.0) * 1e-3
-    for o in plan[-1][2]:
-        if o.what == "lower":
-            at.nudge -= (
-                o.mm
-            )  # 실물 프로그램처럼 다음 움직임부터 낮아진다: 이 걸음에는 서서 보기만 한다
+    todo = plan[-1][2]
+    high = heights(todo, sink) if sink else None
+    for i, o in enumerate(todo):
+        # 낮추는 걸음: 실물 프로그램은 낮춘 높이로 그 자리에 가라고 바로 시킨다 (`tower_grip.pull_out`의 `go(at)`)
+        ahead = 0.0 if o.what == "lower" else o.mm
+        if high is None:
+            at._pull(ahead, -o.mm if o.what == "lower" else 0.0)
         else:
-            at._pull(o.mm, 0.0)
+            at.nudge = high[i] - at.arm.pull(at.sent + ahead)[1]
+            at._pull(ahead, 0.0)
         at.k = 0
         at.after(ex.PULL_DOWN if o.what == "lower" else ex.PULL)
         out["steps"].append(told(at, around, o, ends0))
@@ -291,11 +322,11 @@ def real_of(e: ep.Episode) -> list[dict[str, Any]]:
     ]
 
 
-def go(job: tuple[str, str, str, int, str]) -> dict[str, Any]:
-    data, run_name, pull, seed, keep = job
+def go(job: tuple[str, str, str, int, str, str]) -> dict[str, Any]:
+    data, run_name, pull, seed, keep, sink = job
     began = time.perf_counter()
     episodes = list(ep.read_episodes(Path(data) / "real" / run_name))
-    got = again(episodes, pull, seed, Path(keep) if keep else None)
+    got = again(episodes, pull, seed, Path(keep) if keep else None, sink)
     return got | {"cpu_s": round(time.perf_counter() - began, 1)}
 
 
@@ -311,6 +342,7 @@ def run(o: argparse.Namespace) -> None:
         "layer": target.layer,
         "index": target.index,
         "real_end": target.end,
+        "sink": o.sink,
         "real": real_of(target),
         "before": [
             {"name": name, "kind": e.kind, "layer": e.layer, "index": e.index, "orders": len(todo)}
@@ -321,7 +353,7 @@ def run(o: argparse.Namespace) -> None:
     (out / "real.json").write_text(json.dumps(note, ensure_ascii=False, indent=1), encoding="utf-8")
     done = {json.loads(line)["seed"] for line in lines_of(out / "twin.jsonl")}
     jobs = [
-        (o.data, o.run, o.pull, seed, str(out / "twin"))
+        (o.data, o.run, o.pull, seed, str(out / "twin"), o.sink)
         for seed in range(o.first, o.first + o.seeds)
         if seed not in done
     ]
@@ -380,7 +412,7 @@ TABLES = (
     (
         "raised",
         "그 걸음에 손이 탑에 견줘 올라간 양",
-        "당긴 걸음만. 실물은 장에서 읽은 값이고, 후보 탑은 손의 높이가 바뀐 양(참값)이다",
+        "당긴 걸음과 낮춘 걸음. 실물은 장에서 읽은 값이고, 후보 탑은 손의 높이가 바뀐 양(참값)이다",
     ),
     ("upper", "위층이 따라온 양", "읽은 그대로: 손이 덜 간 양이 섞여 있다"),
     ("lower", "아래층이 따라온 양", "읽은 그대로: 아래층이 안 움직였으면 손이 덜 간 양이다"),
@@ -399,7 +431,9 @@ def real_said(r: Mapping[str, Any]) -> dict[str, float | None]:
     return {
         "lead": less(r.get("upper_mm"), r.get("lower_mm")),
         "travel": less(r.get("run_mm"), r.get("lower_mm")) if pulled else None,
-        "raised": r.get("raised_mm") if pulled and r.get("lower_mm") is not None else None,
+        "raised": r.get("raised_mm")
+        if r["what"] != "back" and r.get("lower_mm") is not None
+        else None,
         "upper": r.get("upper_mm"),
         "lower": r.get("lower_mm"),
         "most": r.get("most_mm") if r.get("seen") else None,
@@ -420,7 +454,7 @@ def twin_said(s: Mapping[str, Any]) -> tuple[dict[str, float | None], dict[str, 
     true = {
         "lead": less(s.get("upper_true_mm"), s.get("lower_true_mm")),
         "travel": s.get("hand_mm") if pulled else None,
-        "raised": s.get("raised_mm") if pulled else None,
+        "raised": s.get("raised_mm") if s["what"] != "back" else None,
         "upper": s.get("upper_true_mm"),
         "lower": s.get("lower_true_mm"),
         "most": s.get("most_true_mm"),
@@ -445,6 +479,16 @@ def shown(folder: Path) -> list[str]:
         f"- 실물의 끝: {note['real_end']}. 후보 탑의 끝: "
         + ", ".join(f"{k} {n}" for k, n in ends.most_common()),
     ]
+    if note.get("sink"):
+        how = (
+            "그 묶음에서 내려간 만큼 도로 올라온다"
+            if note["sink"] == "back"
+            else "내려간 채로 있다"
+        )
+        lines.append(
+            "- 당기는 동안 손의 위아래 길은 실물에서 잰 것을 후보 탑의 손(밑동)에 그대로 주었다. 실물이 재지 않은 도로 넣는 걸음은"
+            f" {how}고 두었다 (`--sink {note['sink']}`)"
+        )
     for b in note["before"]:
         if (b["layer"], b["index"]) != (note["layer"], note["index"]):
             continue
@@ -554,6 +598,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     a.add_argument("--first", type=int, default=0)
     a.add_argument("--jobs", type=int, default=8)
     a.add_argument("--out", required=True)
+    a.add_argument(
+        "--sink",
+        choices=("", *SINKS),
+        default="",
+        help="당기는 동안 손의 위아래 길을 실물에서 잰 것으로 준다. 도로 넣는 걸음에: back은 도로 올라온다, stay는 내려간 채로",
+    )
     a = sub.add_parser("show")
     a.add_argument("folder")
     o = p.parse_args(argv)
