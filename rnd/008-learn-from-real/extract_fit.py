@@ -273,7 +273,12 @@ def dataset(
     ends면 위층이 간 양을 끝면이 보이는 층만으로 읽는다 (`senses.Ends`): 트윈의 시도는 블록 자세에서, 실물 시도는 `reads_ends`에서.
     blind는 트윈의 읽기 가운데 휨이 안 읽히는 것으로 뽑는 몫이다 (실물 시도는 읽힌 그대로다)."""
     rows, meta, cols = read_parts(folders)
-    keep = [i for i in range(len(rows)) if len(rows[i]) > 1 and meta[i]["result"] != "broken"]
+    # 놓은 블록을 다시 문 것(`bites=2`)은 밀던 걸음이 앞 시도의 것이다: 같은 걸음을 두 번 배우지 않는다
+    keep = [
+        i
+        for i in range(len(rows))
+        if len(rows[i]) > 1 and meta[i]["result"] != "broken" and meta[i].get("bite", 1) == 1
+    ]
     known = pulled_ends(pulled) if pulled else {}
     keys = keys_of(folders) if pulled else [""] * len(rows)
     for i in list(keep):

@@ -409,6 +409,76 @@ class Both(Unroll):
         super().lower(at, mm)
 
 
+PALM_READ = (0.1, 0.15)
+"""손목 카메라로 무는 자리의 블록 높이 [mm]와 각 [°]을 손에 견줘 읽을 때의 흔들림. 같은 눈으로 꽉 문 때와 푼 때를 견주므로 치우침은 지워진다"""
+FIT_MM, FIT_DEG = 0.15, 0.2
+"""꽉 물어 본 자리와 이 안으로 맞으면 더 옮기지 않는다"""
+MOST_UP_MM, MOST_TURN_DEG = 2.0, 5.0
+"""한 번에 옮기고 돌리는 양의 끝"""
+HAND_STEP = (0.25, 0.1)
+"""벌린 손을 조금 옮기라고 했을 때 시킨 것과 간 것의 차 (높이 [mm], 각 [°]). 서보 한 칸이 손끝에서 0.46 mm이고, 목표에서 1.5칸 안이면 더 움직이지
+않는다. 12-23 ~ 27 실물 관절 기록에서 높이를 0.1 mm 넘게 바꾼 빈손의 작은 옮기기 여덟은 0.02 ~ 0.6 mm 달랐고, 물기 앞의 맞추기 둘은 0.04, 0.09 mm였다"""
+LINE_UPS = 3
+"""맞을 때까지 옮겨 보는 횟수"""
+
+
+def in_palm(at: ex.Attempt) -> tuple[float, float]:
+    """손에 달린 눈이 보는 것: 무는 자리에서 블록의 가운데가 두 손가락의 가운데보다 높은 양 [mm]과, 블록의 나온 끝이 손에 견줘 들린 각 [°]."""
+    palm = at.w.data.body("palm")
+    R = np.array(palm.xmat, dtype=np.float64).reshape(3, 3)
+    T = at.w.at(at.slot)
+    along = T[:3, 0] * np.sign(T[:3, 0] @ at.u)
+    where = T[:3, 3] + along * (tw.LENGTH / 2 - at.hidden["bite_mm"] * 1e-3)
+    up = float(np.sign(R[2, 0]))
+    high = float((R.T @ (where - np.array(palm.xpos)))[0]) * up * 1e3
+    v = R.T @ along
+    return high, math.degrees(math.atan2(v[0] * up, abs(v[1])))
+
+
+class Flush:
+    """먼저 꽉 물어 본다: 블록이 손가락 면에 딱 붙은 높이와 각을 손에 견줘 읽고, 풀고, 놓인 블록이 그 자리에 오도록 손을 옮기고 돌린 뒤 newton [N]으로
+    다시 물어 then의 법으로 당긴다. 딱 맞는 각은 블록마다 다르고(실물 물기 다섯에서 −3.7 ~ +1.6°) 셈으로는 0.7°까지 틀린다: 그 블록에서 바로 잰다."""
+
+    def __init__(self, then: Way, newton: float | None = 3.0) -> None:
+        self.then, self.newton = then, newton
+        self.fit: tuple[float, float] | None = None
+        """손을 맞춘 뒤, 다시 물기 앞에 남은 어긋남 (참값: `in_palm`)"""
+
+    def line_up(self, at: ex.Attempt) -> None:
+        eyes = at.rng.spawn(1)[0]
+
+        def read() -> tuple[float, float]:
+            high, deg = in_palm(at)
+            shaky = [float(eyes.normal(0.0, s)) for s in PALM_READ]
+            return high + shaky[0], deg + shaky[1]
+
+        high, deg = read()
+        at.w.close_to(at.clear, 0.01)
+        at._settle()
+        for _ in range(LINE_UPS):
+            now = read()
+            up, turn = now[0] - high, now[1] - deg
+            if abs(up) < FIT_MM and abs(turn) < FIT_DEG:
+                break
+            off = [float(eyes.normal(0.0, s)) for s in HAND_STEP]
+            at.nudge += float(np.clip(up, -MOST_UP_MM, MOST_UP_MM)) + off[0]
+            at._pull(0.0, 0.0)
+            at.roll(float(np.clip(turn, -MOST_TURN_DEG, MOST_TURN_DEG)) + off[1])
+        self.fit = in_palm(at)
+        width = at.hidden["width_mm"] * 1e-3
+        if self.newton is None:
+            at.w.close_to(width, ex.CLOSE_SPEED)
+        else:
+            at.w.close_on(self.newton * at.hidden["pinch"], ex.CLOSE_SPEED, width)
+        at._settle()
+        at._note(ex.GRIP)
+
+    def __call__(self, at: ex.Attempt, dice: np.random.Generator) -> None:
+        if self.fit is None:
+            self.line_up(at)
+        self.then(at, dice)
+
+
 def ruled(on: int | None = None, when: str = "let-go", base: str = "unroll") -> Way:
     """되돌리기 규칙을 배운 당기기의 손짓들로 (`pull_learn.Ruled`). on이면 규칙이 놓을 자리에서 (when: 따라오면 바로, 처음부터) 놓지 않고 그
     손짓으로 이어 간다. base는 갈라 보기의 바탕이다 (`pull_cells.BASES`)."""
@@ -436,6 +506,9 @@ WAYS: dict[str, Callable[[], Way]] = {
     "unroll-up": lambda: Unroll(0.8),
     "unroll-ahead": lambda: Unroll(ahead=True),
     "unroll-more": lambda: Unroll(more=2.0),
+    "flush": lambda: Flush(Unroll()),
+    "flush-on": lambda: Flush(ruled(base="unroll-on")),
+    "flush-firm": lambda: Flush(Unroll(), None),
     "both": lambda: Both(),
     "both-up": lambda: Both(0.8),
     "swing1": lambda: swing(1.0),

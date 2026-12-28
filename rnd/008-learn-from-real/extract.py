@@ -26,6 +26,7 @@
 """
 
 import argparse
+import copy
 import ctypes
 import json
 import sys
@@ -265,6 +266,23 @@ def roll_of(rng: np.random.Generator) -> dict[str, float]:
     }
 
 
+def high_of(rng: np.random.Generator) -> float:
+    """옆면을 읽어 맞춘 뒤에 남는 손 높이의 틀림 [mm]. 열에 하나쯤은 잘못 읽어 크게 틀린다."""
+    return float(rng.normal(0.0, 0.35) if rng.random() < 0.85 else rng.uniform(-1, 2.6))
+
+
+def bite_of(rng: np.random.Generator) -> dict[str, float]:
+    """같은 블록을 다시 물 때 새로 정해지는 숨은 값들. 어느 쪽에서 무는지와 손의 무름은 그대로다."""
+    return {
+        "high_mm": high_of(rng),
+        "width_mm": float(rng.uniform(*WIDTH_MM)),
+        "bite_mm": float(BITE_MM + rng.normal(0.0, 1.0)),
+        "past_mm": float(PAST_MM + rng.normal(0.0, 1.0)),
+        "toward_deg": float(TOWARD_DEG + rng.normal(0.0, 2.0)),
+        **roll_of(rng),
+    }
+
+
 def squared(off: float, bias: float, close: float, aim: float = 0.0) -> float:
     """옆면을 읽어 손을 맞춘 뒤 남는 차 [°]. 손은 처음에 off만큼 기울어 있고(+면 나온 끝을 들려고 한다) 읽기는 bias만큼 치우친다. 읽은 차가 close
     안이면 그대로 오므리고, 아니면 읽은 만큼 돌려 aim에 맞춘다."""
@@ -280,6 +298,8 @@ class Attempt:
     """손의 기울기를 맞출 때 그대로 오므리는 문턱과, 맞추려는 기울기 (+면 나온 끝을 들려고 한다)"""
     pinch: float | None = None
     """이 힘 [N]으로 문다. 없으면 기록의 폭까지 오므린다 (실물 판이 무는 힘: 실물의 폭 셋과 한 쌍의 단단함 6 N/mm에서 6 ~ 13 N)"""
+    bites = 1
+    """이 블록을 몇 번째 문 것인가 (`once_more`)"""
 
     def __init__(
         self,
@@ -309,9 +329,7 @@ class Attempt:
             "off_side_mm": float(rng.normal(0.0, 1.0)),
             "off_up_mm": float(rng.normal(0.0, 0.4)),
             "twist_deg": float(rng.normal(0.0, 1.0) if rng.random() < 0.6 else rng.uniform(-8, 8)),
-            "high_mm": float(
-                rng.normal(0.0, 0.35) if rng.random() < 0.85 else rng.uniform(-1, 2.6)
-            ),
+            "high_mm": high_of(rng),
             "width_mm": float(rng.uniform(*WIDTH_MM)),
             "side": float(rng.choice((-1.0, 1.0))),
             "bite_mm": float(BITE_MM + rng.normal(0.0, 1.0)),
@@ -611,6 +629,24 @@ class Attempt:
             * 1e3,
             "lift": (after - before) * 1e3,
         }
+
+    def once_more(self, rng: np.random.Generator) -> "Attempt":
+        """당기다 놓은 블록을 그 탑 그대로에서 다시 문 시도: 손이 블록에 맞은 정도와 팔이 벗어나는 길만 새로 뽑는다 (`bite_of`). 본 것은 밀던
+        때까지만 이어진다."""
+        assert self.result == "let-go"
+        new = copy.copy(self)
+        n = 1 + max(i for i, row in enumerate(self.rows) if row[COLS.index("phase")] == PUSHING)
+        new.rows, new.reads = self.rows[:n], self.reads[:n]
+        new.poses, new.hands = self.poses[:n], self.hands[:n]
+        new.rng, new.arm = rng, Arm(rng, self.traces)
+        new.hidden = self.hidden | bite_of(rng)
+        new.senses = copy.deepcopy(self.senses)
+        new.at_grip, new.blocked = {}, []
+        new.k, new.bites = new.pushes + 1, self.bites + 1
+        new.done, new.result = False, ""
+        new.bite()
+        new.after(GRIP)
+        return new
 
     def _ends(self) -> float:
         """블록의 나오는 끝 가운데의 높이 [m]."""
@@ -1209,7 +1245,7 @@ def pull_of(
 def chooser(spec: str, rng: np.random.Generator) -> Chooser:
     """고르는 쪽을 이름으로: habit(시도마다 새 버릇), rule, always, q|<npz>[|<아무거나 고르는 몫>[|<의심>]],
     vla|<`vla_act.py`가 찍은 주소>|<밀기 밖의 단계를 고를 값 망 npz>, parts|<npz>|<배운 값 망이 고를 단계들: push+look+pull 가운데>,
-    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|prior][|from=<층>][|level][|program][|pull=<당기기를 배운 npz>][|way=<`pull_ways`의 법>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
+    tap|<npz>[|again][|<수>][|<단계들>][|turns][|pair][|middle][|prior][|from=<층>][|level][|program][|pull=<당기기를 배운 npz>][|way=<`pull_ways`의 법>][|bites=<놓은 블록을 무는 횟수>][|eps=<아무거나 고르는 몫>] (손짓은 값 망이 고르고, 손댈 블록도 톡 쳐 보고 값 망이 고른다: `Taps`.
     단계들을 적으면 그 단계만 값 망이 고르고 나머지는 규칙이다: 실물 판 프로그램은 밀기만 값 망이 고르므로 `tap|<npz>|6|push`로 견준다.
     level을 더 적으면 그 규칙이 뜬 만큼 손을 맞추며 당기고(`Level`), program을 더 적으면 실물 판 프로그램이 당기는 법대로 당긴다
     (`Program`): 실물 판과 가장 가까운 조합은 `tap|<npz>|6|push|middle|program`이다), rule|middle|<당기는 법> (톡 없이 같은 차례로 규칙이
@@ -1443,6 +1479,7 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
     attempts: list[dict[str, Any]] = []
     taps = Taps(who, seed) if who.startswith("tap|") else None
     reach, tried = reach_of(who), set[Slot]()
+    bites = next((int(w[6:]) for w in who.split("|") if w.startswith("bites=")), 1)
     waiting: list[tuple[int, Attempt, Chooser, float]] = []
     """밀어 놓고 아직 안 뺀 시도들 (번째, 시도, 고르는 쪽, 든 시간): pair일 때만"""
 
@@ -1459,11 +1496,16 @@ def play(job: tuple[int, int, str]) -> dict[str, Any]:
                 at.step(action)
         got = at.pack()
         got["meta"].update(seed=seed, attempt=n, who=who.split("|")[0], program=at.by_program)
+        got["meta"]["bite"] = at.bites
         got["meta"]["habit"] = asdict(choose) if isinstance(choose, Habit) else {}
         got["meta"]["cpu_s"] = round(spent + time.perf_counter() - tic, 1)
         attempts.append(got)
         if taps is not None:
             taps.ended(at.result)
+        if at.result == "let-go" and at.bites < bites:
+            # 놓은 블록은 도구 없이 다시 문다: 시도로 세지 않는다 (실물 판 프로그램의 `ready`)
+            again = at.once_more(np.random.default_rng([seed, n, 28, at.bites]))
+            return go_on(n, again, chooser(who, dice))
         return at.result not in ("fell", "broken")
 
     def pull_out() -> bool:
@@ -1650,6 +1692,15 @@ RESULTS = {
 }
 
 
+def tries_of(meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """시도마다 하나씩: 톡은 빼고, 놓은 블록을 다시 물었으면 (`bites=2`) 마지막 물기의 것만 남긴다."""
+    last: dict[tuple[int, int], dict[str, Any]] = {}
+    for m in meta:
+        if not m.get("tap"):
+            last[(m["seed"], m["attempt"])] = m
+    return list(last.values())
+
+
 def show(o: argparse.Namespace) -> None:
     book = load(o.folder)
     every = book["meta"]
@@ -1658,7 +1709,7 @@ def show(o: argparse.Namespace) -> None:
     steps = int(book["first"][-1]) - len(every)
     # 톡(쳐 보고 물러난 것)은 시도로 세지 않는다: 아래의 표와 점수는 시도만 본다. 톡에 블록이 떨어진 판은 진 판으로 센다
     taps = [m for m in every if m.get("tap")]
-    meta = [m for m in every if not m.get("tap")]
+    meta = tries_of(every)
     print(
         f"판 {len(games)}, 시도 {len(meta)}, 결정 {steps} | 시도 하나에 {took / max(len(meta), 1):.0f}초,"
         f" 결정 하나에 {took / max(steps, 1):.2f}초"
