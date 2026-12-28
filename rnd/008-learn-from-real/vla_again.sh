@@ -147,6 +147,7 @@ if ! $VP -X utf8 $W/vla_fit.py fit --data $SETS --out "$WEIGHTS" --hold run2-10 
   grep -v "$F" "$OUT/vla-real/$NAME.fit.log" | tail -3
   exit 1
 fi
+grep "그림이 없어 뺀 밀기" "$OUT/vla-real/$NAME.fit.log" | while IFS= read -r l; do say "$l"; done
 NEW=hold-run2-10-$NAME
 R="$WEIGHTS/$NEW/result.json"
 $RP -X utf8 - "$R" "$NEW" "$(cut -c1-8 "$WEIGHTS/$NEW/mlflow_run.txt" 2>/dev/null)" "$TEACH" <<'PY' | while IFS= read -r l; do say "$l"; done

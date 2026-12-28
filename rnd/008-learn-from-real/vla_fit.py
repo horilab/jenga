@@ -74,6 +74,7 @@ from vla_data import (
     keep_only,
     read_dataset,
     seen_truly,
+    with_view,
 )
 from vla_marks import ByDepth, ByState, kept_out, partners, said_score
 
@@ -577,8 +578,10 @@ def marks(a: argparse.Namespace) -> None:
         spec = json.loads((a.weights / "spec.json").read_text(encoding="utf-8"))
         stats = Stats.from_json(spec["stats"])
         look = Look.from_json(spec)
-        if lacking := [e.folder.name for e in episodes if look.view not in e.meta["views"]]:
-            raise SystemExit(f"{look.view} 그림이 없는 밀기가 있다: {lacking[:3]}")
+        episodes, done["lacking"] = with_view(episodes, look.view)
+        if not episodes:
+            raise SystemExit(f"{look.view} 그림이 있는 밀기가 없다: {done['lacking'][:3]}")
+        done["pushes"] = len(episodes)
         policy = policy_of(look=look)
         missing = policy.load_state_dict(
             load_file(a.weights / "expert.safetensors", device=DEVICE), strict=False
@@ -740,8 +743,9 @@ def fit(a: argparse.Namespace) -> None:
     names = [e.folder.name for e in episodes]
     if missing := [h for h in a.hold if h not in names]:
         raise SystemExit(f"{missing}이 데이터셋에 없다")
-    if lacking := [e.folder.name for e in episodes if a.view not in e.meta["views"]]:
-        raise SystemExit(f"{a.view} 그림이 없는 밀기가 {len(lacking)}개 있다: {lacking[:3]}")
+    episodes, lacking = with_view(episodes, a.view, a.hold)
+    if lacking:
+        print(f"{a.view} 그림이 없어 뺀 밀기 {len(lacking)}개: {lacking}", flush=True)
 
     learn, held, held_sim, held_see = parted(episodes, a.hold, a.hold_sim)
     stats = Stats.of(learn)
@@ -900,6 +904,7 @@ def fit(a: argparse.Namespace) -> None:
         "half": a.half,
         "no_state": a.no_state,
         "learn_steps": len(inside),
+        "lacking": lacking,
         "learn_real_steps": int(is_real.sum()),
         "learn_sim_steps": int((~is_real).sum()),
         "real_share": a.real_share,

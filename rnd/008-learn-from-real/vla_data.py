@@ -696,6 +696,18 @@ def chunk_of(action: F, t: int, n: int, alone: bool = False) -> tuple[F, NDArray
     return out, pad
 
 
+def with_view(
+    episodes: Sequence[Episode], view: str, hold: Collection[str] = ()
+) -> tuple[list[Episode], list[str]]:
+    """보는 그림(view)이 있는 밀기들과, 없어서 뺀 밀기의 이름. 빼 두고 재는 밀기(hold)에 그림이 없으면 멈춘다.
+
+    그림이 없는 밀기 하나 때문에 학습 전체가 멈추면 실물 판의 기록이 학습에 안 들어간다 (12-28 아침에 그랬다)."""
+    lacking = [e.folder.name for e in episodes if view not in e.meta["views"]]
+    if blind := [n for n in lacking if n in hold]:
+        raise SystemExit(f"빼 둔 밀기에 {view} 그림이 없다: {blind}")
+    return [e for e in episodes if view in e.meta["views"]], lacking
+
+
 def write_index(folder: Path) -> dict[str, Any]:
     """dataset.json을 쓴다. 여기 적는 평균·표준편차는 모든 밀기의 것이고, 배울 때는 배울 밀기만으로 다시 낸다."""
     episodes = read_dataset(folder)
@@ -757,21 +769,22 @@ def views_of(
     game: Path, rows: Sequence[Mapping[str, str]], cams: Cams, tint: bool = True
 ) -> dict[str, list[NDArray[np.uint8]]]:
     """걸음마다의 장(frames.csv의 줄)에서 보는 자리마다의 그림: wrist는 컬러 그림, tint는 첫 걸음의 장과 견줘 달라진 깊이를 입힌
-    그림 (`tinted`). 깊이 그림은 걸음 모두에서 만들 수 있을 때만 넣는다 (tint가 거짓이면 만들지 않는다)."""
+    그림 (`tinted`. 첫 걸음에서 탑의 옆면을 못 찾으면 `START_STEPS`까지의 걸음에서 찾은 첫 옆면과 견준다). 깊이 그림은 걸음
+    모두에서 만들 수 있을 때만 넣는다 (tint가 거짓이면 만들지 않는다)."""
     out: dict[str, list[NDArray[np.uint8]]] = {"wrist": []}
     tints: list[NDArray[np.uint8]] = []
     start: Face | None = None
-    for k, row in enumerate(rows):
+    for row in rows[:START_STEPS] if tint else ():
+        got = seen_of(game, row, cams)
+        start = None if got is None else face_of(*got)
+        if start is not None:
+            break
+    for row in rows:
         with Image.open(game / "camera/wrist" / row["color"]) as im:
             out["wrist"].append(np.asarray(im.convert("RGB")))
-        got = seen_of(game, row, cams) if tint else None
-        if got is None:
-            continue
-        eye, mm, lens = got
-        if k == 0:
-            start = face_of(eye, mm, lens)
-        if start is not None:
-            tints.append(tinted(eye, mm, lens, start))
+        got = None if start is None else seen_of(game, row, cams)
+        if got is not None:
+            tints.append(tinted(*got, start))
     if len(tints) == len(rows):
         out[TINT] = tints
     return out
@@ -833,6 +846,12 @@ NAMED = re.compile(r"^\d{4}-(\d\d)-(\d\d)_(\d\d)-(\d\d)-\d\d_")
 CLOCK_S = 2.0
 """걸음 기록의 시각과 장의 찍은 시각의 차가 판 안에서 이만큼 안에 모인다 (12-23의 두 판은 0.11초, 0.42초 안이었다). 시도 사이는
 이보다 훨씬 길다"""
+APART_S = 10.0
+"""모인 차에서 걸음 하나가 이만큼까지 벗어나도 같은 시도의 장으로 친다: 장을 늦게 받는 걸음이 있다 (12-27 밤 판의 10층 밀기는 39걸음
+가운데 하나가 2.13초였다). 같은 블록의 다른 시도와는 1분이 넘게 떨어져 있다 (그 판에서 749초)"""
+START_STEPS = 2
+"""달라진 깊이를 견줄 기준을 찾는 걸음 수: 첫 걸음의 장에서 탑의 옆면을 못 찾으면 둘째 걸음의 장에서 찾는다. 그 뒤는 블록이 이미
+많이 밀려 기준이 못 된다"""
 
 Shots = dict[tuple[int, int, int], dict[int, list[dict[str, str]]]]
 
@@ -871,7 +890,7 @@ def fits(
     if gap is None or any(s.get("t") is None for s in kept):
         return True
     return all(
-        abs(float(by_k[int(s["k"])][-1]["captured"]) - float(s["t"]) - gap) <= CLOCK_S for s in kept
+        abs(float(by_k[int(s["k"])][-1]["captured"]) - float(s["t"]) - gap) <= APART_S for s in kept
     )
 
 
@@ -881,7 +900,7 @@ def game_pushes(game: Path) -> tuple[list[dict[str, Any]], list[str]]:
     걸음 기록(`tool/steps.jsonl`)을 걸음 번호가 1로 돌아가는 데서 밀기로 가르고, 걸음마다 그때 받은 원본 장
     (`camera/wrist/*.csv`의 줄들, 찍은 차례)을 붙인다. 둘은 장 꼬리표 `tool/NN-LL±I/KK`로 이어진다. NN은 판 프로그램이 센 시도
     번호라 걸음 기록에는 없다 (걸음 없이 끝난 시도도 번호를 쓴다): 걸음 기록의 차례대로, 같은 블록이고 번호가 앞 밀기보다 크고
-    쓸 걸음의 장이 모두 있고 그 장들의 찍은 시각이 걸음 기록의 시각과 맞는(`clock_gap`에서 `CLOCK_S` 안) 가장 앞 번호를 잇는다.
+    쓸 걸음의 장이 모두 있고 그 장들의 찍은 시각이 걸음 기록의 시각과 맞는(`clock_gap`에서 `APART_S` 안) 가장 앞 번호를 잇는다.
 
     쓸 걸음(kept)은 움직임이 있는 걸음이다: 정책이 스스로 끝낸 밀기(`CHOSEN`)는 모두(마지막은 그만), 그 밖의 끝(톡, 위험, 눈의
     판정, 무너짐)은 마지막 걸음을 뺀 것이다 (그 걸음 뒤에 정책이 고른 것이 없다. 트윈에서 쓰는 것과 같다)."""

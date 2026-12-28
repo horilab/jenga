@@ -179,6 +179,20 @@ def test_frames_are_matched_to_steps_by_their_clock_too(tmp_path: Path) -> None:
     assert [p["n"] for p in pushes] == [1] and len(lost) == 1 and "장을 못 찾았다" in lost[0]
 
 
+def test_a_step_whose_clock_slips_a_little_still_finds_its_frames(tmp_path: Path) -> None:
+    """장을 늦게 받은 걸음 하나 때문에 밀기를 통째로 버리지 않는다 (12-27 밤 판의 10층 밀기 39걸음이 한 걸음의 2.13초로 빠졌다).
+    시도 사이는 30초가 넘으므로, 그보다 한참 작은 차는 같은 시도의 것이다. 시도만큼 벌어지면 제 장이 아니다."""
+    push = {"n": 1, "layer": 10, "index": 0, "verdict": "out", "sent": [-3.0, -2.0, -1.0, 0.0]}
+    for slip, found in ((3.0, 1), (40.0, 0)):
+        folder = game(tmp_path / f"slip{slip:.0f}" / NAME, [push])
+        file = folder / "tool/steps.jsonl"
+        rows = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines()]
+        rows[2]["t"] += slip
+        file.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        pushes, lost = vd.game_pushes(folder)
+        assert (len(pushes), len(lost)) == (found, 1 - found)
+
+
 def test_what_was_done_is_the_answer(tmp_path: Path) -> None:
     folder = game(
         tmp_path / NAME,
@@ -500,6 +514,36 @@ def test_the_depth_picture_is_gathered_with_the_pushes_of_a_game(tmp_path: Path)
     plain = vd.game_episodes(tmp_path / "plain", [seen], tint=False)
     assert plain["pushes"] == 1
     assert vd.read_dataset(tmp_path / "plain")[0].meta["views"] == ["wrist"]
+
+
+def test_the_depth_picture_starts_from_the_second_step_when_the_first_shows_no_face(
+    tmp_path: Path,
+) -> None:
+    """첫 걸음의 장에서 탑의 옆면을 못 찾으면 둘째 걸음의 장을 기준으로 그린다: 그 밀기의 그림을 통째로 버리지 않는다 (12-27 낮
+    판의 8층 밀기 30걸음). 둘째에서도 못 찾으면 그리지 않는다: 그 뒤는 이미 많이 밀린 자리라 기준이 못 된다."""
+    push = {"n": 1, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0, -1.0]}
+    for blind, views in ((1, ["wrist", vd.TINT]), (2, ["wrist"])):
+        folder = game(tmp_path / f"blind{blind}" / NAME, [push], depth=True)
+        depths = sorted((folder / "camera/wrist").glob("*_depth.png"))
+        for file in depths[: 2 * blind]:  # 걸음마다 장이 둘이다
+            Image.fromarray(np.zeros((720, 1280), np.uint16)).save(file)
+        vd.game_episodes(tmp_path / f"set{blind}", [folder])
+        (e,) = vd.read_dataset(tmp_path / f"set{blind}")
+        assert e.meta["views"] == views
+
+
+def test_one_push_without_the_picture_does_not_stop_the_learning(tmp_path: Path) -> None:
+    """보는 그림이 없는 밀기는 빼고 배운다 (무엇을 뺐는지 낸다). 빼 두고 재는 밀기에 그림이 없으면 멈춘다: 잴 것이 없다."""
+    push = {"n": 1, "layer": 9, "index": 0, "verdict": "dragged", "sent": [-3.0, -2.0, -1.0]}
+    seen = game(tmp_path / NAME, [push], depth=True)
+    blind = game(tmp_path / "2026-12-25_11-00-00_real-b", [push])
+    vd.game_episodes(tmp_path / "set", [seen, blind])
+    episodes = vd.read_dataset(tmp_path / "set")
+    names = [e.folder.name for e in episodes]
+    kept, lacking = vd.with_view(episodes, vd.TINT, hold=names[:1])
+    assert [e.folder.name for e in kept] == names[:1] and lacking == names[1:]
+    with pytest.raises(SystemExit, match="빼 둔 밀기"):
+        vd.with_view(episodes, vd.TINT, hold=names[1:])
 
 
 def test_one_loop_needs_real_pictures_taught_with_the_value_net(
