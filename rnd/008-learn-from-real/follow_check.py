@@ -5,6 +5,7 @@
 42 mm를 밀면 위층이 38 mm 같이 가서 (12-29, 씨앗 0과 1) 실물의 시작 꼴이 되지 않는다. 실물 탑의 다른 자리(먼저 빠진 블록)는 다르다.
 
     python follow_check.py run --seeds 0 36 --jobs 3 --out <파일.jsonl>
+    python follow_check.py run --back …      # 따라오면 놓고 위층을 되민 뒤 다시 문다 (실물 run13에서 통한 차례)
     python follow_check.py show <파일.jsonl>
 """
 
@@ -25,6 +26,10 @@ OUT_MM = 42.0
 """실물에서 당기기 전에 블록이 나와 있던 양"""
 STEP_MM, REAL_MM = 3.0, (1.3, 3.1)
 """한 번에 당긴 양과, 그때 실물의 위층이 따라온 양"""
+LED, BACKS = 3, 4
+"""--back: 이만큼의 걸음 동안 위층이 평균 1.3 mm 넘게 따라오면 되민다. 되미는 횟수의 끝"""
+BACK_TO_MM, BACK_MOST_MM = 0.5, 45.0
+"""되밀기: 위층이 처음 자리에서 이 안에 들 때까지 민다. 가장 많이 보내는 양"""
 
 
 def turned_deg(at: ex.Attempt, a: np.ndarray, b: np.ndarray) -> float:
@@ -39,7 +44,56 @@ def turned_deg(at: ex.Attempt, a: np.ndarray, b: np.ndarray) -> float:
     return float(np.degrees(np.arctan2(cross, float((p * q).sum()))))
 
 
-def one(seed: int) -> dict[str, Any]:
+def over_mm(at: ex.Attempt, w: tw.World) -> float:
+    """위층 블록들이 처음 자리에서 당기는 쪽으로 간 양의 가운데 값 [mm]."""
+    now = w.snapshot()
+    gone = [
+        float((now[s][:3, 3] - at.start[s][:3, 3]) @ at.u) * 1e3 for s in w.free if s[0] > at.layer
+    ]
+    return float(np.median(gone))
+
+
+def push_back(at: ex.Attempt) -> tuple[ex.Attempt, dict[str, float]]:
+    """블록을 놓고, 바로 위층의 앞면 가운데를 도구로 반대쪽으로 밀어 위층을 처음 자리로 되돌린 뒤 블록을 다시 문다. 무너졌으면 그 시도 그대로
+    끝난다. 실물에서는 위층의 돈 각까지 보며 가운데에서 비켜 두 번 밀었다: 여기서는 가운데만 민다."""
+    at._release()
+    front = max(
+        (s for s in at.t.poses if s[0] == at.layer + 1),
+        key=lambda s: float(at.t.poses[s][:3, 3] @ at.u),
+    )
+    axis = -at.u
+    face = at.t.poses[front][:3, 3] - axis * tw.WIDTH / 2
+    w = tw.World(
+        at.t,
+        frozen=at.frozen,
+        tool=tw.Tool(face=face, axis=axis, side_k=rl.ARMS["side"][1], damping=rl.ARMS["side"][2]),
+        contact_s=at.contact_s,
+    )
+    was = {s: T[:3, 3].copy() for s, T in w.snapshot().items()}
+    w.run(rl.SETTLE_S)
+    first, home, sent = over_mm(at, w), w.where.copy(), 0.0
+    while over_mm(at, w) > BACK_TO_MM and sent < BACK_MOST_MM:
+        sent += 1.0
+        w.move_base(home + axis * sent * 1e-3, ex.PUSH_SPEED)
+        w.run(0.1)
+    w.move_base(home - axis * 0.01, ex.AWAY_SPEED)
+    w.run(ex.REST_S)
+    now = w.snapshot()
+    said = {
+        "over_before_mm": round(first, 1),
+        "over_after_mm": round(over_mm(at, w), 1),
+        "block_mm": round(float((now[at.slot][:3, 3] - was[at.slot]) @ at.u) * 1e3, 1),
+        "sent_mm": sent,
+    }
+    fell = tw.fallen(at.start, now, at.slot)
+    ex.carry(at.t, w)
+    if fell:
+        at.result = "fell (되밀다가)"
+        return at, said
+    return at.once_more(at.rng.spawn(1)[0]), said
+
+
+def one(seed: int, back: bool = False) -> dict[str, Any]:
     ex._LOOK[0], ex._EYES[0], ex._ENDS[0], ex._BLIND_NOW[0] = False, "real", False, False
     if not ex._TRACES:
         ex._TRACES.append(ex.Traces.load())
@@ -54,6 +108,8 @@ def one(seed: int) -> dict[str, Any]:
     T[:3, 3] += slid
     at = ex.Attempt(t, SLOT, sign, rng, world, ex._TRACES[0])
     out: dict[str, Any] = {"seed": seed, "world": world, "share": round(at.share, 3), "steps": []}
+    out["backs"] = []
+    fresh = 0
     if at.done:
         return out | {"end": f"서 있지 못한 탑 ({at.result})"}
     at.start[SLOT][:3, 3] -= slid  # 간 양은 밀기 전 자리에서 잰다
@@ -73,6 +129,19 @@ def one(seed: int) -> dict[str, Any]:
                 "turn_deg": round(turned_deg(at, at.poses[-2], at.poses[-1]), 2),
             }
         )
+        fresh += 1
+        led = [s["over_mm"] for s in out["steps"][-LED:]]
+        if (
+            back
+            and not at.done
+            and fresh >= LED
+            and np.mean(led) >= REAL_MM[0]
+            and at.value("block") < ex.FREE_MM - 2 * STEP_MM
+            and len(out["backs"]) < BACKS
+        ):
+            at, said = push_back(at)
+            out["backs"].append(said | {"at_step": len(out["steps"])})
+            fresh = 0
     return out | {"end": at.result}
 
 
@@ -104,6 +173,13 @@ def show(file: Path) -> None:
             print(
                 f"  블록이 {lo} ~ {hi} mm 나온 데서: 걸음 {len(at)}, 가운데 {np.median(at):.2f}, 1.3 mm 넘은 몫 {np.mean(np.array(at) >= 1.3):.0%}"
             )
+    backs = [b for r in rows for b in r.get("backs", [])]
+    if backs:
+        print(
+            f"  되밀기 {len(backs)}번 (탑 {sum(bool(r.get('backs')) for r in rows)}개): 위층이 가운데 값"
+            f" {np.median([b['over_before_mm'] for b in backs]):.1f} → {np.median([b['over_after_mm'] for b in backs]):.1f} mm,"
+            f" 그동안 블록이 같이 간 양 {np.median([b['block_mm'] for b in backs]):.1f} mm"
+        )
     turn = [abs(sum(s["turn_deg"] for s in r["steps"][:6])) for r in pulled]
     print(f"  여섯 걸음에 위층이 돈 각: 가운데 {np.median(turn):.1f}°, 가장 큰 {max(turn):.1f}°")
 
@@ -114,6 +190,7 @@ def main() -> None:
     r = sub.add_parser("run")
     r.add_argument("--seeds", type=int, nargs=2, default=(0, 36))
     r.add_argument("--jobs", type=int, default=3)
+    r.add_argument("--back", action="store_true", help="따라오면 놓고 위층을 되민 뒤 다시 문다")
     r.add_argument("--out", type=Path, required=True)
     sub.add_parser("show").add_argument("file", type=Path)
     o = p.parse_args()
@@ -121,7 +198,7 @@ def main() -> None:
         return show(o.file)
     o.out.parent.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor(o.jobs) as pool, o.out.open("a", encoding="utf-8") as f:
-        for done in as_completed([pool.submit(one, s) for s in range(*o.seeds)]):
+        for done in as_completed([pool.submit(one, s, o.back) for s in range(*o.seeds)]):
             f.write(json.dumps(done.result(), ensure_ascii=False) + "\n")
             f.flush()
     show(o.out)
