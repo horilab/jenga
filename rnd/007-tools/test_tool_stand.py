@@ -355,12 +355,17 @@ class PoseArm:
         tcp = Space(xyz_mm=pose.xyz_mm, quat_xyzw=pose.quat_xyzw)
         return Space(controller=Space(tcp=tcp, q_deg=list(self.q), lock=None, gripper=None))
 
-    def ik(self, pose, *, near_deg=None, every=False):
+    @staticmethod
+    def near(pose) -> bool:
+        """팔이 닿는 자세다."""
         T = Pose(xyz_mm=list(pose.xyz_mm), quat_xyzw=list(pose.quat_xyzw)).to_matrix()
         wrist = T[:3, 3] - T[:3, 2] * WRIST_MM * 1e-3
-        if np.linalg.norm(wrist - np.array([0.0, 0.0, SHOULDER_MM * 1e-3])) > REACH_MM * 1e-3:
-            return []  # 팔이 닿지 않는다
-        return [self.kept(T)]
+        far = np.linalg.norm(wrist - np.array([0.0, 0.0, SHOULDER_MM * 1e-3]))
+        return bool(far <= REACH_MM * 1e-3)
+
+    def ik(self, pose, *, near_deg=None, every=False):
+        T = Pose(xyz_mm=list(pose.xyz_mm), quat_xyzw=list(pose.quat_xyzw)).to_matrix()
+        return [self.kept(T)] if self.near(pose) else []
 
     def answer(self, q):
         self.asked.append(q)
@@ -390,7 +395,7 @@ class PoseArm:
         if isinstance(q, SceneSet):
             self.scene[q.group] = dict(q.boxes)
         if isinstance(q, Chain) and isinstance(q.start, Joints):
-            if self.short(q):
+            if self.short(q) or not all(self.near(s.to) for s in q.steps if isinstance(s, Line)):
                 steps = [StepChecked(ok=True), StepChecked(ok=False, why="풀이가 이어지지 않는다")]
                 return Checked(passed=False, steps=steps)
             return Checked(passed=True, steps=[StepChecked(ok=True) for _ in q.steps])
@@ -430,6 +435,12 @@ class TurnedArm:
             if isinstance(q, GuardedLine) and q.exit_to is not None:
                 more["exit_to"] = self.out(q.exit_to)
             q = q.model_copy(update=more)
+        if isinstance(q, Chain):
+            steps = [
+                s.model_copy(update={"to": self.out(s.to)}) if isinstance(s, Line) else s
+                for s in q.steps
+            ]
+            q = q.model_copy(update={"steps": steps})
         if isinstance(q, SceneSet) and q.group not in self.fixed:
             boxes = {
                 name: box.model_copy(update={"pose": self.out(box.pose)})
@@ -1007,6 +1018,81 @@ def test_tool_is_found_and_picked_wherever_the_cup_stands_on_the_left_of_the_des
     rig.arm.give_back()
     assert rig.hand.tool == RACK and not rig.hand.drops and not rig.asks(Lock)
     assert rig.stand.told() == {"picked": 1, "put_back": 1, "failed": 0}
+
+
+@pytest.mark.parametrize("seed", [105, 113, 119, 122])
+def test_tool_hung_anyhow_is_put_back_every_time(tmp_path, monkeypatch, seed: int) -> None:
+    """사람이 대충 걸쳐 둔 도구를 네 번 집고 두어도 처음 걸린 꼴 그대로 들어간다: 가는 끝이 안벽에 먼저 닿아 위에서 서지 않고, 팔이 닿는
+    끝에 둔 통에서도 돌아갈 자리를 찾는다 (12-29: 119와 122는 집고 나서 통 위로 돌아갈 풀이가 없었다)."""
+    r = st.Rack.drawn(seed, AT)
+    rig = Rig(tmp_path, monkeypatch, r)
+    for n in (1, 2, 3, 4):
+        assert rig.stand.pick() and rig.stand.put(), (n, rig.stand.told())
+        assert r.hung is not None and not rig.hand.drops
+    puts = [row for row in rig.rows(tmp_path) if row["what"] == "put" and "short_mm" in row]
+    assert max(row["short_mm"] for row in puts) < 2.0, puts
+
+
+def lifts(q, T: np.ndarray) -> float | None:
+    """물음 q가 T에서 곧게 위로 올리는 직선이면 그 양 [mm]."""
+    if not isinstance(q, Line):
+        return None
+    way = (q.to.to_matrix()[:3, 3] - T[:3, 3]) * 1e3
+    return float(way[2]) if way[2] > 5.0 and np.hypot(way[0], way[1]) < 1.0 else None
+
+
+def test_tool_is_lifted_less_when_the_full_lift_is_out_of_reach(tmp_path, monkeypatch) -> None:
+    """미리 물을 때는 닿던 높이가 뽑고 나서는 안 닿기도 한다 (팔이 닿는 끝, 처짐): 덜 올리고 이어 간다 (12-29 리허설 stand12)."""
+    rig = Rig(tmp_path, monkeypatch, rack(0.0, 22.0, 11.0))
+    answer = rig.bot.answer
+
+    def cut(q):
+        if rig.arm.on and (lifts(q, rig.bot.T) or 0.0) > 30.0:
+            raise Blocked(q, "직선의 100% 자리에서 IK 해가 끊긴다")
+        return answer(q)
+
+    monkeypatch.setattr(rig.bot, "answer", cut)
+    assert rig.stand.pick() and rig.stand.up_mm == st.UPS_MM[1]
+    assert rig.stand.put() and rig.hand.tool == RACK and not rig.hand.drops
+
+
+def test_tool_is_lowered_with_a_guard_when_it_cannot_be_lifted_out(tmp_path, monkeypatch) -> None:
+    """뽑고 나서 어디로도 못 올리면 도로 내려 두는데, 닿으면 서는 직선으로 내린다: 그냥 내리면 가는 끝이 통을 밀거나 도구가 떨어진다."""
+    rig = Rig(tmp_path, monkeypatch, rack(0.0, 22.0, 11.0))
+    answer = rig.bot.answer
+
+    def cut(q):
+        if rig.arm.on and lifts(q, rig.bot.T) is not None:
+            raise Blocked(q, "직선의 100% 자리에서 IK 해가 끊긴다")
+        return answer(q)
+
+    monkeypatch.setattr(rig.bot, "answer", cut)
+    assert rig.stand.pick() is False
+    assert rig.hand.tool == RACK and not rig.hand.drops and not rig.arm.on
+    assert len(rig.asks(GuardedLine)) == 2  # 넣을 때와 도로 내릴 때
+
+
+def test_a_tool_that_slid_in_teaches_nothing_about_the_hand(tmp_path, monkeypatch) -> None:
+    """위에서 걸려 놓은 도구는 미끄러져 들어가며 옮겨 앉는다. 그 양을 카메라와 손의 틀림으로 배우면 무는 자리가 되풀이할 때마다 밀려간다."""
+    r = rack(0.0, 22.0, 11.0)
+    rig = Rig(tmp_path, monkeypatch, r)
+    answer = rig.bot.answer
+
+    def stuck(q):
+        """둘 때의 직선은 9 mm 위에서 선다 (넣을 때는 그대로다)."""
+        if isinstance(q, GuardedLine) and rig.arm.on:
+            T = q.to.to_matrix()
+            T[:3, 3] -= T[:3, 2] * 9e-3
+            done = answer(q.model_copy(update={"to": Pose.from_matrix(T)}))
+            return done.model_copy(update={"tripped": True})
+        return answer(q)
+
+    monkeypatch.setattr(rig.bot, "answer", stuck)
+    assert rig.stand.pick() and rig.stand.put()
+    rows = rig.rows(tmp_path)
+    assert [row["short_mm"] for row in rows if "short_mm" in row] == [9.0]
+    assert [row for row in rows if row["what"] == "walk"]
+    assert not rig.stand.pulls and np.allclose(rig.stand.shift, 0.0)
 
 
 @pytest.mark.parametrize("color", [False, True])

@@ -856,6 +856,9 @@ SAG_MM = 8.0
 LET_MM = 20.0
 """둘 때 집은 자리보다 이만큼 위에서 걸려도 놓는다: 가는 끝이 벌써 25 mm 넘게 통 속이라 미끄러져 내려가 걸린다. 끝이 테두리에 걸렸으면
 45 mm 위다"""
+SLID_MM = 2.0
+"""이보다 위에서 걸려 놓은 도구는 미끄러져 들어가며 옮겨 앉는다: 물 때 끌린 양으로 배우지 않는다 (12-29 리허설 stand11: 그것까지 배워 무는
+자리를 계속 옮기다가, 네 번 두는 동안 걸리는 데가 8, 11, 12, 15 mm로 높아졌다)"""
 SHORT_MM = 6.0
 """문 자리에서 축을 따라 이보다 올라와 있으면 벌써 뽑기 시작한 것이다"""
 NEAR_DEG = 60.0
@@ -881,6 +884,15 @@ def hung_box(T: F, pad_mm: float) -> Box:
 def grade(seen: Seen) -> tuple[bool, bool, int]:
     """본 것을 믿는 차례: 홈이 뚫려 보이고, 턱까지 읽혔고, 윗면의 점이 많은 것."""
     return (seen.open, seen.sure, seen.top)
+
+
+def leaned(held: F, home: F) -> F:
+    """문 손 held [m]의 기움만 home의 것으로 바꾼 자세. 발의 높이는 그대로 둔다. 손을 반 바퀴 돌려 물었으면 home도 그쪽으로 돌려 쓴다."""
+    out = held.copy()
+    side = 1.0 if float(held[:3, 0] @ home[:3, 0]) >= 0.0 else -1.0
+    out[:3, :3] = home[:3, :3] * np.array([side, side, 1.0])
+    out[2, 3] += FOOT_MM * float(held[2, 2] - home[2, 2]) * MM
+    return out
 
 
 def pulled_in(lo: F, hi: F, axes: Sequence[int] = (0, 1)) -> tuple[F, F] | None:
@@ -938,6 +950,8 @@ class Stand:
         self.home: F | None = None
         """도구가 처음 걸려 있던 자세 (책상 좌표): 둘 때 여기로 되돌린다. 물 때마다 도구가 손에 맞춰 끌리므로, 문 자리에 그대로 두면 집고 둘
         때마다 테두리 위에서 옮겨 가 끝내 발이 테두리에서 빠진다 (12-28 리허설: 처음에 3.7 mm 옮겨 앉고 둘째에 떨어졌다)"""
+        self.home_held: F | None = None
+        """그 자리에서 처음 물었을 때 선 손 (책상 좌표): 둘 때 기움을 여기서 가져온다 (`leaned`)"""
         self.pulls: list[F] = []
         """집고 둘 때마다 잰, 옮기지 않고 물면 도구가 끌릴 양 [mm, 손의 x, y]: 카메라와 손 사이의 틀림이다. 한 번 잰 값은 1 mm쯤 흔들려서
         모아 평균을 쓴다"""
@@ -1479,16 +1493,17 @@ class Stand:
                 tool.note(f"거치대: 못 물었다 ({attempt + 1}번째): 다시 재어 넣는다")
             else:
                 raise Lost(f"{TRIES}번 넣었지만 물지 못했다")
-            if self.home is None or apart(self.home, seen.T)[0] > HOME_MM:
-                self.home = seen.T.copy()  # 처음 본 자리다 (또는 누가 옮겨 놓았다)
             held = self.tcp()
+            if self.home is None or apart(self.home, seen.T)[0] > HOME_MM:
+                # 처음 본 자리다 (또는 누가 옮겨 놓았다)
+                self.home, self.home_held = seen.T.copy(), held.copy()
             self.held_at, self.joints = held, self.now_deg()
             out = held.copy()
             out[:3, 3] -= out[:3, 2] * self.out_mm * MM
             self.way_in = [held]
             tool.ask(Line(to=self.said(out), speed_mm_s=OUT_MM_S))
             self.way_in = [out, held]
-            tool.ask(Line(to=self.said(raised(out, self.up_mm)), speed_mm_s=OUT_MM_S))
+            self.lift(out)
             self.way_in = []
             tool.attach()
         except (Stopped, Interrupted):
@@ -1504,6 +1519,19 @@ class Stand:
         tool.note("거치대: 도구를 스스로 집었다")
         self.read_marks()
         return True
+
+    def lift(self, out: F) -> None:
+        """다 뽑은 자리(out)에서 곧게 올린다. 미리 물은 높이가 안 닿으면 덜 올린다: 막힌 직선은 팔이 움직이기 전에 답이 온다."""
+        ups = [self.up_mm, *(u for u in UPS_MM if u < self.up_mm)]
+        for k, up in enumerate(ups):
+            try:
+                self.tool.ask(Line(to=self.said(raised(out, up)), speed_mm_s=OUT_MM_S))
+            except Blocked:
+                if k == len(ups) - 1:
+                    raise
+                continue
+            self.up_mm = up
+            return
 
     def read_marks(self) -> None:
         """쥔 도구의 표식을 통에서 떨어진 책상 위에서 읽는다. 집고 두기만 하는 연습이면 읽지 않는다 (`reads`)."""
@@ -1536,8 +1564,24 @@ class Stand:
                     return
                 if lifted > SHORT_MM:
                     tool.note(f"거치대: {lifted:.0f} mm 뽑다가 막혔다: 온 길로 도로 내려 둔다")
-                    for T in self.way_in:
+                    *before, last = self.way_in
+                    for T in before:
                         tool.ask(Line(to=self.said(T), speed_mm_s=IN_MM_S))
+                    g = tool.ask(
+                        GuardedLine(
+                            to=self.said(last),
+                            speed_mm_s=IN_MM_S,
+                            load_change_percent=GUARD_PERCENT,
+                            exit_to=self.said(self.tcp()),
+                        )
+                    )
+                    assert isinstance(g, Guarded)
+                    gone = last[:3, 3] - self.desk(g.tcp.to_matrix())[:3, 3]
+                    short = float(gone @ last[:3, 2]) / MM
+                    self.row("lower", short_mm=round(short, 1), tripped=g.tripped)
+                    if short > LET_MM:
+                        tool.note(f"거치대: {short:.0f} mm 위에서 걸렸다: 놓지 않고 쥐고 있는다")
+                        return
             if tool.on:
                 self.close()
             self.way_in = []
@@ -1566,6 +1610,10 @@ class Stand:
         release, moved = self.held_at.copy(), np.zeros(2)
         try:
             if self.home is not None and self.seen is not None:
+                if self.home_held is not None:
+                    # 기움은 처음 물었을 때의 것으로 둔다: 도구가 그렇게 걸려 있었으니 그대로 들어간다. 물 때마다 새로 잰 기움은 1 ~ 5° 흔들려,
+                    # 가는 끝이 통의 안벽에 먼저 닿아 20 mm 위에서도 섰다 (12-29 시험)
+                    release = leaned(release, self.home_held)
                 # 처음 걸려 있던 자리로 되돌린다: 집기 전에 본 자리가 거기서 벗어난 양에서, 물 때 끌렸을 양을 뺀다. 테두리 위에서 옆으로만 옮긴다
                 way = self.home[:3, 3] - self.seen.T[:3, 3] - release[:3, :2] @ self.drag * MM
                 way[2] = 0.0
@@ -1576,8 +1624,13 @@ class Stand:
                 moved = release[:3, :2].T @ way / MM
             out = release.copy()
             out[:3, 3] -= out[:3, 2] * self.out_mm * MM
-            high = raised(out, self.up_mm)
-            q = self.joints_for(high, self.joints)
+            # 팔이 닿는 끝에서는 집을 때 올라간 높이가 조금 옮긴 자리에서 안 닿기도 한다: 덜 올라간 데로 돌아온다
+            high, q = out, None
+            for up in [self.up_mm, *(u for u in UPS_MM if u < self.up_mm)]:
+                high = raised(out, up)
+                q = self.joints_for(high, self.joints)
+                if q is not None:
+                    break
             if q is None:
                 raise Lost("통 위로 돌아갈 풀이가 없다")
             self.scene(tall=False)
@@ -1638,8 +1691,9 @@ class Stand:
                 # 그 끌린 양이다: 다음에는 그만큼 옮겨 물어 끌리지 않게 한다
                 walk = grip[:3, :2].T @ (again.T[:3, 3] - before.T[:3, 3]) / MM
                 drag = walk - moved
-                self.pulls.append(drag - self.shift)
-                pull = np.mean(self.pulls[-PULLS:], axis=0)
+                if short <= SLID_MM:
+                    self.pulls.append(drag - self.shift)
+                pull = np.mean(self.pulls[-PULLS:], axis=0) if self.pulls else -self.shift
                 self.shift = np.clip(-pull, -WALK_MM, WALK_MM)
                 self.drag = pull + self.shift  # 한계에 걸려 다 못 옮긴 만큼은 다음에도 끌린다
                 self.row(

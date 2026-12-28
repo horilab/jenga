@@ -21,6 +21,7 @@ import math
 import sys
 import time
 import traceback
+import warnings
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -378,7 +379,8 @@ class Hands:
         shots = tool.sight.shots(3, f"tool/hand/{tag}")
         stack = np.stack([np.asarray(d, np.float32) for d in shots.depths])
         stack[stack <= 0] = np.nan
-        with np.errstate(all="ignore"), contextlib.suppress(RuntimeWarning):
+        with warnings.catch_warnings():  # 석 장 다 못 읽은 화소는 빈칸으로 둔다
+            warnings.simplefilter("ignore", RuntimeWarning)
             depth = np.nanmedian(stack, axis=0).astype(np.float32)
         T = np.array(shots.T_cam) if holder is None else holder.desk(np.array(shots.T_cam))
         self.view = View(np.array(shots.images[-1]), depth, np.array(shots.K), T)
@@ -438,7 +440,7 @@ class Hands:
         )
         return g
 
-    def joints(self, *q: float) -> None:
+    def joints(self, *q: Any) -> None:
         """그 관절 각으로 길을 찾아 간다."""
         self.tool.path_to([float(v) for v in (q[0] if len(q) == 1 else q)])
 
