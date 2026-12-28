@@ -217,8 +217,10 @@ def read_notes(
                     }
                 )
             seen = touch = None
-        elif any(word in text for word in ABOUT) and "정해 주세요" not in text:
-            unread.append(line)
+        elif (
+            any(word in text.replace("앞당김", "") for word in ABOUT) and "정해 주세요" not in text
+        ):
+            unread.append(line)  # 서보의 앞당김은 당기기의 글이 아니다 (12-27 낮 판의 보호 정지 글)
     fell = fell_t is not None or bool(marked)
     block: tuple[int, int] | None = None
     during = ""
@@ -334,6 +336,8 @@ def pushes_of(game: Path) -> list[tuple[float, int, int]]:
     if not file.exists():
         return []
     rows = [json.loads(s) for s in file.read_text(encoding="utf-8").splitlines() if s.strip()]
+    if not rows:
+        return []  # 밀기 전에 끝난 판: 파일은 있고 줄이 없다
     last = [b for a, b in zip(rows, [*rows[1:], {"k": 1}], strict=True) if b["k"] == 1 for b in [a]]
     return [(float(r.get("t", 0.0)), int(r["layer"]), int(r["index"])) for r in last]
 
