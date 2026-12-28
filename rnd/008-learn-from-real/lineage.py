@@ -379,18 +379,57 @@ def vision_inputs(folder: Path, now: bool) -> Inputs | None:
     return out
 
 
+def data_folder(folder: Path, name: str) -> Path | None:
+    """학습 폴더의 위쪽에서 그 이름의 재료 폴더를 찾는다 (팔 모형 학습은 재료 폴더의 이름만 적는다)."""
+    for up in list(folder.parents)[:4]:
+        if (up / name).is_dir():
+            return up / name
+    return None
+
+
 def motion_inputs(folder: Path, now: bool) -> Inputs | None:
-    """팔 모형(`arm_motion.py`): 컨트롤러가 남긴 서보 기록(세션 조각)으로 배운다. 조각을 판과 잇는 표가 아직 없다."""
+    """팔 모형(`arm_motion.py`): 판의 관절 기록을 판마다 뽑은 파일(`read`)이나 컨트롤러가 남긴 서보 기록 조각으로 배운다.
+
+    판 이름으로 된 파일은 그 판의 관절 기록으로 잇는다 (지문은 `fit`의 셈: 재료 폴더의 파일 이름과 크기). 서보 기록 조각은 판과
+    잇는 표가 아직 없어, 들어갔다고 세지 않고 못 이은 것으로 적는다."""
     note = json.loads((folder / "motion.json").read_text(encoding="utf-8"))
+    params = note.get("params", {})
+    name = str(note.get("dataset", ""))
     out = Inputs("motion", at=float(note.get("started", 0.0)))
-    out.inputs = [{"path": str(note.get("dataset", "")), "sha256": str(note.get("digest", ""))}]
-    out.unlinked = [
-        {
-            "record": "joints",
-            "what": str(note.get("dataset", "")),
-            "count": int(note.get("params", {}).get("games", 0)),
-            "why": "서보 기록 조각을 판과 잇는 표가 없다",
-        }
+    out.inputs = [{"path": name, "sha256": str(note.get("digest", ""))}]
+    said = params.get("games")
+    data = data_folder(folder, name.split("/")[-1]) if name.startswith("arm-motion/") else None
+    if data is None:
+        why = "판의 기록이 아니다" if not name.startswith("arm-motion/") else "재료 폴더가 없다"
+        out.unlinked = [
+            {"record": "joints", "what": name, "count": int(said or 0), "why": f"{why}: {name}"}
+        ]
+        return out
+    files = sorted(data.glob("*.npz"))
+    pieces = [x for x in files if "_serve-" in x.stem]
+    if pieces:
+        out.unlinked = [
+            {
+                "record": "joints",
+                "what": name,
+                "count": len(pieces),
+                "why": "서보 기록 조각을 판과 잇는 표가 없다",
+            }
+        ]
+    games = [x for x in files if x not in pieces]
+    if not games:
+        return out
+    digest = hashlib.sha256()
+    for file in files:
+        digest.update(f"{file.name}:{file.stat().st_size};".encode())
+    if not now and digest.hexdigest() != note.get("digest"):
+        out.proof, out.claimed = "changed", {"joints": int(said or len(games))}
+        return out
+    out.proof = "recorded" if now else "digest"
+    held = [h for h in str(params.get("hold", "")).split(",") if h]
+    out.refs = [
+        Ref("joints", "held" if any(h in x.stem for h in held) else "learn", game=x.stem)
+        for x in games
     ]
     return out
 
@@ -446,6 +485,17 @@ def snapshot(folder: Path) -> Inputs | None:
         json.dumps(got.to_json(), ensure_ascii=False, indent=1), encoding="utf-8"
     )
     return got
+
+
+def keep(folder: Path, got: Inputs) -> None:
+    """훑으며 확인한 것을 학습 폴더에 적어 둔다 (근거는 그대로 둔다).
+
+    학습의 입력 파일은 다음 실물 판 뒤에 다시 쓰인다. 지금 맞는 것을 남겨 두지 않으면 그 뒤로는 무엇으로 배웠는지 알 수 없다
+    (12-27 밤 판을 둔 값 망이 그랬다). 확인하지 못한 학습은 적지 않는다: 나중에 그때의 사본을 찾으면 그때 이어진다."""
+    if got.proof in SURE and got.refs and not (folder / SNAP).exists():
+        (folder / SNAP).write_text(
+            json.dumps(got.to_json(), ensure_ascii=False, indent=1), encoding="utf-8"
+        )
 
 
 @dataclass
@@ -526,7 +576,9 @@ def training_folders(root: Path) -> list[Path]:
     return sorted(found)
 
 
-def scan(root: Path, store: Store, out: Path) -> list[Use]:
+def scan(
+    root: Path, store: Store, out: Path, games: Path | None = None, archive: Path | None = None
+) -> list[Use]:
     """학습 폴더를 다 읽어 쓴 것을 적고, 데이터셋 판 파일과 계보 파일을 쓴다."""
     _PUSHES.clear()
     uses: list[Use] = []
@@ -535,6 +587,7 @@ def scan(root: Path, store: Store, out: Path) -> list[Use]:
         got = gather(folder)
         if got is None:
             continue
+        keep(folder, got)
         where = folder.relative_to(root).as_posix()
         run = (
             (folder / MARK).read_text(encoding="utf-8").strip() if (folder / MARK).exists() else ""
@@ -580,6 +633,8 @@ def scan(root: Path, store: Store, out: Path) -> list[Use]:
         "schema_no": SCHEMA,
         "at": time.time(),
         "root": root.as_posix(),
+        "games": games.resolve().as_posix() if games else "",
+        "archive": archive.resolve().as_posix() if archive else "",
         "uses": [asdict(u) for u in uses],
         "unlinked": unlinked,
     }
@@ -659,18 +714,33 @@ def attempts_table(store: Store, sure: list[Use], run: str) -> list[str]:
     return lines
 
 
-def summary(store: Store, uses: list[Use]) -> list[str]:
-    """모든 판을 합쳐, 기록 종류마다: 있는 것, 배움에 들어간 것, 재는 데만 쓴 것, 어디에도 안 들어간 것. 그 아래에 학습의 수."""
+@dataclass
+class Count:
+    """한 종류의 기록을 판들에서 센 것: 있는 판 수, 이을 이름들, 센 수와 단위, 배움에 들어간 것, 재는 데만 쓴 것."""
+
+    runs: int
+    every: set[str]
+    total: int
+    unit: str
+    learn: set[str]
+    other: set[str]
+
+    @property
+    def left(self) -> set[str]:
+        """어느 학습에도 안 쓰인 것."""
+        return self.every - self.learn - self.other
+
+
+def counts(store: Store, uses: list[Use], only: str = "") -> dict[str, Count]:
+    """기록 종류마다 센다. only를 주면 그 판만. 무엇을 썼는지 확인하지 못한 학습은 들어갔다고 세지 않는다."""
     sure = [u for u in uses if u.proof in SURE]
-    lines = ["### 한눈에: 실물 기록이 배움에 들어간 만큼", ""]
-    lines.append(
-        "| 기록 | 있는 판 | 있는 것 | 배움에 들어간 것 | 재는 데만 쓴 것 | 어디에도 안 들어간 것 |"
-    )
-    lines.append("|---|---|---|---|---|---|")
-    for record, (label, per_attempt) in RECORDS.items():
+    out: dict[str, Count] = {}
+    for record in RECORDS:
         runs, total, unit = 0, 0, ""
         every: set[str] = set()
         for run in store.cards:
+            if only and run != only:
+                continue
             ids, count, said = have(store, run, record)
             if count or ids:
                 runs, total, unit = runs + 1, total + count, said or unit
@@ -678,10 +748,22 @@ def summary(store: Store, uses: list[Use]) -> list[str]:
         mine = [u for u in sure if u.record == record]
         learn = {m for u in mine if u.role == "learn" for m in u.members} & every
         other = ({m for u in mine if u.role != "learn" for m in u.members} & every) - learn
+        out[record] = Count(runs, every, total, unit, learn, other)
+    return out
+
+
+def summary(store: Store, uses: list[Use]) -> list[str]:
+    """모든 판을 합쳐, 기록 종류마다: 있는 것, 배움에 들어간 것, 재는 데만 쓴 것, 어디에도 안 들어간 것. 그 아래에 학습의 수."""
+    lines = ["### 한눈에: 실물 기록이 배움에 들어간 만큼", ""]
+    lines.append(
+        "| 기록 | 있는 판 | 있는 것 | 배움에 들어간 것 | 재는 데만 쓴 것 | 어디에도 안 들어간 것 |"
+    )
+    lines.append("|---|---|---|---|---|---|")
+    for record, c in counts(store, uses).items():
+        label, per_attempt = RECORDS[record]
         what = "시도" if per_attempt else "판"
-        left = len(every) - len(learn) - len(other)
         lines.append(
-            f"| {label} | {runs} | {what} {len(every)} ({total}{unit}) | {len(learn)} | {len(other)} | {left} |"
+            f"| {label} | {c.runs} | {what} {len(c.every)} ({c.total}{c.unit}) | {len(c.learn)} | {len(c.other)} | {len(c.left)} |"
         )
     by: dict[str, dict[str, set[str]]] = {}
     for u in uses:
@@ -692,6 +774,96 @@ def summary(store: Store, uses: list[Use]) -> list[str]:
         lines.append(
             f"- 실물 기록을 받은 {TRAINERS[trainer]} 학습 {sum(len(v) for v in proofs.values())}개 ({said})"
         )
+    return lines
+
+
+def few(names: list[str], most: int = 4) -> str:
+    """이름 몇 개만: 줄이 길어지지 않게."""
+    return ", ".join(names[:most]) + (f" 등 {len(names)}개" if len(names) > most else "")
+
+
+def gaps(
+    store: Store, book: dict[str, Any], games: Path | None = None, archive: Path | None = None
+) -> list[str]:
+    """빠진 것을 몇 줄로: 어느 학습에도 안 쓰인 기록, 가장 새 판의 것, 무엇으로 배웠는지 확인하지 못한 학습, 판과 잇지 못한 학습,
+    시도 기록으로 안 옮긴 판 폴더, NAS 목록에 없는 판. 매 차례 맨 위에 붙는 글이라 줄 수를 여덟 안으로 둔다."""
+    uses = [Use(**u) for u in book["uses"]]
+    when = time.strftime("%m-%d %H:%M", time.localtime(float(book.get("at", 0.0))))
+    lines = [
+        f"[실물 기록의 빈칸: {when}에 훑음 (lineage.py scan), 옮긴 실물 판 {len(store.cards)}개]"
+    ]
+
+    def said(c: dict[str, Count]) -> tuple[list[str], list[str]]:
+        left: list[str] = []
+        full: list[str] = []
+        for record, (label, per_attempt) in RECORDS.items():
+            x, what = c[record], "시도" if per_attempt else "판"
+            if x.left:
+                left.append(f"{label} {len(x.left)}/{len(x.every)}{what}")
+            elif x.every:
+                full.append(f"{label} {len(x.every)}{what}")
+        return left, full
+
+    left, _ = said(counts(store, uses))
+    lines.append(
+        "- 어느 학습에도 안 쓰인 기록 (안 쓰인 것/있는 것): " + (", ".join(left) or "없음")
+    )
+    if store.cards:
+        newest = max(store.cards)
+        left, full = said(counts(store, uses, newest))
+        lines.append(
+            f"- 가장 새 판 {newest}에서 안 쓰인 것: "
+            + (", ".join(left) or "없음")
+            + (f". 다 쓰인 것: {', '.join(full)}" if full else "")
+        )
+    lost = sorted({u.training for u in uses if u.proof == "changed"})
+    if lost:
+        root = str(book.get("root", ""))
+        played_with: list[str] = []
+        for card in store.cards.values():
+            for m in card.get("models") or []:
+                folder = Path(str(m.get("path", "")).replace("\\", "/")).parent.as_posix()
+                where = folder[len(root) :].lstrip("/") if root and folder.startswith(root) else ""
+                if where in lost and Path(where).name not in played_with:
+                    played_with.append(Path(where).name)
+        lines.append(
+            f"- 무엇으로 배웠는지 확인하지 못한 학습 {len(lost)}개: "
+            + ", ".join(Path(x).name for x in lost)
+            + (f" (실물 판을 둔 모델: {', '.join(played_with)})" if played_with else "")
+        )
+    apart: dict[str, set[str]] = {}
+    for item in book.get("unlinked") or []:
+        apart.setdefault(str(item["trainer"]), set()).add(str(item["training"]))
+    if apart:
+        lines.append(
+            f"- 판과 잇지 못한 학습 {sum(len(v) for v in apart.values())}개: "
+            + ", ".join(f"{TRAINERS[t]} {len(v)}" for t, v in apart.items())
+        )
+    missing = sorted({x for u in uses for x in u.unmatched})
+    if missing:
+        lines.append(
+            f"- 학습의 입력에는 있는데 시도 기록에서 못 찾은 것 {len(missing)}개: {few(missing)}"
+        )
+    games = games or (Path(str(book["games"])) if book.get("games") else None)
+    # 기록이 하나도 없는 판(띄우자마자 끝나 빈 폴더만 남은 것)은 빈칸으로 세지 않는다
+    local = {
+        run
+        for run, card in store.cards.items()
+        if any(int((r or {}).get("count", 0)) for r in (card.get("records") or {}).values())
+    }
+    if games is not None and games.is_dir():
+        folders = sorted(p.name for p in games.glob("*_real-*") if p.is_dir() and any(p.iterdir()))
+        new = [x for x in folders if x not in store.cards]
+        if new:
+            lines.append(f"- 시도 기록으로 안 옮긴 실물 판 폴더 {len(new)}개: {few(new)}")
+        local |= set(folders)
+    archive = archive or (Path(str(book["archive"])) if book.get("archive") else None)
+    if archive is not None and archive.exists():
+        text = archive.read_text(encoding="utf-8", errors="replace")
+        off = sorted(x for x in local if x not in text)
+        at = time.strftime("%m-%d %H:%M", time.localtime(archive.stat().st_mtime))
+        if off:
+            lines.append(f"- NAS 목록에 없는 판 {len(off)}개: {few(off)} (목록은 {at}에 읽음)")
     return lines
 
 
@@ -798,6 +970,18 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("root", type=Path)
     s.add_argument("--episodes", type=Path, required=True)
     s.add_argument("--out", type=Path, required=True)
+    s.add_argument(
+        "--games", type=Path, help="실물 판 폴더들이 있는 곳: 시도 기록으로 안 옮긴 판을 알린다"
+    )
+    s.add_argument(
+        "--archive",
+        type=Path,
+        help="NAS 목록을 적어 둔 파일 (`python -m horilab_archive list`의 출력)",
+    )
+    g = sub.add_parser("gaps")
+    g.add_argument("out", type=Path)
+    g.add_argument("--games", type=Path)
+    g.add_argument("--archive", type=Path)
     w = sub.add_parser("show")
     w.add_argument("out", type=Path)
     w.add_argument("--episodes", type=Path)
@@ -821,7 +1005,7 @@ def main(argv: list[str] | None = None) -> None:
     if o.cmd == "scan":
         store = Store.load(o.episodes)
         began = time.time()
-        uses = scan(o.root, store, o.out)
+        uses = scan(o.root, store, o.out, o.games, o.archive)
         (o.out / "episodes.txt").write_text(o.episodes.resolve().as_posix(), encoding="utf-8")
         print(
             f"학습 {len({u.training for u in uses})}개가 실물 기록을 받았다"
@@ -832,6 +1016,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     store = Store.load(episodes)
     book = json.loads((o.out / "lineage.json").read_text(encoding="utf-8"))
+    if o.cmd in ("scan", "gaps"):
+        short = "\n".join(gaps(store, book, getattr(o, "games", None), getattr(o, "archive", None)))
+        (o.out / "gaps.txt").write_text(short + "\n", encoding="utf-8")
+        if o.cmd == "gaps":
+            sys.stdout.write(short + "\n")
+            return
     lines = table(store, book, getattr(o, "run", ""))
     if o.cmd == "scan":
         (o.out / "table.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

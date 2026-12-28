@@ -4,6 +4,8 @@
 #   bash after.sh <판 폴더> [cycle.py after에 넘길 것: --fell 9/0, --stood ...]
 #
 #   1. 판 기록을 장부와 학습 기록으로 옮기고, 실물 당기기 걸음을 트윈·값 망과 견주고, 다음에 얻을 것을 다시 셈한다 (cycle.py after)
+#      이어서 그 판을 한 꼴의 시도 기록으로 옮기고(ingest.py → build/008/episodes), 관절 기록을 팔 모형의 재료로 뽑아 둔다
+#      (arm_motion.py read → build/008/motion-data). 사람이 따로 치지 않아도 판마다 들어온다
 #   2. 요구 목록을 다시 낸다 (asks.py): 아직 안 된 줄만 보인다
 #   3. 인식: 앞 판 뒤에 넣은 다시 가르치기가 끝났으면 그 모델을 받아 견준다 (vision.sh take). 그 판의 먼 보기 장에 그때의 탑
 #      트윈으로 정답을 그리고(vision_again.py labels: 인식 모델을 다시 가르칠 재료다), 판에 쓰는 인식 모델이 그 정답 면을 몇 개
@@ -15,7 +17,9 @@
 #      끝으로 판의 눈이 밀기마다 읽은 위층의 간 양을 층의 꼴마다 다시 낸다 (eye_layers.py: 끝면이 보이는 층만 / 그 가운데
 #      서로 맞게 읽힌 층만 / 긴 옆면이 보이는 층만). 긴 옆면은 무늬가 없어 깊이가 틀리게 읽힌다 (log 12-25 저녁 "판의 눈"):
 #      판의 눈을 끝면 층만 읽게 바꿀지는 판마다 남는 이 표로 정한다
-#   4. 그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
+#   4. 팔 모형을 다시 가르친다 (arm_motion.py fit): 이 판은 빼 두고 그 전 판들의 관절 기록으로 가르쳐, 처음 보는 이 판에서
+#      팔이 간 길을 맞힌 정도를 남긴다. 다음 판 뒤에는 이 판도 재료에 든다 (build/008/motion-a/arm-<판의 때>)
+#      그 실물 기록을 넣어 값 망을 다시 가르치고 견준다 (loop.sh. 바퀴 번호는 있는 값 망의 다음 번호다). 견줌의 차례는
 #      실물 판과 같은 조합의 탑 48개(다음 판에 쓸지를 이 줄로 정한다: 지금 쓰는 값 망의 같은 줄이 나란히 찍힌다)
 #      → 처음 보는 탑 120개 → 실물 차례·눈의 탑 48개
 #      이어서 당기기의 값 망도 다시 가르친다 (pull_loop.sh): 1이 그 판에서 당긴 것을 연습과 같은 꼴로 옮겨 두었다
@@ -26,8 +30,13 @@
 #      위층이 간 양을 말한 틀림을 줄인 것은 실물 밀기의 답뿐이었다)
 #   6. 3이 그린 정답을 더해 인식 모델을 다시 가르치는 일을 넣는다 (vision.sh train). 넣기만 하고 기다리지 않는다: 집 PC의
 #      일꾼이 GPU로 가르치고, 다음 판 뒤의 3이 받아 견준다
+#   끝. 4 ~ 6을 건너뛸 때도 한다: 판 폴더를 NAS에 올리고(horilab_archive upload: 올린 파일은 건너뛰고 PC의 것은 지우지 않는다),
+#      학습 폴더를 다 훑어 실물 기록이 어느 학습에 쓰였는지를 다시 적는다 (lineage.py scan → build/008/lineage/table.md).
+#      어느 학습에도 안 쓰인 기록, 무엇으로 배웠는지 확인하지 못한 학습, 안 옮긴 판 폴더, NAS 목록에 없는 판이 몇 줄로 찍힌다
+#      (lineage/gaps.txt). 훑으며 확인한 것은 학습 폴더에 적어 둔다: 1이 입력 파일을 다시 쓰기 전의 답이 남는다
 #
 # - 다른 셈이 없을 때 돌린다: 이 PC는 CPU가 12/20 넘게 차면 가르치기 걸음이 서너 배 느려진다 (log 12-25).
+# - NO_UPLOAD=1이면 NAS에 올리지 않는다.
 # - NO_FIT=1이면 4 ~ 6을 건너뛴다. FOLDER=<폴더>를 주면 장부와 옮긴 기록을 거기에 두고 4 ~ 6을 건너뛴다 (리허설 기록으로 돌려 볼 때).
 # - 3의 정답 그리기는 CPU 일이다: 장마다 카메라 자세를 그 장의 깊이에 맞춰 고친다 (프로세스 여섯으로 나눠 돈다. 걸리는 시간은
 #   log 12-25 "판 뒤에 인식도 다시 배우게"). 모델을 재는 데 GPU를 30초쯤 쓴다.
@@ -61,6 +70,36 @@ export PYTHONUTF8=1 MLFLOW_DISABLE_AGENT_HINT=1
 PP=$(ls -d $WT/base/*/src $WT/modules/*/src | sed 's#^/d/#D:/#' | tr '\n' ';')
 LOG=${FOLDER:-$B}/after.log
 mkdir -p "$(dirname "$LOG")"
+# 한 꼴의 시도 기록과 계보, 팔 모형의 재료를 두는 곳 (FOLDER를 주면 그 안에). LINB는 셸이 쓰는 길이다
+EPI=${FOLDER:-$BW}/episodes
+LIN=${FOLDER:-$BW}/lineage
+LINB=${FOLDER:-$B}/lineage
+JOINTS=${FOLDER:-$BW}/motion-data
+
+# 끝에 하는 일 (머리글의 "끝")
+closing() {
+  mkdir -p "$LINB"
+  if [ -z "${FOLDER:-}" ] && [ "${NO_UPLOAD:-0}" != 1 ]; then
+    echo "$(date +%H:%M:%S) 판 폴더를 NAS에 올린다 (기록은 $B/upload.log)"
+    if PYTHONPATH="$PP" $RP -X utf8 -m horilab_archive upload "$RUN" >"$B/upload.log" 2>&1; then
+      grep '올렸다' "$B/upload.log"
+    else
+      echo "NAS에 올리지 못했다 (기록은 $B/upload.log). 다시: python -m horilab_archive upload $RUN"
+    fi
+    PYTHONPATH="$PP" $RP -X utf8 -m horilab_archive list --kind games --limit 5000 2>/dev/null | grep 'records/games/' >"$LINB/archive.new" &&
+      mv "$LINB/archive.new" "$LINB/archive.txt"
+  fi
+  ARCHIVE=
+  [ -f "$LINB/archive.txt" ] && ARCHIVE="--archive $LIN/archive.txt"
+  echo "$(date +%H:%M:%S) 실물 기록이 어느 학습에 쓰였나 (표는 $LINB/table.md)"
+  # shellcheck disable=SC2086
+  if PYTHONPATH="$PP" $RP -X utf8 $W/lineage.py scan "${FOLDER:-$BW}" --episodes "$EPI" --out "$LIN" --games "$(dirname "$RUN")" $ARCHIVE >"$LINB/scan.log" 2>&1; then
+    cat "$LINB/gaps.txt"
+    [ -z "${FOLDER:-}" ] && PYTHONPATH="$PP" $RP -X utf8 $W/lineage.py publish "$LIN" 2>&1 | grep -v "$F" | tail -1
+  else
+    echo "학습 폴더를 훑지 못했다: $LINB/scan.log"
+  fi
+}
 
 # 이 줄이 도는 동안 집 PC 일꾼의 GPU 일(앞 판 뒤에 6이 넣은 인식 모델 학습)을 비켜 둔다. 비킨 학습은 시도 수에 세지 않고 마지막
 # 저장 지점부터 잇는다 (horilab_pipeline.gpu). 깃발 파일을 지우면 풀린다 (끝나거나 6 앞에서). 이 줄이 죽어 깃발이 남아도 세 시간
@@ -88,6 +127,10 @@ if [ $code != 0 ]; then
   echo "판 기록을 옮기지 못했다 (코드 $code): 위의 글대로 --fell <층/자리>나 --stood를 붙여 다시 친다"
   exit 1
 fi
+echo "$(date +%H:%M:%S) 1. 한 꼴의 시도 기록으로 옮긴다 ($EPI)"
+PYTHONPATH="$PP" $RP -X utf8 $W/ingest.py run "$RUN" --out "$EPI" 2>&1 | grep -v "$F" | tail -3
+echo "$(date +%H:%M:%S) 1. 관절 기록을 팔 모형의 재료로 뽑는다 ($JOINTS. 이미 뽑은 판은 건너뛴다)"
+PYTHONPATH="$PP" $RP -X utf8 $W/arm_motion.py read "$RUN" --out "$JOINTS" 2>&1 | grep -v "$F" | tail -1
 
 echo "$(date +%H:%M:%S) 2. 아직 안 된 요구"
 PYTHONPATH="$PP" $RP -X utf8 $W/asks.py 2>&1 | grep -v "$F" | grep '안 됨' | cut -d'|' -f2,4 | cut -c1-330
@@ -126,7 +169,18 @@ if [ "$(echo "$EYE" | wc -l)" -gt 2 ]; then echo "$EYE"; else echo "밀기의 �
 
 if [ "${NO_FIT:-0}" = 1 ] || [ -n "${FOLDER:-}" ]; then
   echo "$(date +%H:%M:%S) 다시 배우기는 건너뛴다"
+  closing
   exit 0
+fi
+# 팔 모형: 이 판을 빼 두고 그 전 판들의 관절 기록으로 다시 가르친다. 빼 둔 판에서 잰 것이 처음 보는 판을 맞힌 정도다.
+# 12-23까지의 13판으로 47초가 걸렸다 (GPU). 이미 가르친 판은 건너뛴다
+GAME=$(basename "$RUN")
+ARM=arm-${GAME:0:19}
+if [ -f "$B/motion-data/$GAME.npz" ] && [ ! -f "$B/motion-a/$ARM/motion.json" ]; then
+  echo "$(date +%H:%M:%S) 4. 팔 모형 다시 배우기: $ARM (이 판은 빼 두고 맞혀 본다. 기록은 $B/motion-a/$ARM.log)"
+  PYTHONPATH="$PP" $RP -X utf8 $W/arm_motion.py fit $BW/motion-data --out $BW/motion-a/$ARM --name $ARM --hold "$GAME" >"$B/motion-a/$ARM.log" 2>&1 ||
+    echo "팔 모형을 가르치지 못했다: $B/motion-a/$ARM.log"
+  [ -f "$B/motion-a/$ARM/motion.json" ] && $RP -X utf8 $W/arm_motion.py said $BW/motion-a/$ARM
 fi
 # 바퀴 번호는 cycle.py의 next_round와 같은 셈이다: 가르치기를 끝낸(fit.json이 있는) v<번호>의 가장 큰 것 다음
 LAST=$(ls $B/extract-fit/v*/fit.json 2>/dev/null | sed -E 's#.*/v([0-9]+)[^/]*/fit\.json#\1#' | sort -n | tail -1)
@@ -172,6 +226,7 @@ VTRAIN="bash $W/vision.sh train"
 if [ -n "${QUICK:-}" ]; then
   echo "$(date +%H:%M:%S) 5. SmolVLA 다시 가르치기는 건너뜀 (QUICK). PC와 GPU가 빌 때: $AGAIN"
   echo "$(date +%H:%M:%S) 6. 인식 모델 다시 가르치기도 건너뜀 (QUICK). 오늘 판을 다 한 뒤에: $VTRAIN"
+  closing
   exit 0
 fi
 echo "$(date +%H:%M:%S) 5. SmolVLA 다시 가르치기: 이 판의 밀기 걸음 그림에 v$N의 답을 붙인다 (기록은 $B/vla-real/real-v$N.*.log)"
@@ -190,4 +245,5 @@ code=$?
 if [ "$code" != 0 ]; then
   echo "인식 모델 다시 가르치기를 넣지 못함 (코드 $code). 다시: $VTRAIN"
 fi
+closing
 echo "$(date +%H:%M:%S) 끝"

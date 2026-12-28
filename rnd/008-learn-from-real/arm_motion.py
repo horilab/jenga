@@ -16,6 +16,7 @@
     python arm_motion.py read <판 폴더...> --out <폴더>
     python arm_motion.py fit <read가 쓴 폴더> --out <폴더> [--hold <빼 둘 판 이름의 일부>]
     python arm_motion.py learn <fit이 쓴 폴더> <read가 쓴 폴더> --out <폴더>
+    python arm_motion.py said <fit이 쓴 폴더>      # 빼 둔 판에서 맞힌 정도를 한 줄로
 """
 
 import argparse
@@ -548,6 +549,22 @@ def fit(o: argparse.Namespace) -> None:
         )
     )
     track.after_training("motion", out, o.name)
+
+
+def said(o: argparse.Namespace) -> None:
+    """가르친 팔 모형이 빼 둔 판(배울 때 보지 않은 판)에서 맞힌 정도를 한 줄로. 배우지 않아도 나오는 두 값과 나란히 낸다."""
+    note = json.loads((Path(o.model) / "motion.json").read_text(encoding="utf-8"))
+    m, p = note["metrics"], note["params"]
+    held = [h for h in str(p["hold"]).split(",") if h]
+    print(
+        f"{Path(o.model).name}: 배운 판 {int(p['games']) - len(held)}개({p['learn_minutes']}분),"
+        f" 빼 둔 판 {', '.join(held)}({p['held_minutes']}분)에서 다음 0.01초에 관절이 도는 칸 수를"
+        f" 맞힌 몫 {m['held_hit']:.3f} (늘 안 돈다고 하면 {m['held_hit_if_always_still']:.3f},"
+        f" 앞 줄을 되풀이하면 {m['held_hit_if_repeat_last']:.3f}),"
+        f" 실제로 돈 줄만 {m['held_hit_when_moved']:.3f}"
+        f" (앞 줄을 되풀이하면 {m['held_hit_when_moved_if_repeat_last']:.3f}),"
+        f" {int(p['ahead']) / 100:g}초를 혼자 굴린 끝의 차 {m['roll_drift_ticks_at_end']:.2f}칸"
+    )
 
 
 # ---- 모형 안에서 고침을 배우기 ----
@@ -1107,8 +1124,17 @@ def main() -> None:
     c.add_argument("--batch", type=int, default=8192)
     c.add_argument("--lr", type=float, default=2e-3)
     c.add_argument("--seed", type=int, default=0)
+    d = sub.add_parser("said")
+    d.add_argument("model")
     o = a.parse_args()
-    {"read": read, "read-servo": read_servo, "fit": fit, "clone": clone, "learn": learn}[o.cmd](o)
+    {
+        "read": read,
+        "read-servo": read_servo,
+        "fit": fit,
+        "clone": clone,
+        "learn": learn,
+        "said": said,
+    }[o.cmd](o)
 
 
 if __name__ == "__main__":

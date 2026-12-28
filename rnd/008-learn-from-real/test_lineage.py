@@ -120,6 +120,27 @@ def value_training(root: Path, name: str, real: Path, started: float, **args: An
     return folder
 
 
+def motion_training(
+    root: Path, group: str, name: str, data: Path, started: float, hold: str
+) -> Path:
+    """팔 모형 학습 폴더: 재료 폴더의 이름과 지문(`arm_motion.fit`의 셈: 파일 이름과 크기)을 적는다."""
+    digest = hashlib.sha256()
+    files = sorted(data.glob("*.npz"))
+    for file in files:
+        digest.update(f"{file.name}:{file.stat().st_size};".encode())
+    folder = root / group / name
+    folder.mkdir(parents=True)
+    note = {
+        "dataset": f"arm-motion/{data.name}",
+        "digest": digest.hexdigest(),
+        "started": started,
+        "params": {"games": len(files), "hold": hold},
+    }
+    (folder / "motion.json").write_text(json.dumps(note), encoding="utf-8")
+    (folder / ln.MARK).write_text(f"run-{group}-{name}", encoding="utf-8")
+    return folder
+
+
 def scan(root: Path, episodes: Path) -> tuple[list[ln.Use], ln.Store]:
     s = ln.Store.load(episodes)
     return ln.scan(root, s, root / "lineage"), s
@@ -446,3 +467,124 @@ def test_after_training_writes_the_real_inputs_before_it_uploads(
     assert seen == [True]
     kept = ln.Inputs.from_json(json.loads((folder / ln.SNAP).read_text(encoding="utf-8")))
     assert (kept.proof, [r.game for r in kept.refs]) == ("recorded", [A])
+
+
+def test_arm_model_is_tied_to_the_runs_whose_joint_records_it_read(tmp_path: Path) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    data = root / "motion-data"
+    data.mkdir(parents=True)
+    for run in (A, B):
+        (data / f"{run}.npz").write_bytes(b"j" * 30)
+    (data / "read.log").write_text("", encoding="utf-8")
+    motion_training(root, "motion-a", "model-1", data, started=2000.0, hold=A)
+    pieces = root / "motion-servo-data"
+    pieces.mkdir()
+    piece = "2026-12-11_054053_serve-hori1-016"
+    (pieces / f"{piece}.npz").write_bytes(b"s" * 20)
+    motion_training(root, "motion-b", "model-1", pieces, started=2000.0, hold=piece)
+
+    uses, s = scan(root, episodes)
+
+    learn, held = one(uses, "joints"), one(uses, "joints", "held")
+    assert (learn.members, learn.proof, learn.trainer) == ([B], "digest", "motion")
+    assert held.members == [A]
+    book = json.loads((root / "lineage/lineage.json").read_text(encoding="utf-8"))
+    # 컨트롤러의 서보 기록 조각은 판과 잇는 표가 없다: 들어갔다고 세지 않고 못 이은 것으로 남긴다
+    assert [(x["training"], x["count"]) for x in book["unlinked"]] == [("motion-b/model-1", 1)]
+    assert "| 관절 기록 | 2 | 판 2 (2000메시지) | 1 | 1 | 0 |" in "\n".join(ln.table(s, book))
+
+
+def test_arm_model_whose_data_folder_changed_afterwards_claims_only_its_count(
+    tmp_path: Path,
+) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    data = root / "motion-data"
+    data.mkdir(parents=True)
+    for run in (A, B):
+        (data / f"{run}.npz").write_bytes(b"j" * 30)
+    motion_training(root, "motion-a", "model-1", data, started=2000.0, hold=A)
+    (data / f"{B}.npz").write_bytes(b"j" * 31)  # 학습 뒤에 다시 뽑았다
+
+    uses, _ = scan(root, episodes)
+
+    use = one(uses, "joints")
+    assert (use.members, use.proof, use.claimed) == ([], "changed", 2)
+
+
+def test_gaps_say_in_a_few_lines_what_is_missing(tmp_path: Path) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    root.mkdir()
+    real = root / "real_tries.json"
+    tries(real, [a_try(A, 11, 0)])
+    value_training(root, "v7", real, started=1000.0)
+    tries(real, [a_try(B, 9, 0, tap=True), a_try(B, 7, 0, pull=True)])  # 다음 판 뒤에 다시 쓰였다
+    value_training(root, "v8", real, started=real.stat().st_mtime + 1)
+    games = tmp_path / "games"
+    new = "2026-12-28_21-00-00_real-push-tower"
+    for name in (A, B, new, "2026-12-28_20-00-00_fake-push-tower"):
+        (games / name).mkdir(parents=True)
+        (games / name / "game.json").write_text("{}", encoding="utf-8")
+    (games / "2026-12-28_19-00-00_real-recover").mkdir()  # 빈 폴더만 남은 판은 세지 않는다
+    archive = tmp_path / "archive.txt"
+    archive.write_text(
+        f"12-27 15:47 games     10개    0.10 GiB  jenga/records/games/{B}\n", encoding="utf-8"
+    )
+
+    _, s = scan(root, episodes)
+    book = json.loads((root / "lineage/lineage.json").read_text(encoding="utf-8"))
+    lines = ln.gaps(s, book, games=games, archive=archive)
+    text = "\n".join(lines)
+
+    assert len(lines) <= 8
+    assert "옮긴 실물 판 2개" in lines[0]
+    # 기록 종류마다: 어느 학습에도 안 쓰인 것 / 있는 것. 무엇으로 배웠는지 확인하지 못한 v7의 것은 쓰였다고 세지 않는다
+    assert "밀기·톡 걸음 2/4시도" in lines[1] and "당기기 걸음 1/2시도" in lines[1]
+    assert "놓기 1/1시도" in lines[1] and "관절 기록 2/2판" in lines[1]
+    # 가장 새 판은 따로: 그 판에서 안 쓰인 것과 다 쓰인 것
+    assert lines[2].startswith(f"- 가장 새 판 {B}에서 안 쓰인 것: 놓기 1/1시도")
+    assert "다 쓰인 것: 밀기·톡 걸음 2시도, 당기기 걸음 1시도" in lines[2]
+    assert "확인하지 못한 학습 1개: v7" in text
+    assert f"시도 기록으로 안 옮긴 실물 판 폴더 1개: {new}" in text
+    # NAS 목록은 옮긴 판과 아직 안 옮긴 판 폴더 모두에 대 본다
+    assert f"NAS 목록에 없는 판 2개: {A}, {new}" in text
+
+
+def test_scan_command_writes_the_gaps_next_to_the_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    root.mkdir()
+    out = root / "lineage"
+
+    ln.main(["scan", str(root), "--episodes", str(episodes), "--out", str(out)])
+    capsys.readouterr()
+    ln.main(["gaps", str(out)])
+
+    said = capsys.readouterr().out
+    assert said == (out / "gaps.txt").read_text(encoding="utf-8")
+    assert "옮긴 실물 판 2개" in said and "놓기 1/1시도" in said
+
+
+def test_scan_keeps_what_it_verified_so_the_answer_survives_a_later_rewrite(
+    tmp_path: Path,
+) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    root.mkdir()
+    real = root / "real_tries.json"
+    tries(real, [a_try(A, 11, 0)])
+    folder = value_training(root, "v8", real, started=1000.0)
+    lost = value_training(root, "v7", real, started=1000.0)
+    (lost / "fit.json").write_text(
+        (lost / "fit.json").read_text(encoding="utf-8").replace('"digest": "', '"digest": "0'),
+        encoding="utf-8",
+    )
+
+    first, _ = scan(root, episodes)
+    tries(real, [a_try(A, 11, 0), a_try(B, 7, 0)])  # 다음 판 뒤에 다시 쓰였다
+    second, _ = scan(root, episodes)
+
+    v8 = [next(u for u in uses if u.name == "v8") for uses in (first, second)]
+    assert [(u.proof, u.members) for u in v8] == [("digest", [f"{A}#01-push"])] * 2
+    assert json.loads((folder / ln.SNAP).read_text(encoding="utf-8"))["proof"] == "digest"
+    # 확인하지 못한 학습은 적어 두지 않는다: 나중에 사본을 찾으면 그때 이어진다
+    assert not (lost / ln.SNAP).exists()
