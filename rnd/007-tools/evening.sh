@@ -10,6 +10,7 @@
 #   mark fell [push|pull|place]        탑이 무너졌다: 그때 하던 일(모르면 비워 둔다)을 판 폴더의 fell 파일에 적고 판을 멈춘다.
 #                                      갈래 008의 real_notes.py가 읽어, 그때 손대던 블록의 시도를 "무너뜨림"으로 배운다
 #   say <NN> <답> [값 …]               그 판의 물음 NN에 답한다
+#   cell                               표준 입력의 파이썬 칸 하나를 판에 보내고 (--hands, by_hand.py), 끝나면 나온 글을 보인다
 # 리허설에 답할 때는 RUN=sim-<이름>을 앞에 붙인다.
 set -u
 ROOT="$(cd "$(dirname "$0")/../../../../.." && pwd)"
@@ -80,8 +81,17 @@ say)
     printf '%s\n' "$*" > "$run/tool/ask/$n.tmp" && mv "$run/tool/ask/$n.tmp" "$run/tool/ask/$n.txt"
     echo "$run/tool/ask/$n.txt: $*"
     ;;
+cell)
+    run="$(newest)" || exit 1
+    dir="$run/tool/hand" && mkdir -p "$dir"
+    n="$(printf '%03d' $(($(ls "$dir" | grep -cE '^[0-9]{3}\.py$') + 1)))"
+    cat > "$dir/$n.new" && mv "$dir/$n.new" "$dir/$n.py"
+    for _ in $(seq 1 "${WAIT_S:-100}0"); do [ -f "$dir/$n.json" ] && break; sleep 0.1; done
+    [ -f "$dir/$n.json" ] || { echo "칸 $n: 아직 돈다 ($dir)"; exit 1; }
+    cat "$dir/$n.out"
+    ;;
 *)
-    sed -n '2,13p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
+    sed -n '2,14p' "$ROOT/build/wt/007-tools/rnd/007-tools/evening.sh"
     exit 1
     ;;
 esac

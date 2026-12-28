@@ -24,7 +24,6 @@ from real_hand import GRIPPED, RACK  # pyright: ignore[reportMissingImports]
 from test_tool_stand import (  # pyright: ignore[reportMissingImports]
     AT,
     SHAPE,
-    PoseArm,
     Rig,
     far_tcp,
 )
@@ -34,13 +33,10 @@ from tower_aim import hand_eye  # pyright: ignore[reportMissingImports]
 from horilab_msgs import Pose
 from horilab_robot import (
     Attach,
-    Blocked,
     Guarded,
     GuardedLine,
     Joints,
-    Line,
     Lock,
-    Moved,
     PathTo,
 )
 from horilab_vision.depth import median_depth
@@ -101,61 +97,11 @@ def test_way_out_goes_through_the_middle_of_the_rim(toward: float, tilt: float) 
     assert end[2] > r.height_mm + 10.0  # 다 나왔다
 
 
-J5 = st.HAND_NEAR_DEG[4]
-
-
-def spun(T: np.ndarray, deg: float) -> np.ndarray:
-    """손을 제 축 둘레로 돌린 자세."""
-    a = math.radians(deg)
-    R = np.eye(4)
-    R[:2, :2] = [[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]
-    return T @ R
-
-
-def wrist_deg(T: np.ndarray) -> float:
-    """손목 각: 손가락이 벌어지는 쪽이 건네받는 자세의 쪽에서 제 축 둘레로 돌아간 만큼."""
-    a = math.radians(st.HAND_YAW_DEG)
-    way = T[:3, :3].T @ np.array([math.cos(a), math.sin(a), 0.0])
-    return -math.degrees(math.atan2(way[1], way[0]))
-
-
-class WristArm(PoseArm):
-    """손목(J6)만 따로 도는 팔: 카메라는 손목 앞의 링크에 붙어 있어 손목을 돌려도 그 자리다. 자세의 번호는 J5에 적어 둔다."""
-
-    def kept(self, T: np.ndarray) -> list[float]:
-        self.poses.append(T)
-        return [*st.HAND_NEAR_DEG[:4], J5 + len(self.poses) * 1e-3, wrist_deg(T)]
-
-    def ik(self, pose, *, near_deg=None, every=False):
-        found = super().ik(pose, near_deg=near_deg, every=every)
-        return [self.kept(self.poses.pop())] if found else []
-
-    def camera(self) -> np.ndarray:
-        return spun(self.T, -self.q[5]) @ hand_eye()
-
-    def answer(self, q):
-        if isinstance(q, PathTo):
-            self.asked.append(q)
-            if self.shut:
-                self.shut -= 1
-                raise Blocked(q, "끝 자세가 막혔다: 아래팔 타이 ↔ 그리퍼 몸통")
-            assert isinstance(q.to, Joints)
-            n = round((q.to.q_deg[4] - J5) * 1e3)
-            T = self.poses[n - 1]
-            self.q = list(q.to.q_deg)
-            self.T = self.stood(spun(T, self.q[5] - wrist_deg(T)))
-            return Moved(tcp=Pose.from_matrix(self.T))
-        reply = super().answer(q)
-        if isinstance(q, Line | GuardedLine):
-            self.q = self.kept(self.T.copy())
-        return reply
-
-
 class CupRig(Rig):
     """깊은 통의 손을 끼운 팔."""
 
     def __init__(self, tmp_path: Path, monkeypatch, r: tc.DeepRack, off_mm=(0.0, 0.0, 0.0)) -> None:
-        super().__init__(tmp_path, monkeypatch, r, off_mm, arm=WristArm())
+        super().__init__(tmp_path, monkeypatch, r, off_mm)
         self.stand = tc.Cup(self.arm, AT, tmp_path)
         self.arm.holder = self.stand
         self.stand.reads = False

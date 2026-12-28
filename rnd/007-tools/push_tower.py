@@ -57,6 +57,7 @@ from numpy.typing import NDArray
 sys.path.insert(0, str(Path(__file__).parent))
 
 import arm_heat as ah  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import by_hand as bh  # pyright: ignore[reportMissingImports]
 import flex_read as fr  # pyright: ignore[reportMissingImports]
 import overlay  # pyright: ignore[reportMissingImports]
 import resume  # pyright: ignore[reportMissingImports]
@@ -898,6 +899,11 @@ class ToolArm:
         """도구를 돌려준다: 통에서 스스로 집은 것이면 통에 도로 두고, 아니면 건네받는 자리로 가서 사람에게 돌려준다."""
         if self.holder is not None:
             if self.holder.put():
+                return
+            if self.holder.way_in:
+                self.note("도구 끝이 아직 통 속이다: 움직이지 않고 여기서 건넨다")
+                self.hand_over()
+                self.holder.way_in = []
                 return
             self.holder.uncover()  # 건네는 자리 밑에 통이 있을 수 있다: 쥔 도구가 그 상자에 걸려 길이 막힌다
         self.path_to(self.hand_joints())
@@ -2148,6 +2154,8 @@ class Play:
         """같은 자리에서 "그만둘 때"에 매긴 값: 밀 값이 이보다 높지 않은 블록은 값 망 스스로도 밀지 않을 블록이다"""
         self.doubted = False
         """밀다가 읽히던 위층이 사라졌다: 탑이 서 있는지 볼 때까지 밀지도 빼지도 않는다"""
+        self.by_hand: Callable[[], None] | None = None
+        """곁이 한 동작씩 직접 모는 판이다 (--hands, `by_hand.Hands.loop`): 스스로 두지 않고 곁이 보내는 칸만 돌린다"""
         self.drills = 0
         """판 앞에서 통 위의 도구를 집고 도로 두기만 해 보는 횟수 (--stand-drill)"""
         self.drilled = 0
@@ -2476,6 +2484,9 @@ class Play:
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
+        if self.by_hand is not None:
+            self.by_hand()
+            return
         self.drill()
         if self.drills and tries <= 0 and blocks <= 0:
             return  # 통에서 집고 두기만 해 보는 판이다
@@ -3503,6 +3514,11 @@ def main() -> int:
         " --tries 0 --blocks 0과 같이 주면 그것만 하고 끝낸다",
     )
     ap.add_argument(
+        "--hands",
+        action="store_true",
+        help="곁이 한 동작씩 직접 모는 판: 일어난 뒤 스스로 두지 않고, 판 폴더 tool/hand/에 온 파이썬 칸을 차례로 돌린다 (by_hand.py)",
+    )
+    ap.add_argument(
         "--stand-hang",
         type=float,
         nargs="+",
@@ -3857,6 +3873,14 @@ def main() -> int:
                 play.taps = args.tap
                 play.per_tool = args.per_tool
                 play.drills = args.stand_drill if args.stand is not None else 0
+                if args.hands:
+                    play.by_hand = bh.Hands(
+                        tool,
+                        out / "hand",
+                        lambda: desk.names(),
+                        lambda: wake_up(bot, robot, tool.note),
+                        m.stopping.is_set,
+                    ).loop
                 play.last = (run_dir / LAST_FILE).exists
                 play.person.on = args.with_person
                 play.person.solo = (run_dir / SOLO_FILE).exists

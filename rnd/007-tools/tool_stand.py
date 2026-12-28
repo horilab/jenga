@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 from collections.abc import Iterator, Sequence
@@ -762,13 +763,15 @@ class Rack:
 
     def rests(self, T: F) -> F | None:
         """자세 T [m]에서 놓은 도구가 테두리에 걸려 있으면 그 자리 잡은 자세, 떨어지면 None. 발이 테두리 위(-3 ~ +10 mm)에서 테두리를
-        양쪽으로 넘어 있고, 가는 끝이 통 속에 있고, 머리가 통 밖으로 넘어가지 않아야 한다. 걸린 도구는 발이 테두리 두 곳에 앉아 넓은 쪽이
+        양쪽으로 넘어 있고, 가는 끝이 통 속에 있고, 머리가 통 밖으로 넘어가지 않아야 한다. 가는 끝이 통 속 깊이(25 mm 넘게) 들어간 것은 발이
+        테두리에서 20 mm까지 떠 있어도 미끄러져 내려와 걸린다. 걸린 도구는 발이 테두리 두 곳에 앉아 넓은 쪽이
         수평이 된다 (기운 채로 남지 않는다)."""
         up = -T[:3, 2]
         foot = T[:3, 3] / MM - FOOT_MM * up
         tip = T[:3, 3] / MM - LENGTH_MM * up
         center = np.array(self.center_mm)
-        if not -3.0 <= foot[2] - self.height_mm <= 10.0:
+        deep = self.height_mm - tip[2] > LENGTH_MM - FOOT_MM - LET_MM
+        if not -3.0 <= foot[2] - self.height_mm <= (LET_MM if deep else 10.0):
             return None
         wide = T[:2, 0] / max(float(np.linalg.norm(T[:2, 0])), 1e-9)
         rel = foot[:2] - center
@@ -827,8 +830,11 @@ PRE_MM = 45.0
 """넣기 전에 도구 축 위에서 서는 곳: 머리 윗면에서 손가락 어깨까지. 카메라는 머리에서 140 mm쯤이다"""
 PRESS_MM = 2.0
 """손가락 어깨가 머리 윗면에 닿고도 이만큼 더 가라고 한다: 닿으면 지킴이가 세운다"""
-OUT_MM = 62.0
-"""물고 나서 축을 따라 뽑는 길이: 가는 끝 45 mm가 통 속에 있다"""
+OUTS_MM = (62.0, 54.0)
+"""물고 나서 축을 따라 뽑는 길이: 가는 끝 45 mm가 통 속에 있다. 팔이 닿는 끝이라 앞의 것만큼 못 뽑으면 다음 것으로 한다"""
+UPS_MM = (40.0, 25.0, 12.0)
+"""다 뽑은 데서 곧게 올리는 양: 기운 도구는 축을 따라 다 뽑아도 끝이 테두리에서 10 mm쯤 위일 뿐이라, 통의 상자에 걸려 어디로도 길을 못
+찾는다 (12-28 실물 run12: 40° 기운 도구를 뽑고 서서 두지도 물러나지도 못했다). 둘 때는 거꾸로 온다"""
 SAME_MM, SAME_DEG = 2.5, 5.0
 """선 자리에서 다시 잰 것이 앞에서 잰 것과 이 안이면 그대로 넣는다"""
 WALK_MM = 6.0
@@ -847,8 +853,11 @@ SHALLOW_MM = 1.5
 SAG_MM = 8.0
 """시킨 끝점과 선 끝점의 차가 이보다 크면 처짐이 아니다 (다른 풀이로 섰거나 길이 막혔다): 고쳐 시키지 않는다"""
 """넣다가 선 깊이(끝점이 머리 윗면 밑으로 들어간 양)가 이보다 얕으면 홈에 못 들어간 것이다"""
+LET_MM = 20.0
+"""둘 때 집은 자리보다 이만큼 위에서 걸려도 놓는다: 가는 끝이 벌써 25 mm 넘게 통 속이라 미끄러져 내려가 걸린다. 끝이 테두리에 걸렸으면
+45 mm 위다"""
 SHORT_MM = 6.0
-"""둘 때 집은 자리에서 이보다 위에서 걸려 서면 두지 않는다 (통이 옮겨졌다)"""
+"""문 자리에서 축을 따라 이보다 올라와 있으면 벌써 뽑기 시작한 것이다"""
 NEAR_DEG = 60.0
 HAND_NEAR_DEG = (-64.8, 38.4, 80.0, 152.3, 89.3, 0.0)
 """책상 오른쪽에서 손이 아래를 보는 팔 꼴 (`push_tower.HAND_NEAR_DEG`)"""
@@ -893,6 +902,13 @@ class Lost(Exception):
     """통 위의 도구를 스스로 집거나 둘 수 없다: 사람 손으로 받는다."""
 
 
+def raised(T: F, up_mm: float) -> F:
+    """그 자세 그대로 곧게 위로 올린 자세."""
+    out = T.copy()
+    out[2, 3] += up_mm * MM
+    return out
+
+
 class Stand:
     """통 위에 걸쳐 둔 도구를 집고(`pick`) 도로 둔다(`put`). tool은 `push_tower.ToolArm`이다."""
 
@@ -931,6 +947,15 @@ class Stand:
         """시킨 끝점에서 선 끝점을 뺀 양 [m, 책상 좌표]. 팔은 시킨 자리보다 처져 서고, 도구를 쥐면 더 처진다 (12-28 리허설: 쥔 뒤에
         2.9 mm 더. 집은 자리로 가라고 그대로 시킨 손이 도구를 테두리 밑으로 눌렀다). 풀이로 간 자리에서 재고 (`stood`), 직선으로 갈 곳을
         그만큼 고쳐 시킨다 (`said`): 손이 서는 곳이 가려던 곳이 된다"""
+        self.turned: list[float] | None = None
+        """머리 위에 선 팔 꼴에서 손목(J6)을 물 각으로 돌린 관절 각"""
+        self.out_mm = OUTS_MM[0]
+        """그 팔 꼴로 뽑을 길이"""
+        self.up_mm = UPS_MM[0]
+        """다 뽑고 나서 곧게 올릴 양"""
+        self.way_in: list[F] = []
+        """문 도구의 끝이 아직 통에서 벗어나지 못했다: 이 자리들을 차례로 지나면 도로 둘 자리다. 이대로 길을 찾아 가면 통을 끌고 간다 (12-28
+        실물 run9에서 통을 책상에서 떨어뜨렸다)"""
         self.fits: dict[tuple[int, int, int], tuple[F, F]] = {}
         """쉬는 팔에 맞춰 줄여 둔 통의 상자: (가운데 x, y, 한 변 [mm]) → 두 구석 [mm]"""
         self.looks = 0
@@ -1223,7 +1248,8 @@ class Stand:
         return best
 
     def stand_over(self, seen: Seen) -> Seen:
-        """도구 축 위(머리에서 PRE_MM)에 서서 다시 잰다. 선 자리에서 잰 것이 앞에서 잰 것과 맞을 때까지 고쳐 선다."""
+        """도구 축 위(머리에서 PRE_MM)에 서서 다시 잰다. 선 자리에서 잰 것이 앞에서 잰 것과 맞을 때까지 고쳐 선 뒤, 손목을 물 각으로
+        돌린다."""
         tool = self.tool
         for k in range(LOOKS):
             self.found(seen)
@@ -1244,33 +1270,96 @@ class Stand:
             seen = again
             if far <= SAME_MM and turn <= SAME_DEG:
                 self.found(seen)
+                self.turn_in(seen)
                 return seen
         raise Lost("다시 잴 때마다 자리가 달라진다")
 
+    def turn_in(self, seen: Seen) -> None:
+        """머리 위에 선 채 손목을 물 각으로 돌린다: 다시 잰 자리에 맞춰 선다."""
+        assert self.turned is not None
+        T = grip_pose(seen.T, PRE_MM, self.flip)
+        self.tool.ask(PathTo(to=Joints(q_deg=self.joints_for(T, self.turned) or self.turned)))
+        self.stood(T, "over")
+
+    def unturn(self) -> None:
+        """선 자리에서 손목만 0°로 돌려 그리퍼를 카메라 앞에서 치운다. 못 돌리면 선 대로 본다."""
+        try:
+            self.tool.ask(PathTo(to=Joints(q_deg=[*self.now_deg()[:5], 0.0])))
+        except (Blocked, Refused) as error:
+            self.tool.note(f"거치대: 손목을 못 돌렸다: 선 대로 본다 ({error})")
+
+    def reach(self, q: list[float], seen: Seen, flip: bool) -> str:
+        """그 팔 꼴로 머리 위에서 넣고 축을 따라 다 뽑는 직선이 이어지는지 움직이지 않고 묻는다: 되면 빈 글이고, 뽑을 길이를 `out_mm`에
+        둔다. 팔이 닿는 끝에 가까운 꼴에서는 뽑다가 길이 끊긴다."""
+
+        def plain(T: F) -> Pose:
+            """처짐을 고치지 않은, 판 프로그램에 말할 꼴."""
+            at = T if self.table is None else np.linalg.inv(self.table.at().matrix()) @ T
+            return Pose.from_matrix(at)
+
+        why = ""
+        for out, up in itertools.product(OUTS_MM, UPS_MM):
+            ways = [grip_pose(seen.T, mm, flip) for mm in (-PRESS_MM, out)]
+            ways.append(raised(ways[1], up))
+            try:
+                done = self.tool.ask(
+                    Chain(start=Joints(q_deg=q), steps=[Line(to=plain(T)) for T in ways])
+                )
+            except (Stopped, Interrupted):
+                raise
+            except Exception as error:  # 못 물었으면 모른다: 해 본다
+                self.tool.note(f"거치대: 넣고 뽑을 길을 못 물었다 ({type(error).__name__} {error})")
+                self.out_mm, self.up_mm = out, up
+                return ""
+            if not isinstance(done, Checked) or done.passed:
+                self.out_mm, self.up_mm = out, up
+                return ""
+            last = done.steps[-1] if done.steps else None
+            what = ("넣기", f"{out:.0f} mm 뽑기", f"{up:.0f} mm 올리기")[
+                max(len(done.steps), 1) - 1
+            ]
+            why = f"{what}: {'' if last is None else f'{last.why} {last.nearest}'}"
+        return why
+
     def go_over(self, seen: Seen) -> bool:
-        """도구 축 위(머리에서 PRE_MM)에 가서 선다. 손가락은 두 쪽으로 넣을 수 있고 (반 바퀴 돌린 손) 팔 꼴도 여럿이다: 지금 팔 꼴에
-        가까운 풀이부터 가 보고, 길이 막히면 다음 풀이로 간다 (12-28 리허설: 가장 가까운 풀이 하나만 해 보다가, 그 꼴에서 아래팔의 선과
-        그리퍼가 겹쳐 서지 못했다). 선 쪽(반 바퀴 돌렸는지)을 낸다."""
+        """도구 축 위(머리에서 PRE_MM)에 손목(J6)만 0°로 두고 선다: 물 각으로 돌린 그리퍼는 머리를 가린다 (12-28 실물의 가까운 장들).
+        카메라는 J6보다 앞의 링크에 붙어 있어, 나중에 손목만 돌려도 본 자리는 그대로다. 물 각의 관절은 `turned`에 둔다.
+
+        손가락은 두 쪽으로 넣을 수 있고 (반 바퀴 돌린 손) 팔 꼴도 여럿이다: 넣고 뽑는 길이 끝까지 이어지는 꼴 가운데 지금에 가까운 것부터 가
+        보고, 길이 막히면 다음 꼴로 간다 (12-28 리허설: 가장 가까운 풀이 하나만 해 보다가, 그 꼴에서 아래팔의 선과 그리퍼가 겹쳐 서지
+        못했다). 선 쪽(반 바퀴 돌렸는지)을 낸다."""
         robot = getattr(self.tool.robot, "raw", self.tool.robot)
         near = self.now_deg()
         ways: list[tuple[float, bool, list[float]]] = []
         for flip in (False, True):
             pose = to_bus_pose(Pose.from_matrix(grip_pose(seen.T, PRE_MM, flip)))
             for q in robot.ik(pose, near_deg=list(near), every=True):
-                far = max(abs(a - b) for a, b in zip(q, near, strict=True))
-                ways.append((far, flip, [float(v) for v in q]))
+                far = max(abs(a - b) for a, b in zip(q[:5], near[:5], strict=True))
+                ways.append((far + 0.3 * abs(q[5]), flip, [float(v) for v in q]))
         if not ways:
             raise Lost(f"도구 축 위에 설 풀이가 없다 (기움 {seen.tilt_deg:.0f}°)")
-        why: Blocked | None = None
-        for _, flip, q in sorted(ways, key=lambda w: w[0])[:WAYS]:
+        ways = sorted(ways, key=lambda w: w[0])[:WAYS]
+        self.scene(tall=False)  # 넣고 뽑을 때의 장면이다
+        clear, cut = [], ""
+        for way in ways:
+            if why := self.reach(way[2], seen, way[1]):
+                cut = why
+            else:
+                clear.append((*way, self.out_mm, self.up_mm))
+        self.scene(tall=True)
+        if not clear:
+            raise Lost(f"넣고 뽑을 길이 이어지는 팔 꼴이 없다 ({cut})")
+        stuck: Blocked | None = None
+        for _, flip, q, out, up in clear:
             try:
-                self.tool.ask(PathTo(to=Joints(q_deg=q)))
+                self.tool.ask(PathTo(to=Joints(q_deg=[*q[:5], 0.0])))
             except Blocked as error:
-                why = error
+                stuck = error
                 continue
+            self.turned, self.out_mm, self.up_mm = q, out, up
             return flip
-        assert why is not None
-        raise why
+        assert stuck is not None
+        raise stuck
 
     def aim(self, seen: Seen, back_mm: float = 0.0) -> F:
         """잰 도구를 물 끝점 자세: `shift`만큼 옮긴다."""
@@ -1395,8 +1484,12 @@ class Stand:
             held = self.tcp()
             self.held_at, self.joints = held, self.now_deg()
             out = held.copy()
-            out[:3, 3] -= out[:3, 2] * OUT_MM * MM
+            out[:3, 3] -= out[:3, 2] * self.out_mm * MM
+            self.way_in = [held]
             tool.ask(Line(to=self.said(out), speed_mm_s=OUT_MM_S))
+            self.way_in = [out, held]
+            tool.ask(Line(to=self.said(raised(out, self.up_mm)), speed_mm_s=OUT_MM_S))
+            self.way_in = []
             tool.attach()
         except (Stopped, Interrupted):
             raise
@@ -1432,17 +1525,22 @@ class Stand:
         tool.find_marks(j6)
 
     def give_up(self) -> None:
-        """집다가 그만둔다. 아직 통 위에서 물고 있으면 손가락을 모아 통에 두고, 손을 위로 뺀다. 벌써 뽑았으면 모으지 않는다 (떨어진다):
-        도구는 손에 남고 부른 쪽이 돌려준다."""
+        """집다가 그만둔다. 아직 통 위에서 물고 있으면 손가락을 모아 통에 두고, 손을 위로 뺀다. 뽑다가 막혔으면 들어온 축으로 도로 내려서
+        둔다. 다 뽑았으면 모으지 않는다 (떨어진다): 도구는 손에 남고 부른 쪽이 돌려준다."""
         tool = self.tool
         try:
             if tool.on and self.held_at is not None:
                 tcp = self.tcp()
                 lifted = float((self.held_at[:3, 3] - tcp[:3, 3]) @ self.held_at[:3, 2]) / MM
-                if lifted > SHORT_MM:
+                if lifted > SHORT_MM and not self.way_in:
                     return
+                if lifted > SHORT_MM:
+                    tool.note(f"거치대: {lifted:.0f} mm 뽑다가 막혔다: 온 길로 도로 내려 둔다")
+                    for T in self.way_in:
+                        tool.ask(Line(to=self.said(T), speed_mm_s=IN_MM_S))
             if tool.on:
                 self.close()
+            self.way_in = []
             self.held_at = self.joints = None
             tcp = self.tcp()
             if self.seen is not None:
@@ -1477,15 +1575,17 @@ class Stand:
                 release[:3, 3] += way
                 moved = release[:3, :2].T @ way / MM
             out = release.copy()
-            out[:3, 3] -= out[:3, 2] * OUT_MM * MM
-            q = self.joints_for(out, self.joints)
+            out[:3, 3] -= out[:3, 2] * self.out_mm * MM
+            high = raised(out, self.up_mm)
+            q = self.joints_for(high, self.joints)
             if q is None:
                 raise Lost("통 위로 돌아갈 풀이가 없다")
             self.scene(tall=False)
             tool.path_to(q)
-            self.stood(out, "put")  # 도구를 쥔 팔은 집을 때보다 더 처져 선다
+            self.stood(high, "put")  # 도구를 쥔 팔은 집을 때보다 더 처져 선다
             self.uncover()  # 도구 끝이 통 속으로 들어간다
             back, to = self.said(out), self.said(release)
+            tool.ask(Line(to=back, speed_mm_s=OUT_MM_S))
             g = tool.ask(
                 GuardedLine(
                     to=to, speed_mm_s=IN_MM_S, load_change_percent=GUARD_PERCENT, exit_to=back
@@ -1505,8 +1605,9 @@ class Stand:
                 f"거치대: 둘 자리의 {short:.1f} mm 위까지 내렸다 (지킴이 {g.tripped}, 집은 자리에서"
                 f" ({moved[0]:+.1f}, {moved[1]:+.1f}) mm 옮긴 곳)"
             )
-            if short > SHORT_MM:
+            if short > LET_MM:
                 tool.ask(Line(to=back, speed_mm_s=OUT_MM_S))
+                tool.ask(Line(to=self.said(high), speed_mm_s=OUT_MM_S))
                 self.scene(tall=False)
                 raise Lost(f"집은 자리보다 {short:.0f} mm 위에서 걸렸다: 통이 옮겨진 것 같다")
             self.close()
@@ -1527,6 +1628,7 @@ class Stand:
         self.row("put", ok=True)
         tool.note("거치대: 도구를 스스로 도로 두었다")
         try:
+            self.unturn()
             again = None if before is None else self.look("put", before.T)
             if again is None or before is None:
                 tool.note("거치대: 두고 나서 보니 도구가 안 보인다: 다음에는 처음부터 찾는다")

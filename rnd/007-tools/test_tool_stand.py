@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as Space
@@ -252,12 +253,12 @@ def test_released_tool_rests_only_where_it_can_hang(side, off, lean) -> None:
     assert r.rests(out) is None
     # 내려오는 도구는 발이 테두리에 앉는 데서 선다
     start = hung.copy()
-    start[:3, 3] -= hung[:3, 2] * st.OUT_MM * 1e-3
+    start[:3, 3] -= hung[:3, 2] * st.OUTS_MM[0] * 1e-3
     below = hung.copy()
     below[:3, 3] += hung[:3, 2] * 10e-3
     s = r.lands(start, below)
     assert s is not None
-    assert (st.OUT_MM + 10.0) * s == pytest.approx(st.OUT_MM, abs=1.0)
+    assert (st.OUTS_MM[0] + 10.0) * s == pytest.approx(st.OUTS_MM[0], abs=1.0)
 
 
 def test_drawn_racks_hold_their_tool() -> None:
@@ -283,9 +284,28 @@ WRIST_MM, SHOULDER_MM, REACH_MM = 193.3, 160.0, 407.0
 12-28 리허설에서 손끝 300 mm 높이로 건네받던 자리 위에 서려다 풀이가 없었다 (280 mm는 있다)"""
 
 
+J5 = st.HAND_NEAR_DEG[4]
+"""풀이의 번호를 얹어 적는 J5"""
+
+
+def spun(T: np.ndarray, deg: float) -> np.ndarray:
+    """제 축 둘레로 돌린 손."""
+    a = math.radians(deg)
+    R = np.eye(4)
+    R[:2, :2] = [[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]
+    return T @ R
+
+
+def wrist_deg(T: np.ndarray) -> float:
+    """손목 각: 손가락이 벌어지는 쪽이 건네받는 자세의 쪽에서 제 축 둘레로 돌아간 만큼."""
+    a = math.radians(st.HAND_YAW_DEG)
+    way = T[:3, :3].T @ np.array([math.cos(a), math.sin(a), 0.0])
+    return -math.degrees(math.atan2(way[1], way[0]))
+
+
 class PoseArm:
-    """끝점 자세를 그대로 가는 팔: 풀이마다 번호를 매겨 J6 자리에 적어 두고, 그 관절 각으로 가라고 하면 그 자세에 선다. 닿지 않는 자세는
-    풀이가 없다."""
+    """끝점 자세를 그대로 가는 팔: 풀이마다 번호를 매겨 J5 자리에 적어 두고, 그 관절 각으로 가라고 하면 그 자세에 선다. 손목(J6)만 따로
+    돌고, 카메라는 손목 앞의 링크에 붙어 있어 손목을 돌려도 그 자리다. 닿지 않는 자세는 풀이가 없다."""
 
     def __init__(self) -> None:
         self.T = st.down_pose(60.0, -80.0, 260.0, st.HAND_YAW_DEG)
@@ -302,10 +322,17 @@ class PoseArm:
         self.loaded = False
         self.shut = 0
         """앞으로 이만큼의 길 찾기(PathTo)는 막힌다"""
+        self.short: Callable[[Chain], bool] = lambda q: False
+        """이 물음(넣고 뽑을 길)은 길이 끊긴다고 답한다"""
+
+    def kept(self, T: np.ndarray) -> list[float]:
+        """그 자세에 선 관절 각: 번호를 매겨 적어 둔다."""
+        self.poses.append(T)
+        return [*st.HAND_NEAR_DEG[:4], J5 + len(self.poses) * 1e-3, wrist_deg(T)]
 
     def camera(self) -> np.ndarray:
         """손목 카메라의 자리."""
-        return self.T @ hand_eye()
+        return spun(self.T, -self.q[5]) @ hand_eye()
 
     def stood(self, asked: np.ndarray) -> np.ndarray:
         """시킨 자세에 가서 선 자세."""
@@ -333,9 +360,7 @@ class PoseArm:
         wrist = T[:3, 3] - T[:3, 2] * WRIST_MM * 1e-3
         if np.linalg.norm(wrist - np.array([0.0, 0.0, SHOULDER_MM * 1e-3])) > REACH_MM * 1e-3:
             return []  # 팔이 닿지 않는다
-        self.poses.append(T)
-        near = list(near_deg or st.HAND_NEAR_DEG)
-        return [[*near[:5], len(self.poses) * 1e-3]]
+        return [self.kept(T)]
 
     def answer(self, q):
         self.asked.append(q)
@@ -344,16 +369,19 @@ class PoseArm:
             if self.shut:
                 self.shut -= 1
                 raise Blocked(q, "끝 자세가 막혔다: 아래팔 타이 ↔ 그리퍼 몸통")
+            n = round((q.to.q_deg[4] - J5) * 1e3)
             self.q = list(q.to.q_deg)
-            n = round(self.q[5] * 1e3)
-            if n:
-                self.T = self.stood(self.poses[n - 1])
+            if 0 < n <= len(self.poses):
+                T = self.poses[n - 1]
+                self.T = self.stood(spun(T, self.q[5] - wrist_deg(T)))
             return Moved(tcp=Pose.from_matrix(self.T))
         if isinstance(q, Line):
             self.T = self.stood(q.to.to_matrix())
+            self.q = self.kept(self.T.copy())
             return Moved(tcp=Pose.from_matrix(self.T))
         if isinstance(q, GuardedLine):
             self.T = self.stood(q.to.to_matrix())
+            self.q = self.kept(self.T.copy())
             return Guarded(tcp=Pose.from_matrix(self.T), tripped=False, load_change_percent=2.0)
         if isinstance(q, Attach | Detach):
             self.loaded = isinstance(q, Attach)
@@ -361,6 +389,11 @@ class PoseArm:
             return Gripped(holding=False, width_mm=q.width_mm)
         if isinstance(q, SceneSet):
             self.scene[q.group] = dict(q.boxes)
+        if isinstance(q, Chain) and isinstance(q.start, Joints):
+            if self.short(q):
+                steps = [StepChecked(ok=True), StepChecked(ok=False, why="풀이가 이어지지 않는다")]
+                return Checked(passed=False, steps=steps)
+            return Checked(passed=True, steps=[StepChecked(ok=True) for _ in q.steps])
         if isinstance(q, Chain):
             return self.rest_way()
         return Unlocked(t_ms=0) if isinstance(q, WaitUnlock) else Done()
