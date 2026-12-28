@@ -31,7 +31,7 @@ import ctypes
 import json
 import sys
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from multiprocessing.connection import Client
@@ -310,7 +310,9 @@ class Attempt:
         world: str,
         traces: Traces,
         axis: tuple[float, float] = (0.0, 0.0),
+        known: Mapping[str, float] | None = None,
     ) -> None:
+        """known은 실물에서 잰 숨은 값이다 (`twin_again.py`: 도구가 닿은 자리). 뽑은 값을 덮는다: 뽑는 차례는 그대로라 나머지 값은 같다."""
         self.t, self.slot, self.rng, self.world = t, slot, rng, world
         self.traces, self.table = traces, tw.Table(axis=axis)
         """탑은 돌림판 위에 선다. 팔은 한쪽에서만 일하고, 민 뒤에 판을 돌려 블록이 나온 쪽을 팔 앞으로 가져온다"""
@@ -338,6 +340,7 @@ class Attempt:
             "palm": float(np.exp(rng.uniform(0.0, np.log(3.75)))),
             **roll_of(rng.spawn(1)[0]),
         }
+        self.hidden.update(known or {})
         h = self.hidden
         self.axis = tw.rotz(np.radians(h["twist_deg"])) @ self.u
         left = np.cross(self.up, self.axis)
