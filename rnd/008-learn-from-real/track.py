@@ -9,6 +9,10 @@
 학습 코드는 끝날 때 `after_training`을 불러 스스로 올린다 (구조 검사가 본다). 못 올리면 그 학습은 실패로 끝나고 결과 파일은
 남는다: `sync`가 실행 id가 없는 학습 폴더를 찾아 다시 올린다.
 
+`after_training`은 올리기 전에 그 학습이 실물 판에서 받은 것(어느 판의 어느 시도)을 학습 폴더에 적는다 (`lineage.snapshot`,
+`real_inputs.json`): 입력 파일은 판마다 다시 쓰이므로 학습이 끝난 그때 적어야 나중에 무엇으로 배웠는지 안다. 올릴 때 그 파일과
+배운 판 이름을 실행에 붙인다 (`real_inputs`). 판과 시도와 학습을 한 표로 잇는 것은 `lineage.py`다.
+
     python track.py value <fit 폴더> [--name v1-iql] [--param key=value ...]
     python track.py eval <fit 폴더> <견준 판 폴더>     # 처음 보는 탑에서 견준 결과(extract.py show가 쓴 summary.json)
     python track.py real <fit 폴더>                     # 실물 밀기 여섯에 대 본 것 (extract_fit.py real이 쓴 real.json)
@@ -81,6 +85,21 @@ def remember(folder: Path, run: str) -> None:
     (folder / MARK).write_text(run, encoding="utf-8")
 
 
+def real_inputs(folder: Path, run: str) -> None:
+    """학습이 끝날 때 적어 둔 실물 입력(`lineage.snapshot`)이 있으면 실행에 붙인다: 배운 실물 판의 이름과 그 파일."""
+    import lineage
+
+    file = folder / lineage.SNAP
+    if not file.exists():
+        return
+    got = lineage.Inputs.from_json(json.loads(file.read_text(encoding="utf-8")))
+    games = sorted({Path(r.game.replace("\\", "/")).name for r in got.refs if r.role == "learn"})
+    c = client()
+    c.set_tag(run, "real_runs", ",".join(games))
+    c.set_tag(run, "real_proof", got.proof)
+    c.log_artifact(run, str(file), "lineage")
+
+
 def run_of(folder: Path) -> str:
     file = folder / MARK
     if not file.exists():
@@ -147,6 +166,7 @@ def value(o: argparse.Namespace) -> None:
         window=(started, ended),
     )
     remember(folder, run)
+    real_inputs(folder, run)
     print(f"{VALUE}: {o.name or folder.name} → 실행 {run}")
     if (folder / "real.json").exists():
         real(o)
@@ -293,6 +313,7 @@ def vla(o: argparse.Namespace) -> None:
         window=(ended - float(done.get("total_s", 0.0)), ended),
     )
     remember(folder, run)
+    real_inputs(folder, run)
     print(f"{VLA}: {o.name or folder.name} → 실행 {run}")
 
 
@@ -375,6 +396,7 @@ def motion(o: argparse.Namespace) -> None:
         window=(float(note["started"]), float(note["ended"])),
     )
     remember(folder, run)
+    real_inputs(folder, run)
     print(f"{MOTION}: {o.name or folder.name} → 실행 {run}")
 
 
@@ -399,6 +421,7 @@ def pull(o: argparse.Namespace) -> None:
         window=(float(note["started"]), float(note["ended"])),
     )
     remember(folder, run)
+    real_inputs(folder, run)
     print(f"{PULL}: {o.name or folder.name} → 실행 {run}")
 
 
@@ -433,6 +456,9 @@ def after_training(
         argv += ["--param", f"{key}={v}"]
     here = all(importlib.util.find_spec(m) for m in ("mlflow", "horilab_learn", "horilab_archive"))
     try:
+        import lineage
+
+        lineage.snapshot(Path(folder))
         if here:
             main(argv)
         else:
