@@ -187,7 +187,9 @@ def switched_off(bot: Any, hand: str | None = None, pending: Any = None) -> list
     g: Any = QuickGame(P, RULES, Reach.from_names(NAMES))
     g.hand, g.pending = hand, pending
     said: list[str] = []
-    tool: Any = Space(on=False, holding=False, note=said.append, bot=bot, robot=bot, desk=Desk())
+    tool: Any = Space(
+        on=False, holding=False, holder=None, note=said.append, bot=bot, robot=bot, desk=Desk()
+    )
     tool.waiting, tool.stopping = lambda: False, lambda: True
     tool.gripped = lambda: "블록" if bot.holding else None
     play = pt.Play(g, tool, lambda steps: run(steps, bot.answer))

@@ -60,6 +60,7 @@ import arm_heat as ah  # pyright: ignore[reportMissingImports] (같은 폴더, s
 import flex_read as fr  # pyright: ignore[reportMissingImports]
 import overlay  # pyright: ignore[reportMissingImports]
 import resume  # pyright: ignore[reportMissingImports]
+import tool_stand as st  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_feel as tf  # pyright: ignore[reportMissingImports]
@@ -206,6 +207,8 @@ INSERT_MM, EXPAND_MM = 0.0, 20.0
 TOOL = "flex_tool"
 HAND_TRIES, HAND_WAIT_S = 3, 1.5
 """물고 난 바로 뒤에는 사람 손이 표식을 가린다 (12-22 실물 영상): 다 보일 때까지 이만큼 다시 본다"""
+HOLDER_LIFT_MM = 40.0
+"""도구를 통 위에 걸쳐 두는 판에서 사람에게 건네받을 때 더 높이 서는 양: 그 밑에 통(높이 90 mm)이 있을 수 있다"""
 
 # ---- 건네받는 곳 ----
 AT_MM = (170.0, -165.0)
@@ -567,6 +570,8 @@ class ToolArm:
         self.proven: set[str] = set()
         """처음 잰 자리를 곁이 보고 고치지 않은 일 (밀기, 물기, 놓기): 그 뒤로는 묻지 않고 잰 대로 간다. 고쳐 주면 다음에도 묻는다. 가까이서 재기는
         실물에서 돌아 본 적이 없다"""
+        self.holder: st.Stand | None = None
+        """책상의 통 위에 걸쳐 둔 도구를 스스로 집고 도로 두는 손 (--stand, `tool_stand.py`). 없으면 사람이 끼워 주고 받는다"""
         self.fixes: dict[str, F] = {}
         """보기 자세 → 인식이 책상 평면으로 바로잡은 카메라 자세가 팔 셈의 자세에서 벗어난 만큼 (4×4). 같은 자세로 다시 서면 같다"""
         self.nudge: F = np.zeros(3)
@@ -637,19 +642,22 @@ class ToolArm:
     # ---- 건네받기와 돌려주기 ----
 
     def hand_joints(self) -> list[float]:
-        """건네받는 자리에서 도구가 아래를 보고 J6가 0°에 가장 가까운 관절 각. 탑이 돌림판에 있어도 이 자리는 셀에 붙어 있다."""
+        """건네받는 자리에서 도구가 아래를 보고 J6가 0°에 가장 가까운 관절 각. 탑이 돌림판에 있어도 이 자리는 셀에 붙어 있다. 통을 쓰는
+        판이면 그 밑에 통이 있을 수 있어 HOLDER_LIFT_MM 높이 선다 (그 높이의 풀이가 없으면 그대로)."""
         robot = getattr(self.robot, "raw", self.robot)
-        z = TIP_BELOW_TCP_MM + HAND_TIP_MM
         best: tuple[float, list[float]] | None = None
-        for turn in (0, 5, -5, 10, -10, 20, -20, 30, -30, 45, -45):
-            pose = Pose.from_matrix(down_pose(*AT_MM, z, HAND_YAW_DEG + turn))
-            for q in robot.ik(to_bus_pose(pose), near_deg=HAND_NEAR_DEG, every=True):
-                near = max(abs(a - b) for a, b in zip(q[:5], HAND_NEAR_DEG[:5], strict=True))
-                if near <= 60.0 and (best is None or abs(q[5]) < best[0]):
-                    best = (abs(q[5]), list(q))
-        if best is None or best[0] > J6_OK_DEG:
-            raise RuntimeError(f"건네받는 자세가 없다: {best}")
-        return best[1]
+        for lift in (HOLDER_LIFT_MM, 0.0) if self.holder is not None else (0.0,):
+            z = TIP_BELOW_TCP_MM + HAND_TIP_MM + lift
+            best = None
+            for turn in (0, 5, -5, 10, -10, 20, -20, 30, -30, 45, -45):
+                pose = Pose.from_matrix(down_pose(*AT_MM, z, HAND_YAW_DEG + turn))
+                for q in robot.ik(to_bus_pose(pose), near_deg=HAND_NEAR_DEG, every=True):
+                    near = max(abs(a - b) for a, b in zip(q[:5], HAND_NEAR_DEG[:5], strict=True))
+                    if near <= 60.0 and (best is None or abs(q[5]) < best[0]):
+                        best = (abs(q[5]), list(q))
+            if best is not None and best[0] <= J6_OK_DEG:
+                return best[1]
+        raise RuntimeError(f"건네받는 자세가 없다: {best}")
 
     def waiting(self) -> bool:
         """사람 확인 잠금이 걸려 있다: 사람이 아직 누르지 않았다."""
@@ -684,20 +692,30 @@ class ToolArm:
         return tg.nipped(self.robot.state.controller.gripper)
 
     def careful(self, answer: Callable[[Any], Any]) -> Callable[[Any], Any]:
-        """마지막 울타리: 어느 길로 왔든, 도구가 손가락에 있으면 사람에게 돌려준 뒤에만 손가락을 모으거나 쉬러 간다. 12-22 실물 판은 못
-        물었다고 보고 손가락부터 모아 도구를 떨어뜨렸다."""
+        """마지막 울타리: 어느 길로 왔든, 도구가 손가락에 있으면 돌려준 뒤에만 손가락을 모으거나 쉬러 간다. 12-22 실물 판은 못 물었다고
+        보고 손가락부터 모아 도구를 떨어뜨렸다. 통에서 스스로 집은 도구는 통에 도로 두고, 그러지 못할 때만 사람에게 돌려준다."""
 
         def respond(q: Any) -> Any:
             closes = isinstance(q, Rest) or (isinstance(q, Grip) and q.action != "expand")
             if closes and self.on and not self.caught:
-                self.hand_over()
+                if self.holder is None or not self.holder.put():
+                    self.hand_over()
             return answer(q)
 
         return respond
 
     def take(self, meanwhile: Callable[[], None] = lambda: None) -> None:
-        """도구를 건네받는다. 사람이 끼우는 동안 meanwhile을 한다 (움직이지 않는 일만: 먼저 누른 것은 잠금이 기억한다). 끝나면 도구를 쥐고
-        있고, 틀어졌으면 사람이 도구를 빼 간 뒤다: 어정쩡하게 걸린 채 다음 일로 넘어가지 않는다."""
+        """도구를 받는다. 통 위에 걸쳐 두는 판이면 (`holder`) 먼저 스스로 집어 보고, 못 집었을 때만 사람에게 건네받는다. 사람이 끼우는 동안
+        meanwhile을 한다 (움직이지 않는 일만: 먼저 누른 것은 잠금이 기억한다). 끝나면 도구를 쥐고 있고, 틀어졌으면 사람이 도구를 빼 간
+        뒤다: 어정쩡하게 걸린 채 다음 일로 넘어가지 않는다."""
+        if self.holder is not None:
+            meanwhile()  # 도구를 쥐기 전에 한다: 사람을 기다리지 않으므로 그 사이라는 것이 없다
+            meanwhile = lambda: None  # noqa: E731
+            if self.holder.pick():
+                return
+            if self.on and not self.holder.put():  # 뽑은 뒤에 틀어졌다: 쥔 채로는 건네받지 못한다
+                self.hand_over()
+            self.holder.uncover()  # 사람이 통 둘레에서 끼워 준다: 쥔 도구가 통의 상자에 걸리지 않게
         q = self.hand_joints()
         self.ask(Grip(action="move", width_mm=INSERT_MM))
         self.ask(PathTo(to=Joints(q_deg=q)))
@@ -874,17 +892,27 @@ class ToolArm:
                     self.note(f"선 자리가 막혔다: 곧게 물러난다 ({error})")
 
     def give_back(self) -> None:
-        """건네받는 자리로 가서 도구를 돌려준다."""
+        """도구를 돌려준다: 통에서 스스로 집은 것이면 통에 도로 두고, 아니면 건네받는 자리로 가서 사람에게 돌려준다."""
+        if self.holder is not None:
+            if self.holder.put():
+                return
+            self.holder.uncover()  # 건네는 자리 밑에 통이 있을 수 있다: 쥔 도구가 그 상자에 걸려 길이 막힌다
         self.path_to(self.hand_joints())
         self.lean()
         self.hand_over()
 
     def hand_over(self) -> None:
-        """선 자리에서 도구를 사람에게 넘긴다: 사람이 잡았다고 알린 뒤에 손가락을 모으고, 빼냈다고 알린 뒤에 끝난다."""
+        """선 자리에서 도구를 사람에게 넘긴다: 사람이 잡았다고 알린 뒤에 손가락을 모으고, 빼냈다고 알린 뒤에 끝난다. 통을 쓰는 판이면
+        사람은 받은 도구를 통 위에 도로 걸쳐 둔다: 그 뒤로는 통을 피해 다닌다."""
         if self.on:
             self.loosen("도구를 돌려준다")
         self.slip_off()
         self.forget()
+        if self.holder is not None:
+            try:
+                self.holder.handed()
+            except (Blocked, Refused) as error:
+                self.note(f"거치대: 통을 장면에 못 넣었다 ({error})")
 
     def forget(self) -> None:
         """도구가 손을 떠났다: 장면에서도 뺀다."""
@@ -2091,6 +2119,9 @@ class Play:
         """같은 자리에서 "그만둘 때"에 매긴 값: 밀 값이 이보다 높지 않은 블록은 값 망 스스로도 밀지 않을 블록이다"""
         self.doubted = False
         """밀다가 읽히던 위층이 사라졌다: 탑이 서 있는지 볼 때까지 밀지도 빼지도 않는다"""
+        self.drills = 0
+        """판 앞에서 통 위의 도구를 집고 도로 두기만 해 보는 횟수 (--stand-drill)"""
+        self.drilled = 0
 
     def cut_off(self) -> None:
         """도구가 밀던 채로 끊겼으면 (팔이 섰거나 앞 판이 죽었다) 로봇이 민 것으로 센다. 얼마나 나왔는지는 모르므로 두 곳에서 찾는다."""
@@ -2229,6 +2260,8 @@ class Play:
             self.run(g.take_up())
         elif self.first is not None and not self.looked and not self.first.done:
             self.first.cover()
+        if tool.holder is not None and not (tool.on or tool.holding) and tool.gripped() != TOOL:
+            tool.holder.cover()  # 통과 그 위의 도구를 피해 다닌다
         heard = tool.waiting()
         if heard:
             tool.unlock()
@@ -2311,6 +2344,32 @@ class Play:
                 self.clean = False  # 탑이 밀렸을 수 있다
                 time.sleep(STOP_S)
 
+    def drill(self) -> None:
+        """판을 시작한 바로 뒤, 통 위의 도구를 집고 도로 두기만 `drills`번 해 본다 (--stand-drill). 걸친 도구를 본 장, 문 자리, 물 때
+        끌린 양, 둔 뒤의 자리가 기록에 남고 (`tool/stand.jsonl`, `tool/stand/`), 판에서 쓸 무는 자리가 여기서 맞춰진다 (`Stand.shift`).
+        사람을 부르지 않는다: 못 집으면 그친다 (판에서 도구가 필요할 때 다시 해 보고, 그때도 안 되면 사람 손으로 받는다). 뽑은 도구를 못
+        두었을 때만 사람에게 돌려준다. 끊겼다 이어 가도 한 번 한 것은 다시 하지 않는다. 판 시작 앞에서는 하지 않는다: 물러나기와 일
+        접기(`one`)가 판의 길로 움직인다 (12-28 리허설 둘: 판 시작 누름까지 잠긴 가짜 로봇에 움직이라고 해 깨졌다)."""
+        if self.drilled >= self.drills:
+            return  # 연습을 시키지 않은 판은 통의 손이 있는지도 보지 않는다
+        tool = self.tool
+        holder = tool.holder
+        if holder is None:
+            return
+        while self.drilled < self.drills:
+            self.drilled += 1
+            if tool.stopping():
+                raise Interrupted("끄기 신호")
+            self.cool()
+            tool.note(f"통에서 집고 두기 연습 {self.drilled}/{self.drills}")
+            picked = self.one("통에서 집기", holder.pick)
+            self.return_tool()
+            if picked is not True or tool.on or tool.holding or holder.seen is None:
+                tool.note("통에서 집고 두기 연습을 그친다: 스스로 집고 두지 못했다")
+                self.drilled = self.drills
+        self.back_off()
+        tool.note(f"통에서 집고 두기 연습 끝: {holder.told()}")
+
     def cool(self) -> None:
         """일 사이에 (손이 비었을 때) 팔이 뜨거우면 쉬는 자세에서 토크를 끄고 식힌 뒤 대기 자세로 돌아온다 (0002의 3): 다음 일을 하다 과열 보호
         정지에 닿으면 판이 거기서 끝난다 (12-27 밤)."""
@@ -2386,6 +2445,9 @@ class Play:
             yield from ask(WaitUnlock(), Unlocked)
 
         self.run(start())
+        self.drill()
+        if self.drills and tries <= 0 and blocks <= 0:
+            return  # 통에서 집고 두기만 해 보는 판이다
         blind = 0
         while True:
             if self.lost and self.over():
@@ -3388,6 +3450,32 @@ def main() -> int:
         " 뺀다 (갈래 008 pull_practice.py). --learned와 같이 쓴다 (그 폴더에서 읽는다). 0이면 하지 않는다",
     )
     ap.add_argument(
+        "--stand",
+        type=float,
+        nargs="*",
+        default=None,
+        metavar="MM",
+        help="도구를 책상의 통(연필꽂이) 위에 걸쳐 둔다: 로봇이 스스로 찾아 집고, 쓰고 나서 도로 둔다 (tool_stand.py). 못 집거나 못 두면 그때만"
+        " 사람 손으로 받는다. 뒤에 x y [mm]를 주면 통이 있을 만한 자리이고, 없으면 건네받던 자리다",
+    )
+    ap.add_argument(
+        "--stand-drill",
+        type=int,
+        default=0,
+        metavar="N",
+        help="판 앞에서 통 위의 도구를 집고 도로 두기만 N번 해 본다 (--stand와 같이 쓴다). 사람을 부르지 않고, 못 집으면 그친다."
+        " --tries 0 --blocks 0과 같이 주면 그것만 하고 끝낸다",
+    )
+    ap.add_argument(
+        "--stand-hang",
+        type=float,
+        nargs="+",
+        default=None,
+        metavar="V",
+        help="리허설만: 가짜 통에 도구가 걸친 꼴을 정해 준다. 비킨 쪽 [°], 비킨 양 [mm], 머리가 통 안쪽으로 기운 각 [°], (통의 바깥 반지름"
+        " [mm]). 없으면 씨앗으로 뽑는다",
+    )
+    ap.add_argument(
         "--light",
         action="store_true",
         help="탑 속에서는 블록을 약하게 문다 (tower_grip.nip). 다 나온 뒤와, 놓쳐서 다시 물 때는 꽉 문다",
@@ -3475,6 +3563,8 @@ def main() -> int:
         ap.error("--learned-pull은 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
     if args.learned_pull is not None and (wrong := wrong_grip(args.learned_pull, args.light)):
         ap.error(wrong)
+    if args.stand is not None and len(args.stand) not in (0, 2):
+        ap.error("--stand 뒤에는 아무것도 주지 않거나 x y 둘을 준다")
     if args.practice and args.learned is None:
         ap.error("--practice는 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
     if args.practice and args.learned_pull is not None:
@@ -3622,6 +3712,21 @@ def main() -> int:
                     tcp=tcp,
                     tower=args.errors or 0,
                 )
+                if args.stand is not None:
+                    truly, seed = world.there, args.errors or 0
+                    world.rack = st.Rack.drawn(seed, stand_at(args.stand))
+                    if args.stand_hang is not None:
+                        side, off, lean, *more = args.stand_hang
+                        world.rack.radius_mm = more[0] if more else world.rack.radius_mm
+                        world.rack.hang(side, off, lean)
+                    if isinstance(drive, tb.FakeDrive):  # 통은 책상에 있다: 판을 따라 돌지 않는다
+                        wheel = drive
+                        world.desk = lambda T: tb.true_turn(wheel).matrix() @ T
+                    on_desk = world.desk
+                    hand.put_rack(world.rack, tcp, lambda T: on_desk(truly(T, T)), seed)
+                    say(
+                        f"[참] 통은 {np.round(world.rack.center_mm, 1).tolist()} mm에 있고 도구가 걸쳐 있다"
+                    )
                 respond = faults.look(respond)
                 sight.shots = faults.shots(sight.shots)  # type: ignore[method-assign]
             g = QuickGame(params, rule_sets, reach)
@@ -3629,6 +3734,12 @@ def main() -> int:
                 bot, robot, sight, params, tool_table, out, m.stopping.is_set, world=world
             )
             tool.one_side = drive is not None
+            if args.stand is not None:
+                turning_table = None if station is None else robot.table
+                tool.holder = st.Stand(tool, stand_at(args.stand), out, turning_table)
+                tool.note(
+                    f"도구는 책상의 통 위에서 스스로 집고 도로 둔다 ({tool.holder.near_mm} 둘레부터 찾는다)"
+                )
             respond = tg.lightly(respond, lambda: tool.nipped())
             if args.learned is not None:
                 code, policy = args.learned
@@ -3707,6 +3818,7 @@ def main() -> int:
                 play = Play(g, tool, executor.run, table.poses_deg)
                 play.taps = args.tap
                 play.per_tool = args.per_tool
+                play.drills = args.stand_drill if args.stand is not None else 0
                 play.last = (run_dir / LAST_FILE).exists
                 play.person.on = args.with_person
                 play.person.solo = (run_dir / SOLO_FILE).exists
@@ -3756,8 +3868,13 @@ def main() -> int:
                     finally:
                         keeper.save(ended)
                         over.set()
+                        if tool.holder is not None:
+                            tool.summary["stand"] = tool.holder.told()
+                            tool.note(f"거치대: {tool.holder.told()}")
                         if hand is not None:
                             tool.note(f"[참] 도구를 떨어뜨린 것 {len(hand.drops)}번 {hand.drops}")
+                            if hand.rack is not None:
+                                tool.note(f"[참] 사람이 도구를 통 위에 걸쳐 둔 것 {hand.hung}번")
                         if outside is not None:
                             outside.keep(fakes, hand)
                         tool.note(f"결과: {asdict(play.result)}, 탑 위 {len(g.state.top)}개")
@@ -3771,6 +3888,11 @@ def main() -> int:
                         if drive is not None:
                             drive.close()
     return 0
+
+
+def stand_at(given: list[float]) -> tuple[float, float]:
+    """--stand의 값에서, 통이 있을 만한 자리 [mm]."""
+    return (given[0], given[1]) if given else AT_MM
 
 
 def warmth(robot: Any) -> tuple[tuple[int, float], str]:

@@ -376,6 +376,8 @@ class TurnedRobot:
         self.things: dict[str, bus.SceneObject] = {}
         """장면에 넣은 물체 (탑 좌표). 손에 붙인 것은 없다"""
         self.groups: set[str] = set()
+        self.fixed: set[str] = set()
+        """책상에 붙은 묶음 (도구를 걸쳐 둔 통): 셀 좌표로 받아 그대로 넣고, 판이 돌아도 옮기지 않는다"""
         self.sent: Turn | None = None
         """로봇 모듈의 장면이 지금 어느 각의 것인가"""
         self.planned: float | None = None
@@ -565,6 +567,8 @@ class TurnedRobot:
         return send(turn)
 
     def scene_group(self, group: str, objects: list[bus.SceneObject]) -> str:
+        if group in self.fixed:
+            return self.raw.scene_group(group, objects)
         self.things = {n: o for n, o in self.things.items() if o.group != group}
         self.things |= {o.name: o for o in objects}
         self.groups.add(group)
@@ -587,7 +591,10 @@ class TurnedRobot:
         self.sync(self.table.deg)
         turn = self.table.at()
         state = self.raw.scene(timeout)
-        back = [o.model_copy(update={"pose": turn.back(o.pose)}) for o in state.objects]
+        back = [
+            o if o.group in self.fixed else o.model_copy(update={"pose": turn.back(o.pose)})
+            for o in state.objects
+        ]
         return state.model_copy(update={"objects": back})
 
     def stand_still(self, margin_mm: float) -> None:
@@ -1073,6 +1080,12 @@ class OnTable:
         return self.dry(Named(name=name), opened, steps)  # type: ignore[attr-defined]
 
 
+def true_turn(drive: FakeDrive) -> Turn:
+    """리허설의 판이 정말로 돌아 있는 각과 정말 있는 축·높이: 참 탑 좌표와 셀을 바꾼다. 책상에 붙은 것(도구를 걸쳐 둔 통)을 가짜 세상에서
+    그리고 따질 때 쓴다 (`tool_sight.ToolWorld.desk`)."""
+    return Turn(drive.axis_mm, drive.high_mm, drive.true_deg - drive.zero_deg)
+
+
 class TableError:
     """리허설: 팔이 벗어나 서는 것(`ArmError`)에, 판의 축·각·높이를 틀리게 아는 것을 더한다. 탑 좌표로 말하는 `ArmError`처럼 쓴다."""
 
@@ -1090,10 +1103,9 @@ class TableError:
     def motion(self, T: F) -> F:
         """팔 셈의 자세 T(탑 좌표)에 섰을 때, 셈한 것을 정말 있는 자리로 옮기는 4×4 (탑 좌표)."""
         believed = self.table.at().matrix()
-        real = Turn(
-            self.drive.axis_mm, self.drive.high_mm, self.drive.true_deg - self.drive.zero_deg
+        return (
+            np.linalg.inv(true_turn(self.drive).matrix()) @ self.arm.motion(believed @ T) @ believed
         )
-        return np.linalg.inv(real.matrix()) @ self.arm.motion(believed @ T) @ believed
 
     def true(self, T: F) -> F:
         return self.motion(T) @ T

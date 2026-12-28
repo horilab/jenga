@@ -328,6 +328,23 @@ def test_chain_is_checked_at_the_angle_of_its_start() -> None:
     assert np.allclose(scene["a"].pose.xyz_mm, [230.0, 188.0, 51.4])
 
 
+def test_things_fixed_to_the_desk_do_not_turn_with_the_table() -> None:
+    """책상에 붙은 묶음(도구를 걸쳐 둔 통)은 셀 좌표로 받아 그대로 넣고, 판이 돌아도 그 자리에 둔다. 읽을 때도 셀 좌표 그대로다."""
+    raw, _, robot = rig()
+    robot.fixed.add("거치대")
+    robot.scene_group("jenga/탑", [block("a", pose(230.0, 188.0, 9.0))])
+    robot.scene_group("거치대", [block("통", pose(170.0, -165.0, 90.0), "거치대")])
+    assert np.allclose(raw.objects["통"].pose.xyz_mm, [170.0, -165.0, 90.0])
+    robot.sync(90.0)
+    assert np.allclose(raw.objects["a"].pose.xyz_mm, [203.0, 215.0, 51.4])
+    assert np.allclose(raw.objects["통"].pose.xyz_mm, [170.0, -165.0, 90.0])
+    placed = {o.name: o for o in robot.scene().objects}
+    assert np.allclose(placed["통"].pose.xyz_mm, [170.0, -165.0, 90.0])
+    assert np.allclose(placed["a"].pose.xyz_mm, [230.0, 188.0, 9.0])
+    robot.scene_group("거치대", [])
+    assert "통" not in raw.objects and "a" in raw.objects
+
+
 def test_attached_block_is_not_put_back_into_the_tower() -> None:
     raw, _, robot = rig()
     robot.scene_group("jenga/탑", [block("a", pose(230.0, 188.0, 9.0))])

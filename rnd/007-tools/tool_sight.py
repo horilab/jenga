@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import cv2
 import flex_read as fr  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
@@ -338,6 +338,11 @@ def no_bend(tcp: F) -> F:
     return np.zeros(3)
 
 
+def same_frame(T: F) -> F:
+    """돌림판이 없는 판: 가짜 세상의 좌표가 곧 책상(셀) 좌표다."""
+    return T
+
+
 @dataclass
 class ToolWorld:
     """도구 끝과 가짜 세상의 블록: 끝이 블록 끝면을 지나가면 휨이 그 블록의 미끄러지는 휨까지 오르고, 그 뒤로는 블록이
@@ -365,6 +370,11 @@ class ToolWorld:
     flex_mm: float = 0.0
     tip: F | None = None
     """도구 끝의 실제 자세 [m] (z가 도구 축, 휘지 않았을 때)"""
+    rack: Any = None
+    """책상의 통과 그 위에 걸친 도구 (`tool_stand.Rack`): 장에 그려진다. 없으면 도구는 사람이 끼워 준다. 통은 책상(셀) 좌표에 있다"""
+    desk: Callable[[F], F] = same_frame
+    """가짜 세상의 참 자세(탑 좌표) → 책상(셀) 좌표. 돌림판 위의 판에서는 판이 정말 돈 만큼 다르다 (`tower_table.true_turn`): 통은
+    판을 따라 돌지 않는다"""
 
     def there(self, T: F, tcp: F) -> F:
         """팔 셈의 끝점 tcp에 섰을 때, 셈한 자세 T(끝점, 카메라, 도구 끝, 믿는 블록)가 실제로 있는 자리."""
@@ -458,13 +468,42 @@ def tool_view(
         held, parts = world.hand(tcp)
     blocks = [(T, world.half) for i, T in world.blocks.items() if i != held]
     tower = render_depth(blocks, K, eye, shape, label)
+    out, shown = tower, tower > 0.0
+    if world.rack is not None:
+        # 통과 걸친 도구: 탑의 면처럼 면마다 다르게 읽힌다 (면 번호는 탑의 블록들 뒤에 잇는다)
+        faces = np.full(shape, -1, np.int32)
+        rack = render_depth(world.rack.cuboids(), K, world.desk(eye), shape, faces)
+        world.rack.faces(faces)
+        front = (rack > 0.0) & ((out == 0.0) | (rack < out))
+        if label is not None:
+            label[front] = faces[front] + 3 * len(blocks)
+        out, shown = np.where(front, rack, out), shown & ~front
     if not parts:
-        return tower, tower > 0.0
+        return out.astype(np.float32), shown
     tool = render_depth(parts, K, eye, shape)
-    front = (tool > 0.0) & ((tower == 0.0) | (tool < tower))
+    front = (tool > 0.0) & ((out == 0.0) | (tool < out))
     if label is not None:
         label[front] = -1
-    return np.where(front, tool, tower).astype(np.float32), (tower > 0.0) & ~front
+    return np.where(front, tool, out).astype(np.float32), shown & ~front
+
+
+RACK_LIGHT = ((150, 185, 215), (30, 40, 55))
+"""가짜 장에 그리는 걸친 도구와 통의 밝기: 면이 보는 축마다 (도구는 밝은 플라스틱, 통은 까만 쇠 그물)"""
+
+
+def paint_rack(
+    image: NDArray[np.uint8], rack: Any, K: F, T_cam: F, clean: NDArray[np.float32]
+) -> NDArray[np.uint8]:
+    """회색이나 색 그림에 통과 걸친 도구를 그려 넣는다. clean: 그 자리에서 본 깊이 (앞에 다른 것이 있는 화소는 그리지 않는다)."""
+    boxes = rack.cuboids()
+    faces = np.full(clean.shape, -1, np.int32)
+    depth = render_depth(boxes, K, T_cam, clean.shape, faces)
+    front = (depth > 0.0) & (np.abs(depth - clean) < 1e-6)
+    tool, cup = (np.take(tones, faces % 3) for tones in RACK_LIGHT)
+    light = np.where(faces // 3 < rack.walls, cup, tool)[front].astype(np.uint8)
+    out = image.copy()
+    out[front] = light if image.ndim == 2 else light[:, None]
+    return out
 
 
 BEHIND_LIGHT = 45.0
@@ -535,6 +574,8 @@ class FakeSight:
                 image = paint_hand(
                     image, held is not None, hand, self.K, eye, (clean > 0.0) & ~tower
                 )
+            if self.world.rack is not None:
+                image = paint_rack(image, self.world.rack, self.K, self.world.desk(eye), clean)
             images.append(image)
         depths = like_real(clean, label, self.rng, count, self.tower)
         return Shots(tuple(images), tuple(depths), self.K, T_cam, 0)
