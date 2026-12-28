@@ -6,7 +6,8 @@
 
 그래서:
 1. 한 곳에서 볼 때마다 탑 자리를 두 방법으로 푼다: 인식 모델의 블록(`locate_tower`)과 깊이 장(`tower_depth`). 둘이 맞으면 거기서 그만
-   본다. 안 맞거나 못 보면 다음 자리로 간다. 끝내 인식이 못 찾으면 깊이로 푼 자리로 간다 (층의 방향은 믿던 것).
+   본다. 안 맞거나 못 보면 다음 자리로 간다. 끝내 인식이 못 찾으면 깊이로 푼 자리로 간다. 탑은 90°마다 같은 꼴이라, 층의 방향은 자리를
+   풀기에 모자란 블록들이라도 그 길이 방향으로 정한다 (`layer_way`).
 2. 나온 블록은 깊이로 안다 (`Out`). 판 처음(`hunting`)에는 두 곳에서 본다: 어느 쪽으로 나온 블록이든 둘 가운데 하나에는 보인다.
 3. 자세는 쓰기 직전에 그것만 본다 (`secure`): 물어 빼서 위에 놓기까지를 움직이지 않고 해 보고, 안 되는 자세는 빼고 다음 것을 본다.
 4. 도구를 돌려준 뒤에는 한 곳의 깊이 장만 본다: 같은 자리에서 앞에 푼 탑 자리와 견주므로, 자리마다 다르게 틀리는 것(2 ~ 5 mm)이 빠진다.
@@ -51,7 +52,7 @@ from jenga_tower import (
     observe,
     tower_state,
 )
-from jenga_tower.locate import Located
+from jenga_tower.locate import UPRIGHT, Located
 from jenga_tower.params import JengaParams, TowerPlace
 from jenga_tower.state import height_layers
 from jenga_tower.top import TopSpot, box_of, depth_inside, footprint, hull
@@ -86,6 +87,22 @@ LUMP_MM = 6.0
 """사람이 두고 난 뒤 탑을 덮는 덩어리는 눕혀 얹은 블록 하나보다 이만큼 더 높다"""
 SIDE_ROOM_MM = 20.0
 """옆에서 보러 가는 길은 탑에서 이만큼 떨어져 간다: 팔은 9 mm까지 틀리게 섰고, 사람이 놓은 블록은 몇 mm 틀리게 안다"""
+
+
+WAY_SURE = 0.5
+"""블록들이 말하는 층의 방향 (`layer_way`)이 이보다 뚜렷할 때만 믿던 방향을 뒤집는다: 믿음 0.3짜리 블록 둘쯤이다"""
+
+
+def layer_way(blocks: Iterable[Block], place: TowerPlace) -> float:
+    """본 블록들이 말하는 층의 방향: 홀수 층이 place의 방향으로 길게 누웠으면 +, 90° 돌아 있으면 −. 블록마다 인식이 믿는 만큼 센다."""
+    total = 0.0
+    for b in blocks:
+        T = b.pose.to_matrix()
+        if abs(T[2, 2]) < UPRIGHT or (layer := layer_of(T)) < 1:
+            continue
+        turn = math.atan2(T[1, 0], T[0, 0]) - place.yaw
+        total += b.confidence * math.cos(2.0 * turn) * (1.0 if layer % 2 else -1.0)
+    return total
 
 
 def off_by(a: td.Place, b: td.Place) -> tuple[float, float]:
@@ -220,6 +237,7 @@ class QuickGame(ToolGame):
         self.stacked: float | None = None
         """마지막 깊이 장에서 센, 탑 위에 놓인 블록 수"""
         self.clouds: list[tuple[F, F, td.Place]] = []
+        self.cloud_views: list[str] = []
         """마지막 보기의 깊이 장들: (점들, 카메라 자리, 거기서 푼 탑 자리)"""
         self.theirs = tt.Turned()
         """이번 사람 차례에 바뀐 것 (`their_move`가 볼 때마다 더한다)"""
@@ -248,7 +266,9 @@ class QuickGame(ToolGame):
         cloud = self.cloud(view, camera)
         if cloud is None:
             return None
-        points, eye = cloud
+        return self.read_depth(view, *cloud, guess)
+
+    def read_depth(self, view: str, points: F, eye: F, guess: TowerPlace) -> td.Place | None:
         place = self.fit(points, eye, guess)
         if place is None:
             self.say(f"{view}: 깊이 장에서 탑을 못 찾았다")
@@ -258,7 +278,23 @@ class QuickGame(ToolGame):
             self.outs[(out.layer, out.index)] = out
         self.stacked = td.on_top(points, place, self.geom.layers)
         self.clouds.append((points, eye, place))
+        self.cloud_views.append(view)
         return place
+
+    def way_of(self, blocks: list[Block]) -> TowerPlace:
+        """인식이 탑 자리를 못 풀었을 때의 어림: 믿던 자리에, 층의 방향은 본 블록들을 따른다."""
+        place = self.p.tower
+        if (way := layer_way(blocks, place)) > -WAY_SURE:
+            return place
+        self.say(f"층이 믿던 것과 90° 돌아 누워 있다 (블록 {len(blocks)}개, {way:+.1f})")
+        return replace(place, yaw=place.yaw + math.pi / 2.0)
+
+    def read_again(self, guess: TowerPlace) -> list[td.Place]:
+        """층의 방향이 앞의 것과 90° 다르게 나왔다: 앞에 본 깊이 장들의 탑 자리와 나온 블록을 그 방향으로 다시 푼다."""
+        kept = list(zip(self.cloud_views, self.clouds, strict=True))
+        self.outs, self.clouds, self.cloud_views = {}, [], []
+        places = [self.read_depth(view, points, eye, guess) for view, (points, eye, _) in kept]
+        return [p for p in places if p is not None]
 
     def fit(self, points: F, eye: F, guess: TowerPlace) -> td.Place | None:
         near = (guess.center[0] / MM, guess.center[1] / MM, math.degrees(guess.yaw))
@@ -274,8 +310,9 @@ class QuickGame(ToolGame):
         """한 곳씩 보며, 두 방법으로 푼 탑 자리가 맞거나 앞에 본 그대로면(`still`) 그만 본다 (`_Game.look_around`와 같은 일을 한다: 탑이
         믿는 자리에서 벗어났으면 탑 자리와 응용 자세를 옮긴다)."""
         margins = TOUR_MARGINS if self.tower_scene else None
-        self.outs, self.clouds = {}, []
+        self.outs, self.clouds, self.cloud_views = {}, [], []
         blocks: list[Block] = []
+        way = self.p.tower.yaw
         found: Located | None = None
         depths: list[td.Place] = []
         looked, still = 0, False
@@ -291,7 +328,10 @@ class QuickGame(ToolGame):
             self.t_ms = max(self.t_ms, seen.t_ms)
             blocks.extend(seen.blocks)
             found = locate_tower(self.p, blocks)
-            guess = self.p.tower if found is None else found.place
+            guess = self.way_of(blocks) if found is None else found.place
+            if math.cos(2.0 * (guess.yaw - way)) < 0.0:
+                depths = self.read_again(guess)
+            way = guess.yaw
             before = self.depth_at.get(view)
             place = self.depth_look(view, seen.camera, guess)
             if place is not None:
@@ -422,7 +462,7 @@ class QuickGame(ToolGame):
                 self.say(f"위에 놓은 블록이 그 자리에 없다: 떨어졌다 ({where} mm)")
             else:
                 kept.append(block)
-        self.clouds = []
+        self.clouds, self.cloud_views = [], []
         if self.fell:
             self.state = self.state.model_copy(update={"top": kept})
             yield from ask(game_scene(self.state, self.p), Done)

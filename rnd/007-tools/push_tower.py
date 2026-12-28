@@ -287,6 +287,8 @@ NEAR_PX = 14.0
 """탑 앞에서 표식을 다시 맞추는 넓이 (± 화소): 탑의 줄무늬(층 53, 블록 사이 74화소쯤)보다 훨씬 좁게"""
 EXPOSURES_US = (5000.0, 10000.0, 20000.0, 45848.0, 80000.0)
 LOOK_EXPOSURES_US = (45848.0, 20000.0)
+WASHED = 0.2
+"""탑이 이보다 더 하얗게 날아간 장은 노출을 낮춰 다시 본다 (12-27·28 실물: 46 ms에서 57 ~ 65 %, 20 ms에서 6 ~ 7 %)"""
 VIEWS_KEPT = 4
 """사람이 둔 수를 읽은 것을 그릴 장의 수: 위에서 본 한 곳과 옆에서 본 세 곳"""
 """둘러보기의 노출 (게인 16). 앞엣것이 인식 모델이 배운 사진의 값인데, 실물 판 열 개의 모든 보기에서 탑의 53 ~ 99 %가 하얗게 날아갔다.
@@ -1078,9 +1080,36 @@ class ToolArm:
 
     def best_look(self, look: Callable[[], Seen]) -> Seen:
         """판의 첫 보기: 노출마다 한 번씩 인식해, 블록이 더 잘 보인 노출을 그 뒤로 쓴다."""
-        best: tuple[float, float, Seen] | None = None
+        us, seen = self.brightest(look, LOOK_EXPOSURES_US)
+        self.look_us = us
+        return seen
+
+    def look_well(self, look: Callable[[], Seen]) -> Seen:
+        """고른 노출로 보고, 그 자리의 탑이 하얗게 날아갔으면 노출을 낮춰 가며 다시 본다: 자리마다 빛이 다르다."""
+        assert self.look_us is not None
+        self.expose(self.look_us)
+        seen = look()
+        if seen.quality is None or seen.quality.washed <= WASHED:
+            return seen
+        lower = [us for us in reversed(EXPOSURES_US) if us < self.look_us]
+        try:
+            us, again = self.brightest(look, lower)
+        except LookFailed:
+            return seen
+        assert again.quality is not None
+        if again.quality.washed < seen.quality.washed:
+            self.look_us = us
+            return again
+        return seen
+
+    def brightest(
+        self, look: Callable[[], Seen], exposures_us: Sequence[float]
+    ) -> tuple[float, Seen]:
+        """노출마다 한 번씩 인식해, 날아가지 않은 것 가운데 블록이 가장 잘 보인 노출과 그 보기를 낸다. 날아간 장에서 믿음이 더 높게 나와도 그
+        노출로는 보지 않는다 (12-28 실물: 57 %가 날아간 46 ms를 믿음 1.7 대 1.5로 골라, 둘러보는 내내 탑을 못 풀었다)."""
+        best: tuple[tuple[bool, float], float, Seen] | None = None
         failed: LookFailed | None = None
-        for us in LOOK_EXPOSURES_US:
+        for us in exposures_us:
             self.expose(us)
             try:
                 seen = look()
@@ -1092,13 +1121,12 @@ class ToolArm:
             self.note(
                 f"노출 {us / 1e3:.0f} ms: 블록 {len(sure)}개, 믿음 합 {sum(sure):.1f}{washed}"
             )
-            if best is None or sum(sure) > best[0]:
-                best = (sum(sure), us, seen)
+            fine = seen.quality is None or seen.quality.washed <= WASHED
+            if best is None or (fine, sum(sure)) > best[0]:
+                best = ((fine, sum(sure)), us, seen)
         if best is None:
-            assert failed is not None
-            raise failed
-        self.look_us = best[1]
-        return best[2]
+            raise failed or LookFailed("볼 노출이 없다")
+        return best[1], best[2]
 
     # ---- 무는 동안 보기 (`tower_grip.Eyes`) ----
 
@@ -2971,7 +2999,7 @@ def watched(
         if isinstance(q, Look):
             if tool.look_us is None:
                 return tool.best_look(lambda: answer(q))  # type: ignore[arg-type, return-value]
-            tool.expose(tool.look_us)
+            return tool.look_well(lambda: answer(q))  # type: ignore[arg-type, return-value]
         if not isinstance(q, Grip) or q.action not in ("close", "release"):
             return answer(q)
         if q.action == "close" and seeing:  # 무는 동안의 장은 `ToolArm.frame`이 남긴다

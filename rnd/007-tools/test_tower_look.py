@@ -16,7 +16,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import replay_look as rl  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import push_tower as pt  # pyright: ignore[reportMissingImports] (같은 폴더, sys.path로 찾는다)
+import replay_look as rl  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
 import tower_look as tl  # pyright: ignore[reportMissingImports]
 from test_tower_depth import X, Y, seen, slot  # pyright: ignore[reportMissingImports]
@@ -37,7 +38,7 @@ from horilab_robot import (
     Unlocked,
     WaitUnlock,
 )
-from jenga_msgs import Block, Look, PlaceTower, Seen, TowerPlaced
+from jenga_msgs import Block, Look, PlaceTower, Seen, SeenQuality, TowerPlaced
 from jenga_skills import LookFailed, Reach
 from jenga_tower import TowerGeometry
 from jenga_tower.params import TowerPlace
@@ -65,6 +66,8 @@ class World:
         self.closed: set[str] = set()
         """길까지 보면 못 가는 자세"""
 
+    turned = False
+    """탑이 믿는 방향에서 90° 돌아 서 있고, 인식은 홀수 층의 블록 몇 개만 흐릿하게 본다 (12-28 실물)"""
     dropped: tuple[str, ...] = ()
     """탑에 맞춰 옮기지 못한 자세"""
     depth_off = np.zeros(3)
@@ -73,10 +76,14 @@ class World:
     def answer(self, q: Any) -> Any:
         self.log.append(q)
         if isinstance(q, Look):
-            there = TowerGeometry(replace(P, tower=TOWER))
+            yaw = TOWER.yaw + (math.pi / 2 if self.turned else 0.0)
+            there = TowerGeometry(replace(P, tower=replace(TOWER, yaw=yaw)))
             blocks = [
-                Block(pose=Pose.from_matrix(there.T_cell_slot(k, i)), confidence=0.6)
-                for k in (12, 13)
+                Block(
+                    pose=Pose.from_matrix(there.T_cell_slot(k, i)),
+                    confidence=0.35 if self.turned else 0.6,
+                )
+                for k in ((11, 13) if self.turned else (12, 13))
                 for i in (-1, 0, 1)
             ]
             return Seen(t_ms=1, blocks=[] if self.blind else blocks)
@@ -92,6 +99,9 @@ class World:
         if n not in ("03", "04"):
             return None
         points, eye = seen(n, self.outs, **self.scene)
+        if self.turned:
+            c = np.array([X, Y, 0.0])
+            points, eye = ((v - c) @ [[0, 1, 0], [-1, 0, 0], [0, 0, 1]] + c for v in (points, eye))
         return points + self.depth_off, eye + self.depth_off
 
     def dry(self, name: str, *_: Any) -> str:
@@ -209,6 +219,83 @@ def test_model_that_sees_nothing_is_replaced_by_depth() -> None:
     look(g, world)
     assert world.views == ["03"] and not g.lost
     assert not any(isinstance(q, PlaceTower) for q in world.log)
+
+
+def test_dim_blocks_tell_which_way_the_layers_lie() -> None:
+    """탑은 90°마다 같은 꼴이라 깊이만으로는 층의 방향을 모른다. 12-28 실물은 90° 돌아 선 탑을 믿던 방향으로 두어, 나와 있던 두 블록을 "떨어진
+    블록"으로 치고 하나도 못 물었다. 자리를 풀기에는 모자란 블록 열여덟 개의 길이 방향은 모두 한쪽을 가리켰다."""
+    world = World({(11, 0): 38.0, (10, 0): 34.0})
+    world.turned = True
+    g = quick(world)
+    look(g, world)
+    assert world.views == ["03", "04"] and not g.lost
+    assert math.degrees(g.p.tower.yaw) == pytest.approx(90.12, abs=0.5)
+    assert g.ready_blocks() == [(11, 0, 1), (10, 0, 1)]
+    assert g.state.off_tower == []
+
+
+def test_real_blocks_of_the_turned_tower() -> None:
+    """12-28 실물의 두 보기에서 인식이 낸 블록 (x, y, z [mm], 방향 [°], 믿음)."""
+    read = [
+        (123.0, 188.3, 227.4, -90.0, 0.27),
+        (146.0, 188.4, 227.2, -89.9, 0.30),
+        (170.9, 187.5, 226.7, -89.6, 0.10),
+        (148.6, 211.4, 207.7, -1.7, 0.07),
+        (123.7, 188.7, 187.3, 87.6, 0.38),
+        (173.2, 188.8, 149.2, 89.4, 0.48),
+        (124.0, 189.1, 146.0, 90.0, 0.35),
+        (140.0, 126.6, 119.1, 83.8, 0.52),
+        (200.5, 188.9, 173.3, -143.4, 0.57),
+        (172.7, 187.1, 184.2, -93.8, 0.36),
+    ]
+    blocks = []
+    for x, y, z, yaw, sure in read:
+        c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        T = np.array([[c, -s, 0, x / 1e3], [s, c, 0, y / 1e3], [0, 0, 1, z / 1e3], [0, 0, 0, 1.0]])
+        blocks.append(Block(pose=Pose.from_matrix(T), confidence=sure))
+    place = TowerPlace(center=(0.1468, 0.1872), yaw=math.radians(-1.1), layers=13)
+    assert tl.layer_way(blocks, place) < -2.0
+    assert tl.layer_way(blocks, replace(place, yaw=math.radians(88.9))) > 2.0
+
+
+def quality(washed: float) -> Any:
+    return SeenQuality(pixels=9000, depth_read=0.9, washed=washed)
+
+
+def seen_by_light(answers: dict[float, tuple[float, float]], look_us: float | None = None) -> Any:
+    """노출마다 (블록의 믿음, 하얗게 날아간 몫)을 답하는 인식과, 그것으로 보는 팔."""
+    tool: Any = pt.ToolArm.__new__(pt.ToolArm)
+    tool.now, tool.look_us, tool.asked = 0.0, look_us, []
+    tool.note = lambda text: None
+
+    def expose(us: float) -> None:
+        tool.now = us
+
+    def look() -> Seen:
+        tool.asked.append(tool.now)
+        sure, washed = answers[tool.now]
+        block = Block(pose=Pose(xyz_mm=[0, 0, 0], quat_xyzw=[0, 0, 0, 1]), confidence=sure)
+        return Seen(t_ms=1, blocks=[block] * 3, quality=quality(washed))
+
+    tool.expose, tool.look = expose, look
+    return tool
+
+
+def test_washed_picture_is_not_chosen_even_if_it_is_surer() -> None:
+    """12-28 실물: 46 ms는 57 %가 날아간 채 믿음 1.7, 20 ms는 6 %에 1.5였다."""
+    tool = seen_by_light({45848.0: (0.57, 0.57), 20000.0: (0.5, 0.06)})
+    tool.best_look(tool.look)
+    assert tool.look_us == 20000.0
+
+
+def test_view_that_is_washed_is_looked_at_again_with_less_light() -> None:
+    lights = {20000.0: (0.4, 0.5), 10000.0: (0.6, 0.1), 5000.0: (0.4, 0.0)}
+    tool = seen_by_light(lights, look_us=20000.0)
+    seen = tool.look_well(tool.look)
+    assert seen.quality.washed == 0.1 and tool.look_us == 10000.0
+    tool.asked.clear()
+    tool.look_well(tool.look)
+    assert tool.asked == [10000.0]
 
 
 def test_depths_that_do_not_agree_are_not_enough() -> None:
