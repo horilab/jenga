@@ -242,6 +242,9 @@ class Record(Message):
     mb: float | None = None
     where: str = ""
     """판 폴더 안의 자리"""
+    usable: int | None = None
+    """그 가운데 배움에 쓸 수 있는 것. 관절 기록은 팔이 목표를 받은 줄(목표 각과 읽은 각이 함께 있는 메시지)의 수다: 0이면 그 판의
+    관절 기록에는 배울 것이 없다. 따로 세지 않는 종류는 None"""
 
 
 class RunCard(Message):

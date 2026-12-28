@@ -498,13 +498,16 @@ def test_joint_and_video_records_are_counted_from_the_bus_files(tmp_path: Path) 
             sid = w.register_schema(name="x", encoding="jsonschema", data=b"{}")
             cid = w.register_channel(topic=topic, message_encoding="json", schema_id=sid)
             for i in range(n):
-                w.add_message(
-                    channel_id=cid, log_time=i * 10**9, data=b"{}", publish_time=i * 10**9
-                )
+                # 관절 기록의 앞 두 줄은 팔이 목표를 받기 전이다 (읽은 각만 있다)
+                arm = {"q_deg": [0.0] * 6, "target_deg": [1.0] * 6 if i >= 2 else None}
+                data = json.dumps({"t": i * 1000, "body": {"controller": arm}}).encode()
+                w.add_message(channel_id=cid, log_time=i * 10**9, data=data, publish_time=i * 10**9)
             w.finish()
     card, _ = ig.ingest(g, values=False)
     assert (card.records["joints"].count, card.records["joints"].seconds) == (5, 4.0)
-    assert card.records["video"].count == 3
+    # 팔 모형이 배울 수 있는 것은 목표 각과 읽은 각이 함께 있는 줄뿐이다
+    assert card.records["joints"].usable == 3
+    assert (card.records["video"].count, card.records["video"].usable) == (3, None)
     assert card.problems == []
 
 

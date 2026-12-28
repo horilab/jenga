@@ -425,6 +425,21 @@ def mcap_counts(file: Path) -> tuple[dict[str, int], float] | None:
     return counts, (st.message_end_time - st.message_start_time) / 1e9
 
 
+def goal_rows(file: Path, topic: str) -> int:
+    """관절 기록에서 팔이 목표를 받은 줄의 수: 목표 각과 읽은 각이 함께 있는 로봇 상태 메시지. 팔 모형이 배우는 줄이다
+    (`arm_motion.read`가 뽑는 줄과 같은 셈). 파일을 끝까지 읽는다."""
+    from mcap.reader import make_reader
+
+    n = 0
+    with file.open("rb") as f:
+        for _, _, m in make_reader(f).iter_messages(topics=[topic]):
+            if b'"target_deg"' not in m.data:
+                continue
+            arm = (json.loads(m.data).get("body") or {}).get("controller") or {}
+            n += bool(arm.get("target_deg") and arm.get("q_deg"))
+    return n
+
+
 def sizes_of(game: Path) -> dict[tuple[str, str], int]:
     """(카메라, 파일 이름) → 크기 [바이트]."""
     out: dict[tuple[str, str], int] = {}
@@ -1102,6 +1117,7 @@ def records_of(
                 seconds=round(seconds, 1),
                 mb=round(file.stat().st_size / 1e6, 1),
                 where=f"bus/{name}",
+                usable=goal_rows(file, topics[0]) if kind == "joints" and topics else None,
             )
     return {k: v for k, v in out.items() if v is not None}
 

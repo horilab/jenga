@@ -656,7 +656,13 @@ def have(store: Store, run: str, record: str) -> tuple[list[str], int, str]:
     count, unit = int(card.get("count", 0)), str(card.get("unit", ""))
     if RECORDS[record][1]:
         return [a.id for a in store.attempts.get(run, []) if a.has(record)], count, unit
-    return ([run] if count else []), count, unit
+    return ([run] if count and not empty(store, run, record) else []), count, unit
+
+
+def empty(store: Store, run: str, record: str) -> bool:
+    """그 판의 그 기록에 배울 것이 없나 (카드가 쓸 수 있는 양을 0으로 적었다: 팔이 목표를 받지 않고 끝난 판의 관절 기록)."""
+    card = (store.cards[run].get("records") or {}).get(record) or {}
+    return card.get("usable") == 0 and int(card.get("count", 0)) > 0
 
 
 def names(uses: list[Use]) -> str:
@@ -749,7 +755,8 @@ def counts(store: Store, uses: list[Use], only: str = "") -> dict[str, Count]:
                 continue
             ids, count, said = have(store, run, record)
             if count or ids:
-                runs, total, unit = runs + 1, total + count, said or unit
+                runs, unit = runs + 1, said or unit
+                total += 0 if empty(store, run, record) else count
                 every |= set(ids)
         mine = [u for u in sure if u.record == record]
         learn = {m for u in mine if u.role == "learn" for m in u.members} & every
@@ -775,6 +782,12 @@ def summary(store: Store, uses: list[Use]) -> list[str]:
     for u in uses:
         by.setdefault(u.trainer, {}).setdefault(u.proof, set()).add(u.training)
     lines.append("")
+    for record, (label, _) in RECORDS.items():
+        none = sorted(run for run in store.cards if empty(store, run, record))
+        if none:
+            lines.append(
+                f"- {label}: 팔이 목표를 받은 줄이 없어 배울 것이 없는 판 {len(none)}개 ({few(none)})"
+            )
     for trainer, proofs in by.items():
         said = ", ".join(f"{PROOFS[p]} {len(v)}" for p, v in sorted(proofs.items()))
         lines.append(

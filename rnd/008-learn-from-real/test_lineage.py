@@ -590,6 +590,27 @@ def test_tool_attempts_show_up_as_records_no_training_has_read(tmp_path: Path) -
     assert lines[2].startswith(f"- 가장 새 판 {new}에서 안 쓰인 것: 도구 집기·두기 걸음 2/2시도")
 
 
+def test_joint_record_of_a_run_where_the_arm_never_got_a_goal_is_not_a_gap(
+    tmp_path: Path,
+) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    root.mkdir()
+    still = "2026-12-22_22-55-00_real-push-tower"
+    records = {"joints": ep.Record(count=1637, unit="메시지", usable=0)}
+    card = ep.RunCard(
+        run=still, source="real", started="2026-12-22T22:55:00+09:00", records=records
+    )
+    ep.write_run(episodes / "real" / still, card, [])
+
+    uses, s = scan(root, episodes)
+    c = ln.counts(s, uses)["joints"]
+    text = "\n".join(ln.summary(s, uses))
+
+    # 관절 기록 파일은 세 판에 있지만, 배울 줄이 있는 것은 둘이다 (센 양도 그 둘의 것이다)
+    assert (c.runs, sorted(c.every), c.total) == (3, [A, B], 2000)
+    assert f"관절 기록: 팔이 목표를 받은 줄이 없어 배울 것이 없는 판 1개 ({still})" in text
+
+
 def test_scan_command_writes_the_gaps_next_to_the_table(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
