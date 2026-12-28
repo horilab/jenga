@@ -60,6 +60,7 @@ import arm_heat as ah  # pyright: ignore[reportMissingImports] (같은 폴더, s
 import flex_read as fr  # pyright: ignore[reportMissingImports]
 import overlay  # pyright: ignore[reportMissingImports]
 import resume  # pyright: ignore[reportMissingImports]
+import tool_cup as tc  # pyright: ignore[reportMissingImports]
 import tool_stand as st  # pyright: ignore[reportMissingImports]
 import tower_aim as ta  # pyright: ignore[reportMissingImports]
 import tower_depth as td  # pyright: ignore[reportMissingImports]
@@ -2384,6 +2385,7 @@ class Play:
         holder = tool.holder
         if holder is None:
             return
+        holder.reads = False
         while self.drilled < self.drills:
             self.drilled += 1
             if tool.stopping():
@@ -2395,6 +2397,7 @@ class Play:
             if picked is not True or tool.on or tool.holding or holder.seen is None:
                 tool.note("통에서 집고 두기 연습을 그친다: 스스로 집고 두지 못했다")
                 self.drilled = self.drills
+        holder.reads = True
         self.back_off()
         tool.note(f"통에서 집고 두기 연습 끝: {holder.told()}")
 
@@ -3487,6 +3490,11 @@ def main() -> int:
         " 사람 손으로 받는다. 뒤에 x y [mm]를 주면 통이 있을 만한 자리이고, 없으면 건네받던 자리다",
     )
     ap.add_argument(
+        "--deep",
+        action="store_true",
+        help="통이 깊어 도구가 통째로 들어가 있다 (tool_cup.py): 사진의 윤곽과 깊이로 통과 도구를 읽고, 통 가운데로 세워 뽑는다. --stand와 같이 쓴다",
+    )
+    ap.add_argument(
         "--stand-drill",
         type=int,
         default=0,
@@ -3742,7 +3750,8 @@ def main() -> int:
                 )
                 if args.stand is not None:
                     truly, seed = world.there, args.errors or 0
-                    world.rack = st.Rack.drawn(seed, stand_at(args.stand))
+                    racks = tc.DeepRack if args.deep else st.Rack
+                    world.rack = racks.drawn(seed, stand_at(args.stand))
                     if args.stand_hang is not None:
                         side, off, lean, *more = args.stand_hang
                         world.rack.radius_mm = more[0] if more else world.rack.radius_mm
@@ -3764,7 +3773,8 @@ def main() -> int:
             tool.one_side = drive is not None
             if args.stand is not None:
                 turning_table = None if station is None else robot.table
-                tool.holder = st.Stand(tool, stand_at(args.stand), out, turning_table)
+                stands = tc.Cup if args.deep else st.Stand
+                tool.holder = stands(tool, stand_at(args.stand), out, turning_table)
                 tool.note(
                     f"도구는 책상의 통 위에서 스스로 집고 도로 둔다 ({tool.holder.near_mm} 둘레부터 찾는다)"
                 )

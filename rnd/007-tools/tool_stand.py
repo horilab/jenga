@@ -934,6 +934,8 @@ class Stand:
         self.fits: dict[tuple[int, int, int], tuple[F, F]] = {}
         """쉬는 팔에 맞춰 줄여 둔 통의 상자: (가운데 x, y, 한 변 [mm]) → 두 구석 [mm]"""
         self.looks = 0
+        self.reads = True
+        """집은 뒤에 표식을 읽는다: 집고 두기만 하는 연습에서는 끈다"""
         self.picked = self.put_back = self.failed = 0
         self.file = (out / "stand.jsonl").open("a", encoding="utf-8")
         fixed = None if table is None else getattr(tool.robot, "fixed", None)
@@ -1407,6 +1409,14 @@ class Stand:
         self.picked += 1
         self.row("pick", ok=True, held_at=np.round(held, 4).tolist(), joints=self.joints)
         tool.note("거치대: 도구를 스스로 집었다")
+        self.read_marks()
+        return True
+
+    def read_marks(self) -> None:
+        """쥔 도구의 표식을 통에서 떨어진 책상 위에서 읽는다. 집고 두기만 하는 연습이면 읽지 않는다 (`reads`)."""
+        if not self.reads:
+            return
+        tool = self.tool
         j6 = self.now_deg()[5]
         why: Exception | None = Lost("표식을 읽을 자리가 없다")
         for q in self.marks_at():
@@ -1420,7 +1430,6 @@ class Stand:
         if why is not None:
             tool.note(f"거치대: 표식을 읽을 자리에 못 섰다: 선 자리에서 읽는다 ({why})")
         tool.find_marks(j6)
-        return True
 
     def give_up(self) -> None:
         """집다가 그만둔다. 아직 통 위에서 물고 있으면 손가락을 모아 통에 두고, 손을 위로 뺀다. 벌써 뽑았으면 모으지 않는다 (떨어진다):

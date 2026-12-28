@@ -303,6 +303,10 @@ class PoseArm:
         self.shut = 0
         """앞으로 이만큼의 길 찾기(PathTo)는 막힌다"""
 
+    def camera(self) -> np.ndarray:
+        """손목 카메라의 자리."""
+        return self.T @ hand_eye()
+
     def stood(self, asked: np.ndarray) -> np.ndarray:
         """시킨 자세에 가서 선 자세."""
         out = asked.copy()
@@ -412,7 +416,7 @@ class Eye:
         self.arm, self.rack, self.taken, self.turned = arm, rack, 0, turned
 
     def shots(self, count: int, tag: str) -> ts.Shots:
-        T_cam = self.arm.T @ hand_eye()
+        T_cam = self.arm.camera()
         label = np.full(SHAPE, -1, np.int32)
         clean = ts.render_depth(self.rack.cuboids(), K, T_cam, SHAPE, label)
         self.rack.faces(label)
@@ -438,9 +442,10 @@ class Rig:
         r: st.Rack,
         off_mm=(0.0, 0.0, 0.0),
         turn: tb.Turn | None = None,
+        arm: PoseArm | None = None,
     ) -> None:
         """turn을 주면 돌림판을 쓰는 판이다: 팔과 카메라는 탑에 붙은 좌표로 말하고, 통은 책상(셀)에 그대로 있다."""
-        raw = PoseArm()
+        raw = PoseArm() if arm is None else arm
         turned = None if turn is None else TurnedArm(raw, turn)
         self.bot: Any = raw if turned is None else turned
         self.rack, self.said = r, []
