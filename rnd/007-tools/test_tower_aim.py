@@ -616,7 +616,7 @@ def axes_seen(t: Tower, tcp: np.ndarray) -> np.ndarray:
 def test_side_may_choose_where_to_grip_instead_of_a_tour(
     script: str, want: tuple[float, float, float]
 ) -> None:
-    """물기 앞에서 탑이 너무 벗어나 보이면 물러나 탑을 다시 다 봤다 (사용자 12-22: "탑은 앆까 봤잖아 왜 또 둘러보냐고"). 곁이 사진을 보고 그
+    """물기 앞에서 탑이 너무 벗어나 보이면 물러나 탑을 다시 다 봤다 (사용자 12-22: 이미 본 탑을 다시 둘러보지 않는다). 곁이 사진을 보고 그
     자리에서 정할 수 있다."""
     t = Tower((11, 0), 1, 45.0, fixed((0.0, 0.0, 0.0)))
     tcp = standing(t, 1)
