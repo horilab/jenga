@@ -28,7 +28,10 @@ from typing import Any
 WHERE = r"(?P<layer>\d+)층 (?P<index>[+-]\d+)"
 NUM = r"[+-]?\d+(?:\.\d+)?"
 READ = rf"(?:안 읽힘|{NUM})"
-GRIP = re.compile(rf"{WHERE}: 오므리며 블록이 (?P<rise>{NUM}) mm 떴다")
+GRIP = re.compile(
+    rf"{WHERE}: 오므리며 블록이 (?P<rise>{NUM}) mm (?:떴다|떴고 (?:나온 끝이 (?P<tilt>{NUM})° 들렸다|기운 것은 안 읽혔다))"
+)
+"""물 때의 글. 12-28 새벽부터는 뜬 양 뒤에 나온 끝이 들린 각을 같이 말한다 (못 읽었으면 그렇다고 말한다)"""
 STEP = re.compile(
     rf"{WHERE}: (?P<at>\d+) mm 당김 \(이번 (?P<run>{NUM})\): 위층 (?P<upper>{READ}), 아래층 (?P<lower>{READ}),"
     rf" 가장 많이 (?P<most>{NUM}) mm, 뜬 양 (?P<rise>{NUM})(?P<said> → 끌려온다| → 한 블록만)?"
@@ -108,6 +111,7 @@ def read_notes(
                 "t": t,
                 "aim": aims.pop(key, None),
                 "rise0": None,
+                "tilt0": None,
                 "own_way_deg": None,
                 "steps": [],
                 "lowered": [],
@@ -127,7 +131,9 @@ def read_notes(
         if FELL.search(text) and fell_t is None:
             fell_t = t
         if m := GRIP.search(text):
-            pull_of(m, t)["rise0"] = float(m["rise"])
+            pull = pull_of(m, t)
+            pull["rise0"] = float(m["rise"])
+            pull["tilt0"] = float(m["tilt"]) if m["tilt"] else None
         elif m := STEP.search(text):
             pull_of(m, t)["steps"].append(
                 {
@@ -249,7 +255,11 @@ def read_pulls(game: Path) -> list[dict[str, Any]] | None:
 
     묶음 하나는 글에서 읽은 당기기와 같은 칸(`steps`는 당긴 걸음들, `end`는 끝)에 더해, 물었는지(`gripped`), 문 폭(`width_mm`),
     물 때 탑 안에 있던 길이(`inside_mm`), 걸음마다 그때까지 손을 낮춘 양(`low`)과 뜬 양(`rise`)이 있다. `moves`는 문 뒤의
-    줄들을 차례 그대로 둔 것이다: 당긴 걸음("step"), 도로 넣은 것("back"), 손을 낮춘 것("lower")."""
+    줄들을 차례 그대로 둔 것이다: 당긴 걸음("step"), 도로 넣은 것("back"), 손을 낮춘 것("lower").
+
+    빼기 전에 해 본 연습(`pull_practice`: 줄의 `mode`가 practice)은 당긴 걸음도 도로 넣은 것도 아니라 넣지 않는다. 몇 번째까지 해 봤는지
+    (`practised`)와, 연습하다 끝난 물기인지(`practice_end`: 놓쳤거나 걸려서 둔 것이 밀기나 당기기 탓이 아니다)만 남긴다. 연습
+    자체는 `pull_practice.table`이 읽는다."""
     file = game / "tool/pulls.jsonl"
     if not file.exists():
         return None
@@ -268,6 +278,7 @@ def read_pulls(game: Path) -> list[dict[str, Any]] | None:
                 "aim": None,
                 "gripped": row["what"] == "grip",
                 "rise0": row.get("rise") if row["what"] == "grip" else None,
+                "tilt0": row.get("tilt") if row["what"] == "grip" else None,
                 "width_mm": row.get("width_mm"),
                 "inside_mm": row.get("inside_mm"),
                 "own_way_deg": row.get("turned_deg") or None,
@@ -277,9 +288,16 @@ def read_pulls(game: Path) -> list[dict[str, Any]] | None:
                 "end": "",
                 "how": "",
                 "blocked": "",
+                "practised": 0,
+                "practice_end": False,
             }
             pulls.append(now)
         what = row["what"]
+        if row.get("mode") == "practice":
+            now["practised"] = max(now["practised"], int(row.get("trial") or 0))
+            if what != "end":
+                continue
+            now["practice_end"] = True
         move = {
             "what": what,
             "t": float(row.get("t", 0.0)),

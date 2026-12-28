@@ -76,6 +76,23 @@ def test_pull_steps_and_placing_are_read_back_from_the_notes() -> None:
     assert (two["end"], three["end"], three["to"]) == ("dropped", "placed", [15, 0, 1])
 
 
+def test_the_grip_line_is_read_with_the_tilt_it_tells_since_1228() -> None:
+    """12-28 새벽부터 물 때의 글은 뜬 양 뒤에 나온 끝이 들린 각을 같이 말한다 (갈래 007 `tower_grip.pull_out`). 그 줄을 못 읽으면
+    뜬 양이 빠지고, 못 읽은 줄 목록이 이 줄로 차서 정말 못 읽은 줄이 묻힌다 (12-28 리허설 k1·k2: 못 읽은 줄 일곱이 모두 이것이었다)."""
+    got = rn.read_notes(
+        [
+            "[  75.2 s] 10층 +0: 오므리며 블록이 -0.3 mm 떴고 나온 끝이 -0.4° 들렸다",
+            "[  80.0 s] 10층 +0: 뺐다",
+            "[ 225.8 s] 7층 +0: 오므리며 블록이 +0.7 mm 떴고 기운 것은 안 읽혔다",
+            "[ 230.0 s] 7층 +0: 뺐다",
+        ]
+    )
+    assert got["unread"] == []
+    first, second = got["pulls"]
+    assert (first["rise0"], first["tilt0"]) == (-0.3, -0.4)
+    assert (second["rise0"], second["tilt0"]) == (0.7, None)
+
+
 def test_a_line_about_pulling_that_no_pattern_reads_is_reported() -> None:
     got = rn.read_notes(["[ 10.0 s] 9층 +0: 3 mm 당김 (위층이 이번에는 다른 꼴로 적혔다)"])
     assert got["pulls"] == [] and len(got["unread"]) == 1
@@ -149,3 +166,84 @@ def test_pulls_come_from_the_numbers_when_the_run_wrote_them(tmp_path: Path) -> 
         f.write("\n" + json.dumps(end))
     got = rn.read_game(tmp_path)
     assert (got["pulls"][0]["end"], got["pulls"][0]["how"], got["open"]) == ("left", "left", [])
+
+
+def test_a_practice_before_the_pull_is_not_counted_as_pulling(tmp_path: Path) -> None:
+    """빼기 전에 해 본 연습(`pull_practice`: 줄에 `mode`가 practice)은 당긴 걸음도 도로 넣은 것도 아니다: 몇 번 해 봤는지만 남기고 뺀다.
+    연습하다 놓친 물기는 끝이 연습 중이었다고 적는다 (밀기나 당기기가 잘못해서 놓친 것으로 배우지 않게)."""
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / "summary.json").write_text(json.dumps({"notes": []}), encoding="utf-8")
+    where = {"layer": 7, "index": 0, "tries": 0}
+    seen = {"run": 3.0, "upper": 0.4, "lower": 0.3, "most": 0.5, "seen": 4, "raised": 0.1}
+    tried = {"mode": "practice", "trial": 1}
+    rows = [
+        {"what": "grip", **where, "at": 0.0, "rise": 0.5, "low": 0.0, "width_mm": 18.1},
+        {
+            "what": "step",
+            **where,
+            "at": 3.0,
+            **seen,
+            "rise": 0.6,
+            "low": 0.0,
+            **tried,
+            "part": "out",
+        },
+        {
+            "what": "step",
+            **where,
+            "at": 0.0,
+            **seen,
+            "rise": 0.5,
+            "low": 0.0,
+            **tried,
+            "part": "back",
+        },
+        {
+            "what": "square",
+            **where,
+            "at": 0.0,
+            "rise": 0.5,
+            "low": 0.5,
+            "mode": "practice",
+            "trial": 2,
+        }
+        | {"part": "set"},
+        {"what": "tripped", **where, "at": 1.2, "rise": 0.5, "low": 0.5, "mode": "practice"}
+        | {"trial": 2, "part": "out", "reached": 1.2},
+        {
+            "what": "back",
+            **where,
+            "at": 0.0,
+            "rise": 0.5,
+            "low": 0.0,
+            "mode": "practice",
+            "trial": 2,
+        }
+        | {"part": "undo"},
+        {"what": "handed", **where, "at": 0.0, "rise": 0.5, "low": 0.0, "mode": "practice"}
+        | {"part": "handed"},
+        {"what": "step", **where, "at": 3.0, **seen, "rise": 0.6, "low": 0.0, "said": ""},
+        {"what": "end", **where, "at": 30.0, "rise": 0.6, "low": 0.0, "end": "held"},
+        {"what": "grip", "layer": 10, "index": 0, "tries": 0, "at": 0.0, "rise": 0.2, "low": 0.0},
+        {
+            "what": "step",
+            "layer": 10,
+            "index": 0,
+            "at": 3.0,
+            **seen,
+            "rise": 0.2,
+            "low": 0.0,
+            **tried,
+        }
+        | {"part": "out"},
+        {"what": "end", "layer": 10, "index": 0, "at": 3.0, "end": "missed", "tripped": False}
+        | {"reached": 1.0, **tried, "part": "back"},
+    ]
+    lines = [json.dumps({**r, "t": 190.0 + k}) for k, r in enumerate(rows)]
+    (tool / "pulls.jsonl").write_text("\n".join(lines), encoding="utf-8")
+    first, second = rn.read_game(tmp_path)["pulls"]
+    assert [m["what"] for m in first["moves"]] == ["step"] and len(first["steps"]) == 1
+    assert (first["end"], first["practised"], first["practice_end"]) == ("out", 2, False)
+    assert second["steps"] == [] and second["moves"] == []
+    assert (second["end"], second["practised"], second["practice_end"]) == ("missed", 1, True)

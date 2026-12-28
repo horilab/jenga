@@ -120,14 +120,35 @@ Row = Mapping[str, Any]
 
 
 def grips(rows: Iterable[Row]) -> list[list[Row]]:
-    """당기기 기록의 줄들을 물기마다 묶는다."""
+    """당기기 기록의 줄들을 물기마다 묶는다: 문 줄에서 끝 줄까지다. 빼기 전에 해 본 연습은 뺀다 (`no_practice`).
+
+    물지 못한 물기는 문 줄 없이 끝 줄만 남는다. 그것은 어느 물기에도 넣지 않는다: 앞 물기에 붙이면 그 물기의 끝이 바뀐다
+    (12-28 리허설 k2에서 다 뺀 5층이 놓친 것으로 적혔다)."""
     out: list[list[Row]] = []
+    biting = False
     for r in rows:
         if r["what"] == "grip":
             out.append([])
-        if out:
+            biting = True
+        if biting:
             out[-1].append(r)
-    return out
+            biting = r["what"] != "end"
+    return [no_practice(g) for g in out]
+
+
+HANDED = ("at", "rise", "low", "tilt", "rolled_all")
+"""연습을 마치고 넘긴 줄에서 물기의 첫 줄로 옮길 것: 그때 블록이 있던 자리 (도로 넣다 걸리면 다 못 넣은 채 넘긴다), 블록이 뜬 양과 각,
+손을 낮춘 양과 돌린 각"""
+
+
+def no_practice(rows: Sequence[Row]) -> list[Row]:
+    """물기 하나의 기록에서 빼기 전에 해 본 연습(`pull_practice`: `mode`가 practice인 줄)을 뺀 것. 연습을 마치고 넘긴 자리가 당기기의 처음이라, 첫
+    줄은 그때의 손과 블록으로 고친다. 연습 중에 끝난 물기는 첫 줄만 남는다: 당기기의 시도가 아니다. 연습은 `pull_practice.table`이 따로 읽는다."""
+    at = next((k for k, r in enumerate(rows) if r.get("what") == "handed"), None)
+    if at is None:
+        return [r for r in rows if r.get("mode") != "practice"]
+    first = {**rows[0], **{k: rows[at][k] for k in HANDED if k in rows[at]}}
+    return [first, *(r for r in rows[at + 1 :] if r.get("mode") != "practice")]
 
 
 def moves(rows: Sequence[Row]) -> list[tuple[int | None, Row]]:

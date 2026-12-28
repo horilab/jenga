@@ -134,3 +134,59 @@ def test_a_real_pull_becomes_practice(tmp_path: Path) -> None:
     assert not rp.collect([(file, set())], tmp_path / "none")
     (down,) = rp.collect([(file, {(7, 0)})], tmp_path / "fell")
     assert down["meta"]["result"] == "fell" and down["a"] == [pc.STRAIGHT, pc.STRAIGHT]
+
+
+def test_a_practice_before_the_pull_is_set_aside(tmp_path: Path) -> None:
+    """빼기 전에 해 본 연습(`pull_practice`)은 당기기의 시도에 넣지 않는다: 넘겨받은 자리가 처음이고, 그때의 손과 블록에서 시작한다."""
+    import pull_learn as pl
+
+    tried = {"mode": "practice", "trial": 1, "hand": {"high": -0.5}}
+    rows = [
+        pulled("grip", 0.0, rise=0.3, tilt=-0.9),
+        pulled("square", 0.0, act="연습 1 맞춤", part="set", low=0.5, **tried),
+        pulled("step", 3.0, act="연습 1 나감", part="out", low=0.5, faces={"+1 out": 2.5}, **tried),
+        pulled("step", 0.0, act="연습 1 돌아옴", part="back", low=0.5, faces={"+1 out": -2.5}, **tried),
+        pulled("handed", 0.0, act="연습 끝", mode="practice", part="handed", low=0.5, rise=-0.2, tilt=0.4),
+        pulled("step", 3.0, low=0.5, faces={"+1 out": 0.2}),
+        pulled("step", 42.0, low=0.5),
+        pulled("end", 42.0, end="held", low=0.5),
+    ]  # fmt: skip
+    (grip,) = rp.grips(rows)
+    assert [r["what"] for r in grip] == ["grip", "step", "step", "end"]
+    assert (grip[0]["low"], grip[0]["rise"], grip[0]["tilt"]) == (0.5, -0.2, 0.4)
+    file = tmp_path / "pulls.jsonl"
+    file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    (one,) = rp.collect([(file, set())], tmp_path / "real")
+    assert one["a"] == [pc.STRAIGHT, pc.STRAIGHT] and one["meta"]["result"] == "out"
+    x = pl.dataset([str(tmp_path / "real")])["x"]
+    assert x[0][pc.CELLS.index("nudge")] == pytest.approx(-0.5)  # 연습이 낮춰 둔 손에서 시작한다
+    assert x[0][pc.CELLS.index("tilt")] == pytest.approx(0.4)
+    assert x[0][pc.CELLS.index("tries")] == 0.0 and x[1][
+        pc.CELLS.index("sum +1 out")
+    ] == pytest.approx(0.2)
+    # 연습하다 블록을 놓친 물기: 당기기의 시도가 아니다
+    lost = [*rows[:3], pulled("end", 3.0, end="missed", **tried)]
+    file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in lost), encoding="utf-8")
+    assert not rp.collect([(file, set())], tmp_path / "none")
+
+
+def test_a_bite_that_missed_does_not_end_the_pull_before_it(tmp_path: Path) -> None:
+    """물지 못한 물기는 문 줄 없이 끝 줄만 남는다. 그 줄을 앞 물기에 붙이면 다 뺀 블록이 놓친 것으로 적힌다 (12-28 리허설 k2의 5층)."""
+    rows = [
+        pulled("grip", 0.0, tilt=0.1),
+        pulled("step", 3.0, faces={"+1 out": 0.2}),
+        pulled("step", 42.0),
+        pulled("end", 42.0, end="held"),
+        {**pulled("end", 0.0, end="missed", gripped=False), "layer": 9, "index": 1},
+        {**pulled("grip", 0.0, tilt=0.0), "layer": 9, "index": 1},
+        {**pulled("step", 3.0, faces={"+1 out": 2.9}), "layer": 9, "index": 1},
+        {**pulled("end", 3.0, end="left"), "layer": 9, "index": 1},
+        {**pulled("end", 0.0, end="missed", gripped=False), "layer": 9, "index": 1},
+    ]  # fmt: skip
+    first, second = rp.grips(rows)
+    assert [r["what"] for r in first] == ["grip", "step", "step", "end"]
+    assert [r["what"] for r in second] == ["grip", "step", "end"]
+    file = tmp_path / "pulls.jsonl"
+    file.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    one, two = rp.collect([(file, set())], tmp_path / "real")
+    assert (one["meta"]["result"], two["meta"]["result"]) == ("out", "let-go")
