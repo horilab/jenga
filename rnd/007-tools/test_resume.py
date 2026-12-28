@@ -266,7 +266,7 @@ class Table(Bench):
 
 
 def test_run_carried_on_looks_only_when_the_tower_was_touched() -> None:
-    """사용자 2026-12-22: "탑은 앆까 봤잖아 왜 또 둘러보냐고"."""
+    """사용자 2026-12-22: 이미 본 탑을 다시 둘러보지 않는다."""
     for clean, looks in ((True, 0), (False, 1)):
         play = Table({(12, 0): [("out", 38.0)]})
         play.looked, play.clean = True, clean
