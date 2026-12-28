@@ -6,6 +6,7 @@
 
     python follow_check.py run --seeds 0 36 --jobs 3 --out <파일.jsonl>
     python follow_check.py run --back …      # 따라오면 놓고 위층을 되민 뒤 다시 문다 (실물 run13에서 통한 차례)
+    python follow_check.py run --brace 0.3 … # 당기는 내내 위층 앞면을 받치는 판을 둔다 (0.3 mm 앞에. 새 손의 꼴을 견주는 자리)
     python follow_check.py show <파일.jsonl>
 """
 
@@ -13,6 +14,7 @@ import argparse
 import json
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,63 @@ LED, BACKS = 3, 4
 """--back: 이만큼의 걸음 동안 위층이 평균 1.3 mm 넘게 따라오면 되민다. 되미는 횟수의 끝"""
 BACK_TO_MM, BACK_MOST_MM = 0.5, 45.0
 """되밀기: 위층이 처음 자리에서 이 안에 들 때까지 민다. 가장 많이 보내는 양"""
+PLATE_MM = (60.0, 8.0, 14.0)
+"""--brace: 받치는 판의 폭, 두께, 높이. 그냥 두면 판을 세상에 붙여 둔다 (손이 꼼짝 않는 꼴)"""
+RACK_K = 300.0
+"""--arm-k: 손 몸통에 견준 집게의 단단함 [N·m/rad, 당기는 쪽으로 도는 축]. 톱니로 밀고 당기는 집게라 팔보다 훨씬 단단하다고 둔다 (가정)"""
+
+
+class Braced(tw.World):
+    """손이 든 탑에, 문 블록의 바로 위층(과 아래층) 앞면을 받치는 판을 더한 물리."""
+
+    tried: ex.Attempt
+    gap_mm: float
+    layers: tuple[int, ...]
+    arm_k: float | None
+    """주면 판과 집게를 한 몸통에 달고, 그 몸통을 이만큼 [N/m] 무른 팔에 당기는 쪽으로 단다: 집게는 몸통에 견줘 당긴다"""
+
+    def __init__(self, tower: tw.Tower, *, hand: tw.Hand | None = None, **more: Any) -> None:
+        if hand is not None and self.arm_k is not None:
+            hand = replace(hand, k_turn=(RACK_K, *hand.k_turn[1:]))
+        super().__init__(tower, hand=hand, **more)
+
+    def _hand(self, hand: tw.Hand) -> tuple[list[str], list[str]]:  # type: ignore[override]
+        lines, tail = super()._hand(hand)
+        out = self.tried.out
+        side = np.cross([0.0, 0.0, 1.0], out)
+        R = np.column_stack([out, side, [0.0, 0.0, 1.0]])
+        wide, thick, high = (v * 1e-3 for v in PLATE_MM)
+        middle = float(self.tower.poses[self.tried.slot][:3, 3] @ side)
+        for n in self.layers:
+            row = [T for s, T in self.tower.poses.items() if s[0] == self.tried.layer + n]
+            if not row:
+                continue
+            # 판이 닿을 수 있는 가장 앞선 모서리 (층이 조금 돌아가 있으면 한쪽이 먼저 닿는다)
+            half = (tw.LENGTH / 2, tw.WIDTH / 2)
+            front = max(
+                float((T[:3, 3] + a * half[0] * T[:3, 0] + b * half[1] * T[:3, 1]) @ out)
+                for T in row
+                for a in (-1, 1)
+                for b in (-1, 1)
+            )
+            z = float(np.mean([T[2, 3] for T in row]))
+            c = out * (front + self.gap_mm * 1e-3 + thick / 2) + side * middle
+            lines.append(
+                f'    <geom name="plate/{n}" type="box" pos="{tw._f((c[0], c[1], z))}" quat="{tw._f(tw.quat(R))}"'
+                f' size="{tw._f((thick / 2, wide / 2, high / 2))}" contype="{tw.WORLD}" conaffinity="{tw.OUTER}"'
+                ' rgba="0.9 0.5 0.1 1"/>'
+            )
+        if self.arm_k is not None:
+            mass = 0.35
+            lines = [
+                '    <body name="frame" gravcomp="1">',
+                f'      <joint name="arm" type="slide" axis="{tw._f(out)}" stiffness="{self.arm_k:.6g}"'
+                f' damping="{2 * 0.7 * np.sqrt(self.arm_k * 2 * mass):.6g}"/>',
+                f'      <inertial pos="{tw._f(hand.at)}" mass="{mass}" diaginertia="1e-3 1e-3 1e-3"/>',
+                *lines,
+                "    </body>",
+            ]
+        return lines, tail
 
 
 def turned_deg(at: ex.Attempt, a: np.ndarray, b: np.ndarray) -> float:
@@ -93,7 +152,13 @@ def push_back(at: ex.Attempt) -> tuple[ex.Attempt, dict[str, float]]:
     return at.once_more(at.rng.spawn(1)[0]), said
 
 
-def one(seed: int, back: bool = False) -> dict[str, Any]:
+def one(
+    seed: int,
+    back: bool = False,
+    brace: float | None = None,
+    layers: tuple[int, ...] = (1,),
+    arm_k: float | None = None,
+) -> dict[str, Any]:
     ex._LOOK[0], ex._EYES[0], ex._ENDS[0], ex._BLIND_NOW[0] = False, "real", False, False
     if not ex._TRACES:
         ex._TRACES.append(ex.Traces.load())
@@ -114,7 +179,14 @@ def one(seed: int, back: bool = False) -> dict[str, Any]:
         return out | {"end": f"서 있지 못한 탑 ({at.result})"}
     at.start[SLOT][:3, 3] -= slid  # 간 양은 밀기 전 자리에서 잰다
     at._note(-1)
-    at.step(ex.GRIP)
+    plain = tw.World
+    if brace is not None:
+        Braced.tried, Braced.gap_mm, Braced.layers, Braced.arm_k = at, brace, layers, arm_k
+        tw.World = Braced  # type: ignore[misc]
+    try:
+        at.step(ex.GRIP)
+    finally:
+        tw.World = plain  # type: ignore[misc]
     while not at.done:
         at.k = 0
         was = {c: at.value(c) for c in ("block", "over", "slip")}
@@ -191,6 +263,9 @@ def main() -> None:
     r.add_argument("--seeds", type=int, nargs=2, default=(0, 36))
     r.add_argument("--jobs", type=int, default=3)
     r.add_argument("--back", action="store_true", help="따라오면 놓고 위층을 되민 뒤 다시 문다")
+    r.add_argument("--brace", type=float, help="위층 앞면에서 이만큼 [mm] 떨어져 받치는 판을 둔다")
+    r.add_argument("--below", action="store_true", help="--brace: 바로 아래층도 받친다")
+    r.add_argument("--arm-k", type=float, help="--brace: 판과 집게를 이만큼 [N/m] 무른 팔에 단다")
     r.add_argument("--out", type=Path, required=True)
     sub.add_parser("show").add_argument("file", type=Path)
     o = p.parse_args()
@@ -198,7 +273,9 @@ def main() -> None:
         return show(o.file)
     o.out.parent.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor(o.jobs) as pool, o.out.open("a", encoding="utf-8") as f:
-        for done in as_completed([pool.submit(one, s, o.back) for s in range(*o.seeds)]):
+        layers = (1, -1) if o.below else (1,)
+        jobs = [pool.submit(one, s, o.back, o.brace, layers, o.arm_k) for s in range(*o.seeds)]
+        for done in as_completed(jobs):
             f.write(json.dumps(done.result(), ensure_ascii=False) + "\n")
             f.flush()
     show(o.out)
