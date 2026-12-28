@@ -599,6 +599,42 @@ def test_the_pull_is_told_of_the_push_that_brought_the_block_out(tmp_path, monke
     del sys.modules["real_pull"]
 
 
+def test_a_practice_before_the_pull_is_made_for_each_block(tmp_path, monkeypatch) -> None:
+    """빼기 전의 연습(갈래 008 `pull_practice.py`)은 물 때마다 그 블록(층, 칸, 나와 있던 양)으로 만든다. 해 볼 횟수, 차례를 섞는 씨앗, 더 해도
+    되는지 물어볼 것을 같이 준다."""
+    code = tmp_path / "code"
+    code.mkdir()
+    (code / "pull_practice.py").write_text(
+        "def practice(trials, seed, ok):\n    return lambda *told: (trials, seed, ok(), *told)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "pull_practice", raising=False)
+    cool = [True]
+    make: Any = pt.practiced(code, 12, 7, lambda: cool[0])
+    assert make((7, 0), 1.0, 42.0) == (12, 7, True, 7, 0, 42.0)
+    cool[0] = False
+    assert make((10, -1), 0.0, 35.0) == (12, 7, False, 10, -1, 35.0)
+    del sys.modules["pull_practice"]
+
+
+def test_the_practice_goes_on_only_while_the_arm_is_cool() -> None:
+    """연습은 팔이 뜨거워지기 전에 그만둔다 (12-27 밤 판은 J3 50 °C 보호 정지로 끝났다): 첫 알림 단계 밑일 때만 더 한다. 보호 정지가 났거나
+    온도를 못 읽어도 더 하지 않는다."""
+    from types import SimpleNamespace as Space
+
+    def robot(temps: list[float | None], safety: Any = pt.bus.Safety.normal) -> Any:
+        c = Space(temp_c=temps, gripper=Space(temp_c=30.0), safety=safety, reason=None)
+        return Space(state=Space(controller=c))
+
+    first = pt.ah.TELL_C[0]
+    assert pt.cool_enough(robot([30.0, 35.0, first - 0.5, 31.0, 30.0, 30.0]))()
+    assert not pt.cool_enough(robot([30.0, 35.0, first, 31.0, 30.0, 30.0]))()
+    stopped = next(s for s in pt.bus.Safety if s != pt.bus.Safety.normal)
+    assert not pt.cool_enough(robot([30.0] * 6, stopped))()
+    assert not pt.cool_enough(Space(state=None))()
+
+
 def test_a_step_carries_what_each_block_was_read_to_have_gone() -> None:
     """위층을 끝면이 보이는 층만으로 읽게 배운 값 망(갈래 008)은 걸음마다 블록별 읽기를 받는다. 규칙의 판정과 걸음끼리의 같음은
     그대로다."""

@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -2875,9 +2876,11 @@ class Play:
         yield from ask(game_scene(g.state, g.p), Done)
 
 
-def pulling(answer: Callable[[Ask], Any], g: Any, tool: Any) -> Callable[[Ask], Any]:
+def pulling(
+    answer: Callable[[Ask], Any], g: Any, tool: Any, own: Callable[[], bool] = lambda: False
+) -> Callable[[Ask], Any]:
     """문 블록을 당기다 지킴이에 서면 (전에는 바로 놓았다) 쥔 채로 곁에 묻고, 이어서 당기라고 하면 같은 길을 마저 간다. 답이 없으면 전처럼
-    놓는다."""
+    놓는다. own이 참인 동안은 묻지 않는다: 당기는 쪽이 지킴이에 선 것을 스스로 받는다 (빼기 전의 연습, `Practising.on`)."""
 
     def respond(q: Ask) -> Any:
         r = answer(q)
@@ -2887,6 +2890,7 @@ def pulling(answer: Callable[[Ask], Any], g: Any, tool: Any) -> Callable[[Ask], 
             and r.tripped
             and g.pending is not None
             and g.hand is None
+            and not own()
             and tool.desk.ask("당기다 지킴이에 섰다", words, "stop").word == "go"
         ):
             r = answer(q)
@@ -3256,6 +3260,50 @@ def learned_puller(
     return lambda key, side, out_mm: make(key[0], side, out_mm, pushes.get(key, ()))
 
 
+class Practising:
+    """빼기 전의 연습을 물 때마다 만들고 (`tower_grip.pull_out`의 puller 자리), 지금 연습이 손을 부리는 중인지를 안다."""
+
+    def __init__(self, make: Callable[[int, int, float], Any]) -> None:
+        self.make = make
+        self.now: Any = None
+        """가장 나중에 만든 연습 (`pull_practice.Practice`)"""
+
+    def __call__(self, key: tuple[int, int], side: float, out_mm: float) -> tg.Puller:
+        self.now = self.make(key[0], key[1], out_mm)
+        return self.now
+
+    @property
+    def on(self) -> bool:
+        """연습이 손을 부리고 있다: 지킴이에 서면 연습이 스스로 되돌리고 그만두므로 곁에 묻지 않는다 (`pulling`)."""
+        return self.now is not None and bool(self.now.part)
+
+
+def practiced(code: Path, trials: int, seed: int, ok: Callable[[], bool]) -> Practising:
+    """블록을 문 뒤 빼기 전에, 조금 당겼다 도로 넣기를 손을 바꿔 가며 해 보게 하는 것 (갈래 008의 `pull_practice.py`: code는 그 폴더). trials는
+    블록마다 해 볼 횟수, seed는 해 볼 차례를 섞는 씨앗, ok는 더 해도 되는가다 (`cool_enough`). 연습을 마치면 규칙의 당기기
+    (`tower_grip.pull_out`)가 그 손에서 이어받는다. 실물에서만 얻는 당기기 데이터를 얻으려는 것이다 (사용자 12-28)."""
+    if str(code) not in sys.path:
+        sys.path.insert(0, str(code))
+    import pull_practice  # pyright: ignore[reportMissingImports]
+
+    return Practising(pull_practice.practice(trials, seed, ok))
+
+
+def cool_enough(robot: Any) -> Callable[[], bool]:
+    """빼기 전의 연습을 더 해도 되는가를 답하는 것: 가장 뜨거운 관절이 첫 알림 단계(`arm_heat.TELL_C`) 밑이고 보호 정지가 아닐 때만 참이다.
+    온도를 못 읽어도 더 하지 않는다. 연습은 블록을 문 채 탑 앞에 오래 서는 일이라, 빼서 놓을 열을 남겨 두고 그친다 (12-27 밤 판은 J3
+    50 °C 보호 정지로 끝났다)."""
+
+    def ok() -> bool:
+        state = robot.state
+        if state is None or state.controller is None:
+            return False
+        (_, hot), stopped = warmth(robot)
+        return not stopped and 0.0 < hot < ah.TELL_C[0]
+
+    return ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--params", type=Path, default=Path("params"))
@@ -3330,6 +3378,14 @@ def main() -> int:
         metavar="POLICY",
         default=None,
         help="문 블록을 어떻게 당길지도 배운 값 망이 고른다: 당기기의 값 망 파일. --learned와 같이 쓴다 (없으면 규칙 tower_grip.pull_out)",
+    )
+    ap.add_argument(
+        "--practice",
+        type=int,
+        default=0,
+        metavar="N",
+        help="블록을 문 뒤 빼기 전에, 조금 당겼다 도로 넣기를 손(높이, 각, 오르내림, 흔들기)을 바꿔 가며 N번까지 해 보고 가장 덜 끌려온 손으로"
+        " 뺀다 (갈래 008 pull_practice.py). --learned와 같이 쓴다 (그 폴더에서 읽는다). 0이면 하지 않는다",
     )
     ap.add_argument(
         "--light",
@@ -3419,6 +3475,12 @@ def main() -> int:
         ap.error("--learned-pull은 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
     if args.learned_pull is not None and (wrong := wrong_grip(args.learned_pull, args.light)):
         ap.error(wrong)
+    if args.practice and args.learned is None:
+        ap.error("--practice는 --learned와 같이 쓴다: 갈래 008의 폴더를 거기서 받는다")
+    if args.practice and args.learned_pull is not None:
+        ap.error(
+            "--practice는 --learned-pull과 같이 쓰지 않는다: 연습을 마치면 규칙의 당기기가 이어받는다"
+        )
     params: JengaParams = grip_at(
         real_params(load_params(args.params / "jenga.toml")), GRIP_FROM_END_MM[0]
     )
@@ -3609,6 +3671,16 @@ def main() -> int:
                         shutil.copy2(path, out / "code" / path.name)
                     shutil.copy2(args.learned_pull, out / "code" / "pull-q.npz")
                     tool.note(f"당기기의 판단: 배운 값 망 {args.learned_pull}")
+                practice: Practising | None = None
+                if args.learned is not None and args.practice:
+                    code = args.learned[0]
+                    seed = zlib.crc32(run_dir.name.encode()) % 100_000  # 판마다 다른 차례
+                    g.puller = practice = practiced(code, args.practice, seed, cool_enough(robot))
+                    for path in (code / "pull_practice.py", code / "pull_cells.py"):
+                        shutil.copy2(path, out / "code" / path.name)
+                    tool.note(
+                        f"빼기 전의 연습: 블록마다 {args.practice}번까지 조금 당겼다 도로 넣어 본다 (차례의 씨앗 {seed})"
+                    )
                 g.dry_grab, g.dry_place = real.dry_grab, real.dry_place
                 g.forms = getattr(real, "forms", None)
                 g.nearly = not args.far
@@ -3617,7 +3689,7 @@ def main() -> int:
                 g.tucks = args.tuck
                 g.light = args.light
                 aim = ta.Aim(
-                    pulling(respond, g, tool),
+                    pulling(respond, g, tool, lambda: practice is not None and practice.on),
                     lambda: game_scene(g.state, g.p),
                     lambda name: None if args.far else tool.grab_from(g, name),
                     lambda tcp: tool.before_grab(g, tcp),

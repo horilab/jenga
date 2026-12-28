@@ -1293,7 +1293,9 @@ class Taken(Pull):
 
 
 class Order(Protocol):
-    """손짓 하나가 시키는 움직임 (갈래 008 `pull_cells.Order`). 적힌 차례로 한다: 도로 넣고, 손을 돌리고, 제자리에서 높이고, 당긴다."""
+    """손짓 하나가 시키는 움직임 (갈래 008 `pull_cells.Order`). 적힌 차례로 한다: 도로 넣고, 손을 돌리고, 제자리에서 높이고, 당긴다. run이 음수면
+    그만큼 도로 넣는다 (도로 넣은 횟수로 세지 않는다: 연습 `pull_practice`). hand_back이면 고르기를 여기서 마치고 손을 그 높이와 각에, 블록을
+    그 자리에 둔 채 아래의 규칙에 넘긴다. more는 그 움직임의 기록 줄에 같이 적을 (이름, 값)들이다."""
 
     @property
     def let_go(self) -> bool: ...
@@ -1309,10 +1311,17 @@ class Order(Protocol):
     def climb(self) -> float: ...
     @property
     def shake(self) -> float: ...
+    @property
+    def hand_back(self) -> bool: ...
+    @property
+    def more(self) -> Sequence[tuple[str, Any]]: ...
 
 
 class Puller(Protocol):
-    """문 블록 하나를 어떻게 당길지 고르는 쪽 (갈래 008 `real_pull.Puller`: 트윈에서 배운 값 망)."""
+    """문 블록 하나를 어떻게 당길지 고르는 쪽 (갈래 008 `real_pull.Puller`: 트윈에서 배운 값 망, `pull_practice.Practice`: 빼기 전의 연습).
+
+    `held_up(reached) -> bool`을 더 두면 지킴이에 섰을 때 (블록은 쥐고 있다) 그것을 부른다: reached는 처음 문 자리에서 손이 선 데까지 [mm]다.
+    참이면 블록을 놓지 않고 `next`로 다음 움직임을 묻는다. 없거나 거짓이면 전처럼 그 자리에 풀어 놓고 물러난다."""
 
     @property
     def total(self) -> float:
@@ -1493,17 +1502,28 @@ def pull_out(
         back = Pose.from_matrix(moved(tcp.to_matrix(), -T[:3, 2] * e.approach))
         yield from ask(Line(to=back, speed_mm_s=speed, allowed=fingers, exit_to=back), Moved)
 
-    def reach(to: float, aside: float = 0.0, **more: Any) -> Steps[Taken | None]:
-        """거기까지 간다. 지킴이에 섰거나 블록을 놓쳤으면 풀어 놓고 물러난 답이다."""
+    def move(to: float, aside: float = 0.0) -> Steps[tuple[Guarded, bool, float]]:
+        """거기까지 간다: (답, 블록을 쥐고 있는가, 처음 문 자리에서 손이 실제로 간 길이 [mm])."""
         moved_to = yield from ask(go(to, aside), Guarded)
         state = yield from ask(ReadState(), RobotState)
-        if not moved_to.tripped and state.holding:
-            return None
         reached = float((moved_to.tcp.to_matrix()[:3, 3] - T[:3, 3]) @ way) / MM
-        end = "stuck" if state.holding else "missed"
+        return moved_to, state.holding, reached
+
+    def give_up(
+        moved_to: Guarded, holding: bool, reached: float, to: float, **more: Any
+    ) -> Steps[Taken]:
+        """지킴이에 섰거나 블록을 놓쳤다: 그 자리에 풀어 놓고 물러난다."""
+        end = "stuck" if holding else "missed"
         tell("end", end=end, tripped=moved_to.tripped, reached=reached, to=to, **more)
-        yield from let_go(moved_to.tcp, state.holding)
+        yield from let_go(moved_to.tcp, holding)
         return Taken(end, relation)
+
+    def reach(to: float, aside: float = 0.0, **more: Any) -> Steps[Taken | None]:
+        """거기까지 간다. 지킴이에 섰거나 블록을 놓쳤으면 풀어 놓고 물러난 답이다."""
+        moved_to, holding, reached = yield from move(to, aside)
+        if not moved_to.tripped and holding:
+            return None
+        return (yield from give_up(moved_to, holding, reached, to, **more))
 
     def leave(**more: Any) -> Steps[Taken]:
         """그 자리에 풀어 놓고 물러난다."""
@@ -1525,41 +1545,89 @@ def pull_out(
             f"{where}: 나온 끝이 {was_at:+.1f}° 들려 있어 손을 {by:+.1f}° 돌렸다: 이제 {g.tilt:+.1f}°"
         )
 
+    handed = False
+    """고르는 쪽이 도중에 규칙에 넘겼다 (`Order.hand_back`)"""
+
     def by_orders(p: Puller) -> Steps[Taken | None]:
-        """고르는 쪽(p)이 시키는 대로, 블록이 탑을 다 빠져나올 때까지. 도중에 끝났으면 그 답이다."""
-        nonlocal at, tries
+        """고르는 쪽(p)이 시키는 대로, 블록이 탑을 다 빠져나오거나 규칙에 넘길 때까지. 도중에 끝났으면 그 답이다."""
+        nonlocal at, tries, handed
+        keep: Callable[[float], bool] | None = getattr(p, "held_up", None)
 
         def end_up() -> tuple[float, float]:
             """블록의 나온 끝이 뜬 양 [mm]과 들린 각 [°] (각을 못 읽었으면 손을 돌린 만큼만 안다)."""
             tilt = g.rolled if g.tilt is None else g.tilt
             return g.rise + from_end * math.sin(math.radians(tilt)), tilt
 
-        p.saw(None, *end_up())
-        while at < p.total - 0.1:
-            act, o = p.next()
-            if o.let_go:
-                eyes.note(f"{where}: {act}: 풀어 놓고 물러난다")
-                return (yield from leave(act=act))
+        def there(to: float, aside: float, **told: Any) -> Steps[Taken | bool]:
+            """거기까지 간다: 갔으면 참이다. 지킴이에 섰는데 블록은 쥐고 있고 고르는 쪽이 놓지 말라고 하면(`held_up`) 거짓이다: 그때 at은 손이 선
+            자리다. 그 밖에 섰거나 놓쳤으면 풀어 놓고 물러난 답이다."""
+            nonlocal at
+            got, holding, reached = yield from move(to, aside)
+            if not got.tripped and holding:
+                return True
+            if not (holding and keep is not None and keep(reached)):
+                return (yield from give_up(got, holding, reached, to, **told))
+            at = reached
+            # 이 줄의 낮춘 양과 돌린 각은 가려던 값이다
+            tell("tripped", to=to, reached=reached, load=got.load_change_percent, **told)
+            return False
+
+        def carry(act: str, o: Order, more: dict[str, Any]) -> Steps[Taken | bool]:
+            """움직임 하나를 적힌 차례로 한다 (도로 넣고, 돌리고, 높이고, 당긴다). 답은 `there`와 같다."""
+            nonlocal at, tries
             tries += int(o.back)
             if o.back:
+                if (went := (yield from there(0.0, 0.0, act=act, **more))) is not True:
+                    return went
                 at = 0.0
-                if (lost := (yield from reach(at, act=act))) is not None:
-                    return lost
             for roll, lift in ((o.roll, 0.0), (0.0, o.lift)):
                 g.rolled, g.low = g.rolled + roll, g.low - lift
-                if (roll or lift) and (lost := (yield from reach(at, act=act))) is not None:
-                    return lost
+                if not (roll or lift):
+                    continue
+                if (went := (yield from there(at, 0.0, act=act, **more))) is not True:
+                    return went
             asides = (o.shake, -o.shake, 0.0) if o.shake else (0.0,)
             begun, g.low = at, g.low - o.climb
             for k, aside in enumerate(asides if o.run else (), start=1):
                 to = begun + o.run * k / len(asides)
-                if (lost := (yield from reach(to, aside, act=act))) is not None:
-                    return lost
+                if (went := (yield from there(to, aside, act=act, **more))) is not True:
+                    return went
                 at = to
-            step = g.look(f"{layer:02d}{index:+d}-{'당김' if o.run else '맞춤'}{at:02.0f}")
+            return True
+
+        p.saw(None, *end_up())
+        while at < p.total - 0.1:
+            act, o = p.next()
+            more = dict(o.more)
+            if o.hand_back:
+                # 규칙은 블록이 있는 그 자리에서 이어 당긴다. 해 보느라 도로 넣은 것은 규칙의 다시 하기로 세지 않는다
+                handed, tries = True, 0
+                tell("handed", act=act, **more)
+                eyes.note(
+                    f"{where}: {act} ({at:.1f} mm에서, 낮춘 양 {g.low:+.1f} mm, 돌린 각 {g.rolled:+.1f}°)"
+                )
+                return None
+            if o.let_go:
+                eyes.note(f"{where}: {act}: 풀어 놓고 물러난다")
+                return (yield from leave(act=act, **more))
+            rolled, low = g.rolled, g.low
+            went = yield from carry(act, o, more)
+            if went is False:
+                # 지킴이에 섰고 고르는 쪽이 쥔 채 이어 가겠다고 했다: 그 움직임이 바꾸려던 손의 높이와 각은 없던 것으로 한다 (손은 가다
+                # 만 데 있다: 다음 움직임이 그 앞의 손으로 데려간다)
+                g.rolled, g.low = rolled, low
+                eyes.note(
+                    f"{where}: {act}: 지킴이에 섰다 ({at:.1f} mm에서). 쥔 채 다음 움직임을 묻는다"
+                )
+                continue
+            if went is not True:
+                return went
+            # 장의 꼬리표: 고르는 쪽이 이름을 주면 그것으로 (같은 자리에 여러 번 서는 연습은 자리만으로는 못 가른다)
+            tag = more.get("tag") or f"{'당김' if o.run else '맞춤'}{at:02.0f}"
+            step = g.look(f"{layer:02d}{index:+d}-{tag}")
             faces = {} if step is None else step.faces
             p.saw(faces if o.run else None, *end_up())
-            tell("step" if o.run else "back" if o.back else "square", step, act=act)
+            tell("step" if o.run else "back" if o.back else "square", step, act=act, **more)
             came = " ".join(f"{k} {v:+.1f}" for k, v in faces.items()) or "없음"
             rise, tilt = end_up()
             eyes.note(
@@ -1572,7 +1640,9 @@ def pull_out(
         p = puller(key, place_of(T_block, others, T[:3, 2]), b.length / MM - inside_mm)
         if (lost := (yield from by_orders(p))) is not None:
             return lost
-        at = total
+        if not handed:
+            at = total
+        # 넘겨받았으면 손의 높이와 각은 고르는 쪽이 둔 대로다: 여기서 되돌리지 않는다 (위층이 따라와 다시 할 때는 아래에서 되돌린다)
     else:
         yield from square()
     while at < total - 0.1:

@@ -1195,6 +1195,11 @@ def test_pull_that_was_stopped_goes_on_when_the_side_says_so() -> None:
     for g.pending, g.hand in (((11, 0, 1), "블록"), (None, None)):
         done, sent, tool = pull(["go"], [hit])
         assert done.tripped and not tool.desk.asked
+    # 당기는 쪽이 지킴이에 선 것을 스스로 받는 동안에도 묻지 않는다 (빼기 전의 연습)
+    g.pending, g.hand = (11, 0, 1), None
+    tool = Notes(None, "go")
+    got = pt.pulling(lambda asked: hit, g, tool, lambda: True)(q)
+    assert got.tripped and not tool.desk.asked
 
 
 def test_shift_the_side_chose_is_added_to_what_was_measured(tmp_path: Path, monkeypatch) -> None:
