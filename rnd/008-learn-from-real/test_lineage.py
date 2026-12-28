@@ -549,6 +549,47 @@ def test_gaps_say_in_a_few_lines_what_is_missing(tmp_path: Path) -> None:
     assert f"NAS 목록에 없는 판 2개: {A}, {new}" in text
 
 
+def test_tool_attempts_show_up_as_records_no_training_has_read(tmp_path: Path) -> None:
+    episodes, root = store(tmp_path), tmp_path / "learn"
+    root.mkdir()
+    new = "2026-12-28_21-00-00_real-push-tower"
+    shot = ep.Frame(tag="tool/stand/001-far0-10ms", captured_s=1.0)
+    took = [
+        ep.Episode(
+            id=f"{new}#take-1",
+            run=new,
+            source="real",
+            kind="take",
+            layer=0,
+            index=0,
+            steps=[ep.Step(k=1, did=ep.Did(action="look"), frames=[shot])],
+        ),
+        ep.Episode(
+            id=f"{new}#stow-1",
+            run=new,
+            source="real",
+            kind="stow",
+            layer=0,
+            index=0,
+            steps=[ep.Step(k=1, did=ep.Did(action="release"))],
+        ),
+    ]
+    records = {
+        "tool_steps": ep.Record(count=2, unit="걸음"),
+        "tool_frames": ep.Record(count=1, unit="장"),
+    }
+    card = ep.RunCard(run=new, source="real", started="2026-12-28T21:00:00+09:00", records=records)
+    ep.write_run(episodes / "real" / new, card, took)
+
+    _, s = scan(root, episodes)
+    book = json.loads((root / "lineage/lineage.json").read_text(encoding="utf-8"))
+    lines = ln.gaps(s, book)
+
+    # 통 위의 도구를 집고 둔 기록을 받는 학습이 아직 없다: 생기는 날부터 빈칸으로 뜬다
+    assert "도구 집기·두기 걸음 2/2시도" in lines[1] and "도구를 찾는 손목 사진 1/1시도" in lines[1]
+    assert lines[2].startswith(f"- 가장 새 판 {new}에서 안 쓰인 것: 도구 집기·두기 걸음 2/2시도")
+
+
 def test_scan_command_writes_the_gaps_next_to_the_table(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

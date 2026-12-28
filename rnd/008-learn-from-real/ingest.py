@@ -66,6 +66,30 @@ GRIP_TAG = re.compile(r"^tool/grip/(?P<layer>\d+)(?P<index>[+-]\d+)-(?P<what>.+)
 AIM_TAG = re.compile(r"^tool/aim/(?P<what>[^-]+)-(?P<layer>\d+)(?P<index>[+-]\d+)-")
 """손을 대기 전에 가까이서 재는 장: 물기는 그 블록의 당기기에, 놓기는 놓기에 딸린다"""
 SEE_TAG = re.compile(r"^tool/see/\d+-놓기")
+STAND_TAG = re.compile(r"^tool/stand/(?P<name>.+)$")
+"""통 위의 도구를 찾는 장: 이름은 `tool/stand.jsonl`의 본 줄(look)에 적힌 것과 같다"""
+STAND_READ = {
+    "deep_mm": "deep_mm",
+    "short_mm": "short_mm",
+    "points": "points",
+    "load": "load_percent",
+}
+"""통 기록 줄의 칸 → `episode.READS`의 이름"""
+STAND_SEEN = {
+    "tilt_deg": "tool_tilt_deg",
+    "yaw_deg": "tool_yaw_deg",
+    "rms_mm": "rms_mm",
+    "slot": "slot",
+}
+"""찾은 도구(seen)의 칸 → `episode.READS`의 이름. 나머지(머리 자리, 크기, 턱)는 줄 그대로 `Step.extra`에 둔다"""
+STAND_ACTS: dict[str, ep.Action] = {
+    "look": "look",
+    "insert": "insert",
+    "grip": "grip",
+    "put": "release",
+}
+STAND_PLAIN = ("stood",)
+"""손짓이 아닌 줄 (선 자리에서 잰 팔의 처짐): 걸음으로 두되 문서에 없는 줄로 알리지는 않는다"""
 FAR_TAGS = ("jenga/보기/", "tool/look/")
 MODEL_NOTE = re.compile(r"(?P<role>밀기|당기기)의 판단: 배운 값 망 (?P<path>\S+)")
 ROLES = {"밀기": "push", "당기기": "pull"}
@@ -183,6 +207,8 @@ class Shots:
         self.grip: dict[Block, list[ep.Frame]] = defaultdict(list)
         self.place: list[ep.Frame] = []
         self.far: list[ep.Frame] = []
+        self.stand: dict[str, list[ep.Frame]] = defaultdict(list)
+        """통 기록의 본 줄 이름 → 그 장들"""
         for f in self.all:
             if m := ATTEMPT_TAG.match(f.tag):
                 n = int(m["n"])
@@ -200,6 +226,8 @@ class Shots:
                     self.grip[(int(m["layer"]), int(m["index"]))].append(f)
             elif SEE_TAG.match(f.tag):
                 self.place.append(f)
+            elif m := STAND_TAG.match(f.tag):
+                self.stand[m["name"]].append(f)
             elif f.tag.startswith(FAR_TAGS):
                 self.far.append(f)
 
@@ -230,6 +258,33 @@ def pull_parts(rows: Sequence[Row]) -> list[list[Row]]:
             parts.append([])
         parts[-1].append(row)
         closed = row.get("what") == "end"
+    return parts
+
+
+def stand_parts(rows: Sequence[Row]) -> list[list[Row]]:
+    """통 기록의 줄을 시도로 나눈다. 집기는 집었는지를 적은 줄(pick)에서 끝나고, 두기는 둔 뒤에 다시 보고 옮겨 앉은 양을 적은
+    줄(walk)에서 끝난다 (다시 보지 못했으면 그다음 줄 앞에서 끝난다)."""
+    parts: list[list[Row]] = []
+    now: list[Row] = []
+    put = False
+    for row in rows:
+        what = row.get("what")
+        after = what == "walk" or (what == "look" and "-put-" in str(row.get("tag")))
+        if put and not after:
+            parts.append(now)
+            now, put = [], False
+        now.append(row)
+        if what == "put" and "ok" in row:
+            put = bool(row["ok"])
+        if (
+            (what == "pick" and "ok" in row)
+            or what == "walk"
+            or (what == "put" and row.get("ok") is False)
+        ):
+            parts.append(now)
+            now, put = [], False
+    if now:
+        parts.append(now)
     return parts
 
 
@@ -701,6 +756,66 @@ class Ingest:
                 if near is not None:
                     near.frames.append(f)
 
+    def stands(self, parts: Sequence[Sequence[Row]]) -> list[ep.Episode]:
+        """통 위의 도구를 집은 시도와 도로 둔 시도. 줄마다 걸음 하나이고, 끝을 적은 줄(pick, put의 ok, walk)은 시도의 끝과 잰 것이 된다."""
+        out: list[ep.Episode] = []
+        nth: Counter[str] = Counter()
+        for part in parts:
+            kind: ep.Kind = "stow" if any(r.get("what") == "put" for r in part) else "take"
+            nth[kind] += 1
+            e = Episode(
+                id=f"{self.name}#{kind}-{nth[kind]}",
+                run=self.name,
+                source="real",
+                kind=kind,
+                layer=0,
+                index=0,
+            )
+            for row in part:
+                what = str(row.get("what") or "")
+                rest = {k: v for k, v in row.items() if k != "what"}
+                if what in ("pick", "put") and "ok" in row:
+                    done = "picked" if what == "pick" else "stowed"
+                    e.end, e.how = (done if row["ok"] else "failed"), str(row.get("why") or "")
+                    e.measured.update({k: v for k, v in rest.items() if k not in ("ok", "why")})
+                    continue
+                if what == "walk":
+                    e.measured.update(
+                        {f"{k}_mm" if k != "mm" else "walk_mm": v for k, v in rest.items()}
+                    )
+                    continue
+                action = STAND_ACTS.get(what, "other")
+                read: dict[str, float | None] = {
+                    STAND_READ[k]: number(v) for k, v in rest.items() if k in STAND_READ
+                }
+                extra: dict[str, Any] = {} if action != "other" else {"what": what}
+                extra.update(
+                    {k: v for k, v in rest.items() if k not in (*STAND_READ, "tripped", "width_mm")}
+                )
+                frames: list[ep.Frame] = []
+                if what == "look":
+                    seen = row.get("seen")
+                    read["found"] = 0.0 if seen is None else 1.0
+                    for k, name in STAND_SEEN.items():
+                        if seen is not None and k in seen:
+                            read[name] = number(seen[k])
+                    frames = list(self.shots.stand.get(str(row.get("tag")), []))
+                elif action == "other" and what not in STAND_PLAIN:
+                    self.unknown[f"stand:{what}"] += 1
+                tripped = row.get("tripped")
+                e.steps.append(
+                    Step(
+                        k=len(e.steps) + 1,
+                        did=ep.Did(action=action, width_mm=number(row.get("width_mm"))),
+                        read=read,
+                        tripped=None if tripped is None else bool(tripped),
+                        frames=frames,
+                        extra=extra,
+                    )
+                )
+            out.append(e)
+        return out
+
     def apart(self, e: ep.Episode, at_s: float) -> float:
         """그 시도의 걸음들이 있던 때에서 at_s까지의 거리 [s]. 때를 모르면 0이다 (그 블록의 당기기가 하나뿐일 때만 맞다)."""
         times = [s.frames[-1].captured_s for s in e.steps if s.frames]
@@ -793,13 +908,14 @@ def ingest(
     if it.gaps:
         it.gap = statistics.median(it.gaps)
     placed = it.places(told["places"])
+    stood = it.stands(stand_parts(lines(game / "tool/stand.jsonl")))
     for line in told["unread"]:
         it.problems.append(f"못 읽은 글: {line[:120]}")
 
     # 걸음의 벽시계, 시도의 때와 믿던 탑, 앞선 시도
     last_push: dict[Block, str] = dict(before or {})
     last_out: dict[Block, str] = {}
-    episodes = [e for e, _ in pushed] + pulled + placed
+    episodes = [e for e, _ in pushed] + pulled + placed + stood
     for e in episodes:
         for s in e.steps:
             it.stamp(s)
@@ -813,12 +929,21 @@ def ingest(
         when[e.id] = e.t0_s if e.t0_s is not None else clock
     for e in (*pulled, *placed):
         when[e.id] = e.t0_s or 0.0
+    # 통 기록의 줄에는 때가 없다: 그 시도의 첫 장을 찍은 때를 판 프로그램의 시계로 옮겨 차례에 끼운다. 장이 없는 시도는 앞
+    # 시도의 바로 뒤에 둔다 (시계 차를 모르면 판의 맨 앞: 통의 연습은 판을 시작할 때 한다)
+    clock = -1.0
+    for e in stood:
+        shot = next((s.frames[0].captured_s for s in e.steps if s.frames), None)
+        clock = clock + 1e-3 if shot is None or it.gap is None else shot - it.gap
+        when[e.id] = clock
     episodes.sort(key=lambda e: when[e.id])
     for f in it.shots.place:
         near = min(placed, key=lambda e: it.apart(e, f.captured_s), default=None)
         if near is not None:
             near.frames.append(f)
     for e in episodes:
+        if e.kind in ("take", "stow"):  # 탑과 상관없는 시도: 믿던 탑도 앞선 시도도 없다
+            continue
         key = (e.layer, e.index)
         start = next((s.at_ms for s in e.steps if s.at_ms is not None), None)
         if start is None and e.frames:
@@ -894,7 +1019,7 @@ def ingest(
             "during": told["fell_during"],
         },
         asked=list((summary or {}).get("asked") or []),
-        records=records_of(game, it, pushed, pulled, placed),
+        records=records_of(game, it, pushed, pulled, placed, stood),
         checks=checks,
         problems=it.problems,
         episodes=len(episodes),
@@ -911,6 +1036,7 @@ def records_of(
     pushed: Sequence[tuple[ep.Episode, Sequence[Row]]],
     pulled: Sequence[ep.Episode],
     placed: Sequence[ep.Episode],
+    stood: Sequence[ep.Episode] = (),
 ) -> dict[str, ep.Record]:
     """판이 남긴 기록의 종류와 양 (`episode.KINDS`). 없는 종류는 넣지 않는다."""
     sizes = sizes_of(game)
@@ -949,6 +1075,13 @@ def records_of(
     out["step_frames"] = frames(it.shots.pushing(), "미는 동안의 손목 사진")
     out["grip_frames"] = frames(it.shots.gripping(), "문 사진")
     out["far_frames"] = frames(it.shots.far, "먼 보기 사진")
+    if stood:
+        out["tool_steps"] = ep.Record(
+            count=sum(len(e.steps) for e in stood), unit="걸음", where="tool/stand.jsonl"
+        )
+    out["tool_frames"] = frames(
+        [f for v in it.shots.stand.values() for f in v], "도구를 찾는 손목 사진"
+    )
     for kind, name, topics in (
         ("joints", "bus.mcap", ("robot/horibot/state", "robot/horibot/record")),
         ("video", "video.mcap", None),
@@ -1005,7 +1138,14 @@ def told(card: ep.RunCard, episodes: Sequence[ep.Episode]) -> str:
     steps = Counter[str]()
     for e in episodes:
         steps[e.kind] += len(e.steps)
-    names = {"tap": "톡", "push": "밀기", "pull": "당기기", "place": "놓기"}
+    names = {
+        "tap": "톡",
+        "push": "밀기",
+        "pull": "당기기",
+        "place": "놓기",
+        "take": "도구 집기",
+        "stow": "도구 두기",
+    }
     out = [
         "  시도: "
         + (

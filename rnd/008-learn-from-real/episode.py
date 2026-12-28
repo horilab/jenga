@@ -32,13 +32,27 @@ SCHEMA = 1
 """이 꼴의 판 번호. 칸을 바꾸면 올리고, 읽는 쪽은 모르는 번호를 받지 않는다."""
 
 Source = Literal["real", "twin"]
-Kind = Literal["tap", "push", "pull", "place"]
-"""시도의 종류: 톡(닿은 뒤 두 걸음만 밀어 보기), 밀기, 당기기(블록을 한 번 물어 당긴 것), 놓기"""
+Kind = Literal["tap", "push", "pull", "place", "take", "stow"]
+"""시도의 종류: 톡(닿은 뒤 두 걸음만 밀어 보기), 밀기, 당기기(블록을 한 번 물어 당긴 것), 놓기, 도구 집기(통 위에 걸쳐 둔 도구를
+찾아 무는 것), 도구 두기(쥔 도구를 통에 도로 걸치는 것). 도구 집기와 두기는 탑과 상관없는 시도라 블록 칸은 0이고 믿던 탑이 없다"""
 Action = Literal[
-    "push", "grip", "pull", "back", "lower", "raise", "turn", "leave", "release", "place", "other"
+    "push",
+    "grip",
+    "pull",
+    "back",
+    "lower",
+    "raise",
+    "turn",
+    "leave",
+    "release",
+    "place",
+    "look",
+    "insert",
+    "other",
 ]
 """걸음의 손짓: 밀기, 물기, 당기기, 도로 넣기, 손 낮추기, 손 높이기, 손 돌리기(문 블록의 기울기 맞추기), 그만두기, 놓고 물러나기,
-탑 위에 놓기. other는 판 프로그램이 새로 적기 시작한 줄이다 (`Step.extra`의 what에 그 이름이 있다)"""
+탑 위에 놓기, 보기(한 자리에 서서 찍어 도구를 찾은 것), 넣기(손가락을 도구의 홈에 넣은 것). other는 판 프로그램이 새로 적기 시작한
+줄이거나 손짓이 아닌 줄이다 (`Step.extra`의 what에 그 이름이 있다)"""
 
 READS: dict[str, str] = {
     # 밀기·톡 (갈래 007 `tower_feel.PushStep`)
@@ -71,6 +85,15 @@ READS: dict[str, str] = {
     "along_mm": "놓은 자리가 탑에서 길이 쪽으로 벗어난 양",
     "side_mm": "놓은 자리가 옆으로 벗어난 양",
     "room_mm": "놓을 때 남은 여유",
+    # 통 위의 도구 집기와 두기 (갈래 007 `tool_stand`의 `tool/stand.jsonl`)
+    "points": "도구를 찾는 데 쓴 깊이 점의 수",
+    "found": "그 장에서 도구를 찾았나 (1 찾음, 0 못 찾음)",
+    "tool_tilt_deg": "찾은 도구의 머리가 기운 각",
+    "tool_yaw_deg": "찾은 도구가 책상 위에서 돌아 있는 각",
+    "rms_mm": "찾은 도구의 머리 윗면에 맞춘 평면에서 점들이 벗어난 양",
+    "slot": "손가락을 넣을 홈이 읽힌 몫 (0 ~ 1)",
+    "deep_mm": "손가락을 홈에 넣은 깊이 (머리 윗면 밑으로)",
+    "short_mm": "도구를 둘 때 둘 자리의 위에서 멈춘 높이",
 }
 """걸음의 `read`에 쓰는 칸 이름과 뜻. 단위는 이름 끝에 있다. 못 읽은 값은 null이다."""
 
@@ -164,7 +187,8 @@ class Episode(Message):
     """시도 하나: 블록 하나에 한 일의 한 묶음."""
 
     id: str
-    """`<판>#<번호>-<종류>` (톡·밀기) 또는 `<판>#<종류>-<층><칸>-<그 블록에서 몇 번째>` (당기기·놓기)"""
+    """`<판>#<번호>-<종류>` (톡·밀기), `<판>#<종류>-<층><칸>-<그 블록에서 몇 번째>` (당기기·놓기), `<판>#<종류>-<그 판에서 몇 번째>`
+    (도구 집기·두기)"""
     run: str
     source: Source
     kind: Kind
@@ -180,7 +204,8 @@ class Episode(Message):
     steps: list[Step] = Field(default_factory=list)
     end: str = ""
     """끝. 톡·밀기는 마지막 판정(tapped, out, dragged, blocked, no_pose …), 당기기는 out(뺐다)·left(두었다)·missed(못 물었거나
-    놓쳤다)·fell(탑이 무너졌다)·""(기록에 없다), 놓기는 placed·dropped·not-placed"""
+    놓쳤다)·fell(탑이 무너졌다)·""(기록에 없다), 놓기는 placed·dropped·not-placed, 도구 집기는 picked·failed, 도구 두기는
+    stowed·failed (끝을 적은 줄이 없으면 "")"""
     how: str = ""
     """끝의 풀이 (판 프로그램의 말)"""
     measured: dict[str, Any] = Field(default_factory=dict)
@@ -263,8 +288,11 @@ KINDS: dict[str, str] = {
     "far_frames": "먼 보기 사진",
     "joints": "관절 기록",
     "video": "영상",
+    "tool_steps": "도구 집기·두기 걸음",
+    "tool_frames": "도구를 찾는 손목 사진",
 }
-"""기록의 종류. 앞 세션이 사용자에게 약속한 다섯(밀기·톡 걸음, 문 사진, 먼 보기, 손목 사진, 관절)에 당기기 걸음·놓기·영상을 더했다"""
+"""기록의 종류. 앞 세션이 사용자에게 약속한 다섯(밀기·톡 걸음, 문 사진, 먼 보기, 손목 사진, 관절)에 당기기 걸음·놓기·영상을 더했고,
+통 위의 도구를 스스로 집고 두기 시작하면서(12-28) 그 걸음과 장을 더했다"""
 
 
 def dump(m: Message) -> str:

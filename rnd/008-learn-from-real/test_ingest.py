@@ -523,3 +523,115 @@ def test_empty_step_file_and_words_inside_other_words_do_not_trip_the_note_reade
     assert rn.read_game(g)["unread"] == []
     card, episodes = ig.ingest(g, values=False)
     assert episodes == [] and card.problems == []
+
+
+def found(tilt: float, yaw: float, rms: float, slot: float) -> dict[str, Any]:
+    """통 위에서 찾은 도구 (갈래 007 `tool_stand.Seen.told`의 꼴)."""
+    return {
+        "head_mm": [159.6, -180.4, 164.6],
+        "tilt_deg": tilt,
+        "yaw_deg": yaw,
+        "top": 716,
+        "size_mm": [28.7, 25.8],
+        "fill": 0.5,
+        "ledges": [390, 481],
+        "rms_mm": rms,
+        "slot": slot,
+    }
+
+
+STAND: list[dict[str, Any]] = [
+    {
+        "what": "look",
+        "tag": "001-far0-10ms",
+        "points": 13974,
+        "seen": found(6.4, 111.5, 1.23, 0.85),
+    },
+    {"what": "stood", "at": "near0", "sag_mm": [0.34, -0.1, 1.13]},
+    {"what": "look", "tag": "002-near0-10ms", "points": 17441, "seen": None},
+    {
+        "what": "look",
+        "tag": "003-near0-20ms",
+        "points": 16118,
+        "seen": found(4.3, 116.8, 0.69, 1.0),
+    },
+    {"what": "insert", "deep_mm": 6.3, "tripped": True, "load": 20.0},
+    {"what": "grip", "holding": True, "width_mm": 16.1},
+    {"what": "pick", "ok": True, "held_at": [[1.0, 0.0, 0.0, 0.1]], "joints": [-71.4, 34.5, 76.5]},
+    {"what": "stood", "at": "put", "sag_mm": [-0.05, 0.17, 0.72]},
+    {"what": "put", "short_mm": 0.2, "tripped": False, "load": None, "moved": [0.0, 0.0]},
+    {"what": "put", "ok": True},
+    {"what": "look", "tag": "004-put-10ms", "points": 15000, "seen": found(5.1, 116.4, 0.84, 1.0)},
+    {"what": "walk", "mm": [0.4, -0.2], "drag": [0.4, -0.2], "shift": [-0.4, 0.2]},
+    {"what": "look", "tag": "005-far0-10ms", "points": 9000, "seen": None},
+    {"what": "pick", "ok": False, "why": "RuntimeError 도구가 안 보인다"},
+]
+"""통 위의 도구를 집고 둔 줄 (갈래 007 `tool/stand.jsonl`): 한 번 집고, 도로 두고, 다시 집으려다 못 찾았다. 줄에는 때가 없다"""
+STAND_SHOTS = [
+    (1.0, "tool/stand/001-far0-10ms"),
+    (1.2, "tool/stand/001-far0-10ms"),
+    (2.0, "tool/stand/002-near0-10ms"),
+    (2.5, "tool/stand/003-near0-20ms"),
+    (6.0, "tool/stand/004-put-10ms"),
+    (8.0, "tool/stand/005-far0-10ms"),
+]
+
+
+def test_tool_taken_from_the_stand_and_put_back_become_attempts_of_their_own(
+    tmp_path: Path,
+) -> None:
+    g = game(tmp_path, shots=[*SHOTS, *STAND_SHOTS])
+    (g / "tool" / "stand.jsonl").write_text(jsonl(STAND), encoding="utf-8")
+
+    card, episodes = ig.ingest(g, values=False)
+    got = by_id(episodes)
+
+    take, stow, lost = got["take-1"], got["stow-1"], got["take-2"]
+    assert (take.kind, take.end, stow.kind, stow.end) == ("take", "picked", "stow", "stowed")
+    assert (lost.kind, lost.end, lost.how) == ("take", "failed", "RuntimeError 도구가 안 보인다")
+    # 줄마다 걸음 하나: 본 것, 선 자리의 처짐, 홈에 넣기, 물기
+    assert [s.did.action for s in take.steps] == ["look", "other", "look", "look", "insert", "grip"]
+    assert [len(s.frames) for s in take.steps] == [2, 0, 1, 1, 0, 0]
+    first, blind, pushed_in, gripped = (take.steps[k] for k in (0, 2, 4, 5))
+    assert (first.read["found"], first.read["tool_tilt_deg"], first.read["slot"]) == (
+        1.0,
+        6.4,
+        0.85,
+    )
+    assert (blind.read["found"], blind.read["points"]) == (0.0, 17441.0)
+    assert (pushed_in.read["deep_mm"], pushed_in.tripped, pushed_in.read["load_percent"]) == (
+        6.3,
+        True,
+        20.0,
+    )
+    assert (gripped.did.width_mm, gripped.extra["holding"]) == (16.1, True)
+    assert take.steps[1].extra == {"what": "stood", "at": "near0", "sag_mm": [0.34, -0.1, 1.13]}
+    assert take.measured["joints"] == [-71.4, 34.5, 76.5]
+    # 두기: 둔 뒤에 다시 본 장과 옮겨 앉은 양까지가 그 시도다
+    assert [s.did.action for s in stow.steps] == ["other", "release", "look"]
+    assert stow.steps[1].read["short_mm"] == 0.2 and stow.steps[1].tripped is False
+    assert (stow.measured["walk_mm"], stow.measured["shift_mm"]) == ([0.4, -0.2], [-0.4, 0.2])
+    # 줄에 때가 없어, 장을 찍은 때로 판의 차례에 끼운다 (첫 톡보다 앞이다)
+    assert [e.id.split("#")[1] for e in episodes][:4] == ["take-1", "stow-1", "take-2", "01-tap"]
+    assert take.steps[0].at_ms == round((1.2 + GAP) * 1000)
+    # 탑과는 상관없는 시도다: 블록도 믿던 탑도 붙이지 않는다
+    assert (take.layer, take.index, take.belief) == (0, 0, None)
+    assert card.records["tool_steps"].count == 10 and card.records["tool_steps"].unit == "걸음"
+    assert card.records["tool_frames"].count == 6
+    # 통 기록의 줄은 문제를 더하지 않는다 (남는 것은 이 가짜 판에 관절 기록 파일이 없다는 줄뿐이다)
+    assert card.problems == ["관절 기록(bus/bus.mcap)이 없거나 요약이 없다"]
+
+
+def test_stand_lines_the_document_does_not_know_are_kept_and_reported(tmp_path: Path) -> None:
+    g = game(tmp_path)
+    rows = [*STAND[:6], {"what": "nudge", "mm": 1.5}, STAND[6]]
+    (g / "tool" / "stand.jsonl").write_text(jsonl(rows), encoding="utf-8")
+
+    card, episodes = ig.ingest(g, values=False)
+
+    take = by_id(episodes)["take-1"]
+    assert take.steps[-1].did.action == "other" and take.steps[-1].extra == {
+        "what": "nudge",
+        "mm": 1.5,
+    }
+    assert any("nudge" in p for p in card.problems)

@@ -41,6 +41,8 @@ RECORDS: dict[str, tuple[str, bool]] = {
     "far_frames": ("먼 보기 사진", False),
     "joints": ("관절 기록", False),
     "video": ("영상", False),
+    "tool_steps": ("도구 집기·두기 걸음", True),
+    "tool_frames": ("도구를 찾는 손목 사진", True),
 }
 """판 카드의 기록 종류 → (이름, 시도마다 붙는가). 시도마다 붙지 않는 것은 판 단위로 잇는다. 종류와 이름은 `episode.KINDS`와 같다
 (시험이 본다. 이 파일은 SmolVLA의 가상환경에서도 불리므로 그 꾸러미를 부르지 않는다)."""
@@ -87,6 +89,10 @@ class Attempt:
             return self.kind in ("tap", "push") and self.frames > 0
         if record == "grip_frames":
             return self.kind in ("pull", "place") and self.frames > 0
+        if record == "tool_steps":
+            return self.kind in ("take", "stow") and self.steps > 0
+        if record == "tool_frames":
+            return self.kind in ("take", "stow") and self.frames > 0
         return False
 
 
