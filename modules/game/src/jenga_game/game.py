@@ -1043,7 +1043,7 @@ class _Game:
     def look_around(self) -> Steps[TowerState]:
         """다시 보기: 탑 상태를 낸다 (받아들이는 것은 `accept`). 본 블록으로 탑을 찾아(`locate_tower`) 믿는 탑 자리에서
         PLACE_MM이나 PLACE_DEG 넘게 벗어났으면 탑 자리를 그리로 바꾸고 응용 자세를 옮긴다 (`PlaceTower`): 사람이 탑을
-        다시 쌓거나 옮겨도 로봇이 보고 안다 (2026-12-12 사용자 "다시 쌓는다고 탑을 인식 못하면 되겠냐고")."""
+        다시 쌓거나 옮겨도 로봇이 보고 안다 (2026-12-12 사용자: 탑을 다시 쌓아도 로봇이 알아봐야 한다)."""
         height = height_layers(self.geom, self.p, self.state)
         margins = TOUR_MARGINS if self.tower_scene else None
         blocks, t_ms, self.look_complete = yield from relook(self.reach, height, margins)
