@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +55,8 @@ FACE_MM = 1.5
 WHITE = 95.0
 """어두운 통 속의 흰 도구: 가장 어두운 쪽의 밝기와 이 값의 가운데를 문턱으로 쓴다"""
 BLOB_SHARE = 0.06
+MESH_MM = 3.5
+"""이보다 가는 밝은 무늬는 도구가 아니다: 철망의 구멍으로 비친 바깥의 흰 물건이다 (12-28 실물: 책이 비쳐 윤곽이 두 배로 커졌다)"""
 """윤곽의 덩어리 가운데 가장 큰 것의 이 몫보다 작은 것은 철망의 반짝임으로 본다"""
 FAR_PX = 8.0
 CROP_PX = 230
@@ -63,7 +65,7 @@ SAME_MM, SAME_DEG = 4.0, 5.0
 """여러 데서 시작한 답이 이 안이면 같은 답이다"""
 DEEP_MM = 10.0
 """보는 쪽으로는 이만큼까지 같은 답으로 친다"""
-COST = 7.0
+COST = 5.0
 """맞춘 값이 이보다 크면 못 찾은 것이다 (오늘 맞은 장: 1.7, 1.9, 4.8)"""
 CLEAR = 3.0
 """맞춘 값이 이보다 작고 같은 답이 거듭 나오면 더 찾지 않는다"""
@@ -75,6 +77,8 @@ NEAR_WIDE = (
     (9.0, 9.0, 8.0, 0.22, 0.22, 0.22),
 )
 """앞에서 본 자세에서 시작할 때의 너비: 그대로인 것부터, 놓은 뒤 기댄 것까지"""
+APART_MM, APART = 1.5, 0.35
+"""여러 장을 같이 맞출 때 장마다 테두리의 가운데가 틀릴 수 있는 양과, 그 양의 제곱마다 더하는 값"""
 HAND_PX = 452
 """J6가 0° 둘레일 때 모은 손가락이 장의 왼쪽에서 가리는 데까지 (오늘 장에서 손가락 끝의 오른쪽 가장자리가 441 px)"""
 
@@ -389,7 +393,13 @@ class View:
             raise Unseen("통이 장 밖에 있다")
         self.scale = min(1.0, CROP_PX / max(x1 - x0, y1 - y0))
         self.corner = np.array([x0, y0], float)
-        crop = self.gray[y0:y1, x0:x1]
+        away = float(np.linalg.norm(self.eye - self.rim.at))
+        hole_px = max(3, round(MESH_MM * float(self.K[0, 0]) / away)) | 1
+        crop = cv2.morphologyEx(
+            self.gray[y0:y1, x0:x1],
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hole_px, hole_px)),
+        )
         if self.scale < 1.0:
             crop = cv2.resize(
                 crop, None, fx=self.scale, fy=self.scale, interpolation=cv2.INTER_AREA
@@ -484,23 +494,51 @@ class View:
         good.sort(key=lambda e: e[0])
         return [v for _, v in good]
 
+    def together(self, p: Points, also: Sequence[View]) -> Callable[[F], float]:
+        """여러 장에 같이 맞는 정도. 도구는 통에 견주어 그대로 있다: 다른 장에서는 그 장의 테두리에 맞춰 옮긴 자세로 잰다. 앞의 여섯 수가
+        이 장의 자세이고, 뒤로는 다른 장마다 테두리의 가운데가 틀린 양 셋씩이다."""
+        rng = np.random.default_rng(1)
+        rest = []
+        for w in also:
+            q = w.points
+            q = q[rng.choice(len(q), min(150, len(q)), replace=False)] if len(q) else q
+            rest.append((w, w.rim.at - self.rim.at, q))
+
+        def cost(x: F) -> float:
+            total = self.cost(x[:6], p)
+            for k, (w, way, q) in enumerate(rest):
+                d = x[6 + 3 * k : 9 + 3 * k]
+                u = np.r_[x[:3] + way + d, x[3:6]]
+                total += w.cost(u, q) + APART * float(d @ d) / APART_MM**2
+            return total / (1 + len(rest))
+
+        return cost
+
     def settle(
-        self, v: F, p: Points, rng: np.random.Generator, wide: Sequence[float], times: int = 26
+        self,
+        v: F,
+        p: Points,
+        rng: np.random.Generator,
+        wide: Sequence[float],
+        times: int = 26,
+        also: Sequence[View] = (),
     ) -> tuple[float, F]:
         """자세 v 둘레에 흩뿌려 잘 맞는 것들 쪽으로 좁혀 간다."""
-        mu, sd = np.array(v, float), np.array(wide, float)
-        least = np.array([0.05, 0.05, 0.05, 0.001, 0.001, 0.001])
-        best = (self.cost(mu, p), mu)
+        more = 3 * len(also)
+        cost = self.together(p, also)
+        mu, sd = np.r_[np.array(v, float)[:6], np.zeros(more)], np.r_[wide, np.full(more, APART_MM)]
+        least = np.r_[0.05, 0.05, 0.05, 0.001, 0.001, 0.001, np.full(more, 0.05)]
+        best = (cost(mu), mu)
         for _ in range(times):
-            X = mu + rng.normal(size=(64, 6)) * sd
+            X = mu + rng.normal(size=(64, len(mu))) * sd
             X[0] = best[1]
-            c = np.array([self.cost(x, p) for x in X])
+            c = np.array([cost(x) for x in X])
             o = np.argsort(c)[:10]
             if c[o[0]] < best[0]:
                 best = (float(c[o[0]]), X[o[0]])
             mu = X[o].mean(axis=0)
             sd = np.maximum(X[o].std(axis=0) * 1.15, least)
-        return best
+        return best[0], best[1][:6]
 
     def seen(self, v: F, cost: float, agree: int) -> Inside:
         return Inside(
@@ -523,8 +561,11 @@ class View:
         T[:3, 3] += (self.rim.at - before.rim.at) * MM
         return six(T)
 
-    def tool(self, before: Inside | None = None, seed: int = 0) -> Inside:
-        """통 속의 도구. before를 주면 앞에서 본 자세에서도 시작한다."""
+    def tool(
+        self, before: Inside | None = None, seed: int = 0, also: Sequence[View] = ()
+    ) -> Inside:
+        """통 속의 도구. before를 주면 앞에서 본 자세에서도 시작한다. also: 같은 도구를 다른 자리에서 본 장들. 바로 위의 장은 자리를 잘
+        말해 주지만 도구를 축 쪽으로 보아 기울기를 덜 말해 주고, 비스듬히 본 장은 그 반대다: 같이 맞춘다."""
         rng = np.random.default_rng(seed)
         p = self.points
         few = p[rng.choice(len(p), min(150, len(p)), replace=False)] if len(p) else p
@@ -537,12 +578,12 @@ class View:
         if before is not None:
             v = self.moved(before)
             for wide in NEAR_WIDE:
-                found.append(self.settle(v, few, rng, wide))
+                found.append(self.settle(v, few, rng, wide, also=also))
                 if agreed() >= 2:
                     break
         if not found or agreed() < 2:
             for v in self.starts(rng):
-                found.append(self.settle(v, few, rng, WIDE))
+                found.append(self.settle(v, few, rng, WIDE, also=also))
                 if agreed() >= 3:
                     break
         cost, v = min(found, key=lambda b: b[0])

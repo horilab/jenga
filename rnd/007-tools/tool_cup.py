@@ -142,6 +142,8 @@ class Cup(st.Stand):
         """가리지 않고 본 테두리: 손과 도구가 고리의 한쪽을 가린 장에서도 이 크기의 통을 찾는다"""
         self.view: cs.View | None = None
         """마지막 장에서 읽은 책상과 테두리"""
+        self.first: cs.View | None = None
+        """도구가 지금 꼴로 든 뒤에 처음 잘 읽은 장: 다음 장들은 이것과 같이 맞춘다. 도구를 건드리면 비운다"""
         self.cam: F | None = None
         """마지막 장의 카메라 자리 (책상 좌표)"""
         self.off = np.zeros(3)
@@ -221,7 +223,10 @@ class Cup(st.Stand):
         near = None if self.cup is None else self.cup[:2]
         hide = cs.HAND_PX if abs(self.now_deg()[5]) < 20.0 else 0
         best: cs.Inside | None = None
-        self.view = None
+        self.view = found = None
+        if hint is None:
+            self.first = None
+        also = [] if before is None or self.first is None else [self.first]
         for us in EXPOSURES_US:
             self.looks += 1
             name = f"{self.looks:03d}-{tag}-{us / 1e3:.0f}ms"
@@ -232,7 +237,7 @@ class Cup(st.Stand):
                 view = cs.View(image, median_depth(shots.depths), shots.K, T_cam, near, hide, like)
                 self.view = self.view or view
                 self.leveled = view.desk > 0.0
-                seen = view.tool(before)
+                seen = view.tool(before, also=also)
             except cs.Unseen as error:
                 why = str(error)
             self.row(
@@ -254,8 +259,9 @@ class Cup(st.Stand):
             if seen is not None and (
                 best is None or (seen.sure, -seen.cost) > (best.sure, -best.cost)
             ):
-                best = seen
+                best, found = seen, view
             if best is not None and best.sure:
+                self.first = self.first or found
                 break
         if best is not None:
             self.check(tag, best)
@@ -375,6 +381,7 @@ class Cup(st.Stand):
     def insert(self, seen: st.Seen) -> bool:
         """축을 따라 넣어 벌려 문다. 물었는지는 벌린 손가락이 홈의 벽에 막히는지로 안다. 못 물었으면 모아서 물러난다."""
         tool = self.tool
+        self.first = None  # 손가락이 닿으면 도구가 통 속에서 움직일 수 있다
         off = self.steer(self.aim(seen, HOVER_MM), st.OUT_MM_S)
         back = self.said(self.aim(seen, st.PRE_MM))
         g = tool.ask(
@@ -623,7 +630,7 @@ class Cup(st.Stand):
             return False
         self.held_at = self.joints = self.way = None
         guess = self.seen
-        self.seen = None
+        self.seen = self.first = None
         try:
             # 손목을 되돌려 가리지 않은 채 본다: 도구가 정말 통 속에 있는지, 다음에는 어디서 집을지. 놓은 자리 둘레부터 찾는다
             tool.ask(PathTo(to=Joints(q_deg=[*self.now_deg()[:5], 0.0])))

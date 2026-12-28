@@ -251,6 +251,7 @@ RUN6 = (
     / "records/games/2026-12-28_21-16-11_real-push-tower/tool/stand.jsonl"
 )
 LOOKS6 = Path(__file__).resolve().parents[5] / "build/008/cup/run6-looks.pkl"
+LOOKS8 = LOOKS6.with_name("run8-looks.pkl")
 
 
 @pytest.mark.skipif(not LOOKS6.exists(), reason="12-28 저녁 실물 장이 이 PC에 없다")
@@ -268,3 +269,32 @@ def test_three_real_looks_agree_about_the_tool_in_the_cup() -> None:
     for other in told[1:]:
         far, turn = st.apart(told[0], other)
         assert far < 9.0 and turn < 4.0, (far, turn)
+
+
+@pytest.mark.skipif(not LOOKS8.exists(), reason="12-28 저녁 실물 장이 이 PC에 없다")
+@pytest.mark.parametrize("pair", [(1, 2), (3, 4)])
+def test_real_looks_from_right_above_agree_when_fitted_with_the_first_look(pair) -> None:
+    """바로 위에서 본 실물 장 넷은 철망 너머로 흰 책이 비치고 도구를 축 쪽으로 본다: 한 장씩 맞추면 5 ~ 20 mm씩 달랐다. 먼저 비스듬히 본 장과
+    같이 맞추면 통에 견준 자세가 2 mm, 2° 안에서 같다."""
+    kept = pickle.loads(LOOKS8.read_bytes())
+
+    def view(k: int, like: cs.Rim | None) -> cs.View:
+        look = kept["looks"][k]
+        hide = cs.HAND_PX if k else 0
+        return cs.View(
+            look["image"], look["depth_m"], kept["K"], look["T_cam"], (224.0, -212.0), hide, like
+        )
+
+    first = view(0, None)
+    seen = first.tool()
+    assert seen.sure, seen.told()
+    told = []
+    for k in pair:
+        v = view(k, first.rim)
+        again = v.tool(seen, also=[first])
+        assert again.sure, (kept["looks"][k]["tag"], again.told())
+        T = again.flat.copy()
+        T[:3, 3] -= v.rim.at * tc.MM
+        told.append(T)
+    far, turn = st.apart(*told)
+    assert far < 2.0 and turn < 2.0, (far, turn)
