@@ -49,4 +49,4 @@ jenga: GitHub 조직 horilab의 첫 응용 레포. horibot 팔이 사람과 번�
 
 ## 문서 쓰는 법
 
-horibot과 같다 ([conventions.md](../horibot/docs/conventions.md)): 결정, 근거, 사실만 쓰고, 정보는 한 곳에만 쓰고 다른 곳에서는 링크하며, 지금 유효한 것만 둔다. 결정 기록은 `docs/decisions/NNNN-영어-제목.md`이고 번호는 이 레포에서 0001부터 센다. 문서에서 horibot 문서는 GitHub 주소로 링크한다 (`https://github.com/horilab/horibot/blob/main/docs/...`).
+horibot과 같다 ([conventions.md](../horibot/docs/conventions.md)): 결정, 근거, 사실만 쓰고, 정보는 한 곳에만 쓰고 다른 곳에서는 링크하며, 지금 유효한 것만 둔다. 공개 저장소라서 대화를 옮기거나 개인에 대한 서술을 넣지 않는다: 누가 정했는지와 뜻만 적고, 말 그대로의 기록은 git 밖에 둔다. 커밋에 그런 줄이 들어가면 훅이 막는다 (`tools/quotes.py`, PC마다 한 번 `install`). 결정 기록은 `docs/decisions/NNNN-영어-제목.md`이고 번호는 이 레포에서 0001부터 센다. 문서에서 horibot 문서는 GitHub 주소로 링크한다 (`https://github.com/horilab/horibot/blob/main/docs/...`).
