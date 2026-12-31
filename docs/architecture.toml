@@ -194,3 +194,11 @@ from = "scene_attach"
 to = "scene_detach"
 before = 6
 after = 7
+
+[[flow]]
+id = "finish"
+title = "판을 끝내고 물러나 잠근다"
+note = "밀던 자리에서 물러나 탑을 피해 쉬는 자리로 돌아가고, 사람이 다가와도 되게 움직임을 잠근다. 다시 움직이려면 사람이 화면에서 잠금을 푼다"
+record = "real-game"
+from = "SkillAnswer"
+to = "lock"
