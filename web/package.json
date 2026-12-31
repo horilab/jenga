@@ -1,5 +1,6 @@
 {
   "name": "@jenga/web",
+  "description": "젠가 화면: 판의 상태를 보고 사람이 누르는 화면",
   "private": true,
   "type": "module",
   "scripts": {

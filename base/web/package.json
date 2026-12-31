@@ -1,5 +1,6 @@
 {
   "name": "@horilab/web",
+  "description": "바탕 화면 조각: 백엔드와의 연결, 누름, 상태 칩, 정지 단추. 젠가를 모른다",
   "private": true,
   "type": "module",
   "exports": {

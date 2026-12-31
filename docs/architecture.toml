@@ -1,0 +1,196 @@
+# 전체 지도에서 이 레포의 몫 (horibot 0052의 3): 무엇이 어디서 돌고 무엇과 이어지나.
+#
+# 코드에서 뽑을 수 있는 것은 적지 않는다. 칸의 뜻은 horibot의 docs/architecture.toml 맨 위에 있다.
+# main에 올리면 집 PC가 몇 분 안에 다시 그린다.
+
+[[program]]
+id = "jenga-screen"
+title = "젠가 화면"
+place = "people"
+row = "game"
+kind = "screen"
+note = "판의 상태를 보고 사람이 누르는 화면"
+about = ["젠가 백엔드만 안다. 버스나 로봇 코드를 쓰지 않는다."]
+packages = ["web", "base/web"]
+links = [{ to = "backend", kind = "api", note = "상태와 누름" }]
+
+[[program]]
+id = "backend"
+title = "젠가 백엔드"
+place = "pc"
+row = "app"
+note = "화면에 상태를 밀고 누름을 받는다"
+about = [
+  "정지와 사람 확인을 버스로 넘기지만 로봇에 이동을 시키지 않는다. 사람 확인을 보낼 수 있는 곳은 여기뿐이다.",
+]
+packages = ["modules/backend", "base/gateway", "base/runtime"]
+runs = ["stacks/fake-screen.toml#backend"]
+speaks = ["backend"]
+links = [{ to = "bus", kind = "bus", note = "상태, 누름, 정지" }]
+
+[[program]]
+id = "game"
+title = "게임"
+place = "pc"
+row = "app"
+note = "규칙과 차례, 수 하나의 진행"
+about = [
+  "보기 → 정책에 묻기 → 솜씨 실행 → 결과 판정을 이어 간다. 로봇의 조종권을 쥐는 모듈이다.",
+  "사람 차례에는 팔을 대기 자세로 보내고 사람 확인을 기다린다.",
+]
+packages = ["modules/game", "modules/skills", "modules/scene", "modules/tower", "base/robot", "modules/msgs"]
+runs = ["stacks/real.toml#game"]
+speaks = ["game", "push-tower"]
+links = [{ to = "bus", kind = "bus", note = "로봇에 시키기, 묻기, 걸음 기록" }]
+
+[[program]]
+id = "runner"
+title = "정책 실행기"
+place = "pc"
+row = "app"
+note = "어느 블록을 어떻게 다룰지 답한다"
+about = [
+  "정책은 받은 값에서 낼 값만 셈하고 통신하지 않는다. 통신과 기록은 실행기가 한다.",
+  "결정마다 받은 것과 난수 상태를 남겨, 나중에 그대로 다시 돌려 볼 수 있다.",
+]
+packages = ["base/runner", "base/policy", "modules/policy"]
+runs = ["stacks/real.toml#runner"]
+speaks = ["runner"]
+links = [{ to = "bus", kind = "bus", note = "결정" }]
+
+[[program]]
+id = "perception"
+title = "인식"
+place = "pc"
+row = "app"
+note = "영상에서 블록마다의 자리를 낸다"
+about = [
+  "카메라 모듈의 장, 캘리브레이션 모듈의 카메라 자리, 로봇 모듈의 그때 팔 자세를 받아 쓴다.",
+]
+packages = ["modules/perception", "base/vision"]
+runs = ["stacks/real.toml#perception"]
+speaks = ["perception"]
+links = [{ to = "bus", kind = "bus", note = "본 것" }]
+
+[[program]]
+id = "bus"
+title = "메시지 버스"
+place = "pc"
+row = "bus"
+kind = "bus"
+note = "모듈은 서로 부르지 않고 여기로만 말한다 (Zenoh)"
+about = [
+  "PC 안에 라우터 하나를 띄우고 모든 모듈이 정한 주소로 붙는다. 자동 찾기는 끈다.",
+  "그래서 모듈 하나를 가짜나 새것으로 바꿔 끼워도 나머지는 모른다.",
+]
+packages = ["base/runtime", "base/msgs"]
+runs = ["stacks/real.toml#router"]
+
+[[program]]
+id = "recorder"
+title = "기록기"
+place = "pc"
+row = "robot"
+note = "버스의 메시지를 판마다 파일로 남긴다"
+about = [
+  "판이 끝나면 NAS로 올린다. 이 지도의 흐름 그림도 이 기록에서 나온다.",
+  "묶음 하나로 모든 모듈을 차례대로 띄우고 거꾸로 끄는 일은 띄우개가 한다.",
+]
+packages = ["base/record", "base/archive", "base/runtime"]
+runs = [
+  "stacks/real.toml#recorder",
+  "stacks/real.toml#gpu",
+  "stacks/real.toml#d405-mode",
+  "stacks/real.toml#d405-exposure",
+]
+speaks = ["recorder", "launcher"]
+links = [
+  { to = "bus", kind = "bus", note = "오가는 메시지 모두" },
+  { to = "files", kind = "files", note = "끝난 판" },
+]
+
+[[program]]
+id = "worker"
+title = "학습 일꾼"
+place = "pc"
+row = "alone"
+note = "쌓인 기록으로 모델을 가르친다"
+about = [
+  "할 일 표에서 일을 하나씩 받아 돌린다. 그래픽카드는 실물 판이 먼저고, 사람, 학습 차례다.",
+  "끝난 학습은 모두 실험 기록에 올라간다.",
+]
+packages = ["base/pipeline", "base/learn", "modules/learn", "modules/sim", "modules/replay"]
+links = [
+  { to = "learn-db", kind = "api", note = "할 일과 결과" },
+  { to = "mlflow", kind = "api", note = "학습 기록과 모델" },
+  { to = "files", kind = "files", note = "배울 자료" },
+]
+
+[[program]]
+id = "cvat"
+title = "정답 고치기"
+place = "pc"
+row = "alone"
+note = "사람이 정답 그림을 고치는 도구 (CVAT)"
+about = ["모델이 미리 그린 정답을 사람이 고치면, 고친 것이 다음 학습의 자료가 된다."]
+packages = ["base/annotate"]
+
+[[program]]
+id = "mlflow"
+title = "실험 기록"
+place = "nas"
+row = "store"
+kind = "store"
+note = "학습마다의 숫자와 모델 (MLflow)"
+runs = ["base/pipeline/nas/compose.yaml#mlflow"]
+
+[[program]]
+id = "learn-db"
+title = "할 일 표"
+place = "nas"
+row = "store"
+kind = "store"
+note = "학습 일과 판의 목록 (PostgreSQL)"
+runs = ["base/pipeline/nas/compose.yaml#postgres"]
+
+# 흐름: 실제 판의 메시지 기록에서 뽑는다. 여기에는 어느 판의 어디부터 어디까지인지만 적는다. 그 종류의 가장 새 판에서 다시
+# 뽑으므로 코드가 바뀌면 그림도 바뀐다. from과 to는 메시지의 이름이고, before와 after는 그 앞뒤로 더 보이는 줄 수다.
+
+[messages]
+# 움직이지 않고 셈만 시키는 물음. 줄줄이 이어지면 한 줄로 모은다
+sums = ["fk", "ik", "path", "chain"]
+
+# 걸음마다 답하는 것. 적지 않은 걸음은 그 모듈 안의 일이라 그리지 않는다
+[messages.steps]
+Look = "perception"
+SelectRequest = "runner"
+SkillRequest = "runner"
+PushStepRequest = "runner"
+JudgeRequest = "runner"
+TapJudgeRequest = "runner"
+
+[[flow]]
+id = "start"
+title = "판을 시작해 탑을 둘러본다"
+note = "조종권을 받아 일어나고, 보는 자리마다 팔을 옮겨 블록의 자리를 모은 뒤, 실제 탑에 맞춰 자세를 다시 셈한다"
+record = "real-game"
+from = "take_control"
+to = "SelectRequest"
+
+[[flow]]
+id = "push"
+title = "블록 하나를 골라 밀어 본다"
+note = "어느 블록인지 정책에 묻고, 그 앞으로 가서 조금 밀고 다시 본다. 안 되겠으면 다른 블록을 고른다"
+record = "real-game"
+from = "SelectRequest"
+to = "SelectRequest"
+
+[[flow]]
+id = "place"
+title = "물은 블록을 탑 위에 놓는다"
+note = "손가락을 오므려 블록을 문 것을 장면에 적고, 길을 찾아 탑 위로 옮긴 뒤 놓고 물러난다"
+record = "real-push-tower"
+from = "scene_attach"
+to = "scene_detach"
+before = 6
+after = 7
